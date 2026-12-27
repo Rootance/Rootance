@@ -16,8 +16,8 @@
 	let auditOpen = $state(false)
 
 	const capabilities = $derived([
-		{ service: m.cap.mtc, spec: m.cap.mtcVal },
 		{ service: m.cap.x509, spec: m.cap.x509Val },
+		{ service: m.cap.mtc, spec: m.cap.mtcVal },
 		{ service: m.cap.tkd, spec: m.cap.tkdVal },
 		{ service: m.cap.time, spec: m.cap.timeVal },
 		{ service: m.cap.custody, spec: m.cap.custodyVal }

@@ -4,7 +4,7 @@ export const zh: Messages = {
 	meta: {
 		homeTitle: 'Rootance · 去中心化后量子信任根网络',
 		homeDescription:
-			'为数字世界构建去中心化信任根网络。开源后量子门限 PKI、默克尔树证书（MTC）与可验证机密密钥派生。',
+			'为数字世界构建去中心化信任根。开源的后量子门限 CA、默克尔树证书（MTC）、门限密钥派生（PQ-TKD）与可信时间。',
 		caaTitle: 'DNS CAA 记录生成器 · Rootance',
 		caaDescription: '在本地预览测试域名的 Rootance CAA 记录。修改 DNS 前请核对现有 CA 授权。',
 		mtcSandboxTitle: 'MTC 测试网沙盒 · Rootance',
@@ -51,7 +51,7 @@ export const zh: Messages = {
 		stage: '测试网前开发原型 · 仅供验证评估',
 		line1: '信任交给门限，',
 		line2: '而非单点密钥库。',
-		sub: '为数字世界构建去中心化信任根网络。Rootance 提供开源的后量子门限 PKI、默克尔树证书与可验证密钥派生——根密钥须满 16 个独立节点中的至少 11 方达成一致方可签发。',
+		sub: '为数字世界构建去中心化信任根。Rootance 提供开源的后量子门限 CA、默克尔树证书、门限密钥派生与可信时间——根密钥须满 16 个独立节点中的至少 11 方达成一致方可签发。',
 		run: '本地快速体验',
 		whitepaper: '阅读白皮书',
 		skipDemo: '跳过根签名演示'
@@ -105,8 +105,8 @@ export const zh: Messages = {
 		b: '应用与 AI 智能体',
 		bDesc:
 			'应用可直接锚定 Rootance 信任根，离线核验服务证书、AI 智能体身份、机密派生密钥与可信时间戳。',
-		keys: '按身份密钥派生',
-		time: '可信时间与时间锁',
+		keys: '门限密钥派生 (PQ-TKD)',
+		time: '可信时间',
 		agent: '可验证应用状态 (QVSP)',
 		aTag: 'Track A · 尚未进入公共浏览器根库',
 		a: '公共浏览器与 HTTPS',
@@ -148,11 +148,11 @@ export const zh: Messages = {
 		spec: '密码学架构规格',
 		mtc: '默克尔树证书 (MTC)',
 		mtcVal: 'IETF PLANTS · < 1 KB 微秒级离线验签',
-		x509: '门限 X.509 与 ACME v2',
-		x509Val: '11/16 根 · 9/13 签发 CA (ML-DSA-65)',
-		tkd: '按身份机密密钥派生',
+		x509: '后量子门限 CA',
+		x509Val: 'ACME v2 · 11/16 根与 9/13 签发 CA (ML-DSA-65)',
+		tkd: '门限密钥派生 (PQ-TKD)',
 		tkdVal: '离线 Module-MP12 PQ-TKD',
-		time: '可信时间与时间锁',
+		time: '可信时间',
 		timeVal: '可验证时间戳 · UTC 公开时间锁',
 		custody: '无庄家门限主密钥托管',
 		custodyVal: '抗恶意无发牌方 MPC · 跨届主动重分享'
@@ -195,7 +195,7 @@ export const zh: Messages = {
 		title: '演进状态',
 		ready: '仓库现已提供',
 		readyDesc:
-			'可在本地完整体验 ACME v2、默克尔树证书、离线 Module-MP12 PQ-TKD、抗量子时间戳与多主机 Simplex BFT 共识。',
+			'可在本地完整体验后量子门限 CA（ACME v2）、默克尔树证书（MTC）、离线 Module-MP12 门限密钥派生（PQ-TKD）、可信时间与多主机 Simplex BFT 共识。',
 		next: '生产环境上线前',
 		nextDesc:
 			'仍需完成第三方独立密码学与共识审计、多网络视角域名控制权核验（MPIC）及认证硬件密钥仪式。',
@@ -223,6 +223,10 @@ export const zh: Messages = {
 		hint: '测试期间请保留现有 CA 的授权。仅配置 rootance.org 可能导致当前生产 CA 无法自动续期。Rootance 当前处于公开测试网启动前的开发阶段。'
 	},
 	foot: {
+		missionLabel: '使命',
+		mission: '为数字世界构建可验证的去中心化信任根。',
+		visionLabel: '愿景',
+		vision: '一个植根于开放、可验证信任之上，更具韧性的人类数字未来。',
 		docs: '技术文档',
 		guide: '用户指南',
 		api: 'API 参考',

@@ -1,7 +1,9 @@
 # Rootance (RTA)
 
-> Building a decentralized root of trust for the digital world. Rootance is an open-source post-quantum threshold PKI, Merkle Tree Certificate (MTC) authority, and verifiable key-derivation network written in Rust. Currently in pre-testnet development for local testing and protocol review only.
+> Building a decentralized root of trust for the digital world. Rootance is an open-source, verifiable, decentralized root-of-trust network written in Rust: post-quantum threshold CA (ML-DSA-65), Merkle Tree Certificates (MTC), threshold key derivation (PQ-TKD), and trusted time. Currently in pre-testnet development for local testing and protocol review only.
 
+- Mission: To build a verifiable, decentralized root of trust for the digital world.
+- Vision: A resilient digital future for humanity, anchored in open and verifiable trust.
 - Canonical Domain: `rootance.org`
 - Open-Source Repository: `github.com/Rootance/rootance`
 - X (Twitter): `@Rootance`
@@ -12,10 +14,10 @@
 
 ## Core Capabilities
 
-1. **Threshold Post-Quantum PKI (`ML-DSA-65`)**: Root signing requires 11 of 16 independent nodes; issuing CA and key-derivation committees require 9 of 13. No single vault ever holds the full root key.
+1. **Post-Quantum Threshold CA (`ML-DSA-65`)**: Root signing requires 11 of 16 independent nodes; issuing CA and key-derivation committees require 9 of 13. No single vault ever holds the full root key.
 2. **Merkle Tree Certificates (`IETF PLANTS MTC`)**: Height-8 tiled Merkle logs with CA and independent Mirror Cosigner Landmarks deliver `< 1 KB` (`~960 B` at 100M active certificates) offline inclusion proofs in microseconds, plus priority emergency revocations.
-3. **Offline Identity Key Derivation (`Module-MP12 PQ-TKD`)**: Senders encrypt offline in `~52 μs` using the master public key; authorized identity holders extract blinded decryption shares without key escrow.
-4. **Trusted time and verifiable app state** use two-second BFT wall slots for document timestamps (`PQ TSA`), public UTC timelocks (`tlock`) and application records (`QVSP`). Multi-host clients with a verified landmark can request compact CBOR timestamp proofs for covered blocks. The local demo returns a larger JSON token.
+3. **Threshold Key Derivation (`Module-MP12 PQ-TKD`)**: Senders encrypt offline in `~52 μs` using the master public key; authorized identity holders extract blinded decryption shares without key escrow.
+4. **Trusted Time (`PQ TSA & Timelocks`)**: Two-second BFT wall slots power document timestamps (`PQ TSA`), public UTC timelocks (`tlock`), verifiable randomness, and application records (`QVSP`). Multi-host clients with a verified landmark can request compact CBOR timestamp proofs for covered blocks. The local demo returns a larger JSON token.
 
 ## Dual-Root Architecture
 

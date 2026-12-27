@@ -28,7 +28,21 @@
 				size={28}
 				interactive={false}
 			/>
-			<p class="mt-2 text-[0.82rem] text-slate">Apache-2.0 · Open Source</p>
+			<dl class="mt-3.5 max-w-[38ch] space-y-2 text-[0.83rem] leading-[1.58]">
+				<div>
+					<dt class="font-mono text-[0.7rem] tracking-[0.06em] text-slate uppercase">
+						{m.foot.missionLabel}
+					</dt>
+					<dd class="mt-0.5 text-silver">{m.foot.mission}</dd>
+				</div>
+				<div>
+					<dt class="font-mono text-[0.7rem] tracking-[0.06em] text-slate uppercase">
+						{m.foot.visionLabel}
+					</dt>
+					<dd class="mt-0.5 text-silver">{m.foot.vision}</dd>
+				</div>
+			</dl>
+			<p class="mt-3.5 font-mono text-[0.78rem] text-slate">Apache-2.0 · Open Source</p>
 		</div>
 
 		<div>

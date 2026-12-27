@@ -7,7 +7,7 @@
 
 [简体中文](README.zh-CN.md) · [Website](https://rootance.org) · [Quickstart](#quickstart) · [Whitepaper](docs/whitepaper.md) · [User guide](docs/user-guide.md) · [API reference](docs/api-reference.md)
 
-**Rootance** is an open-source decentralized root-of-trust network written in Rust — *building a decentralized root of trust for the digital world.* It provides a post-quantum certificate authority (CA), Merkle Tree Certificates (MTC), consensus-anchored trusted time, and a threshold key derivation service (`PQ-TKD`). Independent operators hold key shares, and clients verify requests, authorizations, and receipts offline against cryptographic proofs.
+**Rootance** is an open-source, verifiable, decentralized root-of-trust network written in Rust — *building a decentralized root of trust for the digital world.* It provides a post-quantum threshold CA (ML-DSA-65), Merkle Tree Certificates (MTC), threshold key derivation (PQ-TKD), and trusted time. Independent operators hold key shares, and clients verify requests, authorizations, and receipts offline against cryptographic proofs.
 
 For example, a deployment tool can encrypt a bootstrap secret for a domain before the server comes online. Once the operator proves control of that domain, a threshold committee delivers encrypted key shares. The recipient recovers the key locally and decrypts offline.
 

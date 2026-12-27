@@ -2,7 +2,7 @@ export const en = {
 	meta: {
 		homeTitle: 'Rootance · Decentralized Post-Quantum Root of Trust',
 		homeDescription:
-			'Building a decentralized root of trust for the digital world. Open-source post-quantum threshold PKI, Merkle Tree Certificates, and verifiable key derivation.',
+			'Building a decentralized root of trust for the digital world. Post-quantum threshold CA, Merkle Tree Certificates, threshold key derivation & trusted time.',
 		caaTitle: 'DNS CAA generator · Rootance',
 		caaDescription:
 			'Preview a Rootance CAA record for your test domain locally before editing DNS.',
@@ -51,7 +51,7 @@ export const en = {
 		stage: 'Pre-Testnet Prototype · Testing only',
 		line1: 'Trust a quorum,',
 		line2: 'not a key vault.',
-		sub: 'Building a decentralized root of trust for the digital world. Rootance delivers open-source post-quantum threshold PKI, Merkle Tree Certificates, and verifiable key derivation—requiring at least 11 of 16 independent nodes to sign with the root key.',
+		sub: 'Building a decentralized root of trust for the digital world. Rootance delivers a post-quantum threshold CA, Merkle Tree Certificates, threshold key derivation, and trusted time—requiring at least 11 of 16 independent nodes to sign with the root key.',
 		run: 'Run locally',
 		whitepaper: 'Read the whitepaper',
 		skipDemo: 'Skip the signing demo'
@@ -107,8 +107,8 @@ export const en = {
 		b: 'Apps and AI agents',
 		bDesc:
 			'Apps pin the Rootance trust anchor directly to verify service credentials, agent identities, confidential keys, and timestamps.',
-		keys: 'Identity key derivation',
-		time: 'Trusted time & timelocks',
+		keys: 'Threshold key derivation',
+		time: 'Trusted time',
 		agent: 'Verifiable app state',
 		aTag: 'Track A · Public trust not yet available',
 		a: 'Public HTTPS',
@@ -150,13 +150,13 @@ export const en = {
 		caption: 'Core cryptographic services',
 		service: 'Capability',
 		spec: 'Cryptographic design',
-		mtc: 'Merkle Tree Certificates',
+		mtc: 'Merkle Tree Certificates (MTC)',
 		mtcVal: 'IETF PLANTS · < 1 KB offline proof',
-		x509: 'Threshold X.509 & ACME v2',
-		x509Val: '11/16 Root · 9/13 ICA (ML-DSA-65)',
-		tkd: 'Identity key derivation',
+		x509: 'Post-quantum threshold CA',
+		x509Val: 'ACME v2 · 11/16 Root & 9/13 ICA (ML-DSA-65)',
+		tkd: 'Threshold key derivation (PQ-TKD)',
 		tkdVal: 'Offline Module-MP12 PQ-TKD',
-		time: 'Trusted time & timelocks',
+		time: 'Trusted time',
 		timeVal: 'Verifiable timestamps · Public UTC timelocks',
 		custody: 'Master key custody',
 		custodyVal: 'Dealerless MPC · Proactive reshare'
@@ -200,7 +200,7 @@ export const en = {
 		title: 'Network status',
 		ready: 'Available in repository',
 		readyDesc:
-			'Verify ACME v2, Merkle Tree Certificates, offline Module-MP12 PQ-TKD, trusted timestamps, and multi-host Simplex BFT locally.',
+			'Verify the post-quantum threshold CA (ACME v2), Merkle Tree Certificates, offline Module-MP12 threshold key derivation (PQ-TKD), trusted time, and multi-host Simplex BFT locally.',
 		next: 'Before public production',
 		nextDesc:
 			'Independent cryptographic and consensus audits, multi-vantage MPIC validation, and certified HSM ceremonies remain required.',
@@ -230,6 +230,10 @@ export const en = {
 		hint: 'Keep authorizations for your existing CAs when testing. Listing only rootance.org can prevent your current CA from renewing certificates. Rootance is currently in pre-testnet development.'
 	},
 	foot: {
+		missionLabel: 'Mission',
+		mission: 'To build a verifiable, decentralized root of trust for the digital world.',
+		visionLabel: 'Vision',
+		vision: 'A resilient digital future for humanity, anchored in open and verifiable trust.',
 		docs: 'Documentation',
 		guide: 'User Guide',
 		api: 'API Reference',
