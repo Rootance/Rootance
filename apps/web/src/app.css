@@ -1,0 +1,437 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@plugin '@tailwindcss/forms';
+@plugin '@tailwindcss/typography';
+
+/* Rootance · Basalt, bone silver and gold pin (HSM Monolith × Quorum Q). */
+@theme {
+	/* Surfaces */
+	--color-basalt: #0b0d10;
+	--color-basalt-alt: #0e1117;
+	--color-basalt-deep: #07090b;
+	--color-titanium: #14181f;
+	--color-titanium-raised: #1b202a;
+
+	/* Borders */
+	--color-line: #272d38;
+	--color-line-strong: #3a4252;
+	--color-pin-idle: #414852;
+
+	/* Foregrounds */
+	--color-bone: #f0efea;
+	--color-silver: #a4aab6;
+	--color-slate: #8b93a3;
+
+	/* Brand & Status Accents */
+	--color-gold: #d9a441;
+	--color-gold-hover: #e5b65b;
+	--color-gold-tint: rgb(217 164 65 / 0.12);
+	--color-coral: #e05a47;
+	--color-coral-soft: #f28b7c;
+	--color-coral-tint: rgb(224 90 71 / 0.11);
+
+	/* Radii & Motion */
+	--radius-rta: 2px;
+	--ease-detent: cubic-bezier(0.2, 0.9, 0.1, 1);
+
+	/* Typography */
+	--font-sans:
+		-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', 'PingFang SC',
+		'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
+	--font-mono:
+		ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+}
+
+:root {
+	color-scheme: dark;
+	--nav-h: 68px;
+	--motion-tempo: 0.75;
+	accent-color: var(--color-gold);
+}
+
+@media (max-width: 48rem) {
+	:root {
+		--nav-h: 60px;
+	}
+}
+
+@layer base {
+	*,
+	*::before,
+	*::after {
+		box-sizing: border-box;
+	}
+
+	html {
+		scroll-padding-block-start: calc(var(--nav-h) + 12px);
+		background: var(--color-basalt);
+		color: var(--color-bone);
+		font-family: var(--font-sans);
+		line-height: 1.6;
+		-webkit-font-smoothing: antialiased;
+		text-rendering: optimizeLegibility;
+	}
+
+	body {
+		margin: 0;
+		background: var(--color-basalt);
+		color: var(--color-bone);
+	}
+
+	::selection {
+		background: #4e3b17;
+		color: #f0efea;
+	}
+
+	[tabindex='-1']:focus {
+		outline: none;
+	}
+
+	h1,
+	h2,
+	h3,
+	h4 {
+		font-weight: 600;
+		letter-spacing: -0.024em;
+		color: var(--color-bone);
+		text-wrap: balance;
+	}
+
+	p,
+	li {
+		text-wrap: pretty;
+	}
+
+	button,
+	input,
+	textarea,
+	select {
+		font: inherit;
+	}
+
+	button {
+		cursor: pointer;
+	}
+
+	button:disabled {
+		cursor: not-allowed;
+		opacity: 0.55;
+	}
+
+	:focus-visible {
+		outline: 2px solid var(--color-gold);
+		outline-offset: 2px;
+	}
+}
+
+@layer utilities {
+	.font-mono {
+		font-variant-numeric: tabular-nums slashed-zero;
+	}
+
+	button[aria-busy='true']:disabled {
+		cursor: wait;
+		opacity: 1;
+	}
+}
+
+@utility rta-container {
+	width: min(100% - 2 * clamp(20px, 6vw, 92px), 1200px);
+	margin-inline: auto;
+
+	@media (max-width: 62rem) {
+		width: calc(100% - 64px);
+	}
+
+	@media (max-width: 48rem) {
+		width: min(100% - 40px, 620px);
+	}
+}
+
+@utility rta-scrollbar {
+	--scroll-thumb: #5e697c;
+	--scroll-track: transparent;
+	scrollbar-width: thin;
+	scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+
+	&:focus-visible {
+		--scroll-thumb: var(--color-gold);
+	}
+
+	@media (prefers-contrast: more), (forced-colors: active) {
+		scrollbar-width: auto;
+		scrollbar-color: auto;
+	}
+}
+
+/* Scrollspy: native scroll-target-group with :is() fallback for older browsers */
+.rta-scrollspy-nav {
+	scroll-target-group: auto;
+}
+
+.rta-scrollspy-nav a:is(:target-current, [aria-current='location']) {
+	color: var(--color-bone);
+	text-decoration: underline;
+	text-underline-offset: 7px;
+}
+
+/* Smooth scrolling gated by motion preference */
+html[data-motion='on'] {
+	scroll-behavior: smooth;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	html:not([data-motion]) {
+		scroll-behavior: smooth;
+	}
+}
+
+/* Global motion kill-switch when user pauses animations (WCAG 2.2.2) */
+html[data-motion='off'] *,
+html[data-motion='off'] *::before,
+html[data-motion='off'] *::after {
+	transition: none !important;
+	animation: none !important;
+}
+
+/* 16-segment reading progress hairline driven purely by CSS Scroll Timeline */
+@keyframes rta-bridge {
+	from {
+		clip-path: inset(0 100% 0 0);
+	}
+	to {
+		clip-path: inset(0);
+	}
+}
+
+@supports (animation-timeline: scroll()) {
+	html[data-motion='on'] .rta-home-header::after {
+		content: '';
+		position: absolute;
+		inset: auto 0 -1px;
+		height: 1px;
+		pointer-events: none;
+		background: var(--color-gold);
+		mask: repeating-linear-gradient(
+			to right,
+			black 0 calc(6.25% - 3px),
+			transparent calc(6.25% - 3px) 6.25%
+		);
+		animation: rta-bridge linear both;
+		animation-timeline: scroll(root block);
+	}
+}
+
+/* Quorum Q contact & brand hover assembly */
+@keyframes rta-contact {
+	from {
+		opacity: 0.16;
+		transform: scale(0.45);
+	}
+	75% {
+		opacity: 1;
+		transform: scale(1.035);
+	}
+	to {
+		opacity: 1;
+		transform: scale(1);
+	}
+}
+
+html[data-motion='on'] .rta-quorum-plate[data-valid='true'] .rta-share-btn[aria-pressed='true'] {
+	animation: rta-contact 310ms var(--ease-detent) calc(var(--i, 0) * 30ms) backwards;
+}
+
+.rta-share-btn:focus-visible {
+	opacity: 1 !important;
+	transform: none !important;
+}
+
+html[data-motion='on'] .rta-quorum-plate[data-valid='true'] .rta-lattice-bridge {
+	animation: rta-bridge 180ms var(--ease-detent) 520ms backwards;
+}
+
+.rta-brand-q .q-share,
+.rta-brand-q .q-tail {
+	transform-box: fill-box;
+	transform-origin: center;
+}
+
+html[data-motion='on'] .rta-brand-link:is(:hover, :focus-visible) .q-share {
+	animation: rta-contact 180ms ease-out calc(var(--i, 0) * 28ms) backwards;
+}
+
+html[data-motion='on'] .rta-brand-link:is(:hover, :focus-visible) .q-tail {
+	animation: rta-contact 180ms ease-out 320ms backwards;
+}
+
+/* One-pass gold inspection hairline when opening a code panel or architecture figure */
+@keyframes rta-scan {
+	from {
+		transform: scaleX(0.15);
+		opacity: 0;
+	}
+	25% {
+		opacity: 0.8;
+	}
+	to {
+		transform: scaleX(1);
+		opacity: 0;
+	}
+}
+
+html[data-motion='on'] .rta-scan-line {
+	position: relative;
+}
+
+html[data-motion='on'] .rta-scan-line::before {
+	content: '';
+	position: absolute;
+	inset: 0 0 auto;
+	z-index: 1;
+	height: 2px;
+	background: var(--color-gold);
+	transform-origin: left;
+	pointer-events: none;
+	animation: rta-scan 720ms ease-out both;
+}
+
+/* Handshake race: GPU-composited ACK packet travelling back during IW10 stall */
+@keyframes rta-ack {
+	from {
+		transform: translateX(0);
+	}
+	to {
+		transform: translateX(-100%);
+	}
+}
+
+.rta-ack-pkt {
+	position: absolute;
+	inset-block-start: 50%;
+	inset-inline-start: 0;
+	inline-size: 50%;
+	block-size: 8px;
+	margin-block-start: -4px;
+	pointer-events: none;
+}
+
+.rta-ack-pkt::after {
+	content: '';
+	position: absolute;
+	inset-block: 0;
+	inset-inline-end: -4px;
+	inline-size: 8px;
+	border: 1px solid var(--color-coral-soft);
+	background: var(--color-basalt);
+}
+
+html[data-motion='on'] .rta-ack-pkt {
+	animation: rta-ack 460ms ease-out forwards;
+}
+
+/* pq_lock ratchet rejection shake */
+@keyframes rta-ratchet-reject {
+	0%,
+	100% {
+		translate: 0 0;
+	}
+	25%,
+	75% {
+		translate: -3px 0;
+	}
+	50% {
+		translate: 3px 0;
+	}
+}
+
+.rta-ratchet-shake {
+	animation: rta-ratchet-reject 220ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+	border-color: var(--color-coral) !important;
+	border-style: dashed !important;
+}
+
+/* Revocation drill progressive left-to-right fill + checkmark stamp */
+@keyframes rta-stamp {
+	from {
+		scale: 1.5;
+		opacity: 0;
+	}
+}
+
+.rta-revoke-step {
+	position: relative;
+	isolation: isolate;
+	overflow: hidden;
+}
+
+.rta-revoke-step::before {
+	content: '';
+	position: absolute;
+	inset: 0;
+	z-index: -1;
+	background: var(--color-gold-tint);
+	transform-origin: left center;
+	scale: 0 1;
+}
+
+.rta-revoke-step[data-done='true']::before {
+	scale: 1 1;
+}
+
+.rta-revoke-step[data-done='true']::after {
+	content: '\2713';
+	content: '\2713' / '';
+	position: absolute;
+	inset-inline-end: 10px;
+	inset-block-start: 50%;
+	translate: 0 -50%;
+	color: var(--color-gold);
+	font-weight: 700;
+}
+
+html[data-motion='on'] .rta-revoke-step::before {
+	transition: scale 180ms var(--ease-detent);
+}
+
+html[data-motion='on'] .rta-revoke-step[data-done='true']::after {
+	animation: rta-stamp 160ms var(--ease-detent) 90ms both;
+}
+
+/* Audit drawer SMT proof-size bars rise from baseline when mounted */
+@keyframes rta-smt {
+	from {
+		scale: 1 0;
+	}
+}
+
+.rta-smt-bar {
+	transform-box: fill-box;
+	transform-origin: 50% 100%;
+}
+
+html[data-motion='on'] .rta-smt-bar {
+	animation: rta-smt 260ms var(--ease-detent) both;
+	animation-delay: calc(var(--i, 0) * 50ms + 80ms);
+}
+
+/* Short-viewport header safety */
+@media (max-height: 34rem) {
+	.rta-site-header {
+		position: relative;
+	}
+	html {
+		scroll-padding-block-start: 8px;
+	}
+}
+
+/* High-contrast / Windows forced-colors support */
+@media (forced-colors: active) {
+	.rta-share-btn[aria-pressed='true'] {
+		background: ButtonText;
+		forced-color-adjust: none;
+	}
+	.rta-share-btn:focus-visible {
+		outline: 3px solid Highlight;
+	}
+}
