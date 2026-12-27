@@ -423,7 +423,10 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
         .expect("Location header on /pki/vetkd/derive");
 
     let mut completed_body = (c1 == 200).then_some(b1_init);
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let poll_started = std::time::Instant::now();
+    // Match `wait_for_inflight_vetkd_job` (`240 s`) so 9-replica SampleG under CI CPU contention
+    // cannot outrun a tighter test-local poll cutoff.
+    let deadline = poll_started + Duration::from_secs(240);
     while completed_body.is_none() && std::time::Instant::now() < deadline {
         let (cg, _, bg) = http_req_headers("GET", &poll_loc, &[], b"");
         if cg == 200 {
@@ -433,7 +436,12 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
         assert_eq!(cg, 202, "expected 202 while pending: {bg}");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let b1 = completed_body.expect("async /pki/vetkd/derive job must resolve to 200 OK");
+    let b1 = completed_body.unwrap_or_else(|| {
+        panic!(
+            "async /pki/vetkd/derive job did not resolve to 200 OK within {:?}",
+            poll_started.elapsed()
+        )
+    });
     let gas_after_first = shared_st.lock().unwrap().chain.accounts[&aid].total_gas();
     assert_eq!(
         gas_before - gas_after_first,

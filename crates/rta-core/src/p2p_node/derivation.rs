@@ -86,39 +86,48 @@ impl NetworkedP2pCluster {
         let verifier_cfg = self.vetkd_verifier_anchor.lock().unwrap().clone();
 
         // 1. Run Oblivious Active-Secure `SampleG` across `targets` (`R2-VK-01`, `V03`):
+        // Dispatch each lock-step round to all replicas in parallel via `thread::scope` (matching
+        // `signing.rs`, without touching Rayon's bounded pool) and filter each round message with
+        // `for_recipient` so replicas only receive their own private ciphertext.
         let mut sample_g_mpk_epoch: Option<([u8; 32], u64)> = None;
-        let begin_outcomes: Vec<_> = targets
-            .iter()
-            .map(|&(expected_id, addr)| {
-                let req = P2pRpcRequest::VetKdSampleGBegin {
-                    session_id,
-                    slot_id,
-                    enforced_scope: enforced_scope.to_string(),
-                    enforced_identity: enforced_identity.to_string(),
-                    signer_set: sorted_set.clone(),
-                };
-                let outcome = match call_p2p_rpc_classified(
-                    addr,
-                    &self.coordinator_sk_bytes,
-                    self.alloc_nonce(),
-                    &req,
-                ) {
-                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
-                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
-                    Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
-                    Ok(P2pRpcResponse::VetKdSampleGRound {
-                        mpk_digest,
-                        epoch,
-                        msg,
-                    }) if msg.sender_id == expected_id => {
-                        RpcOutcome::Answered((*mpk_digest, epoch, msg))
-                    }
-                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
-                    Ok(_) => RpcOutcome::InvalidResponse,
-                };
-                (expected_id, outcome)
-            })
-            .collect();
+        let begin_outcomes: Vec<_> = thread::scope(|s| {
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|&(expected_id, addr)| {
+                    let sorted_set = &sorted_set;
+                    s.spawn(move || {
+                        let req = P2pRpcRequest::VetKdSampleGBegin {
+                            session_id,
+                            slot_id,
+                            enforced_scope: enforced_scope.to_string(),
+                            enforced_identity: enforced_identity.to_string(),
+                            signer_set: sorted_set.clone(),
+                        };
+                        let outcome = match call_p2p_rpc_classified(
+                            addr,
+                            &self.coordinator_sk_bytes,
+                            self.alloc_nonce(),
+                            &req,
+                        ) {
+                            Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                            Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                            Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                            Ok(P2pRpcResponse::VetKdSampleGRound {
+                                mpk_digest,
+                                epoch,
+                                msg,
+                            }) if msg.sender_id == expected_id => {
+                                RpcOutcome::Answered((*mpk_digest, epoch, msg))
+                            }
+                            Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                            Ok(_) => RpcOutcome::InvalidResponse,
+                        };
+                        (expected_id, outcome)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
         let begin_msgs = self.settle_round(begin_outcomes)?;
         let mut current_msgs: Vec<VetKdSampleGRoundMsg> = Vec::with_capacity(targets.len());
         for (mpk_d, ep, msg) in begin_msgs {
@@ -139,43 +148,53 @@ impl NetworkedP2pCluster {
                 Next(VetKdSampleGRoundMsg),
                 Done(Vec<u8>, [u8; 32]),
             }
-            let step_outcomes: Vec<_> = targets
-                .iter()
-                .map(|&(expected_id, addr)| {
-                    let req = P2pRpcRequest::VetKdSampleGStep {
-                        session_id,
-                        incoming: current_msgs.clone(),
-                    };
-                    let outcome = match call_p2p_rpc_classified(
-                        addr,
-                        &self.coordinator_sk_bytes,
-                        self.alloc_nonce(),
-                        &req,
-                    ) {
-                        Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
-                        Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
-                        Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
-                        Ok(P2pRpcResponse::VetKdSampleGRound { msg, .. })
-                            if msg.sender_id == expected_id =>
-                        {
-                            RpcOutcome::Answered(StepReply::Next(msg))
-                        }
-                        Ok(P2pRpcResponse::VetKdSampleGDone {
-                            delta_z_packed,
-                            delta_z_digest,
-                            ..
-                        }) if delta_z_packed.len() == VETKD_DELTA_Z_PACKED_BYTES => {
-                            RpcOutcome::Answered(StepReply::Done(
-                                delta_z_packed.into_vec(),
-                                *delta_z_digest,
-                            ))
-                        }
-                        Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
-                        Ok(_) => RpcOutcome::InvalidResponse,
-                    };
-                    (expected_id, outcome)
-                })
-                .collect();
+            let step_outcomes: Vec<_> = thread::scope(|s| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .map(|&(expected_id, addr)| {
+                        let current_msgs = &current_msgs;
+                        s.spawn(move || {
+                            let incoming = current_msgs
+                                .iter()
+                                .map(|m| m.for_recipient(expected_id))
+                                .collect();
+                            let req = P2pRpcRequest::VetKdSampleGStep {
+                                session_id,
+                                incoming,
+                            };
+                            let outcome = match call_p2p_rpc_classified(
+                                addr,
+                                &self.coordinator_sk_bytes,
+                                self.alloc_nonce(),
+                                &req,
+                            ) {
+                                Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                                Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                                Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                                Ok(P2pRpcResponse::VetKdSampleGRound { msg, .. })
+                                    if msg.sender_id == expected_id =>
+                                {
+                                    RpcOutcome::Answered(StepReply::Next(msg))
+                                }
+                                Ok(P2pRpcResponse::VetKdSampleGDone {
+                                    delta_z_packed,
+                                    delta_z_digest,
+                                    ..
+                                }) if delta_z_packed.len() == VETKD_DELTA_Z_PACKED_BYTES => {
+                                    RpcOutcome::Answered(StepReply::Done(
+                                        delta_z_packed.into_vec(),
+                                        *delta_z_digest,
+                                    ))
+                                }
+                                Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                                Ok(_) => RpcOutcome::InvalidResponse,
+                            };
+                            (expected_id, outcome)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
             let replies = self.settle_round(step_outcomes)?;
             let mut next_msgs = Vec::new();
             let mut agreed_done: Option<(Vec<u8>, [u8; 32])> = None;
@@ -207,57 +226,74 @@ impl NetworkedP2pCluster {
         };
 
         // 2. Optimistic (`0`-STARK, `< 1.5 ms`/signer) encrypted share derivation (`VK-06`):
-        let outcomes = targets
-            .iter()
-            .map(|&(expected_id, addr)| {
-                let req = P2pRpcRequest::DeriveEncryptedVetKdShare {
-                    session_id,
-                    enforced_scope: enforced_scope.to_string(),
-                    enforced_identity: enforced_identity.to_string(),
-                    signer_set: sorted_set.clone(),
-                    ciphertext: ciphertext.cloned(),
-                    tpk: tpk.clone(),
-                    slot_id,
-                    delta_z_packed: ByteBuf::from(delta_z_packed.clone()),
-                    prove_dispute_stark: false,
-                };
-                let outcome = match call_p2p_rpc_classified(
-                    addr,
-                    &self.coordinator_sk_bytes,
-                    self.alloc_nonce(),
-                    &req,
-                ) {
-                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
-                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
-                    Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
-                    Ok(P2pRpcResponse::VetKdEncryptedShare(s)) => match self.check_vetkd_share(
-                        &s,
-                        expected_id,
-                        session_id,
-                        slot_id,
-                        &sorted_set,
-                        enforced_scope,
-                        enforced_identity,
-                        tpk,
-                        &delta_z_packed,
-                        false,
-                        verifier_cfg.as_ref(),
-                    ) {
-                        Ok(()) => RpcOutcome::Answered(s),
-                        Err(reason) => {
-                            self.faulty_vetkd_shares
-                                .lock()
-                                .unwrap()
-                                .push((expected_id, reason));
-                            RpcOutcome::BadAuthentication
-                        }
-                    },
-                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
-                    Ok(_) => RpcOutcome::InvalidResponse,
-                };
-                (expected_id, outcome)
-            })
-            .collect();
+        let checked_outcomes: Vec<_> = thread::scope(|s| {
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|&(expected_id, addr)| {
+                    let sorted_set = &sorted_set;
+                    let delta_z_packed = &delta_z_packed;
+                    let verifier_cfg = &verifier_cfg;
+                    s.spawn(move || {
+                        let req = P2pRpcRequest::DeriveEncryptedVetKdShare {
+                            session_id,
+                            enforced_scope: enforced_scope.to_string(),
+                            enforced_identity: enforced_identity.to_string(),
+                            signer_set: sorted_set.clone(),
+                            ciphertext: ciphertext.cloned(),
+                            tpk: tpk.clone(),
+                            slot_id,
+                            delta_z_packed: ByteBuf::from(delta_z_packed.clone()),
+                            prove_dispute_stark: false,
+                        };
+                        let mut fault: Option<String> = None;
+                        let outcome = match call_p2p_rpc_classified(
+                            addr,
+                            &self.coordinator_sk_bytes,
+                            self.alloc_nonce(),
+                            &req,
+                        ) {
+                            Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                            Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                            Err(RpcCallError::Protocol(_)) => RpcOutcome::InvalidResponse,
+                            Ok(P2pRpcResponse::VetKdEncryptedShare(s)) => match self
+                                .check_vetkd_share(
+                                    &s,
+                                    expected_id,
+                                    session_id,
+                                    slot_id,
+                                    sorted_set,
+                                    enforced_scope,
+                                    enforced_identity,
+                                    tpk,
+                                    delta_z_packed,
+                                    false,
+                                    verifier_cfg.as_ref(),
+                                ) {
+                                Ok(()) => RpcOutcome::Answered(s),
+                                Err(reason) => {
+                                    fault = Some(reason);
+                                    RpcOutcome::BadAuthentication
+                                }
+                            },
+                            Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                            Ok(_) => RpcOutcome::InvalidResponse,
+                        };
+                        (expected_id, outcome, fault)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut outcomes = Vec::with_capacity(checked_outcomes.len());
+        for (expected_id, outcome, fault) in checked_outcomes {
+            if let Some(reason) = fault {
+                self.faulty_vetkd_shares
+                    .lock()
+                    .unwrap()
+                    .push((expected_id, reason));
+            }
+            outcomes.push((expected_id, outcome));
+        }
         let shares = self.settle_round(outcomes)?;
         let agg = aggregate_encrypted_vetkd_shares(&shares, sorted_set.len())
             .map_err(ReplicaRoundError::fatal)?;

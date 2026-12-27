@@ -1380,7 +1380,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     /// Restores `Chain` in QMDB-backed paged mode (`Task 5.2`) with resident `app_rows` and
     /// `stake_rows` kept at `0` rows and hot memory bounded by `cache_budget_bytes`.
     ///
-    /// Returns `(commit_anchor, used_fast_index)`. Replays [`PagedIndexJournalFrame`]s from
+    /// Returns `(commit_anchor, used_fast_index)`. Replays `PagedIndexJournalFrame`s from
     /// `paged_index_journal` so cold restarts avoid `StateDb::stream_range(..)` without ever
     /// rewriting the core index per block.
     pub async fn restore_chain_paged(

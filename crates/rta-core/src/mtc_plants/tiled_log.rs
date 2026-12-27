@@ -878,7 +878,7 @@ struct GenerationPublicationCbor {
     recent_checkpoints: Vec<MtcCheckpoint>,
 }
 
-/// What one log published since a [`MtcPublicationMark`] was taken.
+/// What one log published since a `MtcPublicationMark` was taken.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct MtcPublicationDelta {
     #[cbor(key = 1)]

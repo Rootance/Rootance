@@ -2328,7 +2328,7 @@ impl ChainAuthSnapshot {
     /// Cryptographically verifies a transaction's `chain_id`, Passkey `COSE_Sign1` signature,
     /// `pq_lock`, and QVSP co-signer authorization against `self` without enforcing a future
     /// nonce window (used to authenticate recently finalized in-flight duplicates inside a
-    /// [`MicroBatch`] without opening an unsigned stale-nonce bypass).
+    /// `MicroBatch` without opening an unsigned stale-nonce bypass).
     pub fn verify_tx_signature_only(&self, tx: &SignedPasskeyTx) -> Result<CosePasskeyAlg, String> {
         let acct = self
             .get_account(&tx.sender)
