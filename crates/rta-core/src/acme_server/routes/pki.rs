@@ -42,10 +42,11 @@ pub(in crate::acme_server) fn crl(
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let mut st = shared_state.lock().unwrap();
-    st.refresh_crls_if_stale();
     let der = if req.path == "/pki/crl.pem" {
+        st.refresh_ica_crl_if_stale();
         &st.latest_crl_der
     } else {
+        st.refresh_root_crl_if_stale();
         &st.latest_root_crl_der
     };
     let pem = to_pem("X509 CRL", der);

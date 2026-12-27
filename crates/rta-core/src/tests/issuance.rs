@@ -280,6 +280,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
             while !stop.load(Ordering::Relaxed) {
                 match http01_listener.accept() {
                     Ok((mut conn, _)) => {
+                        conn.set_nonblocking(false).unwrap();
                         let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 1024];
                         let _ = conn.read(&mut buf);
@@ -309,7 +310,9 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     let http_req_hdr =
         |method: &str, path: &str, ctype: &str, extra_hdr: Option<&str>, body: &[u8]| -> (u16, String, Vec<u8>) {
             let mut s = TcpStream::connect(gw_addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            // Match `P2P_CEREMONY_RPC_READ_TIMEOUT` (`240 s`) so on-demand threshold CRL signing
+            // under heavy CI CPU contention cannot hit a tighter test-client read cutoff.
+            s.set_read_timeout(Some(Duration::from_secs(240))).unwrap();
             let extra = extra_hdr
                 .map(|h| format!("{h}\r\n"))
                 .unwrap_or_default();
@@ -853,6 +856,14 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
 
     let (c_crl, _, crl_pem_bytes) = http_req("GET", "/pki/crl.pem", "application/x-pem-file", b"");
     assert_eq!(c_crl, 200);
+    {
+        let st = shared_st.lock().unwrap();
+        assert!(st.crl_this_update_unix > 0, "GET /pki/crl.pem must refresh the ICA CRL");
+        assert_eq!(
+            st.root_crl_this_update_unix, 0,
+            "GET /pki/crl.pem must not trigger an unrelated Root CRL threshold signing ceremony"
+        );
+    }
     let (_, crl_der) = from_pem(&String::from_utf8(crl_pem_bytes).unwrap()).unwrap();
     assert!(
         !crl_der
@@ -990,6 +1001,7 @@ fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() 
             while !stop.load(Ordering::Relaxed) {
                 match http01_listener.accept() {
                     Ok((mut conn, _)) => {
+                        conn.set_nonblocking(false).unwrap();
                         let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buf = [0u8; 1024];
                         let n = conn.read(&mut buf).unwrap_or(0);
@@ -1346,6 +1358,8 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     std::thread::spawn(move || {
         while !stop_srv.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = chall_listener.accept() {
+                s.set_nonblocking(false).unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut buf = [0u8; 1024];
                 if let Ok(n) = s.read(&mut buf) {
                     let req_s = String::from_utf8_lossy(&buf[..n]);
@@ -2076,6 +2090,8 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     std::thread::spawn(move || {
         while !stop_srv.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = chall_listener.accept() {
+                s.set_nonblocking(false).unwrap();
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut buf = [0u8; 1024];
                 if let Ok(n) = s.read(&mut buf) {
                     let req_s = String::from_utf8_lossy(&buf[..n]);

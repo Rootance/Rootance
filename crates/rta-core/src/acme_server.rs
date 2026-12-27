@@ -1469,27 +1469,45 @@ impl AcmeGatewayState {
         self.last_crl_number
     }
 
-    /// Re-signs the ICA and Root CRLs when they are older than [`CRL_REFRESH_SECS`] (half of
-    /// the `nextUpdate` horizon), so a quiet CA never publishes an expired CRL.
-    fn refresh_crls_if_stale(&mut self) {
-        self.refresh_crls_if_stale_at(unix_now_secs());
-    }
-
-    pub(crate) fn refresh_crls_if_stale_at(&mut self, now: u64) {
-        let mut refreshed = false;
+    fn refresh_ica_crl_if_stale_at(&mut self, now: u64) -> bool {
         if now >= self.crl_this_update_unix.saturating_add(CRL_REFRESH_SECS) {
             match self.rebuild_and_sign_crl(&x509_now_utc()) {
-                Ok(()) => refreshed = true,
+                Ok(()) => return true,
                 Err(e) => eprintln!("[rta-core] WARNING: ICA CRL refresh failed: {}", e),
             }
         }
+        false
+    }
+
+    fn refresh_root_crl_if_stale_at(&mut self, now: u64) -> bool {
         if now >= self.root_crl_this_update_unix.saturating_add(CRL_REFRESH_SECS) {
             match self.rebuild_and_sign_root_crl() {
-                Ok(()) => refreshed = true,
+                Ok(()) => return true,
                 Err(e) => eprintln!("[rta-core] WARNING: Root CRL refresh failed: {}", e),
             }
         }
-        if refreshed {
+        false
+    }
+
+    fn refresh_ica_crl_if_stale(&mut self) {
+        if self.refresh_ica_crl_if_stale_at(unix_now_secs()) {
+            self.persist_snapshot();
+        }
+    }
+
+    fn refresh_root_crl_if_stale(&mut self) {
+        if self.refresh_root_crl_if_stale_at(unix_now_secs()) {
+            self.persist_snapshot();
+        }
+    }
+
+    /// Re-signs the ICA and Root CRLs when they are older than [`CRL_REFRESH_SECS`] (half of
+    /// the `nextUpdate` horizon), so a quiet CA never publishes an expired CRL.
+    #[cfg(test)]
+    pub(crate) fn refresh_crls_if_stale_at(&mut self, now: u64) {
+        let ica = self.refresh_ica_crl_if_stale_at(now);
+        let root = self.refresh_root_crl_if_stale_at(now);
+        if ica || root {
             self.persist_snapshot();
         }
     }
