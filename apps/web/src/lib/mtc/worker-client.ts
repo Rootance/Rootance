@@ -16,7 +16,8 @@ import type {
 	ParsedC2spCheckpoint,
 	VerifiedC2spSignature
 } from './types'
-import { verifyC2spCheckpointText, verifyMtcCertificate12Step, type VerifyMtcInput } from './verify'
+import { verifySandboxMtc, type SandboxVerifyInput } from './evidence'
+import { verifyC2spCheckpointText } from './verify'
 import type { MtcWorkerRequest, MtcWorkerResponse } from './worker'
 
 export interface AcmeKeyInitSummary {
@@ -96,15 +97,20 @@ function callWorker<T>(payload: Record<string, unknown>): Promise<T> {
 			resolve: resolve as (v: unknown) => void,
 			reject
 		})
-		w.postMessage({ ...payload, id } as MtcWorkerRequest)
+		try {
+			w.postMessage({ ...payload, id } as MtcWorkerRequest)
+		} catch (err) {
+			pending.delete(id)
+			reject(err)
+		}
 	})
 }
 
-export async function verifyMtcInWorker(input: VerifyMtcInput): Promise<MtcVerificationReport> {
+export async function verifyMtcInWorker(input: SandboxVerifyInput): Promise<MtcVerificationReport> {
 	try {
 		return await callWorker<MtcVerificationReport>({ type: 'verify-mtc', input })
 	} catch {
-		return verifyMtcCertificate12Step(input)
+		return verifySandboxMtc(input)
 	}
 }
 

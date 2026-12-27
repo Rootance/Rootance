@@ -51,13 +51,13 @@ export interface RunbookSnippets {
 export function buildRunbookSnippets(params: RunbookParams): RunbookSnippets {
 	const origin = resolveRunbookOrigin(params)
 	const directoryUrl = `${origin}/acme/directory`
-	const rawDomain = sanitizeShellArg(params.domain, 'demo.example.com').toLowerCase()
-	const isWildcard = params.challenge === 'dns-01' && rawDomain.startsWith('*.')
-	const displayDomain =
-		params.challenge === 'dns-01' && !rawDomain.startsWith('*.') ? rawDomain : rawDomain
+	const displayDomain = sanitizeShellArg(params.domain, 'demo.example.com').toLowerCase()
+	const isWildcard = displayDomain.startsWith('*.')
+	const uriOrder = params.challenge === 'track-b-uri'
+	const dnsChallenge = params.challenge === 'dns-01' || isWildcard
 	const baseDomain = displayDomain.replace(/^\*\./, '')
 	const email = sanitizeShellArg(params.email, 'dev@example.com')
-	const uriSan = sanitizeShellArg(params.uriSan, 'rta://<YOUR_ACCOUNT_ID>/agent-worker')
+	const uriSan = sanitizeShellArg(params.uriSan, 'rta://YOUR_ACCOUNT_ID/agent-worker')
 	const track = params.track
 	const profile = params.profile
 	const logNo = params.logNumber || (track === 'track-a' ? 1 : 32769)
@@ -74,6 +74,7 @@ CARGO_BUILD_JOBS=2 cargo build --locked --profile ci -p rta-cli --bin rta-cli
 			: params.client === 'certbot'
 				? `# Ubuntu / Debian (requires OpenSSL 3.5+ for ML-DSA-44 CSR generation)
 sudo apt update && sudo apt install -y certbot openssl
+certbot --help all | grep -- --required-profile
 openssl version   # Verify OpenSSL 3.5+ (FIPS 204 ML-DSA-44)`
 				: params.client === 'lego'
 					? `# macOS (Homebrew) or Go 1.24+
@@ -104,81 +105,85 @@ openssl req -new -key mtc-leaf.key \\
 # Optional PEM copy for Certbot / lego --csr
 openssl req -in mtc-leaf.csr.der -inform DER -out mtc-leaf.csr.pem`
 
-	// Step 4: Issue Standalone MTC
+	// Step 4: rta-cli inspects logs and verifies certificates. An ACME client submits the order.
+	const pins = `curl -fsS "${origin}/pki/mtc/${track}/ca.pem" -o ./${track}-ca.pem
+curl -fsS "${origin}/pki/mtc/${track}/cosigners.json" -o ./${track}-cosigners.json`
+	const identifier = uriOrder
+		? { type: 'uri', value: uriSan }
+		: { type: 'dns', value: displayDomain }
+	const order = JSON.stringify({ profile, identifiers: [identifier] })
+	const orderTemplate = `# Sign these ACME requests with an ML-DSA-65 or ES256 account.
+# POST ${origin}/acme/new-order
+# ${order}
+# Finalize the ready order with {"csr":"<base64url(mtc-leaf.csr.der)>"}.
+# Download the certificate via signed POST-as-GET to ./mtc-standalone.pem.`
+	const legoChallenge = dnsChallenge ? '--dns manual' : '--http --http.port :80'
+	const legoIssue = `lego --server ${directoryUrl} \\
+  --email ${email} --accept-tos --key-type ec256 \\
+  ${legoChallenge} \\
+  --csr ./mtc-leaf.csr.pem --cert.timeout 600 \\
+  run --no-bundle --profile ${profile}`
+
 	let issueCmd: string
-	if (params.client === 'rta-cli') {
-		issueCmd = `# Fetch live dual-track MTC tree head & pinned trust artifacts
-./target/ci/rta-cli mtc tree-head --url ${origin}
-./target/ci/rta-cli mtc ca --track ${track} --url ${origin} --out ./${track}-ca.pem
-./target/ci/rta-cli mtc cosigners --track ${track} --url ${origin} --out ./${track}-cosigners.json
-./target/ci/rta-cli mtc checkpoint --track ${track} --log ${logNo} --url ${origin}
-./target/ci/rta-cli mtc landmarks --track ${track} --log ${logNo} --url ${origin}`
+	if (uriOrder) {
+		issueCmd = `# Use Browser Issuance for an account-scoped URI, or a URI-aware ACME client.
+${orderTemplate}`
+	} else if (params.client === 'rta-cli') {
+		issueCmd = `# Inspect the log with curl (rta-cli's built-in HTTP client has no TLS).
+curl -fsS -H "Accept: application/json" "${origin}/pki/mtc/tree-head"
+curl -fsS "${origin}/mtc/${track}/${logNo}/checkpoint"
+curl -fsS "${origin}/mtc/${track}/${logNo}/landmarks"
+
+# For issuance choose the Certbot or lego tab, or use this ACME order.
+${orderTemplate}`
 	} else if (params.client === 'certbot') {
-		const challengeFlags =
-			params.challenge === 'dns-01'
-				? `--manual --preferred-challenges dns`
-				: `--standalone --preferred-challenges http`
-		issueCmd = `sudo certbot certonly \\
-  --server ${directoryUrl} \\
-  --email ${email} --agree-tos --no-eff-email \\
-  --key-type ecdsa --elliptic-curve secp256r1 \\
+		const challengeFlags = dnsChallenge
+			? '--manual --preferred-challenges dns'
+			: '--standalone --preferred-challenges http'
+		issueCmd = `# Requires an existing ES256 account for this directory and a profile-aware Certbot.
+sudo certbot certonly \\
+  --server ${directoryUrl} --required-profile ${profile} \\
+  --email ${email} --agree-tos \\
   ${challengeFlags} \\
   --csr ./mtc-leaf.csr.pem \\
   --issuance-timeout 600 \\
   --cert-path ./mtc-standalone.pem \\
-  --fullchain-path ./mtc-chain-unused.pem
-# Important: serve ./mtc-standalone.pem directly (do NOT bundle an unsigned MTC CA)`
+  --fullchain-path ./mtc-chain-unused.pem`
 	} else if (params.client === 'lego') {
-		const challFlag = params.challenge === 'dns-01' ? `--dns manual` : `--http --http.port :80`
-		issueCmd = `lego --server ${directoryUrl} \\
-  --email ${email} --accept-tos \\
-  --key-type ec256 \\
-  ${challFlag} \\
-  --csr ./mtc-leaf.csr.pem \\
-  --cert.timeout 600 \\
-  run --no-bundle
-# Output written to ./.lego/certificates/${baseDomain}.crt (Standalone MTC)`
+		issueCmd = legoIssue
 	} else {
-		const orderIdentifiers =
-			params.challenge === 'track-b-uri'
-				? `[{"type": "uri", "value": "${uriSan}"}]`
-				: `[{"type": "dns", "value": "${displayDomain}"}]`
-		issueCmd = `# Profile "${profile}" on ${directoryUrl}
-# Order payload (sign with ML-DSA-65 or ES256 ACME account JWS):
-#   POST ${origin}/acme/new-order
-#   {"profile": "${profile}", "identifiers": ${orderIdentifiers}}
-# Finalize with base64url(mtc-leaf.csr.der) (ML-DSA-44 PKCS#10 CSR):
-#   POST ${origin}/acme/finalize/<ORDER_ID>
-#   {"csr": "<base64url(mtc-leaf.csr.der)>"}
-curl -fsS ${directoryUrl} | jq '{newOrder, renewalInfo, profiles: .meta.profiles, mtcLeaf: .meta.mtcLeafSignatureSuite}'`
+		issueCmd = `${orderTemplate}
+curl -fsS "${directoryUrl}" | jq '{newOrder, renewalInfo, profiles: .meta.profiles, mtcLeaf: .meta.mtcLeafSignatureSuite}'`
 	}
 
-	// Step 5: Upgrade to 0-Signature Landmark MTC (202 -> 200)
-	const landmarkCmd = `# Rootance exposes a public GET endpoint for the 0-signature Landmark-Relative MTC:
-#   Option A: Follow the Link: <...>; rel="acme-optional-alternate" header from cert download
-curl -i -H "Accept: application/pem-certificate-chain-with-properties" \\
-  "${origin}/acme/cert/<CERT_ID>/landmark" -o mtc-landmark.pem
-
-#   Option B: Fetch directly by 16-hex serial number (returns 202 + Retry-After until covered)
-curl -i -H "Accept: application/pem-certificate-chain-with-properties" \\
-  "${origin}/pki/mtc/${track}/cert/<SERIAL_HEX>?landmark=1" -o mtc-landmark.pem`
+	// Save only a successful PEM body. A 202 response carries JSON and Retry-After.
+	const landmarkCmd = `# Replace <SERIAL_HEX> or use the alternate /acme/cert/<CERT_ID>/landmark URL.
+status=$(curl -sS -D /dev/stderr -w "%{http_code}" -o mtc-landmark.tmp \\
+  "${origin}/pki/mtc/${track}/cert/<SERIAL_HEX>?landmark=1")
+if [ "$status" = 200 ]; then
+  mv mtc-landmark.tmp mtc-landmark.pem
+else
+  echo "HTTP $status (for 202, retry after the indicated delay)"
+fi`
 
 	// Step 6: Inspect & 12-Step Offline Verify
 	const certPath =
-		params.client === 'lego' ? `./.lego/certificates/${baseDomain}.crt` : `./mtc-standalone.pem`
+		params.client === 'lego' && !uriOrder
+			? `./.lego/certificates/${isWildcard ? '_.' : ''}${baseDomain}.crt`
+			: `./mtc-standalone.pem`
 	const inspectCmd = `# Inspect X.509v3 fields: signatureAlgorithm 1.3.6.1.5.5.7.6.67 (id-alg-mtcProof)
 # and Subject Public Key Algorithm ML-DSA-44 (2.16.840.1.101.3.4.3.17)
 openssl x509 -in ${certPath} -noout -text | head -n 35`
 
-	const verifyCmd = `# 1. Pin CA anchor and CA-signed cosigner/revocation feed
-./target/ci/rta-cli mtc ca --track ${track} --url ${origin} --out ./${track}-ca.pem
-./target/ci/rta-cli mtc cosigners --track ${track} --url ${origin} --out ./${track}-cosigners.json
+	const verifyCmd = `# 1. Download testnet artifacts and confirm the CA and mirror keys before trusting them.
+${pins}
 
-# 2. Run mandatory clock-anchored 12-step PLANTS verification (and export air-gapped evidence)
+# 2. Verify the Standalone MTC with the downloaded status and export evidence.
 ./target/ci/rta-cli mtc-verify \\
   --cert ${certPath} \\
   --ca ./${track}-ca.pem \\
   --cosigners ./${track}-cosigners.json \\
+  --revocation-status ./${track}-cosigners.json \\
   --save-evidence ./mtc-evidence.json
 
 # 3. Re-verify completely offline with zero network calls
@@ -186,8 +191,7 @@ openssl x509 -in ${certPath} -noout -text | head -n 35`
   --cert ${certPath} \\
   --ca ./${track}-ca.pem \\
   --cosigners ./${track}-cosigners.json \\
-  --evidence ./mtc-evidence.json \\
-  --url http://127.0.0.1:1`
+  --evidence ./mtc-evidence.json`
 
 	// Step 7: Priority Revocation & RFC 9773 ARI Renewal
 	const revokeAndAriCmd = `# Query dynamic RFC 9773 ARI suggested renewal window (shifts to [now, now+1h] upon revocation)
@@ -201,14 +205,11 @@ curl -fsS "${origin}/acme/renewal-info/<ARI_CERT_ID>" | jq .
 curl -fsS "${origin}/pki/mtc/${track}/cosigners.json" | jq '{revokedSerials, statusIssuedAtUnix, statusExpiresAtUnix}'`
 
 	const renewCmd =
-		params.client === 'lego'
-			? `# 7-day MTC renewal via cron (always use 'run --no-bundle'; Go x509 parser does not support MTC issuer in 'lego renew')
-if ! openssl x509 -in ./.lego/certificates/${baseDomain}.crt -noout -checkend 172800; then
-  lego --server ${directoryUrl} --email ${email} --accept-tos --key-type ec256 \\
-    --csr ./mtc-leaf.csr.pem --cert.timeout 600 run --no-bundle
+		params.client === 'lego' && !uriOrder
+			? `if ! openssl x509 -in ${certPath} -noout -checkend 172800; then
+  ${legoIssue}
 fi`
-			: `# Recommended renewal threshold for 7-day short-lived MTCs: 2 days (172,800 s) or RFC 9773 ARI window
-openssl x509 -in ${certPath} -noout -checkend 172800 || echo "Renewal window reached"`
+			: `openssl x509 -in ${certPath} -noout -checkend 172800 || echo "Renewal window reached"`
 
 	return {
 		origin,

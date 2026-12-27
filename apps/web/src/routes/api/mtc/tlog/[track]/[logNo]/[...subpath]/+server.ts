@@ -1,7 +1,7 @@
 import { base64ToBytes } from '$lib/mtc/bytes'
 import { MTC_OFFLINE_SNAPSHOT } from '$lib/mtc/sample-snapshot'
 import {
-	fetchWithTimeout,
+	fetchSandboxAsset,
 	isValidLogNumber,
 	isValidTlogSubpath,
 	isValidTrack,
@@ -32,11 +32,12 @@ export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 	}
 
 	const cfg = resolveMtcUpstreamConfig(platform)
-	try {
-		const resp = await fetchWithTimeout(
-			fetch,
-			`${cfg.upstreamOrigin}/mtc/${track}/${logNo}/${subpath}${query}`
-		)
+	const resp = await fetchSandboxAsset(
+		fetch,
+		url,
+		`${cfg.upstreamOrigin}/mtc/${track}/${logNo}/${subpath}${query}`
+	)
+	if (resp) {
 		const isFullImmutableTile = subpath.startsWith('tile/') && !subpath.includes('.p/') && resp.ok
 		const headers = new Headers({
 			'Content-Type': resp.headers.get('content-type') ?? 'application/octet-stream',
@@ -44,8 +45,6 @@ export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 			'X-Rootance-Sandbox-Source': 'upstream'
 		})
 		return new Response(await resp.arrayBuffer(), { status: resp.status, headers })
-	} catch {
-		// Fall back to offline snapshot below.
 	}
 
 	const snapTrack = MTC_OFFLINE_SNAPSHOT.overview.tracks[track]
@@ -86,8 +85,19 @@ export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 			})
 		}
 		if (subpath === 'consistency') {
-			const oldVal = url.searchParams.get('old') ?? url.searchParams.get('end') ?? ''
+			const start = url.searchParams.get('start') ?? '0'
+			const end = url.searchParams.get('end') ?? url.searchParams.get('old') ?? ''
+			const oldVal = start === '0' ? end : `${start}:${end}`
 			const newVal = url.searchParams.get('new') ?? ''
+			if (start === '0' && end === newVal && end === String(snapTrack.treeSize)) {
+				return new Response(new Uint8Array(), {
+					headers: {
+						'Content-Type': 'application/octet-stream',
+						'Cache-Control': 'no-store',
+						'X-Rootance-Sandbox-Source': 'offline-snapshot'
+					}
+				})
+			}
 			const key = `${track}/${logNo}/${oldVal}:${newVal}`
 			const cp = MTC_OFFLINE_SNAPSHOT.consistencyProofsBase64[key]
 			if (cp) {

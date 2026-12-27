@@ -107,6 +107,30 @@ fn mtc_edge_forwards_accept_and_only_reuses_immutable_tiles() {
     })
     .unwrap();
     let addr = edge.local_addr.to_string();
+    let read_headers = |method: &str, path: &str| {
+        let mut socket = TcpStream::connect(&addr).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAccept: application/cbor\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).unwrap();
+        let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        String::from_utf8_lossy(&response[..end]).to_ascii_lowercase()
+    };
+    let allow_origin = "access-control-allow-origin: *";
+    let tile_path = "/mtc/track-a/1/tile/0/000";
+    let preflight = read_headers("OPTIONS", tile_path);
+    assert!(preflight.starts_with("http/1.1 204") && preflight.contains(allow_origin));
+    assert!(read_headers("GET", "/mtc/track-a/1/checkpoint").contains(allow_origin));
+    for _ in 0..2 {
+        assert!(read_headers("GET", tile_path).contains(allow_origin));
+    }
+    assert!(!read_headers("GET", "/health").contains(allow_origin));
     for _ in 0..2 {
         let (code, _, ct, cc, _, bytes) = forward_http_once_with_headers_and_accept(
             &addr,

@@ -14,8 +14,9 @@ use crate::ring::{PK_BYTES, SIG_BYTES};
 use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 
-/// NIST CSOR OID for pure `id-ml-dsa-65`: `2.16.840.1.101.3.4.3.18` (RFC 9881)
+/// NIST CSOR OID for pure `id-ml-dsa-44`: `2.16.840.1.101.3.4.3.17` (RFC 9881)
 pub const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
+/// NIST CSOR OID for pure `id-ml-dsa-65`: `2.16.840.1.101.3.4.3.18` (RFC 9881)
 pub const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
 
 // Standard X.500 AttributeType OIDs

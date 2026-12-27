@@ -37,11 +37,20 @@
 
 	const requiredMirrors = $derived(track === 'track-a' ? 2 : 1)
 	const mirrorCount = $derived(activeTrack.cosigners.mirrorCosigners.length)
-	const publicDirUrl = $derived(`${overview.publicTestnetOrigin}/acme/directory`)
-	const caDownloadHref = $derived(`/api/mtc/pki/${track}/ca.pem`)
-	const cosignersHref = $derived(`/api/mtc/pki/${track}/cosigners.json`)
-	const checkpointHref = $derived(`/api/mtc/tlog/${track}/${activeTrack.logNumber}/checkpoint`)
-	const landmarksHref = $derived(`/api/mtc/tlog/${track}/${activeTrack.logNumber}/landmarks`)
+	const publicDirUrl = $derived(
+		overview.mode === 'local'
+			? overview.directory.url
+			: `${overview.publicTestnetOrigin}/acme/directory`
+	)
+	const source = $derived(overview.mode === 'offline-snapshot' ? 'offline-snapshot' : 'upstream')
+	const caDownloadHref = $derived(`/api/mtc/pki/${track}/ca.pem?source=${source}`)
+	const cosignersHref = $derived(`/api/mtc/pki/${track}/cosigners.json?source=${source}`)
+	const checkpointHref = $derived(
+		`/api/mtc/tlog/${track}/${activeTrack.logNumber}/checkpoint?source=${source}`
+	)
+	const landmarksHref = $derived(
+		`/api/mtc/tlog/${track}/${activeTrack.logNumber}/landmarks?source=${source}`
+	)
 </script>
 
 <section class="border-b border-line bg-basalt-alt py-[clamp(28px,3.6vw,48px)]">

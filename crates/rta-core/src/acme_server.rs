@@ -2707,7 +2707,7 @@ fn dispatch_single_http_request(
     mtc_http_view: &Arc<RwLock<MtcDualTrackTiledStore>>,
 ) {
     let read_cors = is_public_read_cors_path(&req.path)
-        && matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+        && matches!(req.method.as_str(), "GET" | "OPTIONS");
     http::set_http_read_cors_for_current_request(read_cors);
     if req.method == "OPTIONS" && read_cors {
         write_http_response(
@@ -2716,7 +2716,7 @@ fn dispatch_single_http_request(
             "No Content",
             "text/plain",
             &[
-                ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into()),
+                ("Access-Control-Allow-Methods", "GET, OPTIONS".into()),
                 ("Access-Control-Allow-Headers", "Accept, Content-Type".into()),
                 ("Access-Control-Max-Age", "86400".into()),
             ],

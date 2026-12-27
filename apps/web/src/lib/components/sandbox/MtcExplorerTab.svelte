@@ -35,6 +35,7 @@
 	const ex = $derived(m.sandbox.explorer)
 
 	const activeTrack = $derived(overview.tracks[track])
+	const source = $derived(overview.mode === 'offline-snapshot' ? 'offline-snapshot' : 'upstream')
 	const landmarks = $derived(activeTrack.cosigners.activeLandmarkSubtrees)
 	const parsedLandmarksDoc = $derived(
 		activeTrack.landmarksText ? parseC2spLandmarks(activeTrack.landmarksText) : null
@@ -77,7 +78,7 @@
 	// Reset per-track verification state when track or checkpoint changes.
 	let lastTrackKey = $state('')
 	$effect(() => {
-		const key = `${track}:${activeTrack.logNumber}:${activeTrack.treeSize}`
+		const key = `${source}:${track}:${activeTrack.logNumber}:${activeTrack.treeSize}:${activeTrack.rootHashHex}`
 		if (key !== lastTrackKey) {
 			lastTrackKey = key
 			cpResult = null
@@ -85,6 +86,7 @@
 			entries = []
 			entriesError = null
 			certLookup = null
+			certError = null
 			consistencyResult = null
 			consistencyError = null
 		}
@@ -126,9 +128,14 @@
 				consistencyNew === activeTrack.treeSize
 					? activeTrack.rootHashHex
 					: (currentGenLandmarks.find((lm) => lm.start === 0 && lm.end === consistencyNew)
-							?.subtreeHashHex ?? activeTrack.rootHashHex)
+							?.subtreeHashHex ?? null)
+			if (!newRootHex || consistencyNew < consistencyOld) {
+				throw new Error(
+					'Choose the current tree size or a known prefix root at or after the old size.'
+				)
+			}
 			const resp = await fetch(
-				`/api/mtc/tlog/${track}/${activeTrack.logNumber}/consistency?old=${consistencyOld}&new=${consistencyNew}`
+				`/api/mtc/tlog/${track}/${activeTrack.logNumber}/consistency?old=${consistencyOld}&new=${consistencyNew}&source=${source}`
 			)
 			if (!resp.ok) {
 				throw new Error(`HTTP ${resp.status}: ${await resp.text()}`)
@@ -163,7 +170,9 @@
 			const lastIdx = activeTrack.treeSize - 1
 			const relPath = formatC2spEntryBundlePath(lastIdx, activeTrack.treeSize)
 			entriesPath = relPath
-			const resp = await fetch(`/api/mtc/tlog/${track}/${activeTrack.logNumber}/${relPath}`)
+			const resp = await fetch(
+				`/api/mtc/tlog/${track}/${activeTrack.logNumber}/${relPath}?source=${source}`
+			)
 			if (!resp.ok) {
 				throw new Error(`HTTP ${resp.status}: ${await resp.text()}`)
 			}
@@ -199,12 +208,11 @@
 	const serialInvalid = $derived(serialTouched && !serialValid)
 
 	$effect(() => {
-		if (!serialInput && activeTrack.treeSize > 0) {
-			const firstSerial = ((BigInt(activeTrack.logNumber) << 48n) | 0n)
-				.toString(16)
-				.padStart(16, '0')
-			serialInput = firstSerial
-		}
+		serialInput =
+			activeTrack.treeSize > 0
+				? (BigInt(activeTrack.logNumber) << 48n).toString(16).padStart(16, '0')
+				: ''
+		serialTouched = false
 	})
 
 	async function inspectSerial(targetHex?: string) {
@@ -218,12 +226,13 @@
 		certLookup = null
 		try {
 			const [stResp, lmResp] = await Promise.all([
-				fetch(`/api/mtc/cert/${track}/${raw}`),
-				fetch(`/api/mtc/cert/${track}/${raw}?landmark=1`)
+				fetch(`/api/mtc/cert/${track}/${raw}?source=${source}`),
+				fetch(`/api/mtc/cert/${track}/${raw}?landmark=1&source=${source}`)
 			])
 			if (!stResp.ok) {
 				throw new Error(`Standalone fetch failed: HTTP ${stResp.status} ${await stResp.text()}`)
 			}
+			if (!lmResp.ok) throw new Error(`Landmark fetch failed: HTTP ${lmResp.status}`)
 			const standalonePem = await stResp.text()
 			const standaloneBytes = parsePemBlock(standalonePem).der.length
 

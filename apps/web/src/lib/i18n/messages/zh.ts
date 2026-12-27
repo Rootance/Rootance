@@ -326,7 +326,7 @@ export const zh: Messages = {
 				'Track A 与域名订单在 finalize 前 8 小时内强制执行 RFC 8659 CAA 校验，须授权 rootance.org：',
 			s2OpenCaa: '打开 DNS CAA 生成器',
 			s2KeyNote:
-				'MTC 终端证书统一采用 NIST FIPS 204 ML-DSA-44（OID 2.16.840.1.101.3.4.3.17，公钥 1,312 B），不使用 ML-DSA-65 或 P-384。ACME 账户 JWS 支持 ML-DSA-65 与 ES256（标准 certbot / lego 账户可直接配合 --csr 使用）。',
+				'MTC 终端证书采用 NIST FIPS 204 ML-DSA-44（OID 2.16.840.1.101.3.4.3.17，公钥 1,312 B）。请使用 ML-DSA-65 或 ES256 账户，并确认 ACME 客户端支持同时指定证书 Profile 和外部 CSR。',
 			s3Title: '3. 安装客户端并生成 ML-DSA-44 CSR',
 			s3InstallLabel: '客户端安装',
 			s3CsrLabel: '生成 ML-DSA-44 私钥与 PKCS#10 CSR（需 OpenSSL 3.5+）',
@@ -381,7 +381,7 @@ export const zh: Messages = {
 		},
 		verifier: {
 			title: '浏览器端 12 步时钟锚定 PLANTS MTC 验签器',
-			lead: '在本地 Web Worker 中完整执行 draft-ietf-plants-merkle-tree-certs-09 §7.2 全部 12 步核验（WebCrypto SHA-256 + 纯 TypeScript FIPS 204 ML-DSA-44），所有数据均保留在浏览器本地。',
+			lead: '证书保留在浏览器中，由 Web Worker 验证签名和包含证明。核验实时 Landmark 时，浏览器会按需获取对应日志区间的公开检查点和一致性证明。',
 			loadStandalone: '载入 Track A Standalone 样本',
 			loadLandmark: '载入 Track A 0 签名 Landmark 样本',
 			loadTrackB: '载入 Track B ML-DSA-44 样本',
@@ -407,6 +407,8 @@ export const zh: Messages = {
 		playground: {
 			title: 'Track B 浏览器实时发证演练场（免域名）',
 			lead: '无需公网域名与 80 端口。Rootance Track B 支持账户归属 URI SAN（rta://<AccountId>/<label>），可直接跳过 HTTP-01/DNS-01 挑战。浏览器在 Web Worker 中生成临时 ML-DSA-65 账户密钥与 ML-DSA-44 证书私钥，直连测试网跑通完整 RFC 8555 ACME v2 签发、Landmark 轮询与 ML-DSA-44 自吊销流程。',
+			disabledNotice:
+				'当前站点已关闭浏览器发证，或尚未配置所需的 EAB 赞助凭据。仍可查看日志并验证证书。',
 			offlineNotice:
 				'浏览器实时发证需要连接到在线的 testnet.rootance.net（或通过环境变量 MTC_TESTNET_ORIGIN 指向本地开发网）。当前处于离线预览模式，你仍可在「实时日志与瓦片」与「12 步浏览器验签」中完整体验真实的 ML-DSA-44 样本。',
 			labelInput: '服务 / 智能体标识名',

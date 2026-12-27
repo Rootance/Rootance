@@ -1,9 +1,9 @@
 import { MTC_OFFLINE_SNAPSHOT } from '$lib/mtc/sample-snapshot'
-import { fetchWithTimeout, isValidTrack, resolveMtcUpstreamConfig } from '$lib/server/mtc-upstream'
+import { fetchSandboxAsset, isValidTrack, resolveMtcUpstreamConfig } from '$lib/server/mtc-upstream'
 import { error } from '@sveltejs/kit'
 import type { RequestHandler } from './$types'
 
-export const GET: RequestHandler = async ({ params, fetch, platform }) => {
+export const GET: RequestHandler = async ({ params, url, fetch, platform }) => {
 	const { track, asset } = params
 	if (!isValidTrack(track)) throw error(400, 'Invalid MTC track')
 	if (asset !== 'ca.pem' && asset !== 'cosigners.json') {
@@ -11,24 +11,26 @@ export const GET: RequestHandler = async ({ params, fetch, platform }) => {
 	}
 
 	const cfg = resolveMtcUpstreamConfig(platform)
-	try {
-		const resp = await fetchWithTimeout(fetch, `${cfg.upstreamOrigin}/pki/mtc/${track}/${asset}`)
-		if (resp.ok) {
-			const body = await resp.arrayBuffer()
-			return new Response(body, {
-				status: 200,
-				headers: {
-					'Content-Type':
-						resp.headers.get('content-type') ??
-						(asset === 'ca.pem' ? 'application/x-pem-file' : 'application/json'),
-					'Cache-Control': asset === 'ca.pem' ? 'public, max-age=60' : 'public, max-age=5',
-					'X-Rootance-Sandbox-Source': 'upstream'
-				}
-			})
-		}
-	} catch {
-		// Fall back to offline snapshot below.
+	const resp = await fetchSandboxAsset(
+		fetch,
+		url,
+		`${cfg.upstreamOrigin}/pki/mtc/${track}/${asset}`
+	)
+	if (resp?.ok) {
+		const body = await resp.arrayBuffer()
+		return new Response(body, {
+			status: 200,
+			headers: {
+				'Content-Type':
+					resp.headers.get('content-type') ??
+					(asset === 'ca.pem' ? 'application/x-pem-file' : 'application/json'),
+				'Cache-Control': asset === 'ca.pem' ? 'public, max-age=60' : 'public, max-age=5',
+				'X-Rootance-Sandbox-Source': 'upstream'
+			}
+		})
 	}
+	if (resp && url.searchParams.get('source') === 'upstream')
+		throw error(502, 'MTC upstream unavailable')
 
 	const snapTrack = MTC_OFFLINE_SNAPSHOT.overview.tracks[track]
 	if (asset === 'ca.pem' && snapTrack.caPem) {

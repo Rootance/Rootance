@@ -8,6 +8,7 @@ import {
 } from './acme'
 import { base64ToBytes, hexToBytes, parsePemBlock } from './bytes'
 import { ML_DSA_44_PK_BYTES, ML_DSA_65_PK_BYTES } from './der'
+import { verifySandboxMtc } from './evidence'
 import { verifySubtreeConsistencyProof } from './merkle'
 import {
 	decodeEntryBundle,
@@ -17,7 +18,7 @@ import {
 	formatC2spTileIndexPath,
 	parseC2spLandmarks
 } from './plants'
-import { buildRunbookSnippets } from './runbook'
+import { buildRunbookSnippets, type RunbookParams } from './runbook'
 import { MTC_OFFLINE_SNAPSHOT } from './sample-snapshot'
 import { verifyC2spCheckpointText, verifyMtcCertificate12Step } from './verify'
 
@@ -76,30 +77,92 @@ describe('ML-DSA-44 / ML-DSA-65 browser ACME helpers', () => {
 })
 
 describe('Personalized CLI Runbook generator', () => {
+	const params: RunbookParams = {
+		client: 'certbot',
+		track: 'track-a',
+		profile: 'mtc',
+		challenge: 'dns-01',
+		domain: '*.staging.example.com',
+		email: 'ops@example.com',
+		uriSan: 'rta://acct/agent',
+		endpointPreset: 'testnet',
+		publicTestnetOrigin: 'https://testnet.rootance.net',
+		logNumber: 1
+	}
+
 	it('generates ML-DSA-44 OpenSSL CSR and testnet.rootance.net commands', () => {
-		const snips = buildRunbookSnippets({
-			client: 'certbot',
-			track: 'track-a',
-			profile: 'mtc',
-			challenge: 'dns-01',
-			domain: '*.staging.example.com',
-			email: 'ops@example.com',
-			uriSan: 'rta://acct/agent',
-			endpointPreset: 'testnet',
-			publicTestnetOrigin: 'https://testnet.rootance.net',
-			logNumber: 1
-		})
+		const snips = buildRunbookSnippets(params)
 		expect(snips.directoryUrl).toBe('https://testnet.rootance.net/acme/directory')
 		expect(snips.caaRecord).toBe('staging.example.com.  CAA  0 issuewild "rootance.org"')
 		expect(snips.csrCmd).toContain('openssl genpkey -algorithm ML-DSA-44')
 		expect(snips.issueCmd).toContain('--csr ./mtc-leaf.csr.pem')
+		expect(snips.issueCmd).toContain('--required-profile mtc')
 		expect(snips.issueCmd).toContain('https://testnet.rootance.net/acme/directory')
+	})
+
+	it('uses the selected profile and challenge for both lego issuance and renewal', () => {
+		const snips = buildRunbookSnippets({ ...params, client: 'lego', profile: 'mtcServer' })
+		for (const cmd of [snips.issueCmd, snips.renewCmd]) {
+			expect(cmd).toContain('--profile mtcServer')
+			expect(cmd).toContain('--dns manual')
+		}
+	})
+
+	it('keeps zero-domain URI orders out of domain-based challenges', () => {
+		const snips = buildRunbookSnippets({
+			...params,
+			client: 'lego',
+			track: 'track-b',
+			profile: 'mtcClient',
+			challenge: 'track-b-uri'
+		})
+		expect(snips.issueCmd).toContain('"profile":"mtcClient"')
+		expect(snips.issueCmd).toContain('"type":"uri"')
+		expect(snips.issueCmd + snips.renewCmd).not.toContain('--http')
+	})
+
+	it('uses curl for HTTPS and passes the downloaded status to the HTTP-only CLI', () => {
+		const snips = buildRunbookSnippets({ ...params, client: 'rta-cli' })
+		expect(snips.issueCmd).toContain('curl')
+		expect(snips.issueCmd + snips.verifyCmd).not.toContain('--url https://')
+		expect(snips.verifyCmd).toContain('--revocation-status ./track-a-cosigners.json')
+		expect(snips.landmarkCmd).not.toContain('curl -i ')
 	})
 })
 
 describe('Cross-language golden ML-DSA-44 MTC verification against rta-core artifacts', () => {
 	const snap = MTC_OFFLINE_SNAPSHOT
 	const nowUnix = snap.overview.fetchedAtUnix + 10
+
+	it('checks the standalone signatures even after a landmark covers the same interval', async () => {
+		const track = snap.overview.tracks['track-a']
+		const report = await verifyMtcCertificate12Step({
+			certPemOrDer: snap.sampleCerts['track-a'][0].standalonePem,
+			caPem: track.caPem,
+			cosigners: track.cosigners,
+			tamper: { customNowUnix: nowUnix }
+		})
+		expect(report.mode).toBe('standalone-cosigned')
+		expect(report.caCosignerVerified).toBe(true)
+	})
+
+	it('requires a cosigned checkpoint for a signature-free landmark', async () => {
+		const track = snap.overview.tracks['track-a']
+		const report = await verifyMtcCertificate12Step({
+			certPemOrDer: snap.sampleCerts['track-a'][0].landmarkPem!,
+			caPem: track.caPem,
+			cosigners: track.cosigners,
+			tamper: { customNowUnix: nowUnix }
+		})
+		expect(report.valid).toBe(false)
+	})
+
+	it('checks the checkpoint belongs to the selected log generation', async () => {
+		const track = snap.overview.tracks['track-a']
+		await expect(
+			verifyC2spCheckpointText(track.checkpointText!, { ...track.cosigners, currentLogNumber: 2 })
+		).rejects.toThrow('CHECKPOINT_ORIGIN_MISMATCH')
+	})
 
 	it('verifies Track A Standalone ML-DSA-44 MTC (CA + 2 independent Mirrors)', async () => {
 		const trackA = snap.overview.tracks['track-a']
@@ -123,7 +186,9 @@ describe('Cross-language golden ML-DSA-44 MTC verification against rta-core arti
 		const trackA = snap.overview.tracks['track-a']
 		const lmCert = snap.sampleCerts['track-a'][0]
 		expect(lmCert?.landmarkPem).toBeTruthy()
-		const report = await verifyMtcCertificate12Step({
+		const report = await verifySandboxMtc({
+			bundled: true,
+			checkpointText: trackA.checkpointText,
 			certPemOrDer: lmCert.landmarkPem!,
 			caPem: trackA.caPem,
 			cosigners: trackA.cosigners,
@@ -139,11 +204,35 @@ describe('Cross-language golden ML-DSA-44 MTC verification against rta-core arti
 		)
 	})
 
+	it('checks non-prefix landmark evidence and rejects the wrong proof', async () => {
+		const track = snap.overview.tracks['track-a']
+		const input = {
+			certPemOrDer: snap.sampleCerts['track-a'][1].landmarkPem!,
+			caPem: track.caPem,
+			cosigners: track.cosigners,
+			tamper: { customNowUnix: nowUnix }
+		}
+		const valid = await verifySandboxMtc({
+			...input,
+			bundled: true,
+			checkpointText: track.checkpointText
+		})
+		expect(valid.valid).toBe(true)
+		expect(valid.landmarkNumber).toBe(2)
+		const rejected = await verifyMtcCertificate12Step(input, async () => ({
+			checkpointText: track.checkpointText!,
+			consistencyProof: base64ToBytes(snap.consistencyProofsBase64['track-a/1/1:3'].proofBase64)
+		}))
+		expect(rejected.errorCode).toBe('LANDMARK_EVIDENCE_INVALID')
+	})
+
 	it('verifies Track B zero-challenge ML-DSA-44 URI-SAN MTC', async () => {
 		const trackB = snap.overview.tracks['track-b']
 		const certB = snap.sampleCerts['track-b'][0]
 		expect(certB).toBeDefined()
-		const report = await verifyMtcCertificate12Step({
+		const report = await verifySandboxMtc({
+			bundled: true,
+			checkpointText: trackB.checkpointText,
 			certPemOrDer: certB.landmarkPem ?? certB.standalonePem,
 			caPem: trackB.caPem,
 			cosigners: trackB.cosigners,

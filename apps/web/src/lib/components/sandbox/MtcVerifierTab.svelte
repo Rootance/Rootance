@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { Badge, Button, Card, Checkbox, Disclosure, ToggleGroup } from '$lib/components/ui'
 	import { getI18n } from '$lib/i18n'
+	import { parseCosignersStatus } from '$lib/mtc/plants'
 	import { MTC_OFFLINE_SNAPSHOT } from '$lib/mtc/sample-snapshot'
 	import type {
 		MtcCosignersStatus,
@@ -46,6 +47,7 @@
 	let running = $state(false)
 	let report = $state<MtcVerificationReport | null>(null)
 	let parseError = $state<string | null>(null)
+	const snapshotTime = MTC_OFFLINE_SNAPSHOT.overview.fetchedAtUnix + 10
 	let customNowUnix = $state<number | null>(null)
 
 	const trustAnchorItems: Array<{ value: 'live' | 'bundled'; label: string }> = [
@@ -59,9 +61,10 @@
 		if (incomingPem && incomingSeq > 0 && incomingSeq !== lastIncomingSeq) {
 			lastIncomingSeq = incomingSeq
 			certPem = incomingPem
-			customNowUnix = null
-			trustAnchorSource = overview.mode === 'offline-snapshot' ? 'bundled' : 'live'
-			sampleNote = 'Live certificate handed off from sandbox'
+			const bundled = overview.mode === 'offline-snapshot'
+			customNowUnix = bundled ? snapshotTime : null
+			trustAnchorSource = bundled ? 'bundled' : 'live'
+			sampleNote = bundled ? 'Bundled ML-DSA-44 vector' : 'Live certificate handed off from sandbox'
 			tamperExpired = false
 			tamperSan = false
 			tamperRevoked = false
@@ -93,7 +96,7 @@
 			const qs = kind === 'track-a-landmark' ? '?landmark=1' : ''
 			try {
 				const resp = await fetch(`/api/mtc/cert/${targetTrack}/${serialHex}${qs}`)
-				if (resp.status === 200) {
+				if (resp.status === 200 && resp.headers.get('X-Rootance-Sandbox-Source') === 'upstream') {
 					certPem = await resp.text()
 					customNowUnix = null
 					trustAnchorSource = 'live'
@@ -107,7 +110,7 @@
 		}
 
 		const samples = MTC_OFFLINE_SNAPSHOT.sampleCerts[targetTrack]
-		const picked = samples[0]
+		const picked = kind === 'track-a-standalone' ? samples[samples.length - 1] : samples[0]
 		if (!picked) {
 			parseError = 'No sample certificate available for this track.'
 			return
@@ -115,7 +118,7 @@
 		certPem =
 			kind === 'track-a-landmark' && picked.landmarkPem ? picked.landmarkPem : picked.standalonePem
 		// Anchor wall-clock time & CA/mirror trust bundle to the bundled golden snapshot.
-		customNowUnix = MTC_OFFLINE_SNAPSHOT.overview.fetchedAtUnix + 10
+		customNowUnix = snapshotTime
 		trustAnchorSource = 'bundled'
 		sampleNote = `Bundled ML-DSA-44 vector · serial 0x${picked.serialHex} (${picked.domainOrUri})`
 		await runVerify(targetTrack)
@@ -147,25 +150,20 @@
 				: overview.tracks[targetTrack]
 			const caPemToUse = customCaPem.trim() || fallbackTrackOverview.caPem
 			const cosignersToUse: MtcCosignersStatus = customCosignersJson.trim()
-				? (JSON.parse(customCosignersJson) as MtcCosignersStatus)
+				? parseCosignersStatus(customCosignersJson)
 				: fallbackTrackOverview.cosigners
-
-			const effectiveNow =
-				tamperExpired && customNowUnix !== null
-					? customNowUnix + 100 * 86_400
-					: tamperExpired
-						? null
-						: customNowUnix
 
 			report = await verifyMtcInWorker({
 				certPemOrDer: certPem,
 				caPem: caPemToUse,
 				cosigners: cosignersToUse,
+				bundled: useBundled,
+				checkpointText: fallbackTrackOverview.checkpointText,
 				tamper: {
 					expiredClock: tamperExpired,
 					flipSanBit: tamperSan,
 					simulateRevoked: tamperRevoked,
-					customNowUnix: effectiveNow
+					customNowUnix
 				}
 			})
 		} catch (err) {
@@ -219,6 +217,11 @@
 				id="vf-pem"
 				rows="6"
 				bind:value={certPem}
+				oninput={() => {
+					sampleNote = ''
+					customNowUnix = null
+					report = null
+				}}
 				aria-describedby="vf-pem-hint"
 				spellcheck={false}
 				placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
@@ -277,7 +280,8 @@
 					onValueChange={(v) => {
 						trustAnchorSource = v
 						if (v === 'live') customNowUnix = null
-						else customNowUnix = MTC_OFFLINE_SNAPSHOT.overview.fetchedAtUnix + 10
+						else customNowUnix = snapshotTime
+						report = null
 					}}
 					ariaLabel="Trust anchor source"
 				/>

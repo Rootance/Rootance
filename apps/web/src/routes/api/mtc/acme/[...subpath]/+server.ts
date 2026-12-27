@@ -25,7 +25,8 @@ async function proxyAcme(
 		throw error(404, 'ACME path not permitted by sandbox proxy')
 	}
 
-	if (method === 'POST') {
+	// Revocation is a priority operation and must remain available after exhausting the order quota.
+	if (method === 'POST' && subpath !== 'revoke-cert') {
 		let clientKey: string
 		try {
 			clientKey = getClientAddress()

@@ -365,6 +365,18 @@ export function encodeCosignedSubtreeSigningBytes(params: {
 	)
 }
 
+// Rust serializes u64 serials as JSON integers. Keep their original decimal spelling
+// across SSR, the overview API and the worker instead of rounding them to a JS number.
+export function parseCosignersStatus(text: string): MtcCosignersStatus {
+	return JSON.parse(text, (_key, value: unknown, context?: { source?: string }) => {
+		if (typeof value !== 'number' || Number.isSafeInteger(value)) return value
+		if (!context?.source || !/^\d+$/.test(context.source)) {
+			throw new Error('MTC_STATUS_REQUIRES_LOSSLESS_INTEGER_PARSING')
+		}
+		return context.source
+	})
+}
+
 export function encodeRevocationStatusSigningPayload(status: MtcCosignersStatus): Uint8Array {
 	const caIdBytes = hexToBytes(status.caIdRelOidHex)
 	const parts: Uint8Array[] = [
@@ -412,17 +424,19 @@ export async function computeC2spCosignerKeyId(
  * Parses a `c2sp.org/signed-note` MTC checkpoint text document.
  */
 export function parseC2spCheckpoint(text: string): ParsedC2spCheckpoint {
-	const normalized = text.replace(/\r\n/g, '\n')
-	const splitIdx = normalized.indexOf('\n\n')
+	const splitIdx = text.indexOf('\n\n')
 	if (splitIdx < 0) throw new Error('MALFORMED_C2SP_SIGNED_NOTE')
-	const bodyLines = normalized.slice(0, splitIdx).split('\n')
-	if (bodyLines.length < 3) throw new Error('INCOMPLETE_C2SP_CHECKPOINT_BODY')
-	const origin = bodyLines[0].trim()
-	const treeSize = BigInt(bodyLines[1].trim())
+	const bodyLines = text.slice(0, splitIdx).split('\n')
+	if (bodyLines.length !== 3 || !/^(0|[1-9]\d{0,14})$/.test(bodyLines[1])) {
+		throw new Error('INVALID_C2SP_CHECKPOINT_BODY')
+	}
+	const origin = bodyLines[0]
+	const treeSize = BigInt(bodyLines[1])
+	if (treeSize >= 1n << 48n) throw new Error('CHECKPOINT_TREE_SIZE_EXCEEDS_UINT48')
 	const rootHashBytes = base64ToBytes(bodyLines[2].trim())
 	if (rootHashBytes.length !== 32) throw new Error('INVALID_CHECKPOINT_ROOT_HASH_LEN')
 
-	const sigLines = normalized
+	const sigLines = text
 		.slice(splitIdx + 2)
 		.split('\n')
 		.filter((l) => l.trim().length > 0)

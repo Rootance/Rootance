@@ -1,6 +1,6 @@
 import { MTC_OFFLINE_SNAPSHOT } from '$lib/mtc/sample-snapshot'
 import {
-	fetchWithTimeout,
+	fetchSandboxAsset,
 	isValidSerialHex,
 	isValidTrack,
 	resolveMtcUpstreamConfig
@@ -19,12 +19,13 @@ export const GET: RequestHandler = async ({ params, url, request, fetch, platfor
 	const qs = wantLandmark ? '?landmark=1' : ''
 	const cfg = resolveMtcUpstreamConfig(platform)
 
-	try {
-		const resp = await fetchWithTimeout(
-			fetch,
-			`${cfg.upstreamOrigin}/pki/mtc/${track}/cert/${serial.toLowerCase()}${qs}`,
-			{ headers: { Accept: accept } }
-		)
+	const resp = await fetchSandboxAsset(
+		fetch,
+		url,
+		`${cfg.upstreamOrigin}/pki/mtc/${track}/cert/${serial.toLowerCase()}${qs}`,
+		{ headers: { Accept: accept } }
+	)
+	if (resp) {
 		const headers = new Headers()
 		headers.set('Content-Type', resp.headers.get('content-type') ?? 'text/plain; charset=utf-8')
 		headers.set('Cache-Control', 'no-store')
@@ -34,8 +35,6 @@ export const GET: RequestHandler = async ({ params, url, request, fetch, platfor
 		const lmNo = resp.headers.get('x-mtc-landmark-number')
 		if (lmNo) headers.set('X-MTC-Landmark-Number', lmNo)
 		return new Response(await resp.arrayBuffer(), { status: resp.status, headers })
-	} catch {
-		// Fall back to offline snapshot if the serial matches a bundled sample.
 	}
 
 	const sample = MTC_OFFLINE_SNAPSHOT.sampleCerts[track].find(

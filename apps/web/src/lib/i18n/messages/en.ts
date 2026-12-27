@@ -333,7 +333,7 @@ export const en = {
 				'Track A & DNS orders require an RFC 8659 CAA check authorizing rootance.org within 8 hours of finalize:',
 			s2OpenCaa: 'Open DNS CAA generator',
 			s2KeyNote:
-				'MTC subscriber certificates use FIPS 204 ML-DSA-44 (OID 2.16.840.1.101.3.4.3.17, 1,312 B public key) — not ML-DSA-65 or P-384. ACME account JWS accepts ML-DSA-65 or ES256 (standard certbot / lego accounts work with --csr).',
+				'MTC subscriber certificates use FIPS 204 ML-DSA-44 (OID 2.16.840.1.101.3.4.3.17, 1,312 B public key). Use an ML-DSA-65 or ES256 ACME account and a client that can request the selected profile with an external CSR.',
 			s3Title: '3. Install client & generate an ML-DSA-44 CSR',
 			s3InstallLabel: 'Client installation',
 			s3CsrLabel: 'ML-DSA-44 key & PKCS#10 CSR (OpenSSL 3.5+)',
@@ -388,8 +388,8 @@ export const en = {
 		},
 		verifier: {
 			title: '12-Step Clock-Anchored PLANTS MTC Verifier',
-			lead: 'Runs the full draft-ietf-plants-merkle-tree-certs-09 §7.2 verification pipeline locally in a Web Worker using WebCrypto SHA-256 and pure-TypeScript FIPS 204 ML-DSA-44. Private data never leaves your browser.',
-			loadStandalone: 'Load Landmark-eligible Standalone sample',
+			lead: 'Your certificate stays in the browser. A Web Worker verifies signatures and inclusion proofs. For live Landmarks it fetches the public checkpoint and consistency proof for the matching log range as needed.',
+			loadStandalone: 'Load Track A Standalone sample',
 			loadLandmark: 'Load 0-sig Landmark sample',
 			loadTrackB: 'Load Track B ML-DSA-44 sample',
 			certLabel: 'MTC Certificate PEM',
@@ -414,6 +414,8 @@ export const en = {
 		playground: {
 			title: 'Instant Track B Browser Issuance Playground',
 			lead: 'No domain or port 80 required. Rootance Track B supports account-scoped URI SANs (rta://<AccountId>/<label>) that skip HTTP-01/DNS-01 challenges. Your browser generates an ephemeral ML-DSA-65 account key and ML-DSA-44 leaf key inside a Web Worker, runs real RFC 8555 ACME v2 against the testnet, and lets you inspect or revoke the issued certificate live.',
+			disabledNotice:
+				'Browser issuance is disabled or the required EAB sponsor is unavailable. Log inspection and verification are still available.',
 			offlineNotice:
 				'Live browser issuance requires an active connection to testnet.rootance.net (or a local devnet configured via MTC_TESTNET_ORIGIN). Right now the sandbox is in Offline Preview mode; you can still run the 12-step Verifier and Log Explorer on the real bundled ML-DSA-44 samples.',
 			labelInput: 'Workload / Agent label',

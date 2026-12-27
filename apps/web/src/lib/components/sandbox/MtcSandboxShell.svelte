@@ -22,7 +22,8 @@
 	const m = $derived(i18n.m)
 	const sb = $derived(m.sandbox)
 
-	let overviewOverride = $state<MtcSandboxOverview | null>(null)
+	// Replace the overview as a whole. Svelte proxies cannot be posted to a Worker.
+	let overviewOverride = $state.raw<MtcSandboxOverview | null>(null)
 	const overview = $derived(overviewOverride ?? initialOverview)
 	let track = $state<MtcTrackSlug>('track-a')
 	let activeTab = $state<SandboxTab>('runbook')
@@ -58,7 +59,8 @@
 	}
 
 	async function sendToVerifier(pem: string, certTrack: MtcTrackSlug) {
-		await refreshOverview()
+		// An offline lookup belongs to the bundled CA and snapshot clock even if the network recovers.
+		if (overview.mode !== 'offline-snapshot') await refreshOverview()
 		verifierIncomingPem = pem
 		verifierIncomingTrack = certTrack
 		verifierIncomingSeq += 1

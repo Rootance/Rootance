@@ -347,6 +347,28 @@ pub fn write_http_response_with_headers(
     retry_after: Option<&str>,
     body: &[u8],
 ) {
+    write_http_response_with_cors(
+        stream, status, reason, content_type, cache_control, retry_after, body, false,
+    );
+}
+
+/// The public gateway explicitly opts in for MTC reads. Other RPCs keep their default headers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_http_response_with_cors(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    cache_control: Option<&str>,
+    retry_after: Option<&str>,
+    body: &[u8],
+    read_cors: bool,
+) {
+    let cors_lines = if read_cors {
+        "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Retry-After\r\n"
+    } else {
+        ""
+    };
     let cache_line = cache_control
         .map(|cc| format!("Cache-Control: {cc}\r\n"))
         .unwrap_or_default();
@@ -362,6 +384,7 @@ pub fn write_http_response_with_headers(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Vary: Accept\r\n\
+         {cors_lines}\
          {cache_line}\
          {retry_line}\
          Content-Length: {}\r\n\

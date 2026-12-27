@@ -10,8 +10,8 @@
 
 use crate::validator_rpc::{
     negotiate_or_406, negotiate_wire, negotiate_wire_parts, request_wire_or_415,
-    write_http_response_with_headers, write_wire, write_wire_error, write_wire_with_headers,
-    SimpleHttpRequest, MAX_RPC_BODY_BYTES, MAX_TX_CBOR_BYTES,
+    write_http_response_with_cors, write_http_response_with_headers, write_wire, write_wire_error,
+    write_wire_with_headers, SimpleHttpRequest, MAX_RPC_BODY_BYTES, MAX_TX_CBOR_BYTES,
 };
 use rta_core::{
     chain_kernel::SignedPasskeyTx,
@@ -2198,7 +2198,7 @@ fn handle_gateway_connection(
                 "HTTP/1.1 204 No Content\r\n",
                 "Content-Length: 0\r\n",
                 "Access-Control-Allow-Origin: *\r\n",
-                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
+                "Access-Control-Allow-Methods: GET, OPTIONS\r\n",
                 "Access-Control-Allow-Headers: Accept, Content-Type\r\n",
                 "Access-Control-Max-Age: 86400\r\n",
                 "Connection: close\r\n\r\n",
@@ -2629,11 +2629,12 @@ fn proxy_to_validators_accept(
     body: &[u8],
     timeout: Duration,
 ) {
+    let mtc_read = method == "GET" && upstream_path.starts_with("/rpc/mtc/");
     let tile = method == "GET"
         && !upstream_path.contains(['?', '#'])
         && !upstream_path.contains(".p/")
         && (upstream_path.starts_with("/rpc/tlog/tile/")
-            || (upstream_path.starts_with("/rpc/mtc/") && upstream_path.contains("/tile/")));
+            || (mtc_read && upstream_path.contains("/tile/")));
     // Public immutable proofs share the bounded cache with sealed tiles. The
     // query and representation both affect the validator's finality evidence.
     let proof = method == "GET"
@@ -2668,7 +2669,7 @@ fn proxy_to_validators_accept(
             .get(&cache_key)
             .cloned();
         if let Some(hit) = hit.filter(|hit| hit.expires > Instant::now()) {
-            return write_http_response_with_headers(
+            return write_http_response_with_cors(
                 stream,
                 200,
                 "OK",
@@ -2676,6 +2677,7 @@ fn proxy_to_validators_accept(
                 Some(&hit.cache_control),
                 None,
                 &hit.body,
+                mtc_read,
             );
         }
     }
@@ -2705,7 +2707,7 @@ fn proxy_to_validators_accept(
                     );
                 }
             }
-            write_http_response_with_headers(
+            write_http_response_with_cors(
                 stream,
                 status,
                 &reason,
@@ -2713,6 +2715,7 @@ fn proxy_to_validators_accept(
                 cc.as_deref(),
                 ra.as_deref(),
                 &resp_body,
+                mtc_read,
             );
         }
         Err(e) => {

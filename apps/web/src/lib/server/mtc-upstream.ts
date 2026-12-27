@@ -1,9 +1,8 @@
 import { TESTNET_ORIGIN } from '$lib/brand'
 import { bytesToBase64Url, hexToBytes, utf8Encode } from '$lib/mtc/bytes'
-import { trustAnchorBytesToDotted } from '$lib/mtc/plants'
+import { parseCosignersStatus, trustAnchorBytesToDotted } from '$lib/mtc/plants'
 import { MTC_OFFLINE_SNAPSHOT } from '$lib/mtc/sample-snapshot'
 import type {
-	MtcCosignersStatus,
 	MtcDirectorySummary,
 	MtcSandboxOverview,
 	MtcTrackOverview,
@@ -107,6 +106,23 @@ export async function fetchWithTimeout(
 		return await fetchFn(url, { ...init, signal: ctrl.signal })
 	} finally {
 		clearTimeout(timer)
+	}
+}
+
+// Keep an explorer session on one dataset, even if the upstream comes back mid-request.
+// Direct API consumers without a source preference still get the bundled fallback.
+export async function fetchSandboxAsset(
+	fetchFn: typeof fetch,
+	url: URL,
+	upstream: string,
+	init?: RequestInit
+): Promise<Response | null> {
+	const source = url.searchParams.get('source')
+	if (source === 'offline-snapshot') return null
+	try {
+		return await fetchWithTimeout(fetchFn, upstream, init)
+	} catch {
+		return source === 'upstream' ? new Response('MTC upstream unavailable', { status: 502 }) : null
 	}
 }
 
@@ -214,7 +230,7 @@ async function fetchTrackOverview(
 	if (!caResp.ok) {
 		throw new Error(`ca.pem HTTP ${caResp.status}`)
 	}
-	const cosigners = (await cosResp.json()) as MtcCosignersStatus
+	const cosigners = parseCosignersStatus(await cosResp.text())
 	const caPem = await caResp.text()
 	const logNumber =
 		cosigners.currentLogNumber || headInfo?.log_number || (track === 'track-a' ? 1 : 32769)

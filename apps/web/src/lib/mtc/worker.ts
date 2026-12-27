@@ -11,11 +11,12 @@ import {
 } from './acme'
 import { bytesToBase64Url, hexToBytes } from './bytes'
 import { verifySubtreeConsistencyProof } from './merkle'
-import { verifyC2spCheckpointText, verifyMtcCertificate12Step, type VerifyMtcInput } from './verify'
+import { verifySandboxMtc, type SandboxVerifyInput } from './evidence'
+import { verifyC2spCheckpointText } from './verify'
 import type { MtcCosignersStatus } from './types'
 
 export type MtcWorkerRequest =
-	| { id: number; type: 'verify-mtc'; input: VerifyMtcInput }
+	| { id: number; type: 'verify-mtc'; input: SandboxVerifyInput }
 	| {
 			id: number
 			type: 'verify-checkpoint'
@@ -74,7 +75,7 @@ self.addEventListener('message', async (event: MessageEvent<MtcWorkerRequest>) =
 	try {
 		switch (req.type) {
 			case 'verify-mtc': {
-				const report = await verifyMtcCertificate12Step(req.input)
+				const report = await verifySandboxMtc(req.input)
 				self.postMessage({ id: req.id, ok: true, data: report } satisfies MtcWorkerResponse)
 				break
 			}

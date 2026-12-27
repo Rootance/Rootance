@@ -526,7 +526,8 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     assert!(String::from_utf8_lossy(&dir_body).contains("ML-DSA-44"));
 
     let (leaf_pk, leaf_sk) = keygen_ml_dsa_44(&mut rng);
-    let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk.into_bytes());
+    let leaf_pk = leaf_pk.into_bytes();
+    let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk);
     let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
     atv.extend_from_slice(&der_tlv(0x0c, b"mtc.qtn.example"));
     let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
@@ -793,11 +794,23 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         "reason": 1,
     }))
     .unwrap();
+    // Exercise the browser's certificate-key JWS. Account-key revocation is covered in stages 1 and 2.
+    let protected = serde_json::json!({
+        "alg": "ML-DSA-44", "nonce": get_nonce(), "url": format!("{base_url}/acme/revoke-cert"),
+        "jwk": { "kty": "AKP", "alg": "ML-DSA-44", "pub": URL_SAFE_NO_PAD.encode(leaf_pk) }
+    });
+    let protected = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&protected).unwrap());
+    let payload = URL_SAFE_NO_PAD.encode(rev_payload);
+    let signature = leaf_sk.try_sign(format!("{protected}.{payload}").as_bytes(), b"").unwrap();
+    let rev_jws = serde_json::to_vec(&serde_json::json!({
+        "protected": protected, "payload": payload, "signature": URL_SAFE_NO_PAD.encode(signature)
+    }))
+    .unwrap();
     let (c_rev, _, rev_body) = http_req(
         "POST",
         "/acme/revoke-cert",
         "application/jose+json",
-        &sign_jws("/acme/revoke-cert", Some(&kid), Some(&rev_payload)),
+        &rev_jws,
     );
     assert_eq!(c_rev, 200, "revoke MTC failed: {}", String::from_utf8_lossy(&rev_body));
     let now_rev = unix_now_secs();
@@ -2537,7 +2550,7 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
             assert!(meta.spki_der.is_empty());
             assert!(
                 meta.subject_pk.is_empty(),
-                "disk-offloaded IssuedMtcCertMeta must offload 1,952 B subject_pk from RAM (`P2`)"
+                "disk-offloaded IssuedMtcCertMeta must offload 1,312 B subject_pk from RAM (`P2`)"
             );
         }
     }

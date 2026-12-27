@@ -12,6 +12,7 @@ import {
 	DerReader,
 	OID_EXT_BASIC_CONSTRAINTS,
 	OID_EXT_EKU,
+	OID_EXT_KEY_USAGE,
 	OID_EXT_SAN,
 	OID_KP_CLIENT_AUTH,
 	OID_KP_SERVER_AUTH,
@@ -25,7 +26,7 @@ import {
 	parseX509ExtensionSeq,
 	validateDerBitString
 } from './der'
-import { evaluateSubtreeInclusionProof, sha256 } from './merkle'
+import { evaluateSubtreeInclusionProof, sha256, verifySubtreeConsistencyProof } from './merkle'
 import {
 	MTC_MIN_SERIAL,
 	TRACK_A_MAX_LIFETIME_SECS,
@@ -46,6 +47,7 @@ import {
 import type {
 	DecodedSanList,
 	MtcCosignersStatus,
+	MtcLandmarkSubtree,
 	MtcTamperOptions,
 	MtcTrackSlug,
 	MtcVerificationReport,
@@ -127,12 +129,18 @@ export interface VerifyMtcInput {
 	tamper?: MtcTamperOptions
 }
 
+export type LandmarkEvidenceLoader = (landmark: MtcLandmarkSubtree) => Promise<{
+	checkpointText: string
+	consistencyProof: Uint8Array
+}>
+
 /**
  * Full 12-step clock-anchored IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09` §7.2)
  * MTC verifier mirroring `crates/rta-core/src/mtc_plants/verify.rs`.
  */
 export async function verifyMtcCertificate12Step(
-	input: VerifyMtcInput
+	input: VerifyMtcInput,
+	loadEvidence?: LandmarkEvidenceLoader
 ): Promise<MtcVerificationReport> {
 	const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now()
 	const steps: MtcVerifyStepResult[] = []
@@ -391,15 +399,12 @@ export async function verifyMtcCertificate12Step(
 	}
 
 	// Step 4: Wall-clock validity & track maximum lifetime enforcement
-	const nowUnix =
-		input.tamper?.customNowUnix ??
-		(input.tamper?.expiredClock
-			? (parseValiditySeq(validityBody).notAfterUnix || Math.floor(Date.now() / 1000)) + 86_400
-			: Math.floor(Date.now() / 1000))
+	let nowUnix = input.tamper?.customNowUnix ?? Math.floor(Date.now() / 1000)
 	try {
 		const val = parseValiditySeq(validityBody)
 		notBeforeUnix = val.notBeforeUnix
 		notAfterUnix = val.notAfterUnix
+		if (input.tamper?.expiredClock) nowUnix = notAfterUnix + 86_400
 		const maxLifetime =
 			input.cosigners.track === 'track-a' ? TRACK_A_MAX_LIFETIME_SECS : TRACK_B_MAX_LIFETIME_SECS
 		const lifetimeSecs = notAfterUnix - notBeforeUnix + 1
@@ -441,6 +446,7 @@ export async function verifyMtcCertificate12Step(
 		if (!extsSeqBody) throw new Error('MISSING_X509_V3_EXTENSIONS')
 		const er = new DerReader(extsSeqBody)
 		const seenOids = new Set<string>()
+		let sawBasicConstraints = false
 		while (!er.isEmpty) {
 			const ext = parseX509ExtensionSeq(er.expectTag(0x30).value)
 			if (seenOids.has(ext.oidDotted)) {
@@ -448,16 +454,25 @@ export async function verifyMtcCertificate12Step(
 			}
 			seenOids.add(ext.oidDotted)
 			if (bytesEqual(ext.oidBytes, OID_EXT_BASIC_CONSTRAINTS)) {
+				sawBasicConstraints = true
 				// Leaf BasicConstraints MUST be empty SEQUENCE {} (cA=FALSE)
 				if (!bytesEqual(ext.valueOctets, new Uint8Array([0x30, 0x00]))) {
 					throw new Error('LEAF_BASIC_CONSTRAINTS_MUST_BE_NON_CA')
 				}
+			} else if (bytesEqual(ext.oidBytes, OID_EXT_KEY_USAGE)) {
+				const usage = new DerReader(ext.valueOctets)
+				const bits = validateDerBitString(usage.expectTag(0x03).value)
+				if (!usage.isEmpty || (bits[0] & 0x04) !== 0) throw new Error('INVALID_LEAF_KEY_USAGE')
 			} else if (bytesEqual(ext.oidBytes, OID_EXT_SAN)) {
+				if (subjectTlv.length === 2 && !ext.critical) throw new Error('SAN_MUST_BE_CRITICAL')
 				sans = parseSanExtension(ext.valueOctets)
 			} else if (bytesEqual(ext.oidBytes, OID_EXT_EKU)) {
 				ekuOids = parseEkuExtension(ext.valueOctets)
+			} else if (ext.critical) {
+				throw new Error(`UNRECOGNIZED_CRITICAL_EXTENSION:${ext.oidDotted}`)
 			}
 		}
+		if (!sawBasicConstraints) throw new Error('MISSING_BASIC_CONSTRAINTS')
 		if (input.cosigners.track === 'track-a') {
 			if (ekuOids.length !== 1 || ekuOids[0] !== OID_SERVER_AUTH_DOTTED) {
 				throw new Error('TRACK_A_REQUIRES_PURE_SERVER_AUTH_EKU')
@@ -502,6 +517,11 @@ export async function verifyMtcCertificate12Step(
 
 	// Step 6: Verify CA-signed revocation status feed signature & freshness
 	try {
+		if (
+			!bytesEqual(hexToBytes(input.cosigners.caIdRelOidHex), caParsed.caIdBytes) ||
+			!bytesEqual(hexToBytes(input.cosigners.caCosignerPublicKeyHex), caParsed.cosignerPublicKey)
+		)
+			throw new Error('CA_STATUS_ANCHOR_MISMATCH')
 		const statusPayload = encodeRevocationStatusSigningPayload(input.cosigners)
 		const statusSig = hexToBytes(input.cosigners.statusSignatureHex)
 		const statusSigOk = verifyMlDsa(
@@ -514,7 +534,6 @@ export async function verifyMtcCertificate12Step(
 		if (!statusSigOk) {
 			throw new Error('CA_REVOCATION_STATUS_SIGNATURE_INVALID')
 		}
-		revocationStatusVerified = true
 		const maxSkew = 300
 		if (nowUnix + maxSkew < input.cosigners.statusIssuedAtUnix) {
 			throw new Error('REVOCATION_STATUS_NOT_YET_VALID')
@@ -522,6 +541,7 @@ export async function verifyMtcCertificate12Step(
 		if (nowUnix > input.cosigners.statusExpiresAtUnix) {
 			throw new Error('REVOCATION_STATUS_EXPIRED')
 		}
+		revocationStatusVerified = true
 		steps.push({
 			step: 6,
 			id: 'revocation-feed',
@@ -693,10 +713,15 @@ export async function verifyMtcCertificate12Step(
 	}
 
 	// Step 11: Active Trusted Landmark fast path (0 asymmetric signatures on the leaf!)
-	const matchedLandmark = input.cosigners.activeLandmarkSubtrees.find(
-		(lm) =>
-			lm.logNumber === logNumber && BigInt(lm.start) === proof.start && BigInt(lm.end) === proof.end
-	)
+	// Like rta-cli, only discover a landmark for a certificate without embedded cosignatures.
+	const matchedLandmark =
+		signatureCount === 0 &&
+		input.cosigners.activeLandmarkSubtrees.find(
+			(lm) =>
+				lm.logNumber === logNumber &&
+				BigInt(lm.start) === proof.start &&
+				BigInt(lm.end) === proof.end
+		)
 	if (matchedLandmark) {
 		if (nowUnix < matchedLandmark.expiryUnix) {
 			const expectedHash = hexToBytes(matchedLandmark.subtreeHashHex)
@@ -721,12 +746,44 @@ export async function verifyMtcCertificate12Step(
 					'Reconstructed Merkle subtree hash does not match pinned Landmark root (certificate TBS was altered).'
 				)
 			}
+			try {
+				if (!loadEvidence) throw new Error('MISSING_LANDMARK_CHECKPOINT')
+				const evidence = await loadEvidence(matchedLandmark)
+				const checkpoint = await verifyC2spCheckpointText(
+					evidence.checkpointText,
+					input.cosigners,
+					logNumber
+				)
+				if (!checkpoint.quorumMet) throw new Error('CHECKPOINT_QUORUM_NOT_MET')
+				const consistency = await verifySubtreeConsistencyProof(
+					checkpoint.parsed.treeSize,
+					proof.start,
+					proof.end,
+					subtreeHash,
+					checkpoint.parsed.rootHashBytes,
+					evidence.consistencyProof
+				)
+				if (!consistency.valid) throw new Error(consistency.error ?? 'INVALID_CONSISTENCY_PROOF')
+				caCosignerVerified = checkpoint.caVerified
+				verifiedMirrorOrgs = checkpoint.verifiedMirrorOrgs
+				asymmetricSignaturesVerified += checkpoint.signatures.filter((s) => s.signatureValid).length
+			} catch (err) {
+				const detail = err instanceof Error ? err.message : String(err)
+				steps.push({
+					step: 11,
+					id: 'landmark-match',
+					status: 'fail',
+					summary: 'Landmark could not be confirmed against a cosigned checkpoint',
+					detail
+				})
+				return finish(false, 'failed', 'LANDMARK_EVIDENCE_INVALID', detail)
+			}
 			landmarkNumber = matchedLandmark.landmarkNumber
 			steps.push({
 				step: 11,
 				id: 'landmark-match',
 				status: 'pass',
-				summary: `Exact match with pinned Landmark #${matchedLandmark.landmarkNumber} (0 leaf signatures checked)`,
+				summary: `Landmark #${matchedLandmark.landmarkNumber} matches the cosigned log (0 leaf signatures checked)`,
 				detail: `Landmark valid until ${new Date(matchedLandmark.expiryUnix * 1000).toISOString()}`
 			})
 			steps.push({
@@ -832,7 +889,8 @@ export async function verifyMtcCertificate12Step(
  */
 export async function verifyC2spCheckpointText(
 	checkpointText: string,
-	cosigners: MtcCosignersStatus
+	cosigners: MtcCosignersStatus,
+	logNumber = cosigners.currentLogNumber
 ): Promise<{
 	parsed: ParsedC2spCheckpoint
 	signatures: VerifiedC2spSignature[]
@@ -842,6 +900,10 @@ export async function verifyC2spCheckpointText(
 }> {
 	const parsed = parseC2spCheckpoint(checkpointText)
 	const caIdBytes = hexToBytes(cosigners.caIdRelOidHex)
+	const logOrigin = trustAnchorBytesToOrigin(issuanceLogIdBytes(caIdBytes, logNumber))
+	if (!trackAllowsLogNumber(cosigners.track, logNumber) || parsed.origin !== logOrigin) {
+		throw new Error('CHECKPOINT_ORIGIN_MISMATCH')
+	}
 	const caOrigin = trustAnchorBytesToOrigin(caIdBytes)
 	const caPk = hexToBytes(cosigners.caCosignerPublicKeyHex)
 	const mirrorByOrigin = new Map(

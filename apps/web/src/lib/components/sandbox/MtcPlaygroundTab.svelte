@@ -441,7 +441,9 @@
 			})
 			if (!resp.ok) throw new Error(bodyText || `revoke HTTP ${resp.status}`)
 
-			let ariWindow: string | null = null
+			// The revocation is final even if the separate ARI request fails.
+			issuedState.revoked = true
+			void onRefreshOverview()
 			if (issuedState.ariCertId) {
 				const tAri = performance.now()
 				const ariResp = await fetch(`/api/mtc/acme/renewal-info/${issuedState.ariCertId}`)
@@ -449,9 +451,10 @@
 					const ariJson = (await ariResp.json()) as {
 						suggestedWindow?: { start?: string; end?: string }
 					}
-					ariWindow = ariJson.suggestedWindow
+					const ariWindow = ariJson.suggestedWindow
 						? `${ariJson.suggestedWindow.start} → ${ariJson.suggestedWindow.end}`
 						: null
+					issuedState.ariWindowAfterRevoke = ariWindow
 					pushTrace({
 						id: `ari-${traces.length}`,
 						step: 'RFC 9773 ARI Check',
@@ -463,9 +466,6 @@
 					})
 				}
 			}
-
-			issuedState = { ...issuedState, revoked: true, ariWindowAfterRevoke: ariWindow }
-			onRefreshOverview()
 		} catch (err) {
 			errorMsg = err instanceof Error ? err.message : String(err)
 		} finally {
@@ -492,7 +492,9 @@
 
 	{#if !overview.browserIssuanceEnabled}
 		<Card class="border-coral/40 bg-coral-tint p-5">
-			<p class="text-sm text-bone">{pg.offlineNotice}</p>
+			<p class="text-sm text-bone">
+				{overview.mode === 'offline-snapshot' ? pg.offlineNotice : pg.disabledNotice}
+			</p>
 		</Card>
 	{/if}
 
@@ -536,7 +538,7 @@
 				variant="gold"
 				size="md"
 				onclick={runBrowserIssuance}
-				disabled={running || !overview.browserIssuanceEnabled}
+				disabled={running || polling || revoking || !overview.browserIssuanceEnabled}
 			>
 				{running ? pg.issuing : pg.issueBtn}
 			</Button>

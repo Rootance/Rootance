@@ -246,6 +246,13 @@ export const MTC_OFFLINE_SNAPSHOT: MtcOfflineSnapshot = {
 			'AWgAAAABoAMCAQIwFDESMBAGCCsGAQUFBxkDDQSDuWsCMB4XDTI2MTIyNzA4MjY0NFoXDTI3MDMyNzA4MjY0M1owADALBglghkgBZQMEAxEEIOMnAKWAY3/YJRjH8qcMJ9A5kgpffsn14ZrPOyThsF6uo4H1MIHyMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMB0GA1UdDgQWBBTjJwClgGN/2CUYx/KnDCfQOZIKXzAPBgNVHSMECDAGgASDuWsCMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjA4BgNVHREBAf8ELjAshipydGE6Ly9hVzlpakNmQkd1R05qNGFvU3JYTnpnL3NhbmRib3gtYWdlbnQwSQYIKwYBBQUHAQEEPTA7MDkGCCsGAQUFBzAChi1odHRwOi8vMTI3LjAuMC4xOjYyNTc5L3BraS9tdGMvdHJhY2stYi9jYS5wZW0='
 	},
 	consistencyProofsBase64: {
+		// Non-prefix subtree [1, 2) needs leaf 0 and leaf 2 as siblings.
+		'track-a/1/1:2:3': {
+			oldSize: 2,
+			newSize: 3,
+			proofBase64:
+				'j7bNFZE/XFFFnAGKDzEd1FcmUhOz7hq6s5xwIt1vWQnUwf/zZS2ATMQ/MjxTPD5zBaoTJ/nUkiNCaT+UxCNOPg=='
+		},
 		'track-a/1/1:3': {
 			oldSize: 1,
 			newSize: 3,
