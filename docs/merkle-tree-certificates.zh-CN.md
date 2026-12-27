@@ -2,7 +2,7 @@
 
 > **语言**: [English](merkle-tree-certificates.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-vetKD 指南](pq-vetkd.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
-本文面向前端/后端工程师、运维架构师与普通技术读者，通俗讲解 **MTC（Merkle Tree Certificates，默克尔树证书）**：为什么传统 X.509 证书一旦换成抗量子算法就会让网页握手体积暴涨数倍，以及 Rootance 如何遵循 **IETF PLANTS 标准**（`draft-ietf-plants-merkle-tree-certs`）与 **`C2SP tlog-tiles`**，把抗量子证书证明压缩到 **不足 `1 KB`**、验签耗时压到 **不足 `2 微秒`**。
+本文面向前端/后端工程师、运维架构师与普通技术读者，通俗讲解 **MTC（Merkle Tree Certificates，默克尔树证书）**：为什么传统 X.509 证书一旦换成抗量子算法就会让网页握手体积暴涨数倍，以及 Rootance 如何遵循 **IETF PLANTS 标准**（`draft-ietf-plants-merkle-tree-certs-09`）与 **`C2SP tlog-tiles`**，把抗量子证书证明压缩到 **不足 `1 KB`**、验签耗时压到 **不足 `2 微秒`**。
 
 ---
 
@@ -63,16 +63,16 @@ flowchart TB
 
 很多工程师看到这里会马上追问：*“如果地标（Landmark）是周期性推进的，我刚扩容一台新服务器申请证书，难道要干等下一个地标发布才能上线提供 HTTPS 服务吗？”*
 
-**完全不用等。** Rootance 严格按照 IETF PLANTS 规范，在标准 **RFC 8555 ACME v2** 流程上同时提供两种互补证书形态：
+**完全不用等。** Rootance 严格按照 `draft-ietf-plants-merkle-tree-certs-09` 规范，在标准 **RFC 8555 ACME v2** 流程上同时提供两种互补证书形态：
 
 | 证书形态 | ACME 获取方式 | 证明字段（`id-alg-mtcProof`）里装了什么 | 体积与验签耗时 | 适用时机 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Standalone MTC（独立自包含证书）** | 订单 `finalize` 完成后访问 `GET /acme/cert/{id}`（或 `GET /pki/mtc/{track}/cert/{serial_hex}`）**秒级立即返回**（`200 OK`），响应头附带 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"`（支持 `Accept: application/pem-certificate-chain-with-properties` 返回 `trust_anchor_id` 与 `trust_anchor_groups` 属性） | 通向当前最新树头的默克尔路径 **+** `CA + >= 2` 家独立镜像共签者在 `"subtree/v1\n\0"` 上的 `ML-DSA` 共签 | 完整 DER 约 `10.3–12.3 KB`（依然显著小于传统后量子多级签名链 + SCT！） | **第 0 秒即刻上线**：新业务启动无需等待任何地标周期 |
+| **1. Standalone MTC（独立自包含证书）** | 订单 `finalize` 完成后访问 `GET /acme/cert/{id}`（或 `GET /pki/mtc/{track}/cert/{serial_hex}`）**秒级立即返回**（`200 OK`），响应头附带 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"`（支持 `Accept: application/pem-certificate-chain-with-properties` 返回 `trust_anchor_id` 与 `trust_anchor_groups` 属性） | 通向当前最新树头的默克尔路径 **+** `CA + >= 2` 家独立镜像共签者在 `"subtree/v1\n\0"` 上的 C2SP `0x06` **`ML-DSA-44`** 共签（单签名 `2,420 B`） | 完整 X.509 DER 约 `9.7–10.2 KB`（依然显著小于传统后量子多级签名链 + SCT！） | **第 0 秒即刻上线**：新业务启动无需等待任何地标周期 |
 | **2. Landmark-Relative MTC（0 签名地标相对证书）** | 后台轮询 `GET /acme/cert/{id}/landmark`（或 `GET /pki/mtc/{track}/cert/{serial_hex}?landmark=1`）：地标未覆盖前返回 `202 Accepted` + `Retry-After`；一旦地标推进覆盖该叶子，立即返回 `200 OK` PEM（同样支持 `application/pem-certificate-chain-with-properties`） | **0 个签名！** 仅含覆盖目标叶子的左或右子树区间 `[start, end)` + 若干个 32 字节 SHA-256 兄弟哈希 | 证明仅 **`~300–812 B`（`< 1 KB`）** · 完整证书 DER **`~2.4 KB`** · 验签 **`~1.69 µs`** | **稳态极致性能**：ACME 客户端拿到 `200 OK` 后在后台热替换，享受亚千字节极速握手 |
 
 ---
 
-## 4. Rootance 的四大工程架构亮点
+## 4. Rootance 的三大工程架构亮点
 
 ### 4.1 双轨物理隔离（`Track A` 公网 Web vs. `Track B` 企业与智能体）
 
@@ -99,11 +99,9 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
 - 任何普通对象存储（S3 / R2）、Nginx 或静态 CDN 都能以接近零成本镜像全网证书透明树。
 - **多机磁盘瓦片持久化与 `O(Δ)` 零拷贝回滚**：在多机 `rta-validator` 节点中，内存链以 `frontier_only` 模式运行（内存仅保留 `O(log N)` 前沿哈希），完整叶子条目与高度-8 瓦片全部直落 `StorageEngine.mtc_tiles`（`MtcTiledLogStore`），配合投机批 `O(Δ)` 回滚与多机显式检查点发布接口（`POST /rpc/mtc/{track}/publish-checkpoint`）。
 
-验证者发布检查点前，运营者需用 `rta-validator --mtc-trust FILE` 为每条轨道指定本地可信 JSON 文件。文件包含 `track`（`track-a` 或 `track-b`）、`caDerHex`（CA 证书 DER 的十六进制编码）和与 `cosigners.json` 同格式的 `mirrorCosigners` 数组。请通过独立渠道核实这些密钥和机构归属。未配置的轨道拒绝外部发布。请求晋升地标（`?landmark=1`）时还须携带运营者 Bearer 令牌或由该轨道 CA 共签者签署 `"QTN-MTC-LANDMARK-ALLOC-V1\n\0"` 的 `X-RTA-MTC-Landmark-Sig` 请求头；同时 CA 和各见证者必须对同一个日志、树大小和根签名。文件还可设置 `operatorToken`（未设置时读取环境变量 `QTN_MTC_OPERATOR_TOKEN` 或 `QTN_OPERATOR_TOKEN`）和 `minLandmarkIntervalSecs`（两次外部晋升的最小间隔秒数，默认 0 表示不限制）。按去除首尾空白并转为小写的机构名去重，A 轨至少两家，B 轨至少一家。
+- **多机检查点发布与地标晋升**。验证节点对照对应轨道的可信 CA 与独立镜像共签者（Track A 至少两家不同机构、Track B 至少一家）核验提交的检查点，并校验见证时间戳与各覆盖子树门限后才推进地标。验证节点配置与发布接口请求头细节见 [API 参考](api-reference.md)。
 
-发布检查点时，验证者根据前后树大小重算覆盖区间，分别核验整树和每个非空覆盖子树的 CA 与独立镜像会签。各组签名按共签者 ID 严格升序排列。覆盖子树的签名时间戳为零，空区间不得附签名。整树见证时间与 CA 时间最多相差 300 秒。
-
-- **确定性跨代轮换与按代退休**。代际轮换（`SystemOp::RotateMtcLog`、`POST /pki/mtc/{track}/rotate-log`）与过期代际清理（`SystemOp::PruneExpiredMtcLogs`、`POST /pki/mtc/{track}/prune-expired`）均作为确定性区块系统操作执行，确保全网节点与历史区块重放算出完全一致的 `ct_mmb_root`。在旧代次（`log_number < current_log_number`）排空存续期内，其有效 Landmark 继续汇总发布在 `cosigners.json` 中，链上锚定包含证明可通过 `?log=<log_number>` 查询，`0 Gas` 紧急吊销保持立即可用。Track A 最长 47 天，Track B 最长 90 天；单机网关的后台调度器默认在首个地标发布满 30 天且地标覆盖全部条目后轮换日志（`--mtc-max-log-age-days`）。ACME finalize 也会检查条目数阈值（`--mtc-max-log-entries`）。若轮换期间有新条目写入，后台调度器可继续为旧日志补发地标。关闭后台调度后，finalize 仅在地标覆盖全部条目时轮换。旧代次在最后一张证书过期 7 天后才可退休，给曾经离线的监控方和时钟偏慢的验证器留出时间；物理瓦片目录仅在区块终局提交后异步清扫以保障投机回滚安全。
+- **确定性跨代轮换与按代退休**。代际轮换与过期代际清理均作为确定性区块系统操作执行，确保全网节点与历史区块重放算出完全一致的证书日志根。在旧代次排空存续期内，其有效 Landmark 继续汇总发布在 `cosigners.json` 中，链上锚定包含证明可通过 `?log=<log_number>` 查询，豁免限流的优先紧急吊销保持立即可用。Track A 最长 47 天，Track B 最长 90 天；单机网关的后台调度器默认在首个地标发布满 30 天且地标覆盖全部条目后轮换日志（`--mtc-max-log-age-days`），ACME finalize 也会检查条目数阈值（`--mtc-max-log-entries`）。若轮换期间有新条目写入，后台调度器可继续为旧日志补发地标。旧代次在最后一张证书过期 7 天后才可退休，给曾经离线的监控方和时钟偏慢的验证器留出时间；物理瓦片目录仅在区块终局提交后异步清扫以保障回滚安全。
 
 - **共用区块与检查点**。几乎同时 finalize 的订单共用一个区块、一次日志追加和一组共签，付费账户不同也可以合并。某个订单扣费失败时，只有它自己失败。条目尚未落盘时，网关不会为其签署检查点：如果重启后丢了这些条目，镜像会拒绝之后的所有检查点。
 
@@ -117,16 +115,16 @@ $$\text{serial} = (\text{log\_number} \ll 48) \;\mid\; \text{leaf\_index} \quad 
 
 如果一个验证器只算哈希路径、不看系统时间与吊销状态，就会把“曾经入树但已过期或已被黑客盗用吊销”的旧证书误判为合法。
 
-Rootance 的离线验证器（`crates/rta-core/src/mtc_plants/verify.rs` 中的 `verify_mtc_certificate` 及命令行 `rta-cli mtc-verify`）强制执行**绑定真实时钟的 12 步闭环核验**：
+Rootance 的离线验证器（命令行 `rta-cli mtc-verify`）强制执行**绑定真实时钟的 12 步闭环核验**，归纳为以下 6 个核心阶段（内部实现共 12 项校验）：
 
 1. 校验 X.509v3 内外层算法标识一致为 `id-alg-mtcProof`（`1.3.6.1.5.5.7.6.67`），并核对 Track A / Track B 的 EKU 与 SAN 合规边界；
 2. 校验当前真实时间 `not_before <= validation_unix_secs <= not_after` 且总有效期未超标；
-3. 校验由 CA 签名的吊销、退役代际与活跃地标状态源（`GET /pki/mtc/{track}/cosigners.json`，签名域 `"QTN-MTC-REVOCATION-STATUS-V3\n\0"`，同时绑定 `revokedSerials`、`retiredSerialRanges` 与 `activeLandmarkSubtrees`），强制要求该状态源处于新鲜有效窗口内（`status_issued_at <= validation_unix_secs <= status_expires_at`；仅纯结构测试可显式传入 `--allow-missing-revocation`）；
+3. 校验由 CA 签名的吊销、退役代际与活跃地标状态源（`GET /pki/mtc/{track}/cosigners.json`，同时绑定 `revokedSerials`、`retiredSerialRanges` 与 `activeLandmarkSubtrees`），强制要求该状态源处于新鲜有效窗口内（`status_issued_at <= validation_unix_secs <= status_expires_at`；仅纯结构测试可显式传入 `--allow-missing-revocation`）；
 4. 对有序区间列表 `revokedSerials`（`RevokedSerialRange`）和 `retiredSerialRanges` 执行 $O(\log R)$ 二分查找，命中已吊销或已退役代际立即拒绝；
 5. 直接从待验 X.509 `TBS` 证书正文中确定性重建 `MTCLogEntry` 叶子字节（确保证书上的每一个字段都无法篡改）；
 6. 沿默克尔兄弟哈希重算子树根，并校验：
-   - **0 签名地标模式**：计算出的根与本地钉住的可信 Landmark `(0, end, root_hash)` 逐字节完全相等；或
-   - **Standalone 自包含模式**：通过 `CA Cosigner` **加** `>= 2` 家不同可信镜像共签机构的标准 `ML-DSA-44` 签名（单签名 `2,420 B`，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，采用 C2SP `0x06` `signed-note` 4 字节公钥绑定 `key_id = SHA-256(name || "\n" || 0x06 || pk)[..4]` 并校验镜像见证时间戳与吊销有效窗）在 `"subtree/v1\n\0"` 上的独立验签。
+   - **0 签名地标模式**：计算出的根与本地钉住且覆盖目标叶子的可信 Landmark `(start, end, root_hash)` 逐字节完全相等；或
+   - **Standalone 自包含模式**：通过 `CA Cosigner` **加** `>= 2` 家不同可信镜像共签机构的标准 `ML-DSA-44` 签名（单签名 `2,420 B`，对齐 `c2sp.org/mtc-tlog` 与 Chrome CQRP，采用 C2SP `0x06` `signed-note` 4 字节密钥绑定并校验镜像见证时间戳与吊销有效窗）在 `"subtree/v1\n\0"` 上的独立验签。
 
 针对完全断网环境，`rta-cli mtc-verify` 还支持直接传入本地 `--checkpoint-file`、`--landmarks-file` 与 `--revocation-status` 文件，在零 HTTP 请求下执行同等严格的信任钉扎与新鲜度检查。
 
@@ -139,31 +137,34 @@ Rootance 的离线验证器（`crates/rta-core/src/mtc_plants/verify.rs` 中的 
 你可以在本地启动开发节点，亲手体验“通过标准 ACME v2 签发抗量子 MTC 证书 $\rightarrow$ 查看 `C2SP` 签名检查点 $\rightarrow$ 运行 12 步离线严格核验”的完整流程：
 
 ```bash
+# 0. 使用适合 16 GB 内存开发机的 CI 配置快速编译
+cargo build --profile ci -p rta-core -p rta-cli
+
 # 1. 在终端 1 启动本地单机开发节点（默认监听 127.0.0.1:18880）
-cargo run --release -p rta-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
+./target/ci/rta-core --serve --dev-single-host-direct-sign --dev --data-dir /tmp/rta-dev
 
 # 2. 在终端 2 运行实机 ACME v2 + PLANTS MTC 签发与 Landmark 升级测试套件
 #    （也可将任意标准 RFC 8555 ACME v2 客户端指向 http://127.0.0.1:18880/acme/directory）
-python3 -B scripts/e2e_acme_client.py
+QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 
 # 3. 拉取 Track A 的 RFC 9925 无签名 MTC CA、共签/吊销源与标准 C2SP 检查点
-cargo run --release -p rta-cli -- mtc tree-head
-cargo run --release -p rta-cli -- mtc ca --track track-a --out /tmp/track_a_ca.pem
-cargo run --release -p rta-cli -- mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
-cargo run --release -p rta-cli -- mtc checkpoint --track track-a --log 1
-cargo run --release -p rta-cli -- mtc landmarks --track track-a --log 1
+./target/ci/rta-cli mtc tree-head
+./target/ci/rta-cli mtc ca --track track-a --out /tmp/track_a_ca.pem
+./target/ci/rta-cli mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
+./target/ci/rta-cli mtc checkpoint --track track-a --log 1
+./target/ci/rta-cli mtc landmarks --track track-a --log 1
 
 # 4. 用该网关已签发的证书导出验证材料。CA 和镜像公钥需事先独立核对。
-rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+./target/ci/rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --save-evidence /tmp/issued.json
-rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+./target/ci/rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --evidence /tmp/issued.json \
   --url http://127.0.0.1:1
 ```
 
 `--evidence` 全程离线，仍校验签名、当前时间与撤销状态的新鲜度。材料过期后须重新导出。Standalone 只需要撤销状态，Landmark 还保存同代签名检查点及目标区间的一致性证明。原始 `mtc landmarks --out` 保存 C2SP 文本，`--landmarks-file` 读取带证明的 JSON。双轨缺省日志号为 1 和 32769，轮换后用 `--log` 指定代次。
 
-多机部署由日志运营方收集镜像签名并调用验证节点的发布接口。需要同步分配地标时加 `?landmark=1`。若返回 `CHECKPOINT_COMMITTED_LANDMARK_PENDING`，检查点已提交，重投相同请求即可补办。部署时核对 ACME 端与瓦片端的轨道、代次、树大小及根。
+多机部署由日志运营方收集镜像签名并提交至验证节点的检查点发布接口（地标晋升与重试语义详见 [API 参考](api-reference.md)），并核对 ACME 端与瓦片端的轨道、代次、树大小及根是否一致。
 
 ### 核心代码模块地图
 
@@ -180,5 +181,5 @@ rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
 Rootance 清晰区分“仓库内已交付的协议代码能力”与“进入公网主流浏览器根库所需的外部生态合规门禁”（当前项目处于活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
 1. **跨机构独立第三方镜像共签运营**：在本地开发网与单机模拟器中，镜像共签密钥由本地进程模拟以便跑通端到端测试；在公开测试网与主网上，Track A 的 Mirror Cosigners 必须由**法律实体、机房网络与运维权限完全独立的外部第三方机构**运营，先独立拉取瓦片验证追加一致性证明后再签署 `"subtree/v1\n\0"`。
-2. **主流浏览器 TLS `trust_anchors` 握手互通联调**：随着 Chromium、BoringSSL 与 Rustls 对 `draft-ietf-plants-merkle-tree-certs` 及 `draft-ietf-tls-trust-anchor-ids` 标准草案的持续跟进，与上游浏览器真实 TLS 握手的跨实现互通测试将持续推进。
+2. **主流浏览器 TLS `trust_anchors` 握手互通联调**：随着 Chromium、BoringSSL 与 Rustls 对 `draft-ietf-plants-merkle-tree-certs-09` 及 `draft-ietf-tls-trust-anchor-ids` 标准草案的持续跟进，与上游浏览器真实 TLS 握手的跨实现互通测试将持续推进。
 3. **硬件 HSM 托管与浏览器根库合规审计**：Track A 公网根证书上线前须完成 FIPS 140-3 Level 3 认证硬件加密机（HSM）托管、WebTrust / ETSI 国际 CA 审计，并正式通过 Chrome 抗量子根计划（`CQRP`）/ CCADB 入根审核。

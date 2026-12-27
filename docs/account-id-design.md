@@ -139,8 +139,8 @@ System accounts are initialized with empty `credentials` and `pq_lock = true`. O
 | `RegisterAccount` / `/acme/new-account` / `/chain/faucet` | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | Transaction `sender` | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | `TransferQtn` (`to`) / `BurnQtnForGas` (`recipient`) / `TransferGas` (`to`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
-| `SetGuardianRecovery` (`guardian_account`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
-| `DelegateStake` (`validator_account`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
+| `SetGuardianRecovery` (`guardian_account`) / `StageAccountRecovery` (`target`, replacements) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
+| `DelegateStake` / `RedelegateStake` (`validator_account` / `new_validator_account`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | Block reward split / slashing credit (kernel-internal) | Rejected | Allowed | — |
 
 ---
@@ -154,7 +154,7 @@ To prevent the same cryptographic key from deriving multiple IDs under alternate
 | Algorithm | COSE Alg (`i32`) | Canonical Encoding | Exact Length | Validation |
 | :--- | :---: | :--- | :---: | :--- |
 | `ML-DSA-65` | `-49` | NIST FIPS 204 raw public key | **1,952 B** | FIPS 204 public key decoding |
-| QTN hybrid | `-65570` | Compressed P-256 ‖ ML-DSA-65 ‖ RP ID SHA-256 | **2,017 B** | Both subkeys must be canonical. The RP digest must match key 4. |
+| Rootance hybrid | `-65570` | Compressed P-256 ‖ ML-DSA-65 ‖ RP ID SHA-256 | **2,017 B** | Both subkeys must be canonical. The RP digest must match key 4. |
 | `ES256` (NIST P-256) | `-7` | SEC1 **compressed** point (`0x02` or `0x03` prefix) | **33 B** | Valid P-256 curve point (reject point at infinity) |
 
 External SDKs/gateways accepting JWK `(x, y)` or 65-byte uncompressed SEC1 points MUST convert them to 33-byte compressed SEC1. On-chain validation strictly rejects non-canonical 65-byte inputs.
@@ -230,14 +230,14 @@ flowchart LR
 
 ### 5.1 On-Chain `AccountState` (Single Source of Truth)
 
-Stored in `Chain.accounts: BTreeMap<AccountId, AccountState>` and committed under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `rta-cli verify account-proof`):
+Stored under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`state_root`), so a light client can verify inclusion or exclusion of one account against a finalized block (`GET /chain/account/{id}/proof`, `rta-cli verify account-proof`):
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
 - **Four-State Balances, Tiered Staking & `RANDAO` State (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_unix_ms` (CBOR key `26`, physical BFT wall-clock unlock timestamp; `unbond_unlock_height` retained as clockless fallback), `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers), and proposer stateless-seed `RANDAO` fields `randao_nonce: u64` (key `24`) + `randao_commit: [u8; 32]` (key `25`).
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
 - [QVSP](qvsp.md) stores `locked_storage_gas` at key 27 and omits zero. Locked Gas cannot be spent or transferred. Refunds return to `received_gas`. Account `total_gas` reports spendable balances only.
 - [PQ-II](qvsp-reference.md#pq-ii-device-login-and-recovery) reserves keys 28–30 for a mutually exclusive guardian policy, a pending replacement and the veto freeze deadline. Registration with an RP binding uses the Q4 assertion over the registration PoP challenge. Adding or recovering a hybrid requires both components. The 16-byte ID stays fixed after recovery. ACME JWS accepts only unbound credentials.
-- [Stake accounting](qvsp-reference.md#stake-accounting) adds optional account key 31. Its sheet separates L1 and L2 collateral, outgoing and incoming delegation, dated principal, cooling tranches and two reward cursors. The old balance fields are checked projections. The 16-byte ID and its derivation stay unchanged. For unsealed system operations, sheet key 12 records opening validator weight and remaining new principal. The executing block settles parent weights and clears the field.
+- [Stake accounting](qvsp-reference.md#stake-accounting) adds optional account key 31. Its sheet separates L1 and L2 collateral, outgoing and incoming delegation, dated principal, cooling tranches and two reward cursors. The old balance fields are checked projections. The 16-byte ID and its derivation stay unchanged. Pending system stake updates awaiting block sealing track opening validator weight and remaining new principal inside the sheet until settled and cleared.
 - [Team governance](qvsp-reference.md#transparent-team-governance) adds account key 32 for `locked_governance_gas`, omitted at zero. A nonzero balance adds `QTN-GOV-LOCK-V1|` and the big-endian u64 amount to the account digest. Proposal escrow is separate from key 27. A refund goes to the proposer’s spendable, non-transferable `received_gas`.
 - A team can enable [credential handover](qvsp-reference.md#protocol-governance) at installation with permission bit 16 and a minimum 72-hour delay. The ticket is bound to the account key epoch. Each fresh credential must prove possession. Delivery preserves PQ lock, replaces the set and invalidates cached verification for the rest of that block.
 - In [sealed voting](qvsp-reference.md#sealed-voting), the proposer’s governance lock also covers 50 Gas for one named public request. A successful request consumes it once. Unused funding returns to the original proposer as received Gas when the reservation closes.
@@ -264,7 +264,7 @@ Because ACME JWS verification reads `credentials[active_cred_id]` and `pq_lock` 
   - `POST /acme/acct/{22-b64url}` and `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`: `{base_url}/acme/acct/{22-b64url}`
 - **Certificate & URI ownership**: `chain.cert_owners` (`serial_be -> AccountId`), `chain.identity_registry` (`identity_uri -> IdentityRegistration`), `cert_id_to_account`, `AcmeOrder.account_id`, and `AcmeAuthz.account_id` all store `AccountId` directly.
-- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey` and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), `TimeLockUnixSec { unlock_unix_secs }` (`"chain:{chain_id}|timelock-utc:{secs}"`, default sub-identity `"public"`, permissionless once BFT clock reaches `unlock_unix_secs * 1000` and archivable write-once into `NS_BEACON`), and consensus-only `BeaconRound { round }` (`"chain:{chain_id}|beacon-round:{round}"`, default sub-identity `"seed"`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
+- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey`, `DeriveVetKdByKey`, and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), `TimeLockUnixSec { unlock_unix_secs }` (`"chain:{chain_id}|timelock-utc:{secs}"`, default sub-identity `"public"`, permissionless once BFT clock reaches `unlock_unix_secs * 1000` and archivable write-once into `NS_BEACON`), `AppStateGuarded` (`"chain:{chain_id}|app:self:{22-char-b64url}:{slug}:{instance}:{policy}"`, authorized by a QVSP `vetkd_read_guard`), and consensus-only `BeaconRound { round }` (`"chain:{chain_id}|beacon-round:{round}"`, default sub-identity `"seed"`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
 - **Web2 EAB Sponsors**: Sponsors are standard registered user accounts (`AccountId > u32::MAX`) mapped from EAB `kid -> AccountId` (configured explicitly or derived via `derive_account_id(ML-DSA-65, pk, 0)` on devnet genesis).
 
 ### 5.4 Registration & Mandatory Proof of Possession (PoP)
@@ -284,7 +284,7 @@ sequenceDiagram
         K->>K: 4. Assert !accounts.contains_key(&new_account_id)
         K->>K: 5. Verify mandatory COSE_Sign1 initial_pop signed by initial_cred
         K->>K: 6. Verify pq_lock / funding & commit AccountState atomically
-        K-->>U: 200 OK (Finalized)
+        K-->>U: 200 OK (standalone) / 202 Accepted (Simplex mempool)
     else ACME POST /acme/new-account
         U->>G: JWS(jwk) { contact, [accountNonce], [accountId], [externalAccountBinding] }
         G->>G: Verify outer JWS (intrinsic PoP) & canonicalize JWK public key
@@ -297,7 +297,7 @@ sequenceDiagram
 - Signed by `initial_cred` as an RFC 9052 `COSE_Sign1` message (`alg = -49` for `ML-DSA-65` with context `b"webauthn-cose-49-mldsa65-rfc9964"`, or `alg = -7` for `ES256`).
 - **Payload**: `SHA3-256("QTN-ACCOUNT-POP-V5|" || len_str(chain_id) || new_account_id[16] || nonce_be128 || len_str(cred_id) || pq_lock_u8)`.
 - **External AAD**: `"QTN-COSE-POP-V5|" || u32be(len(chain_id)) || chain_id || new_account_id[16] || nonce_be128`.
-- **Properties**: Prevents mempool front-running of `cred_id`/`pq_lock` and prevents permanently locking initial funds behind an unowned public key.
+- **Properties**: Prevents mempool front-running of `cred_id`/`pq_lock` and prevents permanently locking initial funds behind an unowned public key. Opt-in PQ-II (`Q4`) RP-bound WebAuthn credentials (`-65570` hybrid and RP-bound `ES256`) sign the same digest using role `QTN-WEBAUTHN-REGISTER-V1` over a WebAuthn assertion envelope.
 
 **ACME `POST /acme/key-change` (RFC 8555 §7.3.5)**:
 - Reads `pq_lock` from on-chain `AccountState` and rejects classical new keys whenever `pq_lock` is active or requested.
@@ -331,16 +331,16 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | Unified 21-namespace `StateDb` hashed state keys ([RFC-002](storage-architecture-rfc.md)) |
-| `QTN-RANDAO-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
+| `QTN-STATE-V8\|<NS>\|` | Unified 22-namespace `StateDb` hashed state keys (incl. `NS_TPK` & `NS_STAKE_CHECKPOINT`; [RFC-002](storage-architecture-rfc.md)) |
+| `QTN-RANDAO-MASTER-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, round-finalized `StrongBeacon`, and `derive_onchain_randomness` |
 | `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
 | `QTN-STATE-ROOT-V9-EMPTY\|` | Standalone state root of an empty state |
 | `QTN-STATE-LEAF-V9\|` / `QTN-STATE-NODE-V9\|` | Standalone state tree leaf & branch domain tags (`state_tree.rs`) |
-| `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
+| `QTN-PASSKEY-TX\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
-| `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()` (gateway-executed system operation) |
-| `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()` (a block's system-op journal) |
+| `QTN-L1-TX\|` / `QTN-L1-TX-WIT\|` | RFC 9162 canonical tx & detached witness subtree leaf tags (`0x00 \|\| tag \|\| ...`) |
+| `QTN-L1-SYSOP\|` / `QTN-L1-SYSOP-WIT\|` | RFC 9162 canonical system-op & detached witness subtree leaf tags |
 | `QTN-GATEWAY-OP-V7\|` | Unified gateway fee settlement digest |
 | `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)` (threshold X.509 serials) |
 | `QTN-BLOCK-ACCOUNTING-V8\|` | Per-block E-RoT emission, burn-recycling, and five-pool accounting root (`block.rs`) |
@@ -349,17 +349,18 @@ sequenceDiagram
 | `QTN-MTC-DUAL-TRACK-ROOT-V3\|` | Dual-track IETF PLANTS height-8 tiled transparency commitment (`ct_mmb_root`) |
 | `QTN-THRESHOLD-21\|` | Length-prefixed SHA3-256 domain envelope for Simplex threshold protocol orders, votes, and evidence |
 | `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` replica `COSE_Sign1` `external_aad` |
-| `QTN-WIRE-SIG-SHARE-DIGEST-V1\|` | `WireSigShareBundle::canonical_digest()` (signed payload & equivocation proof) |
+| `QTN-WIRE-SIG-SHARE-DIGEST-V3\|` | `WireSigShareBundle::canonical_digest()` (signed payload & equivocation proof) |
 | `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` replica `COSE_Sign1` `external_aad` |
-| `QTN-WIRE-SLOT-MASK-DIGEST-V1\|` | `WireSlotMaskOpening::canonical_digest()` (disputed-slot mask opening) |
-| `QTN-RESHARE-SELFTEST-V1\|` | `compute_reshare_selftest_digest()` (epoch activation self-test message) |
+| `QTN-WIRE-SLOT-MASK-DIGEST-V3\|` | `WireSlotMaskOpening::canonical_digest()` (disputed-slot mask opening) |
+| `QTN-PAIRWISE-MASK-V1\|` / `QTN-WIRE-PAIRWISE-MASK-DIGEST-V1\|` | Pairwise mask AEAD `external_aad` and canonical digest |
+| `QTN-RESHARE-SELFTEST-V2\|` | `compute_reshare_selftest_digest()` (epoch activation self-test message) |
 | `QTN-VETKD-SELFTEST-ATTEST-V1\|` | `VetKdSelfTestAttestation` per-member `ML-DSA-65` cosignature payload (context `qtn-vetkd-selftest-v1`) |
 | `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` sub-share `ChaCha20-Poly1305` AEAD key derivation (`crates/rta-zk`) |
 | `QTN-OFFLINE-AEAD-KEY-21\|` | Offline delivery key bound to session, recipient key fingerprint, shared secret and KEM ciphertext |
 | `QTN-RESHARE-SUBSHARE-AAD-V2\|` | `ML-KEM-768` sub-share AEAD associated data binding `(rotation_id, slot, epoch, dealer, receiver, D_{i,j})` |
-| `QTN-ZK-RESHARE-DEAL-FS-V2\|` | Plonky3 `ReshareDealAir` Fiat-Shamir challenge seed (`crates/rta-zk`) |
-| `QTN-ZK-RESHARE-ACC-FS-V2\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/rta-zk`) |
-| `QTN-ZK-SIGN-DISPUTE-FS-V1\|` | Plonky3 `SignDisputeAir` Fiat-Shamir challenge seed (after committing `C_Q`) |
+| `QTN-ZK-RESHARE-DEAL-FS-V3-KB\|` | Plonky3 `ReshareDealAir` Fiat-Shamir challenge seed (`crates/rta-zk`) |
+| `QTN-ZK-RESHARE-ACC-FS-V3-KB\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/rta-zk`) |
+| `QTN-ZK-SIGN-DISPUTE-FS-V4-ZERO-Z\|` | Plonky3 `SignDisputeAir` Fiat-Shamir challenge seed (`-V3-KB\|` retained for helper checks) |
 | `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 counter-mode XOF for 31-bit `KoalaBear` quintic-extension ($\mathbb{F}_{p^5}$) and lattice ring challenges |
 | `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4-byte `ascii_tag4` `Poseidon2KoalaBear<16>` domain tags (`poseidon.rs`) for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and Module-MP12 `PQ-vetKD` trapdoor, perturbation, and extraction commitments |
 
@@ -421,7 +422,7 @@ rta-cli vanity --alg mldsa65 --pubkey <hex> --prefix PANDA
 rta-cli account --id=PANDAx...w
 
 # Sponsor and register a new account on-chain (automatically signs COSE_Sign1 PoP)
-rta-cli tx register-account --key ./sponsor.json --new-key ./alice.json --bond 10 --liquid 2 --pq-lock --cbor
+rta-cli tx register-account --key ./sponsor.json --new-key ./alice.json --pq-lock --format cbor
 ```
 
 `rta-cli` keyfiles store `account_id` (22-char Base64URL) and `derivation_nonce` (canonical decimal `u128` string). ACME `kid` is derived deterministically as `{base_url}/acme/acct/{account_id}`.

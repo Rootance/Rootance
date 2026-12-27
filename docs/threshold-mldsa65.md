@@ -77,9 +77,9 @@ flowchart LR
 
 ### Step 1: Dealerless Key Generation (`DKG`)
 
-The committee jointly samples short secrets inside MPC. `ceremony::short` accepts four-bit draws from 0 through 8 and subtracts 4. With independent uniform bits and correct execution, each combined secret coefficient is uniform in $[-4,4]$. Individual field shares can be much larger.
+The committee jointly samples short secrets inside MPC, drawing unbiased integers in $[-4,4]$ for each combined secret coefficient under independent uniform randomness and honest execution (individual field shares can be much larger).
 
-The committee opens the public vector $T=As_1+s_2$ and encodes the 1,952-byte public key $(\rho,t_1)$. `DkgBind` binds share commitments to masked folded values. Each worker holds its own local material.
+The committee opens the public vector $T=As_1+s_2$ and encodes the 1,952-byte public key $(\rho,t_1)$, binding share commitments to masked folded values while each worker retains its own local secret material.
 
 ### Step 2: Offline 16-Slot Bundle Pre-Computation ("Pre-Baking the Masks")
 
@@ -101,13 +101,13 @@ When a finalized signing order arrives from the L1 BFT consensus chain:
 
 Once the WAL tombstone is durable on disk:
 
-- Instead of broadcasting $z_{i,m}$ in the clear, the signers run a **private multi-party bound check** (`crates/rta-mpc`, authenticated with hardware carryless-multiply `GF(2^128)` SPDZ MACs via ARM `vmull_p64` / x86 `pclmulqdq`).
+- Instead of broadcasting $z_{i,m}$ in the clear, the signers run a **private multi-party bound check** (authenticated with hardware carry-less-multiply `GF(2^128)` SPDZ MACs).
 - In groups of at most four slots, the circuit checks the four exact FIPS 204 acceptance rules **without revealing $z_m$ or $r_{0,m}$**:
   1. Response norm: $||z_m||_\infty < \gamma_1 - \beta$
   2. Low-bits rounding margin: $||r_{0,m}||_\infty < \gamma_2 - \beta$
   3. Hint norm bound: $||c \cdot t_0||_\infty < \gamma_2$
   4. Total hint weight: $\text{weight}(h_m) \le \omega = 55$
-- **Honest-Majority Signing-Session Privacy Threshold & `t <= 15` Field Limit**: Inside each `t`-party online bit-sliced MPC session (`crates/rta-core/src/bitsliced_mpc.rs`), the active-secure core comprises `2 f_s + 1` parties where $f_s = \lfloor (t - 1) / 2 \rfloor$. Consequently, **signing-session privacy holds against up to $f_s$ colluding core signers** (for example, up to `4` of `9` in the `9-of-13` ICA session or `5` of `11` in the `11-of-16` Root session — **not** `(t - 1)` dishonest-majority privacy). Because bit-sliced sharing operates over $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$, which has `15` non-zero evaluation points, active bit-sliced sessions support **`t <= 15`** (covering both `9-of-13` ICA and `11-of-16` Root; `t >= 16` requires an extension field).
+- **Honest-Majority Signing-Session Privacy Threshold & `t <= 15` Field Limit**: Inside each `t`-party online bit-sliced MPC session, the active-secure core comprises `2 f_s + 1` parties where $f_s = \lfloor (t - 1) / 2 \rfloor$. Consequently, **signing-session privacy holds against up to $f_s$ colluding core signers** (for example, up to `4` of `9` in the `9-of-13` ICA session or `5` of `11` in the `11-of-16` Root session — **not** `(t - 1)` dishonest-majority privacy). Because online bit-sliced sharing operates over $\mathbb{F}_{2^4} \subset \mathbb{F}_{2^{128}}$ (15 non-zero evaluation points), online sessions run over the active `t`-signer quorum (`t = 11 <= 15` even when the full Root committee has `n = 16` members; full-roster dealing uses a larger extension field).
 - **CRL scheduling.** Root and ICA have separate inventories. Each issuer finishes its live bundle and gives CRLs priority at the next allocation. Revocation is effective immediately. Publishing the signed list still requires issuer capacity.
 - **Rejected responses stay secret.** The circuit checks cross-domain parity and multiplications before opening decision bits. Failed slots expose neither `z` nor `r₀`. A carry-envelope alarm aborts the batch but cannot by itself identify a sender.
 - Only the **lowest-index passing slot** $m^* \in \{0..15\}$ is opened to assemble the winning $(c, z_{m^*}, h_{m^*})$ signature. If all 16 slots happen to reject (~3% probability), the ledger cleanly closes the attempt and the coordinator must use a fresh bundle (up to a bounded renewal limit).
@@ -139,22 +139,22 @@ It doesn't need to — because Rootance stratifies workloads across two compleme
 | Workload | Mechanism Used | Why It Fits |
 | :--- | :--- | :--- |
 | **High-volume public web HTTPS (`Track A`)** | **[Merkle Tree Certificates (`MTC`)](merkle-tree-certificates.md)** | Millions of leaf domain certificates carry **zero CA signatures** of their own; instead, they carry a `< 1 KB` Merkle inclusion proof into periodic cosigned subtree checkpoints. |
-| **Root / Issuing CA hierarchy, CRLs, `PQ-ICCSA` agent identities, & `Track B` enterprise X.509** | **Threshold `ML-DSA-65`** (`11-of-16` Root, `9-of-13` ICA) | Protects high-value CA lifecycle operations, revocation lists, mTLS/code-signing X.509 chains, and autonomous AI agent credentials where standard self-contained X.509v3 / FIPS 204 signatures are required. |
+| **Root / Issuing CA hierarchy, CRLs, `PQ-ICCSA` agent identities, organization (`OV`/`EV`) & `Track B` enterprise X.509** | **Threshold `ML-DSA-65`** (`11-of-16` Root, `9-of-13` ICA) | Protects high-value CA lifecycle operations, revocation lists, organization-validated and mTLS/code-signing X.509 chains, and autonomous AI agent credentials where standard self-contained X.509v3 / FIPS 204 signatures are required. |
 
 ---
 
 ## 6. Key Parameters & Measured Performance
 
-| Parameter / Metric | Value in `qtn` | Notes |
+| Parameter / Metric | Value in Rootance | Notes |
 | :--- | :--- | :--- |
 | **Signature Standard** | NIST FIPS 204 `ML-DSA-65` | `1,952 B` public key · `3,309 B` signature |
 | **Lattice Security (Core-SVP)** | `182.2 bits` classical / `165.4 bits` quantum | NIST Security Category 3 ($q = 8{,}380{,}417$, $K=6, L=5, \eta=4, \gamma_1=2^{19}$) |
-| **Committee Quorums & MPC Privacy** | Root `11-of-16` ($f_s=5$) · ICA `9-of-13` ($f_s=4$) | BFT committees (`MIN_L2_SIGNER_BOND_UQTN = 100 QTN`, 28-day cooldown); bit-sliced MPC session privacy tolerates $f_s = \lfloor(t-1)/2\rfloor$ colluding core signers (`t <= 15` over $\mathbb{F}_{2^4}$) |
+| **Committee Quorums & MPC Privacy** | Root `11-of-16` ($f_s=5$) · ICA `9-of-13` ($f_s=4$) | Accountable operators with 28-day exit cooldown; bit-sliced MPC session privacy tolerates $f_s = \lfloor(t-1)/2\rfloor$ colluding core signers (`t <= 15` over $\mathbb{F}_{2^4}$) |
 | **Bundle capacity** | `16` slots (`SLOTS = 16`, indices `0..15`) | ~19.6% unbiased per-slot hit rate $\rightarrow$ **~97% single-bundle rejection-sampling hit rate** (distinct from WAN round-trip latency) |
 | **WAL Replay Protection** | `128-byte` fixed-frame `fsync` journal | Appended & synced before share release; retires incomplete slots on crash recovery |
 | **STARK field and hash** | Quintic `KoalaBear` and `Poseidon2` | [Measurements](threshold-protocol-21.md#measurements-and-limits) separate dispute proving from ordinary delivery |
 
-**Local measurements.** Input masks are separate from the 16 candidate nonces. Once allocation votes are verified and submission is admitted, the driver can prepare first-batch masks while awaiting finality. Workers still verify finality before delivery. Active MPC uses authenticated domain `7` with canonical 18-byte `Fq6` and 3-byte base-field `F_q` openings, 6-exchange PRSS/DN07 mask preparation, and 4-exchange commit-and-reveal winner release. Upgrade all peers in a ceremony together as described in the [protocol guide](threshold-protocol-21.md).
+**Local measurements.** Input masks are separate from the 16 candidate nonces. Once allocation votes are verified and submission is admitted, the driver can prepare first-batch masks while awaiting finality; workers still verify finality before delivery. Active MPC uses compact extension-field and base-field openings with domain-separated authentication, 6-exchange PRSS/DN07 mask preparation, and 4-exchange commit-and-reveal winner release. Upgrade all peers in a ceremony together as described in the [protocol guide](threshold-protocol-21.md).
 
 Bit-sliced shared streams now use AES-256 in counter mode. A failed pipe still allows processing of received complaints and prevents an incomplete lock. Median four-slot preparation took 12.72 ms with nine parties and 14.30 ms with eleven (12 trials each). Binding, checking and releasing a successful candidate took 92 exchanges with medians of 197.17 and 263.74 ms (20 trials each). The in-memory measurements exclude WAN transport, real vaults and finality. See the [paired data and security analysis](research/threshold-mldsa65/README.md).
 
@@ -180,7 +180,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-cl
 | Module | Role |
 | :--- | :--- |
 | [`crates/rta-mpc/`](../crates/rta-mpc/) | Pure-Rust threshold `ML-DSA-65` MPC engine: hardware `GF(2^128)` SPDZ MACs, `1-RTT` PQ AEAD transport, dealerless DKG, 16-slot offline preprocessing, and private FIPS 204 bound checking |
-| [`crates/rta-zk/`](../crates/rta-zk/) | Plonky3 `KoalaBear` STARK circuits: `MlDsaKoalaAir` (`DkgBind`, `NonceBind`, `SignAndShare`), `ReshareDealAir`, `ReshareAccAir`, `SignDisputeAir`, and `PairSeedDeriveAir` |
+| [`crates/rta-zk/`](../crates/rta-zk/) | Plonky3 `KoalaBear` STARK circuits for DKG binding, nonce binding, signing-share disputes, resharing, and seed derivation |
 | [`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs) | Encrypted ping-pong vault and `128-byte` `fixed::Journal` `fsync` WAL tombstones |
 | [`crates/rta-node/src/signer_worker.rs`](../crates/rta-node/src/signer_worker.rs) | Isolated `rta-signer` worker enforcing consensus finality, `dACME`, `CAA`, and full `TBS` verification before releasing shares |
 | [`crates/rta-core/src/threshold.rs`](../crates/rta-core/src/threshold.rs) | On-chain `CommitteeEpochState`, rotation state machine, `ExcludeSilent` roster rules, and attributable slashing verifiers |

@@ -6,44 +6,6 @@
 
 ---
 
-## 多主钥研究与可用范围
-
-[中文论文](research/pq-vetkd/paper.zh-CN.md)与[复现资料](research/pq-vetkd/README.md)给出了先前参数下 17 位舍入的 1,024 组配对试验，所有种子均恢复失败。当前显式主钥信封采用 27 位模数切换系数和 8 位标量多项式。按用途固定的半开区间可以有间隔，代际递增且区间不重叠。落入缺口返回 `MASTER_NOT_READY`。终局目录认证 K₀ 和已注册主钥。签名节点从同一终局状态根核验订单、指定主钥、成对承诺和委员会。早期注册记录须具备经认证的成对承诺才能处理在线提取。
-
-CLI 的 `vetkd encrypt` 和 `vetkd decrypt` 可同时选用 `--envelope --mpk <文件> --chain-id <链>`。新信封使用规范 CBOR，加密时必须给出结构化作用域。两种密文容器均采用当前 27 位系数编码。`timelock-encrypt --public-pulse` 采用已认证主钥记录的网格，分层长期主钥依次使用 600 秒、1 小时和 1 天。使用 `verify-key --record-out` 导出的 `--master-record`，或用 `--legacy-k0` 选择原网格，未传参数时保留精确秒。公共 UTC 的 `extract-key` 默认通过 K₀ 和确定性引用提交，无需上传传输公钥。私密身份必须使用自有传输密钥。
-
-对 UTC 文件，`vetkd timelock-encrypt --envelope` 输出规范 CBOR。也可指定 `--master-key-id <64个十六进制字符>` 选择同一格式，并校验主钥标识与本地公钥一致。请提供独立认证过的 `--mpk` 和预期的 `--chain-id`。`timelock-decrypt` 自动识别信封，核对链、主钥及 UTC 作用域后，为公共身份查询 `/chain/timelock/utc/{secs}?key_id={K}`。离线解密或使用自定义后缀时须提供 `--key`。显式要求信封或主钥标识时拒绝旧密文。省略这两个选项时，加密沿用旧格式，解密也接受旧 JSON 和 CBOR。
-
-单机节点的目录可通过下面的命令校验。链标识、预期 K₀、最低可信高度及共识公钥摘要应由独立渠道获得。`rta-cli` 面向人机交互默认使用同构 JSON（`.json`），同时完整支持纯二进制 CBOR（`--format cbor` / `.cbor`），同一条工作流应统一选用其中一种格式，不要混用 `.json` 与 `.cbor` 产物。
-
-```sh
-rta-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.json
-```
-
-通过多机网关发起公共 UTC 提取时，先取得认证主公钥，再由付款账户签署订单。私密身份使用本地生成的传输密钥对及 `--tpk`。网关先返回交易受理结果，公共密钥在交付终局后按 K 和 UTC 秒归档。
-
-```sh
-rta-cli vetkd request-key --url "$GATEWAY" --key alice.json --mpk mpk.json \
-  --master-key-id "$K" --scope-timelock-utc "$UTC" --public-tpk
-```
-
-对私密身份，使用已终局的调用编号导出已核验交付证明（`ThresholdStatusResponse`）。`rta-cli` 内置零依赖离线终局与 QMDB 状态证明核验（无需额外部署 `rta-validator`），再用原作用域、主公钥和传输私钥在本地恢复并校验：
-
-```sh
-rta-cli threshold status --url "$GATEWAY" --call-id "$CALL" --chain-id "$CHAIN" \
-  --validator-keys validators.json --delivery-out delivery.json \
-  --aggregate-out agg.json
-rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json \
-  --validator-keys validators.json --chain-id "$CHAIN" --call-id "$CALL" \
-  --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.json
-```
-
-若选用纯二进制 CBOR 工作流，只需统一加上 `--format cbor` 并将产物后缀改为 `.cbor`。`ThresholdStatusResponse`（`delivery.json` 或 `delivery.cbor`）内含三层终局证明（`Landmark`、`Stark` 或 `Mldsa65`）与 QMDB 状态证明。接收方独立提供链 ID、调用号和可信验证者公钥，核验后按原交付届次的 K、门限和成员数恢复。`--aggregate-out` 可省略。旧回执用 `--agg-share` 配合原届次的可信 MPK，不能从聚合份额数推断门限。原始聚合份额不含回执证明，因此指定回执信任锚或 `--call-id` 时须使用 `--delivery`。
-
-对已注册 UTC 主钥，保存 `verify-key --record-out master.cbor` 的认证记录并传给 `timelock-encrypt --master-record master.cbor`。精确秒与脉冲模式都检查主钥状态、用途和最终秒数，窗口右端点属于下一窗口。仅凭裸 MPK 无法确认覆盖期。单机 `extract-key` 在派生前检查内联传输密钥文件的配对，显式私有作用域也发送 K。`register-tpk` 交易终局后，`request-key` 可传入 `--tpk-id <hex>`。单机 `extract-key` 或 `derive` 使用该句柄时，还需指定对应的 `--tsk <文件>` 和结构化作用域。公共 UTC 的密钥恢复、归档构造或原子结算失败时，不收取派生费。
-
-`extract-key` 和旧版 `derive` 的收费 JWS POST 最多等待 240 秒。请求携带由载荷派生的 `Idempotency-Key`，连接出错或返回 `502`–`504` 时用同一幂等键重发一次；`--async` 改为异步提交并轮询结果。网关只在内存中保存任务，网关重启后丢失的响应仍无法确定是否已结算。
-
 ## 1. 现实痛点：开发者在“中心化托管”与“助记词裸奔”之间的两难
 
 假设你正在开发一款端到端加密云笔记、AI 智能体机密保险箱、跨设备密码同步工具，或者一套密封竞价拍卖系统，今天通常会陷入两难：
@@ -72,9 +34,9 @@ rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json
 | **`AccountPrivate`（账户私有域）** | `"chain:<chain_id>\|self:<AccountId>"` + `sub_identity` | 任何持有 `MPK` 的离线客户端（通常是用户自己的多台设备） | **仅限账户主人 `owner`**（凭 Passkey `COSE_Sign1` 签名授权；支持守护人社交恢复后找回） | Passkey 可恢复的加密云盘、跨设备端到端加密数据库密钥、确定性应用子密钥 |
 | **`VerifiedDomain`（已核验域名 / 智能体域）** | `"chain:<chain_id>\|dacme:<identity_uri>"` | 任何持有 `MPK`、知道目标域名或智能体 URI 的发送方 | **仅限通过 `dACME` 多视角 DNS / `IdentityRegistry` 证明拥有该域名或 URI 控制权的账户** | 在服务器或 AI 智能体（`agent://...`、`https://...`）首次启动前向其安全投递启动机密 |
 | **`TimeLock`（区块高度时间锁域）** | `"chain:<chain_id>\|timelock:<unlock_height>"` + `sub_identity` | 任何持有 `MPK` 的离线发送方 | 在 `height < unlock_height` 前**全宇宙无人可提取**；到达高度后**任何人均可免许可提取** | 按区块高度解锁的密封竞价、定时披露、失联开关 |
-| **`TimeLockUnixSec`（UTC 物理时间锁域）** | `"chain:<chain_id>\|timelock-utc:<secs>"`（默认子身份 `"public"`） | 任何持有 `MPK` 的离线发送方（指向任意未来 Unix UTC 秒级时间戳，完全离线） | 在 BFT 终局时钟达到 `unlock_unix_secs * 1000` 前返回 `HTTP 425 Too Early`；到点后**任何人可免许可提取**（首次 `--public-tpk` 提取一次写死归档入 `NS_BEACON`，纯格载荷 `26,880 B`；`GET /chain/timelock/utc/{secs}` 返回 JSON 带 `Cache-Control: public, max-age=60` + `Vary: Accept`，含状态证明的 CBOR `?format=cbor` 带 `Cache-Control: public, max-age=31536000, immutable`） | 后量子 `tlock`、定时安全漏洞/新闻解禁、密封治理投票、UTC 定时揭盲 |
+| **`TimeLockUnixSec`（UTC 物理时间锁域）** | `"chain:<chain_id>\|timelock-utc:<secs>"`（默认子身份 `"public"`） | 任何持有 `MPK` 的离线发送方（指向任意未来 Unix UTC 秒级时间戳，完全离线） | 在 BFT 终局时钟达到 `unlock_unix_secs * 1000` 前返回 `HTTP 425 Too Early`；到点后**任何人可免许可提取**（首次 `--public-tpk` 提取一次写死归档至链上，纯格载荷 `26,880 B`；`GET /chain/timelock/utc/{secs}` 在 JSON 与 CBOR 下均携带 `StateProofEnvelope`，单机 JSON 返回 `max-age=60` + `Vary: Accept`、单机 CBOR 返回 `max-age=31536000, immutable`，多机网关双格式均为 `immutable`） | 后量子 `tlock`、定时安全漏洞/新闻解禁、密封治理投票、UTC 定时揭盲 |
 | **`AppStateGuarded`** | `chain:<chain_id>\|app:self:<AccountId>:<slug>:<instance>:<policy>` | 持有已验证活跃身份主钥公钥的发送方 | 经[QVSP](qvsp-reference.zh-CN.md#条件密钥派生)读取守卫授权的申请人，限 Simplex 私有传输 | 团队文档 |
-| **`BeaconRound`（共识强信标保留域）** | `"chain:<chain_id>\|beacon-round:<round>"`（默认子身份 `"seed"`） | 已认证 L1 验证者（`beacon_l1_validators`，质押 `>= 10 QTN`）向 `NS_BEACON_BUF` 提交加密 32 B 随机熵种子 | **仅限共识内核自动触发（`0 Gas`）**，采用确定性公开传输密钥对 `tpk_pub`（`derive_public_transport_keypair`）；外部用户交易直接拒绝（`VETKD_RESERVED_BEACON_SCOPE`） | 跨签名子集结果恒定一致的后量子强随机信标（`StrongBeacon`） |
+| **`BeaconRound`（共识强信标保留域）** | `"chain:<chain_id>\|beacon-round:<round>"`（默认子身份 `"seed"`） | 已认证 L1 验证者提交加密 32 B 随机熵种子 | **仅限共识内核自动结算**，采用确定性公开传输密钥对；外部用户交易直接拒绝（`VETKD_RESERVED_BEACON_SCOPE`） | 跨签名子集结果恒定一致的后量子强随机信标（`StrongBeacon`） |
 
 在 `VerifiedDomain` 下，账户身份使用 `rta://<AccountId>/...`，只允许对应账户提取密钥。更改 Base64URL 账户标识或路径的大小写都会改变派生输入。
 
@@ -97,7 +59,7 @@ rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json
 ```mermaid
 sequenceDiagram
     participant S as "发送方 (100% 离线)"
-    participant C as "QTN L1 共识链"
+    participant C as "Rootance L1 共识链"
     participant K as "t-of-n rta-signer 委员会"
     participant R as "接收方 (客户端)"
 
@@ -140,9 +102,9 @@ sequenceDiagram
 
 Rootance 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争议零知识证明”**兼顾了零窃密与低时延：
 
-1. **一次性稠密三元 `RLWE-2048` 传输盲盒（`tpk`, `tsk`）**：接收方在本地生成一对基于 2048 次多项式环 $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$ 的稠密三元分布（$P(\pm 1)=7/64$，经典 `188.3 bits` / 量子 `170.9 bits` Core-SVP，量子 ISD `> 539 bits`）临时抗量子传输密钥对，只把公钥 `tpk` 写进链上请求（预付 `50 Gas`；未成交按每次已终局授权 10 Gas 扣费，新策略下最低扣 5 Gas）。
-2. **主动安全不经意 `SampleG` + 乐观密态输出（正常路径 `0` STARK）**：每个 `rta-signer` 核验链上授权与扰动池容量界（`slot_id < capacity`，可通过 `ReplenishVetKdPerturbationPool` 链上续池）后，运行主动安全**不经意 `SampleG`** 协议（`crates/rta-core/src/mp12_mpc.rs`，`sample_g_draws = 1`, $\sigma_G = 150$，逐通道独立采样打开后折叠挑战，绝不暴露单槽 `SampleG` 抽样值或陷门相关性），并为每个槽位重新随机采样高次掩码多项式，随后用 `tpk` 加密分片返回。正常乐观路径**不生成任何 STARK 证明**；仅当私有 `tpk` 交付结果在链上遭遇挑战（`ChallengeDeliveredVetKd`）时，才按需触发 **`112 列 × 4,096 行` 的 `VetKdExtractShareAir` STARK**（`crates/rta-zk/src/vetkd_share.rs`，**`58` 次 FRI 查询**，无条件 Proven Johnson-Bound **`131.70 bits`** / 猜想口径 `134.12 bits`，单份证明的协议上限为 1 MiB），对照见证联署认证的逐签名者 `output_digests` 精准追责罚没无效或偷换份额并将 `paid_gas` 原路退回 `received_gas`（超时关闭 `FinalizeVetKdChallenge` 遵循静默免罚原则，仅在附带代数错误证明 `VetKdInvalidDeliveryProof` 时退回费用）。
-3. **同态聚合**：利用 Ring-LWE 密文在模 $Q$ 下的加法同态性质，法定人数节点的加密碎片直接相加聚合成一份紧凑的 `AggregatedEncryptedVetKdShare`（仅含 `8` 个打包 `u` 多项式 + `84` 个打包 `v` 多项式）。
+1. **一次性稠密三元 `RLWE-2048` 传输盲盒（`tpk`, `tsk`）**：接收方在本地生成一对基于 2048 次多项式环 $\mathbb{Z}_Q[Y]/(Y^{2048}+1)$ 的稠密三元分布（$P(\pm 1)=7/64$，经典 `188.3 bits` / 量子 `170.9 bits` Core-SVP，量子 ISD `> 539 bits`）临时抗量子传输密钥对，只把公钥 `tpk` 随有界预授权请求写入链上。
+2. **主动安全不经意 `SampleG` + 乐观密态输出（正常路径 `0` STARK）**：每个 `rta-signer` 核验链上已终局授权与扰动池可用容量后，运行主动安全**不经意 `SampleG`** 协议（`sample_g_draws = 1`, $\sigma_G = 150$，绝不暴露单槽抽样值或陷门相关性），为每个槽位重新随机采样高次掩码多项式并用 `tpk` 加密分片返回。正常乐观路径**不生成任何 STARK 证明**；仅当私有 `tpk` 交付结果在链上遭遇挑战时，才按需触发 58 查询 Proven Johnson-Bound `KoalaBear` 争议 STARK，对照见证联署认证的逐签名者摘要追责罚没无效或偷换份额（超时关闭遵循静默免罚原则）。
+3. **同态聚合**：利用 Ring-LWE 密文在模 $Q$ 下的加法同态性质，法定人数节点的加密碎片直接相加聚合成一份紧凑的 `AggregatedEncryptedVetKdShare`：`8` 个打包 `u` 多项式（28 位模数切换，`7,168 B`）+ `84` 个打包 `v` 多项式（23 位模数切换，`61,824 B`）= **`68,992 B`**（较未压缩 30 位分片缩减 `21.9%`；单副本争议核验仍使用精确 30 位分片）。
 
 公开信标与 UTC 时间锁的传输密钥由链标识、规范作用域和身份确定。节点最多缓存 64 组公开传输密钥，复用经过 NTT 变换的多项式。客户端随机生成的私有传输密钥不会进入此缓存。每次恢复身份密钥仍需完整代数校验。
 
@@ -157,48 +119,27 @@ Rootance 用**“稠密三元传输公钥盲化 + 乐观代数自检 + 争议零
 
 ---
 
-## 4. 换届后的主钥与长期时间锁
+## 4. 委员会换届、多主密钥目录与长期时间锁
 
-委员会换届可保留加密材料。尚未归档的密文仍需要原主钥处于可提取状态、足够的在线持有人、剩余额度和可用槽位。期限规划不等于到期交付保证。在启用新版创世预算策略（`VetKdPolicy` 键 3 为真）的签名 Simplex 链上，一次性批次优先。没有批次覆盖时，信标选择覆盖本轮的在役 `Purpose::Beacon` 主钥，目录有缺口时使用 K₀。种子发布、五次尝试预留、授权和结算均使用同一 K。单机模拟器使用 K₀。
+委员会换届可保留主密钥的加密材料；在归档前，密文解封仍取决于原主密钥是否处于可提取状态、在线持有人、剩余额度和可用槽位。在启用专用信标创世策略的签名 Simplex 链上，一次性批次优先；未覆盖轮次使用覆盖本轮的在役信标主密钥（目录缺口回退至 `K₀`），单机模拟器使用 `K₀`。
 
-Rootance 从底层解决了这一寿命难题：
+Rootance 的核心生命周期保障如下：
 
-- 当委员会发生动态 `(t, n) \to (t', n')` 换届时（支持 `NodeId > 20`），成员通过 `ReshareDealAir` / `ReshareAccAir` 在模 $Q = 1{,}073{,}479{,}681$ 上对秘密陷门 $R$ 进行零膨胀重分享，**主公钥 `MPK = (rho_A, B)` 连 1 个比特都不会改变**。
-- Protocol 21 按主钥终身累计至多 **1,048,576 次授权**（`threshold::MASTER_LIMIT`）。重分享与补池均不重置累计值。该策略本身不能证明多次采样的统计安全性。
-- **有界链上多主密钥目录与 30 年长周期时间锁（`NS_VETKD_KEY`）**：为将数十年时间锁与高频身份业务从单把主密钥 `2^20` 上限中彻底解耦，L1 维护有界多主密钥目录（最多 `16` 把在役主密钥，共享创世 `rho_A` 仅 `72 KiB` `CachedA0` NTT 缓存与 `Arc<ByteBuf>` MPK 共享），通过委员会门限签名执行注册（`SystemOp::RegisterVetKdMaster`）、状态迁移（`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }`，`SystemOp::TransitionVetKdMasterStatus`）与原子跨届批量交接（`SystemOp::CompleteVetKdBatchHandover` + 签名端 `rotate_scoped_masters_batch`）。长周期 UTC 主密钥（`Purpose::UtcLong { first_year, span_years: 1..=30, tiered }`）支持最长 **30 年**分层公共时间锁脉冲（`<1` 年 `600 s`、`1–5` 年 `3,600 s`、`5–30` 年 `86,400 s`）、共享重试预留池、按主密钥隔离的 `"TL2|"` 归档及零依赖轻客户端校验（`verify_vetkd_directory_json` / `verify_vetkd_master_json`、`rta-cli vetkd verify-key`）。同时，周期性 `StrongBeacon` 轮次可切至批量一次性门限 RLWE-PKE（`beacon_pke.rs`），**消耗 `0` 次** MP12 陷门主密钥提取额度。
+- **公钥不变的动态重分享**：委员会发生 `(t, n) -> (t', n')` 换届时，主公钥 **`MPK = (rho_A, B)` 逐比特保持不变**。每把仍有维护与终身额度的在役主密钥在交接前必须发布并通过公开自测派生核验。
+- **终身授权上限**：Protocol 21 按每把主密钥终身累计至多 **1,048,576 次授权**，补池与换届均不重置累计用量。
+- **有界链上多主密钥目录与 30 年长周期时间锁**：L1 最多同时维护 **16 把在役主密钥**（共享创世 `rho_A`），支持委员会背书注册、状态迁移（`Active -> ExtractOnly -> Retired`）与原子跨届批量交接。长周期 UTC 主密钥支持最长 **30 年**分层公共时间锁脉冲（`<1` 年 `600 s`、`1–5` 年 `3,600 s`、`5–30` 年 `86,400 s`）、共享重试池、按主密钥隔离的归档及离线目录验证（`rta-cli vetkd verify-key`）。周期性 `StrongBeacon` 轮次可切至专用一次性门限 RLWE-PKE 批次，消耗 **0 次** MP12 陷门授权。
+- **预登记传输公钥与定向预约**：客户端可预登记可复用传输公钥（`register-tpk`，`1..=12` 个 30 天周期；全局上限 **`1,024`**、单账户上限 **`16`**），并为精确秒级 UTC 时间锁预约定向提取窗口（`reserve-use`，`1..=36` 个周期；每组 `(主密钥, 账户)` 上限 **`8` 槽**），过期条目按块增量回收。
+- **容错阈值与离线检查**：L1、DKG、重分享与补池要求 `4 <= n <= 31`、`2f + 1 <= t <= n - f` 且 `t <= 21`（`f = floor((n-1)/3)`），使在线 `SampleG` 覆盖完整 BFT 容错预算 `f`。运维须留意被动密钥库保密边界：在 `9-of-13` 配置下，若 **`f + 1 = 5` 个节点**的本地加密密钥库同时泄露（低于在线门限 `t = 9`），即可重构预处理掩码。仪式阶段节点按最多 22 槽分批执行锚点 STARK 检查（30 次查询），正常在线提取保持免证明（争议路径使用 58 次查询 STARK）。
+- **在线预计算加速**：空闲且连通验证者时，签名节点每次预备 8 个与身份无关的槽位（内存中最多保留 32 个热槽位），名册内任意满足门限人数的子集均可取用，使在线 `SampleG` 交互压至 **≤ 20 次交换**加一次最终摘要确认。冷启动或名册变更时回退为在线生成。
 
-各主密钥按纪元保存当前与已有用量的历史池容量（CBOR 键 12）。委员会换届后，注册暂停至交接完成。交接签名覆盖全部在役主密钥的新容量（键 54）。补池只改变当前纪元的容量。
-
-L1、分布式建钥、重分享和补池统一要求 `4 ≤ n ≤ 31`、`2f + 1 ≤ t ≤ n − f` 且 `t ≤ 21`（其中 `f = floor((n−1)/3)`），从而保证离线预处理与在线 `SampleG`（`f_sample_g = floor((t−1)/2) ≥ f`）同时覆盖完整 BFT 拜占庭容错预算 `f`（例如 `4-of-7`、`7-of-13`、`9-of-10` 会被直接拒绝，须满足 `5-of-7`、`9-of-13`）。运维与安全建模须明确**被动密钥库泄露保密边界**（`mp12_passive_vault_breach_threshold(n, t) = f + 1`）：由于离线 Beaver 三元组低度掩码与扰动槽 `b_slot` 掩码采用 `f` 次多项式分享，在 `9-of-13` 标准配置下，活跃容错与主钥机密性容忍上限均为 `4`——一旦 **`5` 个（`f + 1`，低于在线提取门限 `t = 9`）节点的本地加密密钥库**同时泄露，攻击者即可重构 `b_slot` 并危及主陷门机密性。输入次数高于三元组次数时，两个乘法差值在打开前分别加入新鲜的零分享。
-
-每位发牌人证明每个系数处于精确的 `[-round(6σ), round(6σ)]` 区间内（抑制 `f` 个恶意发牌人的尖峰叠加攻击，同时诚实节点本地重采样概率低于 `0.03%`），并证明每个向量的平方范数在标称二阶矩总和的 80% 到 120% 之间，上下界分别向下取整。每次合并至多四个槽位的校验，每槽两个分量分别受约束。以 64 为基数的逐位等式和有界有符号进位防止有限域回绕。参与方先检查分享多项式的次数，再用两倍离线次数的本地乘积批量核验比特和范数。发牌完成后，各方联合随机选择各向量独立的坐标排列与符号。这些检查无法证明发牌人按指定高斯分布独立采样。次数、范数、坐标随机排列与升阶校验分别使用 `MP12-GAUSSIAN-DEGREE-V3`、`MP12-GAUSSIAN-NORM-V3`、`MP12-GAUSSIAN-SHUFFLE-V3`、`MP12-GAUSSIAN-REFRESH-V3`。
-
-每个槽位同时承诺公共偏移和本成员的线性像。同行在建钥时核对已验证的 `Y_R`，补池时打开原锚点的固定字段，并检查新像能按指定次数插值回公共偏移。争议证明将同一扰动向量与成员线性像绑定，挑战域为 `QTN-VETKD-EXTRACT-FS1-V4|`。旧成员重分享的多项式承诺由 `QTN-VETKD-RESHARE-DEALER-V1|` 和 `QTN-VETKD-RESHARE-AAD-V4|` 认证，接收者在合并前逐一验证。
-
-联合托管流程还核对每个接收者的原始分包、重分享前后的常数项、Schur 因子及私有掩码与偏移量的分享次数。补池结束时，各方在本地重新验证终局用量。只有验证过的游标才允许裁掉已用槽位，保留槽位按帧重开并同时验证新旧树中的位置。
-
-**离线锚点校验。** 独立参与方建钥或补池发布锚点之前，每个成员先固定带掩码的陷门像、纪元掩码承诺及每个新槽位的扰动承诺。新槽位按每批最多 22 个分批校验。每批以 `t−1` 次多项式分享 35 个全新的掩码多项式，各成员先承诺自己的掩码求值，再生成共同挑战。名册与批量证明上下文分别使用 `QTN-MP12-ANCHOR-ROSTER-V2|` 和 `QTN-MP12-ANCHOR-BATCH-PROOF-V1|`。
-
-离线关系（AIR ID 11，`VetKdAnchorBatchAir`）用一份 STARK 证明整批槽位。给定 `F_{Q^5}` 中的随机 `τ` 和五个随机向量 `z^(k)`，证明校验覆盖每个槽位全部扰动多项式的 `T0 = M0 + Σ τ^i p_i`，并对 `k = 0..4` 校验 `T1,k + Z_R z^(k) = M1,k + (S_pad A_pad + E_pad) z^(k)`。各成员逐一检查全部 35 个带掩码响应能否由次数低于 `t` 的多项式给出，配合已有的公开 `Y_R` 校验。即使生成过程中裁掉旧槽位，投票前也要比对已验证承诺与最终树。掩码和私有开口均不公开。进程内的联合托管建钥与重分享助手持有全部开口，直接检查原始份额。联合重分享还固定旧届终局锚点，校验新旧常数项相等。
-
-独立参与方路径中，每个成员为每组最多 22 个新槽位生成一份证明（每次建钥或补池至少一份），并验证全员证明。这些仪式证明使用 30 次查询配置：FRI 查询可靠性在猜想的邻近间隙口径下为 `134.51` bit，在无条件 Johnson 界下仅为 `76.0` bit，低于 58 次查询的争议证明。响应分帧传输，会增加离线计算与通信开销。正常的在线授权提取仍然只在争议时需要证明。尚未完成外部审计或广域网容量实测。这些校验无法证明高斯输入确实独立采样、整个 MPC 执行正确，或旧仪式导入的材料满足新约束。测试时请使用同版工作进程并重新执行仪式。
-
----
-
-用户发出一次提取请求，委员会内部要做多轮交互。配置 `mpc_peers` 后，签名者按已终局的名单建立认证 Mesh。驱动器只发启动命令、收取加密贡献并逐份发送给见证者。每个节点能看到同一份信封承诺表，只收到自己的私有密文。轮次按双字节大端数绑定到签名摘要、AEAD 和 PRG，耗尽时中止。验证者授权在审批、开始采样和派生时检查。同一决定的见证可复用仍新鲜且与密钥库检查点一致的派生授权，否则重新获取。9 人顺利完成这三个阶段需要 27 次授权检查，每次可能向多台验证者发出请求。
-
-门限至少为 3 时，无论奇偶，签名者都可在空闲时预先共同生成与身份无关的秘密随机位、2 位一热指示表和乘法掩码。连接验证者时，驱动器每次在全部健康成员上准备 8 个槽位，该名册内任意满足门限人数的子集都可取用其中一个槽位，热槽位总数不超过 32 个。预计算用独立的临时链路密钥，每批只校验一次乘法记录，每个槽位只在内存中保留且只用一次。只有所有人确认相同摘要才会使用，每个槽位在 `QTN-SAMPLEG-BATCH-SLOT-V1|` 下有各自的摘要。如果订单在下次轮询前到达，驱动器会向原组查询一次，直接取用已经完成的结果。名册外的成员或工作进程重启会使预计算失效。工作进程在复用 Mesh 端口前会关闭未完成的会话。
-
-在线阶段按公开的掩码值取数并行计算借位，在打开差值前执行七通道、1,024 路折叠的主动校验和综合症检查。每层先提交挑战种子再揭示。预计算命中时，测试中的在线交换不超过 20 次，另有一次 Mesh 最终摘要确认。冷启动、换组或准备未完成时，采样器在线生成所需随机数。评估持续吞吐须计入准备成本、链头查询、磁盘、传输和终局时间。
-
-同一公钥的 `rho_a`、`b_packed` 和 `mpk_digest` 保持不变。提取的 `threshold` 和 `num_parties` 随已证明的 epoch 更新，校验旧回执需保留对应 epoch 的参数。离线使用本地 `--mpk` 时，非默认链须显式提供 `--chain-id`。空 UTC 子身份归一为 `public`，其他后缀为 1 到 128 字节，字符集为 `[A-Za-z0-9._:/@+-]`。可用 `try_vetkd_ibe_encrypt_scoped` 和 `client_recover_scoped_identity_key_for_chain` 指定链。[补池操作](threshold-protocol-21.zh-CN.md#pool-replenish)使用独立的加密槽位记录，需等待新承诺终局。
+底层仪式校验方程、CBOR 字段键位、签名域标签及补池运维步骤详见 [21 步门限协议规范（`#pool-replenish`）](threshold-protocol-21.zh-CN.md#pool-replenish)与 [API 参考](api-reference.md)。
 
 ## 5. 核心参数与性能速查表
 
-| 指标 / 参数 | `qtn` 当前实现规格 | 说明 |
+| 指标 / 参数 | Rootance 当前实现规格 | 说明 |
 | :--- | :--- | :--- |
 | **底层格密码构造** | Module-MP12 Gadget 陷门 + Dual-Regev FO-IBE | 多项式环 $R_Q = \mathbb{Z}_Q[X]/(X^{256}+1)$，$Q = 2^{30}-2^{18}+1 < p_{\text{KB}}$ |
-| **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式（20-bit 紧凑打包纯格载荷 `26,880 B`）· $\sigma_G = 150, \sigma_{\text{pre}} = 64{,}000, \beta_{\text{sk}} = 480{,}000$（不经意 `SampleG`, `sample_g_draws = 1`） |
+| **矩阵维度与范数界** | $(k, m_0, m_1) = (6, 12, 30)$, $b=64, \ell=5$ | $\mathbf{sk}_{\mathsf{id}} = 42$ 个多项式（20-bit 紧凑打包纯格载荷 `26,880 B`）· `68,992 B` 聚合 28/23 位传输分片 · $\sigma_G = 150, \sigma_{\text{pre}} = 64{,}000, \beta_{\text{sk}} = 480{,}000$ |
 | **格密码安全强度（Core-SVP）** | MPK 与 FO-IBE `148.0b / 134.4b` · 稠密 `tpk` `188.3b / 170.9b` | 主公钥 `MPK`、离线 FO-IBE 密文与稠密三元 `RLWE-2048` 传输盲化强度 |
 | **离线加密 / 解密** | **51.64 / 59.36 µs** | 64 字节明文，复用已验证公钥，M1 Pro、仓库 test 配置。每批 256 次，共 15 批，报告批均耗时的中位数。[历史测量数据](research/pq-vetkd/README.md#published-measurements) |
 | **争议提取证明（`VetKdExtractShareAir`）** | `112 列 × 4,096 行`（`KoalaBear` 5 次扩域，`58` 次 FRI 查询） | 乐观正常路径 `0` STARK；争议裁决按需触发（**Proven Johnson 界 `131.70 bits`** / 猜想口径 `134.12 bits`） |
@@ -226,23 +167,26 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo test -p rta-mpc --lib cached_epoch_
 
 ---
 
-## 6. 一分钟命令行动手实操
+## 6. 一分钟命令行动手实操与多主密钥工作流
 
-启动本地 `rta-core` 开发节点后，你可以直接复制以下命令，亲手走完“拉取 `MPK` $\rightarrow$ 断网离线加密 $\rightarrow$ 盲化提取密钥 $\rightarrow$ 本地自检并离线解密”的完整闭环：
+启动本地 `rta-core` 开发节点后，使用适合 16 GB 内存开发机的 `--profile ci` 构建即可在一分钟内走完“拉取 `MPK` → 离线加密 → 盲化提取密钥 → 本地自检并离线解密”的完整闭环：
 
 ```bash
+# 0. 使用快速 CI 配置编译
+cargo build --profile ci -p rta-core -p rta-cli
+
 # 1. 在终端 1 启动本地单机开发节点（默认监听 127.0.0.1:18880）
-cargo run --release -p rta-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
+./target/ci/rta-core --serve --dev-single-host-direct-sign --dev --data-dir /tmp/rta-dev
 
 # 2. 在终端 2 创建并注册后量子 ML-DSA-65 本地测试账户
-cargo run --release -p rta-cli -- keygen --alg mldsa65 --out /tmp/alice.json
-cargo run --release -p rta-cli -- faucet --key /tmp/alice.json --liquid 50 --bond 20 --pq-lock --gas 200
+./target/ci/rta-cli keygen --alg mldsa65 --out /tmp/alice.json
+./target/ci/rta-cli faucet --key /tmp/alice.json --pq-lock
 
 # 3. 一次性保存全网主公钥 MPK，随后即可 100% 本地离线加密！
 ALICE_ID=$(python3 -c 'import json; print(json.load(open("/tmp/alice.json"))["account_id"])')
 curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 
-cargo run --release -p rta-cli -- vetkd encrypt \
+./target/ci/rta-cli vetkd encrypt \
   --mpk /tmp/mpk.json \
   --scope-account "$ALICE_ID" \
   --suffix "vault/notes" \
@@ -250,8 +194,8 @@ cargo run --release -p rta-cli -- vetkd encrypt \
   --out /tmp/cipher.json
 
 # 4. 生成一次性 RLWE-2048 传输密钥对，盲化提取一次身份私钥并完成本地代数自检（默认纯 JSON；纯 CBOR 可加 `--format cbor` 并使用 `.cbor` 后缀）
-cargo run --release -p rta-cli -- vetkd keygen-tpk --out-tpk /tmp/tpk.json --out-tsk /tmp/tsk.json
-cargo run --release -p rta-cli -- vetkd extract-key \
+./target/ci/rta-cli vetkd keygen-tpk --out-tpk /tmp/tpk.json --out-tsk /tmp/tsk.json
+./target/ci/rta-cli vetkd extract-key \
   --key /tmp/alice.json \
   --mpk /tmp/mpk.json \
   --scope-account "$ALICE_ID" \
@@ -261,33 +205,56 @@ cargo run --release -p rta-cli -- vetkd extract-key \
   --out /tmp/sk_id.json
 
 # 5. 用已验证的身份密钥在本地解密。
-cargo run --release -p rta-cli -- vetkd decrypt \
+./target/ci/rta-cli vetkd decrypt \
   --mpk /tmp/mpk.json \
   --sk-id /tmp/sk_id.json \
   --ct /tmp/cipher.json
 
 # 6. 后量子公共 UTC 时间锁（纯 CBOR `--format cbor` + `0x51` 类型化 `--envelope` 示例）
 curl -s -H "Accept: application/cbor" http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.cbor
-cargo run --release -p rta-cli -- keygen --format cbor --alg mldsa65 --out /tmp/alice.cbor
-cargo run --release -p rta-cli -- faucet --format cbor --key /tmp/alice.cbor --liquid 50 --bond 20 --pq-lock --gas 200
+./target/ci/rta-cli keygen --format cbor --alg mldsa65 --out /tmp/alice.cbor
+./target/ci/rta-cli faucet --format cbor --key /tmp/alice.cbor --pq-lock
 UNLOCK_UTC=$(($(date +%s) + 2))
-cargo run --release -p rta-cli -- vetkd timelock-encrypt --format cbor \
+./target/ci/rta-cli vetkd timelock-encrypt --format cbor \
   --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "定时解禁的后量子安全公告！" \
   --envelope --out /tmp/timelock_ct.cbor
 sleep 3
-cargo run --release -p rta-cli -- vetkd extract-key --format cbor \
+./target/ci/rta-cli vetkd extract-key --format cbor \
   --key /tmp/alice.cbor \
   --mpk /tmp/mpk.cbor \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock_sk.cbor
-cargo run --release -p rta-cli -- vetkd timelock-decrypt --format cbor \
+./target/ci/rta-cli vetkd timelock-decrypt --format cbor \
   --mpk /tmp/mpk.cbor \
   --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```
+
+### 多主密钥目录、`0x51` 规范信封与多机工作流
+
+- **认证主公钥与规范信封**：用 `rta-cli vetkd verify-key` 校验主密钥（对已注册 UTC 主钥加 `--record-out master.cbor`）。向 `vetkd encrypt`、`decrypt`、`timelock-encrypt` 传入 `--envelope --mpk <文件> --chain-id <链>` 可启用规范 27 位 CBOR 信封（传入 `--master-key-id <64hex>` 或 `--master-record <文件>` 同样启用该格式并核对状态、用途和覆盖范围）。默认保留精确秒，加 `--public-pulse` 按已认证主钥的网格（`600 s`、`3,600 s`、`86,400 s`）对齐。
+- **格式一致性与幂等重试**：`rta-cli` 默认输出 JSON（`.json`），加 `--format cbor` 则全程使用纯二进制 CBOR（`.cbor`），请勿在同一条工作流中混用两种格式。单机 `extract-key` 与 `derive` 最长等待 240 秒并自动携带载荷派生的 `Idempotency-Key`（连接出错或 `502`–`504` 时重发一次）；加 `--async` 改为异步轮询。
+
+```sh
+# 1. 使用带外获取的链标识、主钥 ID、最低可信高度与共识公钥摘要校验 K₀
+./target/ci/rta-cli vetkd verify-key --chain-id "$CHAIN" --key-id "$K0" --min-height "$HEIGHT" --consensus-pk-digest "$PIN" --out mpk.json
+
+# 2. 通过多机网关发起公共 UTC 提取订单（私有身份请改用 --tpk 或 --tpk-id）
+./target/ci/rta-cli vetkd request-key --url "$GATEWAY" --key alice.json --mpk mpk.json \
+  --master-key-id "$K" --scope-timelock-utc "$UTC" --public-tpk
+
+# 3. 导出已核验的交付回执并在本地离线恢复私有身份密钥
+./target/ci/rta-cli threshold status --url "$GATEWAY" --call-id "$CALL" --chain-id "$CHAIN" \
+  --validator-keys validators.json --delivery-out delivery.json --aggregate-out agg.json
+./target/ci/rta-cli vetkd recover-key --mpk mpk.json --tsk tsk.json --delivery delivery.json \
+  --validator-keys validators.json --chain-id "$CHAIN" --call-id "$CALL" \
+  --scope "$CANONICAL_SCOPE" --identity "$IDENTITY" --out identity.json
+```
+
+`register-tpk` 终局后，`request-key` 可传入 `--tpk-id <hex>`（单机 `extract-key` / `derive` 使用该句柄时还需搭配 `--tsk <文件>` 与结构化作用域）。关于早期 17 位舍入失败与 30 位编码界的研究背景，参见 [中文论文](research/pq-vetkd/paper.zh-CN.md) 与 [复现资料](research/pq-vetkd/README.md)；当前 27 位确定性舍入误差的形式化上界仍待主网前完成。
 
 ### 核心代码模块地图
 
@@ -301,7 +268,7 @@ cargo run --release -p rta-cli -- vetkd timelock-decrypt --format cbor \
 | [`crates/rta-core/src/vetkd_protocol.rs`](../crates/rta-core/src/vetkd_protocol.rs) | 门限提取会话状态机、`VetKdSelfTestAttestation` 激活自检与密态份额聚合 |
 | [`crates/rta-zk/src/vetkd_share.rs`](../crates/rta-zk/src/vetkd_share.rs) | `112 × 4,096` Plonky3 `KoalaBear` `VetKdExtractShareAir`（`58` 查询 Proven Johnson-Bound 争议证明电路） |
 
-补池或换届终局后，即使无引用槽位分块暂时删不掉，签名者也能启用新状态。检查点同时清理在该高度到期的旧 K0 记录。私有争议输入另有持久化删除队列。新届次提交后若删除失败，worker 会报告清理待完成，重试成功后再确认就绪。[签名者存储与恢复](storage-architecture-rfc.zh-CN.md)
+补池或换届终局后，即使无引用槽位分块暂时删不掉，签名者也能启用新状态。检查点同时清理在该高度到期的旧 K0 记录。私有争议输入另有持久化删除队列。新届次提交后若删除失败，worker 会报告清理待完成，重试成功后再确认就绪。[签名者存储与恢复](storage-architecture-rfc.zh-CN.md#recovery-of-imported-vetkd-masters)
 
 在 Apple M1 Pro 上以 test 配置复测提交 9e2e1b1，回放 4,096 帧 WAL 的重开耗时为 16.37 ms，含一份争议证明归档的三主钥换届耗时为 4.066 s。两项各测一次。另起七个独立进程复测 WAL 重开，中位数为 1.81 ms，范围为 1.59 至 11.43 ms。 [工作进程复测记录](research/pq-vetkd/README.md#worker-maintenance-repeat)
 

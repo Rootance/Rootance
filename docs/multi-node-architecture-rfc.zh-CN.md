@@ -24,7 +24,7 @@
 
 | 密码学支柱 | 配对群（BLS12-381 $\mathbb{G}_2$） | 模格环（`ML-DSA-65`, $R_q^L$） | 根本失效原因 |
 | :--- | :--- | :--- | :--- |
-| **1. 旧份额公开绑定承诺** | $VK_i = g_2^{s_i}$ 对任意均匀 $s_i \in \mathbb{Z}_r$ **同时满足隐藏性（DL 困难）与完美绑定性（群双射）**。 | ① 裸线性映射 $A \cdot s_{1,i}$ **不隐藏**：Shamir 份额 $s_{1,i}$ 在 $\mathbb{Z}_q$ 上均匀分布（非短向量），且 $A \in R_q^{6\times 5}$ 列满秩，直接 NTT 高斯消元即可反解 $s_{1,i}$。<br>② 满秩 Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$（[dkg.rs](../crates/rta-core/src/dkg.rs)）**完美隐藏但不绑定**：$B \in R_q^{6\times 6}$ 公开可逆，恶意节点可任意偏移 $s_{1,i} \mapsto s_{1,i} + \Delta$ 并以 $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ 补偿，使 $C_i$ 保持不变（已由 [signer.rs](../crates/rta-core/src/signer.rs) 中的 `compensated_tampering_detected_but_still_needs_zk_attribution` 单测钉死）。 | 格上不存在既对任意均匀模 $q$ 份额隐藏、又无需短开启随机数的同态绑定承诺。 |
+| **1. 旧份额公开绑定承诺** | $VK_i = g_2^{s_i}$ 对任意均匀 $s_i \in \mathbb{Z}_r$ **同时满足隐藏性（DL 困难）与完美绑定性（群双射）**。 | ① 裸线性映射 $A \cdot s_{1,i}$ **不隐藏**：Shamir 份额 $s_{1,i}$ 在 $\mathbb{Z}_q$ 上均匀分布（非短向量），且 $A \in R_q^{6\times 5}$ 列满秩，直接 NTT 高斯消元即可反解 $s_{1,i}$。<br>② 满秩 Pedersen $C_i = A s_{1,i} + B \cdot \text{blind}_i$（`rta-core::dkg`）**完美隐藏但不绑定**：$B \in R_q^{6\times 6}$ 公开可逆，恶意节点可任意偏移 $s_{1,i} \mapsto s_{1,i} + \Delta$ 并以 $\text{blind}_i \mapsto \text{blind}_i - B^{-1} A \Delta \pmod q$ 补偿，使 $C_i$ 保持不变（由 `rta-core::signer` 中的 `compensated_tampering_detected_but_still_needs_zk_attribution` 单测覆盖）。 | 格上不存在既对任意均匀模 $q$ 份额隐藏、又无需短开启随机数的同态绑定承诺。 |
 | **2. 跨 Epoch 同态线性组合** | $VK'_j = \prod_{i \in S_{\text{old}}} \big(\prod_{k=0}^{t'-1} C_{i,k}^{j^k}\big)^{\lambda_i}$ 在指数上运算，**无范数膨胀**，支持无限次轮换。 | 短随机数格承诺（BDLOP / Ajtai）依赖 MSIS 绑定性，要求开启随机数 $r$ 必须保持**短向量**（$\|r\|_\infty \le \beta_{\text{SIS}}$）。但多项式求值 $g_i(j) = \sum a_{i,k} j^k$（如 $13^8 \approx 2^{30} \gg q$）与拉格朗日加权组合 $s'_{1,j} = \sum \lambda_i g_i(j)$（$\lambda_i \in [1, q-1]$ 量级达 $2^{22}$）会立刻令范数溢出 $q$，第一轮轮换即摧毁 MSIS 绑定性。 | 同态乘法破坏格短性假设；而“整数 Shamir 消分母”需乘以 $n!$（$13! \approx 2^{33} \gg q = 2^{23}$），根本装不进 FIPS 204 固定模数 $q$。 |
 | **3. 密文分发可验证性** | 指数域分块 ElGamal + NIZK 可在链上直接证明密文解密值等于承诺值，无需投诉轮。 | 后量子 KEM（`ML-KEM`）不具备指数同态性；仅靠点对点发密文，当接收方声称收到垃圾数据时，链上无法裁决是发牌方作恶还是接收方诬告。 | 需要确定性链上争议重演机制，或电路内可验证加密。 |
 
@@ -139,14 +139,14 @@ Simplex 门限协议将签名头绑定到批次、承诺列表、证明和密文
 
 ## 3. 消除可信 Nonce 发牌方：业务分层降维与 Profile P2 离线 MPC
 
-在单机模拟器中，[stash.rs](../crates/rta-core/src/stash.rs) 在网关进程内生成明文 nonce $y$（网关被攻破后凭单条签名即可由 $c s_1 = z - y$ 反解私钥），[signer.rs](../crates/rta-core/src/signer.rs) 也在网关进程内明文评估被拒槽位 `z_sum`。生产终局架构由**按业务严格分层降维**与 **`arXiv:2601.20917` Profile P2 零硬件信任离线 MPC** 共同构成。
+在单机模拟器中，`rta-core::stash` 在网关进程内生成明文 nonce $y$（网关被攻破后凭单条签名即可由 $c s_1 = z - y$ 反解私钥），`rta-core::signer` 也在网关进程内明文评估被拒槽位 `z_sum`。生产终局架构由**按业务严格分层降维**与 **`arXiv:2601.20917` Profile P2 零硬件信任离线 MPC** 共同构成。
 
 ### 3.1 业务分层降维（先剔除不需要门限 Nonce MPC 的场景）
 
 | 子系统 | 是否强制要求“单把 3.3 KB 标准 FIPS 204 签名”？ | 生产终局架构 | 是否需要门限 Nonce MPC / Reshare？ |
 | :--- | :---: | :--- | :--- |
 | **L1 BFT 共识（`43-of-64`）** | 否（链内逐票验签；轻客户端用 STARK 检查点） | **Commonware `simplex` + 独立可归因 `ML-DSA-65` 签名**（可选叠加 Plonky3 `FinalityAggregateAir`） | **不需要。** 彻底淘汰 `fast_plane.rs` 的未证明 ROS/Wagner 风险，双签天然可归因罚没。 |
-| **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立标准 `ML-DSA-65` Mirror 共签**（[mtc_plants](../crates/rta-core/src/mtc_plants/mod.rs)） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs` 与 Chrome CQRP 硬件合规要求。 |
+| **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立 C2SP `0x06` `ML-DSA-44` Mirror 共签**（`rta-core::mtc_plants`；Root/ICA X.509 仍保持 `ML-DSA-65`） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs-09` 与 Chrome CQRP 硬件合规要求。 |
 | **Module-MP12 离线 `PQ-vetKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 乐观 0-STARK 提取（争议按需触发 `VetKdExtractShareAir`）+ Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
 | **在线 X.509 ICA 与 Track B 门限 CA（`9-of-13` / `11-of-16`）** | **是** — RFC 9881 X.509v3 与 CRL 严格仅允许 1 个 `3,309 B` FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 离线 MPC 预签名池** + 1 轮在线签名 + 短周期 ICA 轮换 | **需要**（`crates/rta-mpc` 的核心目标）。 |
 
@@ -158,7 +158,7 @@ Simplex 门限协议将签名头绑定到批次、承诺列表、证明和密文
 | **委员会可扩展性（`9-of-13` / `11-of-16`）** | **$O(n)$ 线性份额数**（Shamir 份额轻松扩展至 13/16/31+ 节点） | **$O(n)$ 线性份额数** | **$\binom{n}{t-1}$ 组合爆炸**：`9-of-13` 需 **1,287** 份、`11-of-16` 需 **8,008** 份子份额 |
 | **跨洲 WAN 在线延迟** | **仅 1 轮在线通信（毫秒级）**；繁重的 `mod 2γ₁` 与 `HighBits(Ay)` 均在后台离线预计算 | **≥ 3 轮在线通信**；拒绝重试时整轮重复，WAN 延迟显著放大 | 2–3 轮在线通信且带宽随组合数爆炸 |
 | **被拒槽位隐私** | 拒绝边界在 MPC 内私有判定，被拒槽位 `z_sum` 永不以明文公开 | 公开 $w_i$ 与多次重试的泄漏分析复杂 | 仅限小门限委员会避免全局中止 |
-| **与 QTN 现有代码契合度** | **平滑演进**，直接承接 [shamir.rs](../crates/rta-core/src/shamir.rs) 与 [stash.rs](../crates/rta-core/src/stash.rs) 架构 | 需推翻现有预签名池与单轮签名管线 | 与大委员会 Shamir 体系不兼容 |
+| **与 Rootance 现有代码契合度** | **平滑演进**，直接承接 `rta-core::shamir` 与 `rta-core::stash` 架构 | 需推翻现有预签名池与单轮签名管线 | 与大委员会 Shamir 体系不兼容 |
 
 ### 3.3 `crates/rta-mpc`：零硬件信任 Profile P2 纯 Rust 设计
 
@@ -169,7 +169,7 @@ Profile P2 **不依赖任何 TEE 证明硬件、芯片厂商或未冻结外部�
 2. **离线 `HighBits(Ay)` 截断与承诺绑定**：
    - 计算 $w = A y \pmod q$ 在 Shamir 算术域是 **0 轮本地免费线性运算**；仅需对每槽位 $K \times 256 = 1{,}536$ 个 23-bit 系数（width-16 预签名包 `SLOTS = 16`，合计 `24,576` 个系数）执行并行二进制 MPC 除常数 $2\gamma_2 = 523{,}776$ 取高位，公开 $w_1^{(b)}$ 并锚定副本绑定哈希承诺 $Y_i^{(b)} = \mathsf{Poseidon2}(y_i^{(b)} \| \nu_i^{(b)})$。全部离线批量执行，对在线签发零阻塞。
 3. **私有 MPC 拒绝采样判定**：
-   - 在线签发时，签名委员会在轻量 MPC 边界内按顺序（或 6 槽小批，首次命中率约 72%）核验 $\|z\|_\infty < \gamma_1 - \beta$ 与 $\|\mathsf{LowBits}(w - c s_2)\|_\infty < \gamma_2 - \beta$；**仅唯一胜出槽位的 `z_sum` 允许明文还原**并经独立 `fips204` 验签放行，其余被拒槽位全程处于秘密分享态并即时 `zeroize`。
+   - 在线签发时，签名委员会在轻量 MPC 边界内按顺序（或 4 槽波次，与工作进程电路及 `Network::presign` 默认宽度 `4` 一致）核验 $\|z\|_\infty < \gamma_1 - \beta$ 与 $\|\mathsf{LowBits}(w - c s_2)\|_\infty < \gamma_2 - \beta$；**仅唯一胜出槽位的 `z_sum` 允许明文还原**并经独立 `fips204` 验签放行，其余被拒槽位全程处于秘密分享态并即时 `zeroize`。
 4. **短周期轮换 ICA 运维减压**：
    - 在线 Issuing CA 常态采用 **30–90 天短周期轮换**（新委员会离线完成新 DKG → Root 签发新 ICA 证书 → 旧 ICA 停止发新证、仅维护 CRL 至叶证书自然过期），将 Plonky3 ZK-VSR 轮换收敛到**周期内节点被罚没后的紧急驱逐/补位**以及**不可换公钥的长期密钥**（Track B 主权根与 `PQ-vetKD` MPK）。
 
@@ -187,7 +187,7 @@ Profile P2 **不依赖任何 TEE 证明硬件、芯片厂商或未冻结外部�
 
 [密封投票](qvsp-reference.zh-CN.md#密封投票)用持久化数据结构构成的入池索引核对提案、待揭晓票据和具名归档坐标。顺序执行时再次核验。紧急交易及其前序优先于揭晓。每块至多 24 笔揭晓，后台交易合计至多 32 笔，仍受字节上限约束。
 
-引入 **Commonware** 后，QTN 彻底告别单机仿真循环、本机星型 TCP 与单文件快照存储，构建模块化的生产级 Rust 节点架构。
+引入 **Commonware** 后，Rootance 彻底告别单机仿真循环、本机星型 TCP 与单文件快照存储，构建模块化的生产级 Rust 节点架构。
 
 ```mermaid
 flowchart TB
@@ -227,9 +227,9 @@ flowchart TB
 
 | Commonware 原语 | 替换单机模拟器中的组件 | 具体集成设计 |
 | :--- | :--- | :--- |
-| **`commonware-consensus::simplex`** | 进程内 [fast_plane.rs](../crates/rta-core/src/fast_plane.rs)（`43-of-64`）与 [chain_kernel.rs](../crates/rta-core/src/chain_kernel.rs) 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `Chain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
-| **`commonware-p2p`** | [p2p_node.rs](../crates/rta-core/src/p2p_node.rs) 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
-| **`commonware-storage`（`QMDB` / `MMR`）** | [storage.rs](../crates/rta-core/src/storage.rs) 单文件 `state.cbor` 与内存 128 块窗口 | 使用 **QMDB** 持久化账户、证书归属、身份注册表、委员会 Epoch 与罚没账本；使用 **MMR** 归档完整历史区块体与追加型透明日志，平滑衔接 Track A 向 IETF PLANTS 稠密追加型默克尔树证书演进。 |
+| **`commonware-consensus::simplex`** | 进程内 `rta-core::fast_plane`（`43-of-64`）与 `rta-core::chain_kernel` 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `Chain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
+| **`commonware-p2p`** | `rta-core::p2p_node` 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
+| **`commonware-storage`（四支柱 `StorageEngine`）** | `rta-core::storage` 单文件 `state.cbor` 与内存 128 块窗口 | 使用基于 `mmb::Family` 的 `p64k` `QMDB Current` 保存活跃状态，高度-8 RFC 9162 `L1HeaderTiledLog` 保存区块头祖先证明，双轨 `MtcTiledLogStore` 保存证书日志，以及 `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore` 分层保存区块与锚点。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
 
 验证者每轮通过 `CH_MEMPOOL_BATCH` 预广播一次加密种子。接收方只允许已认证的来源验证者发布自己账户的一条 `SubmitBeaconSeed` 系统操作，并检查轮次作用域、身份、密文结构和承诺。所有批次共用 64 MiB 缓存，每个来源最多占用 4 MiB（验证者少于 16 个时更多），当轮种子最后才会被淘汰。紧凑提案用批次摘要和 `sysop_accept_mask` 引用已广播的种子。种子若本地缺批则直接内联。未入批的交易数量少时内联，数量多时另发微批并随提案广播，只有单笔交易大到装不进微批时才发送完整块。接收方补齐缺失批次，在投票前校验规范条目根和见证根。新交易、门限命令和网关订单会唤醒空闲提议者，并使旧预构建提案失效。
@@ -240,7 +240,7 @@ flowchart TB
 
 1. **`rta-validator`（L1 共识）**
    - 如果乱序到达的交易占满单个发送者的额度，验证者会在该账户补交下一笔可执行交易时，优先移除该账户 nonce 最高的待处理交易。账户和全局上限保持不变。
-   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`；
+   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`（通过 `--page-cache-mb 256` 与 `--app-cache-mb 128` 调优；设 `0` 可禁用分页并使用全内存 QVSP/G0 热行缓存）；
    - 内存仅保留最近的终局块（最多 `512` 个且不超过 `256 MiB`）、最多 `16,384` 笔的交易池（总计不超过 `64 MiB`，每个发送者约 `1 MiB`）、`<= 64 MiB` 的 `VerifiedBatchStore`，以及地标记录的小型索引；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
    - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
    - 纪元 0 从创世开始。使用 `--epoch N`（`N > 0`）时，`PublicGenesis` 必须包含 CBOR 键 11，格式为 `{1: 纪元, 2: 高度, 3: 摘要}`，指明新纪元接续哪个终局区块。先停止全部验证者，再让每个节点在旧纪元下单独运行（此时无法终局新区块），比较各自已提交的高度。取其中最高的区块，从 `/rpc/block/{height}` 读取它的 `digest`。验证者以 BFT 法定人数签署 `PublicGenesis::validator_vote_digest()`，它覆盖创世摘要和键 11。创世摘要本身不变，因此委员会投票和验证者数据目录继续有效。若 `--epoch` 与签名的纪元不同、本地在该高度的区块不同，或本地已在其他纪元提交了更高的区块，验证者会拒绝启动。尚未到达该高度的验证者可以启动，并从对端补齐缺少的区块。
@@ -248,7 +248,7 @@ flowchart TB
    - 按签名创世文件指定的独立见证密钥核验 dACME 证据。见证者名单与 L1 验证者及 L2 委员会分离。
 2. **`rta-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
    - Commonware 元数据分别保存现役与候选届的加密载荷（公开测试网启动时密钥库格式版本号将重置为 `1`），日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
-   - 守护进程提供状态服务。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
+   - 守护进程提供状态服务，`--ceremony` 执行无发牌方仪式，`--driver` 调度工作进程管道以处理门限签发与 `PQ-vetKD` 订单。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
 3. **`rta-gateway`（无状态代理）**
    - 基于持久 `UpstreamKeepAlivePool` HTTP/1.1 长连接池转发链查询、`C2SP /mtc/*` 与 `/chain/tlog/*` 瓦片、二进制 CBOR/JSON 证明，以及按 `sender` 哈希确定的 `(primary, backup)` 双投递交易路由（`POST /chain/tx` 与 `POST /chain/tx/batch`；通过 `/rpc/validators` 与各上游 `/rpc/status` 的 `validator_pk` 把共识参与者下标映射到 `--validators` 条目，无法解析时回退为按已配置上游取模）。完整本地 ACME 与 PKI 接口可通过 `--acme-upstream` 反代隔离进程。
    - 透传 `Accept` 和 `Cache-Control`。边缘节点仅在上游明确允许公开长期缓存时复用完整瓦片，缓存上限为 32 MiB。账户与状态证明使用与交易相同的三层终局认证，客户端还需针对已认证的状态根验证 QMDB 路径。
@@ -300,7 +300,7 @@ flowchart LR
 | 模块维度 | 目标技术规范 | 测试网上线前外部依赖 |
 | :--- | :--- | :---: |
 | **零知识证明后端** | `Plonky3`（`crates/rta-zk`，`KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR） | 无（开源纯 Rust） |
-| **共识、P2P 与存储** | `Commonware`（`simplex` + 可归因 `ML-DSA-65` `Scheme`、`p2p` + PQ-mTLS、`runtime` 确定性仿真、`QMDB/MMR`） | 无（开源纯 Rust） |
+| **共识、P2P 与存储** | `Commonware`（`simplex` + 可归因 `ML-DSA-65` `Scheme`、`p2p` + PQ-mTLS、`runtime` 确定性仿真、四支柱 `StorageEngine`：基于 `mmb::Family` 的 `p64k` `QMDB Current` + `L1HeaderTiledLog` + `MtcTiledLogStore` + `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore`） | 无（开源纯 Rust） |
 | **可追责委员会轮换** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` 确定性争议罚没 | 无（FIPS 203/204 已冻结） |
 | **无发牌方 Nonce 与拒绝采样** | `crates/rta-mpc`（`arXiv:2601.20917` Profile P2 离线 MPC + 私有拒绝判定，无 TEE 依赖） | 无（纯软件自研；外部审计门控主网） |
 | **公开测试网准出门控** | M1–M4 全量完工并通过确定性仿真与真实多机拜占庭测试 | 无 |
@@ -309,6 +309,6 @@ Simplex 门限协议将每次重分享的轮换标识写入签名交易、发牌
 
 ## 多机注册主钥提取
 
-公共网关将 CBOR 编码的 `DeriveVetKdByKey` 签名交易送至付款账户对应的主、备验证者。签名节点从同一根核验终局订单、主钥记录和委员会。运维方为对应持有人配置份额和成对种子。交接签名覆盖目标名册、所有在役主钥的新锚点和起始槽位容量。未配置相应材料的持有人无法批准下一个物理槽。[线格式](api-reference.md)
+公共网关同时接受 JSON 和规范 CBOR 编码的 `DeriveVetKdByKey` 签名交易（`POST /chain/tx` 与 `POST /pki/vetkd/derive`），并送至付款账户对应的主、备验证者。签名节点从同一根核验终局订单、主钥记录和委员会。运维方为对应持有人配置份额和成对种子。交接签名覆盖目标名册、所有在役主钥的新锚点和起始槽位容量。未配置相应材料的持有人无法批准下一个物理槽。[线格式](api-reference.md)
 
 临时信标建批目前由一个联合托管的驱动器连接全部本地工作管道。每个成员都要对原始承诺和掩码校验结果签名。注册主钥轮换需要两届委员会分别背书和逐钥公开自测，新委员会签名覆盖完整的自测结果。MP12 节点先通过离线 STARK 和全员掩码响应检查锚点，再签署补池结果。联合托管还会检查原始份额，详见[预处理和争议校验的边界](pq-vetkd.zh-CN.md)。参见[运营配置](threshold-protocol-21.zh-CN.md#issuer-driver)。

@@ -31,7 +31,7 @@
 ```mermaid
 flowchart TB
     Pass["运维本地口令（不在链上）"] -->|"Argon2id 64 MiB · 3 轮"| RootKey["根加密密钥"]
-    RootKey -->|"ChaCha20-Poly1305"| VaultMeta["1. 根保险库 (vault_meta): 长期身份私钥 auth_sk_seed + 当前届临时密钥 kem_dk"]
+    RootKey -->|"ChaCha20-Poly1305"| VaultMeta["1. 根密钥库 (vault_meta): 长期身份私钥 auth_sk_seed + 当前届临时密钥 kem_dk"]
 
     VaultMeta -->|"届绑定密钥 SHA3(node_id + epoch + kem_dk)"| StaticMeta["2. 准静态元数据 (vetkd_slots): 单份碎片 HEADER + SLOT_INDEX + RETIRED 墓碑"]
     VaultMeta -->|"届绑定密钥（逐槽独立 AEAD）"| Blobs["3. 分块磁盘文件 (VSK1 Blobs): 64 槽打包一次性扰动槽（平时不进内存，用完即删）"]
@@ -40,12 +40,12 @@ flowchart TB
 
 每一层的作用非常清晰：
 
-1. **根保险库（`vault_meta`）**：用口令经内存硬化 KDF（`Argon2id`，64 MiB）加密保存两样东西：
+1. **根密钥库（`vault_meta`）**：用口令经内存硬化 KDF（`Argon2id`，64 MiB）加密保存两样东西：
    - 节点的**长期身份证私钥** `auth_sk_seed`（用于表明“我是哪号节点”、给协议消息签名、加密跨届争议凭证）；
    - **当前届临时传输密钥** `kem_dk`（每换一届就扔掉换新）。
 2. **主密钥碎片头（`vetkd_slots` 中的 `HEADER`）**：存放本节点在每一把在役主密钥中的那 **1 份**格陷门碎片，用“当前届临时密钥 `kem_dk`”加密，并用链上公开锚点承诺做防篡改认证（AAD）。
-3. **一次性槽位**逐槽加密，每 64 槽形成一个文件。写入端逐槽核对开口，先同步所有分块，再发布头部和索引。输入份额、元数据和密码运算的临时空间分别占用内存。
-4. **预写日志和争议材料**绑定主钥、届次、会话、授权序号、物理槽及实际交付的输出。签名节点先同步日志，并在返回份额前保存重建争议的公开输入。换届前，节点为仍在争议期的交付生成证明，以持久身份密钥保护。缺少留存输入的旧记录可能需要等到争议期结束才能换届。
+3. **一次性扰动槽位**逐槽加密，每 64 个槽位打包为一个冷存储分块文件。仪式配置阶段，节点按批（每份证明最多 22 个槽位）校验新槽位的正确性，先将所有分块同步落盘，再更新头部与索引。输入份额、元数据与密码运算工作区在内存中彼此分离。
+4. **预写日志与争议记录**绑定主密钥、届次、会话、授权序号、物理槽位与实际交付输出。节点在返回份额前先同步预写日志，并留存可能面临质疑所需的公开输入。换届前，节点为仍在争议期内的交付生成证明，并用长期身份密钥加密保存。若旧记录缺少留存输入，换届将等待其争议期结束。
 
 ## 四、节点失陷或故障时会发生什么
 
@@ -57,7 +57,7 @@ flowchart TB
 
 ## 五、轮换与退役
 
-目录最多容纳 16 把在役主钥。委员会换届需要完整在役集合、相邻新届次及目标名册的证书。本地退役以持久墓碑为提交点，重启后先完成残留元数据的清理，再构建缓存。旧届交付可在含截止高度的窗口内凭保存的公开证明核验。一次性信标批次为覆盖的每一轮提供专用公钥，消耗零次 MP12 提取授权。
+目录最多容纳 16 把在役主密钥。委员会换届需要完整在役集合、相邻新届次及目标名册的证书。本地退役以持久墓碑为提交点，重启后先完成残留元数据的清理，再构建缓存。旧届交付可在含截止高度的争议期内凭保存的公开证明核验。一次性信标批次为所覆盖的每一轮提供专用公钥，消耗零次 `PQ-vetKD` 主密钥提取授权。
 
 ## 六、部署边界
 
@@ -70,7 +70,7 @@ flowchart TB
 - **通俗应用指南**：[`PQ-vetKD` 后量子身份加密与时间锁指南](pq-vetkd.zh-CN.md)、[可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md)
 - **协议与工程规范**：[21 步门限协议规范](threshold-protocol-21.zh-CN.md)、[门限 ML-DSA-65 签名指南](threshold-mldsa65.zh-CN.md)、[存储架构 RFC](storage-architecture-rfc.zh-CN.md)
 - **核心代码位置**：
-  - 签名节点隔离保险库与 WAL：[`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs)
+  - 签名节点隔离密钥库与 WAL：[`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs)
   - 届绑定加密与争议留存密钥分离：[`crates/rta-node/src/signer_material.rs`](../crates/rta-node/src/signer_material.rs)
   - 多主密钥分块存储、流式跨届交接与崩溃自愈：[`crates/rta-node/src/signer_vetkd_masters.rs`](../crates/rta-node/src/signer_vetkd_masters.rs)
   - 无庄家分布式密钥生成（DKG）与重分享：[`crates/rta-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/rta-mpc/src/vetkd_trapdoor_dkg.rs)

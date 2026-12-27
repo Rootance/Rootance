@@ -2,15 +2,15 @@
 
 [简体中文](qvsp.zh-CN.md) · [Run the example](#run-the-example) · [Rust client](../sdks/rust/README.md) · [HTTP and CBOR](api-reference.md#qvsp) · [Protocol reference](qvsp-reference.md)
 
-How can an updater check a download when the file and its checksum came from the same mirror? Publish the checksum under the publisher’s QTN account. The updater can then verify the publisher’s record against a finalized block and hash the bytes it actually downloaded.
+How can an updater check a download when the file and its checksum came from the same mirror? Publish the checksum under the publisher’s Rootance account. The updater can then verify the publisher’s record against a finalized block and hash the bytes it actually downloaded.
 
 This guide builds the publishing and verification steps of that updater. You will create a collection, sign two releases, handle a write conflict and reject an old file. The same pattern works for a public name directory, a device registry or a configuration service.
 
-QVSP is QTN’s interface for **verifiable application state and policies**. It lets you publish records and define who can change them. Your application chooses the keys, defines the byte format and decides what a verified record means. QTN checks signatures, versions and collection rules, then commits the result. Anyone can read the data. Deleting a record leaves its historical transaction visible. Keep binaries, private messages, personal documents and secrets off chain.
+QVSP is Rootance’s interface for **verifiable application state and policies**. It lets you publish records and define who can change them. Your application chooses the keys, defines the byte format and decides what a verified record means. Rootance checks signatures, versions and collection rules, then commits the result. Anyone can read the data. Deleting a record leaves its historical transaction visible. Keep binaries, private messages, personal documents and secrets off chain.
 
 ## Run the example
 
-With Rust and Cargo installed, run this command from the root of the QTN checkout.
+With Rust and Cargo installed, run this command from the root of the Rootance checkout.
 
 ```sh
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-qvsp-client --example release_digest
@@ -68,7 +68,7 @@ let install = request(
 
 [Sign and submit](#sign-and-submit) the request. Then create an `AppQuery` with the same owner, `slug: TABLE.into()` and `key: None`. Verify the returned descriptor. The example’s `checked_ref` checks the owner-only write rule, mutation and funding modes, and initial policy. Save the resulting `CollectionRef` and distribute it with your client configuration.
 
-The two zero arguments in `reference(owner, TABLE, 0, 0)` request creation. QTN allocates a nonzero `instance_id` and starts `policy_seq` at 1. Every subsequent write pins both numbers. A name can be deleted and recreated with a different instance. A policy update advances its sequence. If either changes, review the new rules before migrating clients. Never silently adopt the gateway’s latest reference.
+The two zero arguments in `reference(owner, TABLE, 0, 0)` request creation. Rootance allocates a nonzero `instance_id` and starts `policy_seq` at 1. Every subsequent write pins both numbers. A name can be deleted and recreated with a different instance. A policy update advances its sequence. If either changes, review the new rules before migrating clients. Never silently adopt the gateway’s latest reference.
 
 ### Publish with a version check
 
@@ -166,7 +166,7 @@ Keep your signing implementation separate. The example uses `fips204` for a temp
 
 ### Set trust before contacting a gateway
 
-Obtain the expected chain ID, a recent verified height and the appropriate consensus trust anchor through an independent channel. For Simplex validator signatures, pass the trusted sorted validator public keys to `compute_simplex_validator_set_digest`. In the standalone simulator, use the consensus public key digest. Both go in `SimplexVerifierTrust::pinned_validator_set_digest`. Other proof types can require additional pins, such as a trusted landmark. See the [light client](../crates/rta-core/src/light_client.rs).
+Obtain the expected chain ID, a recent verified height and the appropriate consensus trust anchor through an independent channel. For Simplex validator signatures, pass the trusted sorted validator public keys to `compute_simplex_validator_set_digest`. In the standalone simulator, use the consensus public key digest. Both go in `SimplexVerifierTrust::pinned_validator_set_digest`. Other proof types can require additional pins, such as a trusted landmark. See the [API Reference](api-reference.md#isomorphic-account-certificate-and-state-proofs-accountproofresponse-certproofresponse-stateproofenvelope).
 
 ```rust
 let trust = SimplexVerifierTrust {
@@ -187,21 +187,21 @@ GET /chain/app/collection/self:<AccountId>/releases/proof
 GET /chain/app/record/self:<AccountId>/releases/737461626c65/proof
 ```
 
-Send `cbor2::to_canonical_vec(&tx)` with `Content-Type: application/cbor`. For reads, request `Accept: application/cbor`. Verify the response bytes against your own query and trust settings.
+Send `WireFormat::Cbor.encode(&tx)` with `Content-Type: application/cbor` (or `WireFormat::Json.encode(&tx)` with `Content-Type: application/json`, from `rta_core::wire_codec::WireFormat`). Keep each HTTP exchange strictly single-format: combining `?format=cbor` or `Content-Type: application/cbor` with `Accept: application/json` returns `406 Not Acceptable`. Verify the response bytes against your own query and trust settings.
 
 ```rust
-let proof: AppProof = cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
+let proof: AppProof = WireFormat::Cbor.decode(&bytes)?;
 let view = proof.verify(&query, chain_id, &trust)?;
 if view.height < min_height {
     return Err("stale release proof".into());
 }
 ```
 
-Import `AppProof` from `rta_core::qvsp`. With JSON use `AppProof::from_json(&value)?` and perform the same verification and application checks. Other languages can use the [wire contract](api-reference.md#qvsp) and [interoperability vectors](qvsp-reference.md#interoperability-vector).
+Import `AppProof` from `rta_core::qvsp`. With JSON, decode via `WireFormat::Json.decode(&bytes)?` (or `AppProof::from_json(&value)?`) and perform the same verification and application checks. Other languages can use the [wire contract](api-reference.md#qvsp) and [interoperability vectors](qvsp-reference.md#interoperability-vector).
 
 When a decision depends on **several records**, such as a manifest and its chunks, call `read_many(&queries, min_height)` with 1–17 distinct queries. For remote reads use `AppQuery::batch_path` and `AppProof::verify_batch`. The batch verifies a common finalized header. `split_batch` only separates the paths. If a first read identified the chunks, include the manifest again and restart if it changed.
 
-A newer release may supersede yours before you read it. When you need **a receipt for a specific transaction**, obtain its block height and zero-based ordinal on Simplex. Fetch `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`. Use `verify_tx_proof_cbor` from `rta_core::light_client`, compare the chain, height and ordinal, and require `entry.tx_id() == tx.signing_digest()`. Use a record proof for the current value.
+A newer release may supersede yours before you read it. When you need **a receipt for a specific transaction**, obtain its block height and zero-based ordinal on Simplex. Fetch `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`. Use `verify_tx_proof_wire` (or `verify_tx_proof_cbor`) from `rta_core::light_client`, compare the chain, height and ordinal, and require `entry.tx_id() == tx.signing_digest()`. Use a record proof for the current value.
 
 ## Design your own collection
 

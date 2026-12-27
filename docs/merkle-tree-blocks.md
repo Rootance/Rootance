@@ -98,10 +98,8 @@ Simply stripping every large byte array out of transactions would break determin
 - **Clean-Slate `tx_id` Decoupling**: `SignedPasskeyTx::signing_digest()` hashes the canonical payload and `dACME` `canonical_message()`s without hashing outer Passkey signatures or registration `initial_pop`s, guaranteeing `CanonicalTxEntry::tx_id() == SignedPasskeyTx::signing_digest()` bit-for-bit even after witness pruning;
 - **Detached High-Frequency PQ Signatures**: `3,309 B` Passkey signatures, `RegisterAccount` `initial_pop`s, `3,309 B` `dACME` attestation signatures, and outer `SystemOp::Threshold` relay vote signatures move into `DetachedWitnessBundle`;
 - **Intact Deterministic State Inputs**: `CanonicalTxEntry` keeps strictly `(domain, validator_id)`-sorted `~103 B` `StrippedDAcmeAttestation` metadata (live execution rejects any unknown attestor or invalid active-attestor signature so live and replay writes to the anti-replay table never diverge) and retains rare two-branch dispute payloads intact. As a result, **`replay_canonical_block` reproduces every `state_root` and `block_state_root` bit-for-bit without `DetachedWitnessBundle`**.
-- [QVSP](qvsp.md) is disabled by default. A canonical request retains the record body, instance, policy, dependencies, debit limit and signer claims. Auxiliary signatures and temporary raw public keys move from `SignedPasskeyTx` key 7 into `TxWitnessEntry` key 4. Replay resolves historical credentials and dependencies in transaction order. Canonical sizes vary with the application body. Guarded derivations retain the full scope and ordered dependency keys. The named payload keeps its original master and transport key. The specialized K0 payload also preserves field 147. Organization requests retain the full claim reference at 148 and validity override at 149. Replay rechecks historical authority and registration validity.
-- **Beacon and timelock witnesses**. The canonical seed entry binds the round, contributor and SHA3-256 ciphertext commitment. Live nodes must fetch and verify the full witness. After pruning, replay checks the frozen commitments, contributor counts and state roots using the output and slashing list from the authenticated settlement header. Public UTC keys remain in permanent state. The canonical `ArchivePublicTimelockKey` operation carries the full key. Standalone gateway blocks retain the fee record so replay can reconstruct the transaction subtree and ledger state after pruning.
-
-These pre-testnet changes affect seed signing digests and canonical encoding. Coordinate validator and client upgrades on a development network. Old seed signatures and archived blocks that used the inline encoding are incompatible with the new commitment format.
+- [QVSP](qvsp.md) is disabled by default. A canonical request retains the record body, instance, policy, dependencies, debit limit, and signer claims, while auxiliary signatures and temporary raw public keys move into detached transaction witnesses. Replay resolves historical credentials and dependencies in transaction order. Guarded derivations retain the full scope and ordered dependency keys, and organization certificate requests retain the full claim reference and validity override (see the [API Reference](api-reference.md) for exact wire field keys). Replay rechecks historical authority and registration validity.
+- **Beacon and timelock witnesses.** The canonical seed entry binds the round, contributor, and SHA3-256 ciphertext commitment. Live nodes must fetch and verify the full witness; after pruning, replay checks the frozen commitments, contributor counts, and state roots using the output and slashing list from the authenticated settlement header. Public UTC keys remain in permanent state, and the canonical timelock-archival operation carries the full key. Standalone gateway blocks retain the fee record so replay can reconstruct the transaction subtree and ledger state after pruning.
 
 ---
 
@@ -113,15 +111,15 @@ When optional WOTS aggregation is enabled in signed genesis, validators broadcas
 
 - **Two-Layer Asymmetric Circuit (`< 15 ms` / `< 128 KiB` per-validator setup)**: Each validator derives only its own `2,048` epoch WOTS-C leaves (`wots_epoch_root`, `32 B`). Inside `FinalityAggregateAir`, the lower 11 Merkle levels lock every direction bit to `epoch_landmark_idx` via an in-circuit shift register (preventing cross-slot multi-signature forgery), while the upper levels fold into the validator-set Merkle tree;
 - **Exact Non-Power-of-Two Quorum Pinning**: The 32-byte WOTS trust anchor (`compute_simplex_wots_anchor`) binds both the Poseidon2 validator Merkle root and the exact `validator_count`, allowing light clients on any roster size (4, 5, 13, 64, ...) to verify STARK landmarks using **only a 32-byte `--wots-root` pin** with zero quorum-downgrade exposure;
-- **3-Tier Binary CBOR Proof Envelopes (`Accept: application/cbor`)**:
+- **3-Tier Isomorphic Proof Envelopes (JSON & Binary CBOR via `Accept: application/cbor` or `?format=cbor`)**:
 
-| Proof Tier | When Used | What Travels Over the Wire | Typical Total Size | Offline Verify Time |
+| Proof Tier | When Used | What Travels Over the Wire | Typical Total Size (CBOR) | Offline Verify Time |
 | :--- | :--- | :--- | :---: | :---: |
 | **Tier 1: `"simplex-landmark"`** | Client already cached the covering Landmark (`?known_landmark=<id>`) | **`0` signatures, `0` STARKs!** Only `SimplexHeader` + SHA-256 inclusion path | **`~750–930 B` (`< 1 KB`!)** | **`< 5 µs`** |
 | **Tier 2: `"simplex-stark"`** | Uncached client querying a block covered by a STARK Landmark | Single 58-query `FinalityAggregateAir` STARK Landmark + `< 640 B` path (`0` `ML-DSA-65` PKs) | **`~37–45 KB`** | **`~3–6 ms`** |
 | **Tier 3: `"simplex-mldsa65"`** | Fresh tip block not yet covered by the next 30-slot Landmark | `43/64` `ML-DSA-65` finality sigs + optional `< 1.1 KB` ancestry proof (`?omit_pks=1` omits `125 KB` PKs) | **`~143 KB`** *(73%+ smaller than legacy JSON)* | **`~2–4 ms`** |
 
-QMDB proofs for accounts, certificates and arbitrary state keys also support these three tiers with `Accept: application/cbor`, `known_landmark` and `omit_pks=1`. Authenticate the header, then verify the requested key’s inclusion or exclusion against its state root. Total size includes the QMDB path and value. Cross-epoch ancestry uses the validator set of the directly certified descendant. A new epoch can reset the view counter. Heights and timestamps must increase strictly.
+Account, certificate, and arbitrary state-key proofs also support all three finality tiers in **both** `application/json` (default) and compact `application/cbor` (`?format=cbor` / `Accept: application/cbor`), with `known_landmark` and `omit_pks=1`. Authenticate the header, then verify the requested key’s inclusion or exclusion against its state root. Cross-epoch ancestry uses the validator set of the directly certified descendant; a new epoch can reset the view counter, while heights and timestamps must increase strictly.
 
 `rta-cli verify account-proof` checks all three tiers offline. The core function `verify_qmdb_verifiable_state_proof_cbor` handles both inclusion and exclusion. After an epoch transition, a node with no directly certified successor in the active epoch can serve a covering STARK landmark or a landmark certified by the active roster.
 
@@ -192,35 +190,38 @@ sequenceDiagram
 ### 5.2 Verify `< 1 KB` 0-Signature Landmark Proofs with `rta-cli`
 
 ```bash
+# 0. Build fast CI-profile CLI binary (16 GB RAM-safe)
+cargo build --profile ci -p rta-cli
+
 # 1. Fetch the active validator roster (or record its 32-byte wots_validator_set_root)
 curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 # 2. Page through and cryptographically verify permanent L1 Landmarks into a compact local cache
-./target/release/rta-cli beacon landmarks \
-  --cbor \
+./target/ci/rta-cli beacon landmarks \
+  --format cbor \
   --trusted-pk /tmp/validators.json \
   --out /tmp/landmarks.cbor
 
 # 3. Request a binary CBOR randomness beacon proof relative to Landmark #1 (~752 B, 0 signatures!)
-./target/release/rta-cli beacon get \
+./target/ci/rta-cli beacon get \
   --height 12 \
   --known-landmark 1 \
-  --cbor \
+  --format cbor \
   --out /tmp/beacon_h12.cbor
 
 # 4. Verify offline in microseconds using only the compact local Landmark cache
-./target/release/rta-cli beacon verify \
+./target/ci/rta-cli beacon verify \
   --proof /tmp/beacon_h12.cbor \
   --landmarks /tmp/landmarks.cbor
 
 # 5. Fetch and verify a < 1 KB (~922 B, 0-signature) Post-Quantum Timestamp Token (PQ TSA) offline
-./target/release/rta-cli beacon tsa-get \
+./target/ci/rta-cli beacon tsa-get \
   --file ./contract.pdf \
   --known-landmark 1 \
-  --cbor \
+  --format cbor \
   --out /tmp/contract.tsa.cbor
 
-./target/release/rta-cli verify timestamp-token \
+./target/ci/rta-cli verify timestamp-token \
   --token /tmp/contract.tsa.cbor \
   --file ./contract.pdf \
   --landmarks /tmp/landmarks.cbor

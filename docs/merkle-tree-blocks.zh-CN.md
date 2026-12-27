@@ -87,7 +87,7 @@ flowchart TB
 `SimplexHeader` 内部用 4 个 32 字节的 RFC 9162 子树根分别锁死块内数据（`tx_subtree_root`、`system_ops_subtree_root`、`receipts_subtree_root`、`witness_subtree_root`），并携带一个至关重要的跨块历史承诺字段——**`parent_header_log_root`**。
 
 它的精妙之处在于形成了一个**零断链的自证闭环**：
-- 高度 `1 ..= H` 的每一个终局区块头，都会计算叶哈希 $\mathsf{Leaf}_{h-1} = \text{SHA256}(\texttt{0x00} \parallel \texttt{"QTN-L1-HDR|"} \parallel \mathsf{simplex\_digest}_h)$，按顺序追加进高度为 8 的瓦片化 RFC 9162 树 `L1HeaderTiledLog`；
+- 高度 `1 ..= H` 的每一个终局区块头，都会按顺序作为独立叶哈希追加进高度为 8 的瓦片化 RFC 9162 树 `L1HeaderTiledLog`；
 - 块 `H + 1` 头部的 `parent_header_log_root`，定义上**严格等于**截至父块 `1 ..= H` 的整棵历史树根 $\text{MTH}(D[0:H])$！
 - 这意味着：**后续任意一个块 `H + k` 上的终局证书，天然直接对它之前所有祖先块 `1 ..= H + k - 1` 完成了密码学背书**！
   - 当块 `H` 是被后代块 `H + k` 顺带敲定（间接终局）时，再也不用把中间 `k` 个区块打包发给客户端，只需附带一个 **`< 1.1 KB`** 的 `SimplexAncestryProof`（后代块头 + 一串 32 字节 SHA-256 兄弟哈希），客户端做十几次哈希即可在 `< 2 µs` 内确认块 `H` 已终局；
@@ -108,10 +108,8 @@ Rootance 的外科手术式方案精准划定了边界：
 - **解耦 `tx_id`**：`SignedPasskeyTx::signing_digest()` 只哈希业务载荷与 `dACME` 规范签名原文（`canonical_message`），不哈希外层签名体与开户 `initial_pop`。由此保证剥离后的 `CanonicalTxEntry::tx_id()` 与原始 `signing_digest()` **逐比特恒等**；
 - **剥离高频一次性鉴权大签名（占日常流量 >99.9%）**：用户 Passkey 的 `3,309 B` `ML-DSA-65` 签名、开户持有证明 `initial_pop`、`dACME` 见证的 `3,309 B` 签名体，以及 `SystemOp::Threshold` 外层中继投票签名，全部移入 `DetachedWitnessBundle`（实时投票时全网严格验签，24 小时后可安全裁剪）；
 - **在规范块体保留确定性状态线索**：`dACME` 按 `(domain, validator_id)` 严格单调递增保留每条仅 `~103 B` 的无签名元数据 `StrippedDAcmeAttestation`（实时入块拒绝任何未知见证者或坏签名，重放时零歧义还原防重放表）；极低频的双分支争议证据完整保留在 `CanonicalTxEntry` 中，日常磁盘成本几乎为零，却换来 **`replay_canonical_block` 在无任何见证包的情况下 100% 逐比特复现每一个历史 `state_root` 与 `block_state_root`**！
-- [QVSP](qvsp.zh-CN.md) 默认关闭。启用时，规范交易保留完整请求，包括记录正文、实例、策略、依赖、扣款上限和签名主体声明。`SignedPasskeyTx` 键 7 的辅助签名和临时裸公钥进入 `TxWitnessEntry` 键 4。重放时仍按交易顺序查询历史凭证和依赖。含应用正文的交易尺寸取决于实际载荷。 应用派生保留完整作用域及有序依赖键。具名请求保留原主钥和传输公钥，K0 专用变体也保留键 147。组织证书请求还保留键 148 的完整声明引用和键 149 的期限。重放重新检查历史授权与登记有效期。
-- **信标和时间锁见证**。种子交易与系统操作只在规范条目中保留轮次、贡献者及密文的 SHA3-256 承诺。在线节点必须取得并校验完整见证。冷回放依赖已认证的结算块头恢复输出和罚没名单，并核对冻结承诺、贡献者及状态根。公开 UTC 密钥永久保存在状态中。`ArchivePublicTimelockKey` 的规范系统操作直接携带完整密钥。单机网关块同时保留手续费记录，裁剪见证后仍能重建交易子树和账本状态。
-
-本次公测网前变更涉及种子签名摘要和规范编码。开发网络需要协调验证者与客户端升级。旧种子签名以及使用内联编码的历史区块与新的承诺格式不兼容。
+- [QVSP](qvsp.zh-CN.md) 默认关闭。启用时，规范交易保留完整请求（包括记录正文、实例、策略、依赖、扣款上限和签名主体声明），而辅助签名与临时裸公钥则剥离至分离见证包中。重放时仍按交易顺序查询历史凭证和依赖。应用派生保留完整作用域及有序依赖键，组织证书请求保留完整声明引用和期限覆盖（具体线协议字段编号见 [API 参考](api-reference.md)）。重放重新检查历史授权与登记有效期。
+- **信标和时间锁见证**。种子交易与系统操作只在规范条目中保留轮次、贡献者及密文的 SHA3-256 承诺。在线节点必须取得并校验完整见证；冷回放依赖已认证的结算块头恢复输出和罚没名单，并核对冻结承诺、贡献者及状态根。公开 UTC 密钥永久保存在状态中，归档操作直接携带完整密钥。单机网关块同时保留手续费记录，裁剪见证后仍能重建交易子树和账本状态。
 
 ---
 
@@ -127,15 +125,15 @@ Rootance 的外科手术式方案精准划定了边界：
   - 32 字节轻客户端 WOTS 信任锚同时密码学绑定了 Poseidon2 验证者树根与精确验证者人数 `validator_count`，无论集群是 4、5、13 还是 64 个节点，轻客户端**只需固定这 32 字节锚点**即可精确强制 $2f+1$ 法定人数门槛，绝无降门槛伪造空间；
   - 主证明者收集齐 $2f+1$ 份顺风车份额后异步出证广播（若主证明者离线，5 秒后备份证明者自动接手；落盘严格写一次幂等）。
 
-由此，所有证明接口（随机信标、PQ TSA 可信时间戳、账户/状态证明、交易包含证明）均原生支持 `Accept: application/cbor` **三级按需证明信封**：
+由此，所有证明接口（随机信标、PQ TSA 可信时间戳、账户/状态证明、交易包含证明）均原生在 **`application/json`（默认）与紧凑二进制 `application/cbor`（`Accept: application/cbor` 或 `?format=cbor`）** 两种同构格式下支持**三级按需证明信封**：
 
-| 证明层级 | 适用场景 | 证明里装了什么 | 典型总体积（含业务回执） | 离线验真耗时 |
+| 证明层级 | 适用场景 | 证明里装了什么 | 典型总体积（CBOR，含业务回执） | 离线验真耗时 |
 | :--- | :--- | :--- | :---: | :---: |
 | **Tier 1：`"simplex-landmark"`** | 客户端本地已缓存地标（传 `?known_landmark=<id>`） | **`0` 个签名、`0` 份 STARK！** 仅含 `SimplexHeader` + 通向已知地标的 SHA-256 路径 | **`~750–930 B`（`< 1 KB`！）** | **`< 5 µs`** |
 | **Tier 2：`"simplex-stark"`** | 客户端无该地标缓存，但该历史块已被 STARK 地标覆盖 | 单份 58 查询 `FinalityAggregateAir` STARK 地标 + `< 640 B` 包含路径（无需 `125 KB` 公钥表） | **`~37–45 KB`** | **`~3–6 ms`** |
 | **Tier 3：`"simplex-mldsa65"`** | 刚出炉、尚未跨过下一个 30 槽地标的最新尖端块 | `43/64` `ML-DSA-65` 终局签名 + 可选 `< 1.1 KB` 跨代祖先路径（传 `?omit_pks=1` 省去 `125 KB` 公钥表） | **`~143 KB`** *（比旧 JSON Hex 省 73%+）* | **`~2–4 ms`** |
 
-账户、证书和任意状态键的 QMDB 证明也支持这三层终局认证。客户端可使用 `Accept: application/cbor`、`known_landmark` 和 `omit_pks=1`。先认证区块头，再针对其中的状态根验证目标键的存在或缺失。证明总长还包括 QMDB 路径和值。跨 Epoch 的祖先证明使用直签后继区块所属 Epoch 的验证者集合，允许视图号重置，要求高度和时间戳严格递增。
+账户、证书和任意状态键的状态证明同样在 JSON 与 CBOR 双格式下支持这三层终局认证，并可配合 `known_landmark` 与 `omit_pks=1`。验证方先认证区块头，再针对其中的状态根验证目标键的存在或缺失。跨 Epoch 的祖先证明使用直签后继区块所属 Epoch 的验证者集合，允许视图号重置，要求高度和时间戳严格递增。
 
 `rta-cli verify account-proof` 可离线验证三类证明，核心库的 `verify_qmdb_verifiable_state_proof_cbor` 支持包含与排除证明。切换 Epoch 后，若尚无当前验证者集合直接认证的后继区块，节点可回退到覆盖目标高度的 STARK 地标或由当前集合签发的地标证书。
 
@@ -208,35 +206,38 @@ sequenceDiagram
 在启动多节点集群（或运行 `python3 -B scripts/e2e_threshold_nodes.py`）并产生首个 30 槽地标后，你可以直接用零外部依赖的 `rta-cli` 体验先同步一次地标锚点、随后以 **不到 `1 KB`、`0` 个公钥签名** 离线核验随机信标与文件可信时间戳：
 
 ```bash
+# 0. 使用适合 16 GB 内存开发机的 CI 配置快速编译 CLI
+cargo build --profile ci -p rta-cli
+
 # 1. 拉取当前验证者名单（或记录 32 字节 WOTS 锚点 wots_validator_set_root）
 curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 
 # 2. 分页同步并密码学核验链上永久地标，保存为极简本地可信地标锚点缓存
-./target/release/rta-cli beacon landmarks \
-  --cbor \
+./target/ci/rta-cli beacon landmarks \
+  --format cbor \
   --trusted-pk /tmp/validators.json \
   --out /tmp/landmarks.cbor
 
 # 3. 携带 --known-landmark 1 获取原生二进制 CBOR 随机信标证明（实测仅 ~752 字节，0 个签名！）
-./target/release/rta-cli beacon get \
+./target/ci/rta-cli beacon get \
   --height 12 \
   --known-landmark 1 \
-  --cbor \
+  --format cbor \
   --out /tmp/beacon_h12.cbor
 
 # 4. 纯离线微秒级校验（无需联网、无需重复传入 125 KB 验证者公钥表！）
-./target/release/rta-cli beacon verify \
+./target/ci/rta-cli beacon verify \
   --proof /tmp/beacon_h12.cbor \
   --landmarks /tmp/landmarks.cbor
 
 # 5. 同理：获取并纯离线校验 < 1 KB（实测 ~922 字节）的后量子可信时间戳令牌（PQ TSA）
-./target/release/rta-cli beacon tsa-get \
+./target/ci/rta-cli beacon tsa-get \
   --file ./contract.pdf \
   --known-landmark 1 \
-  --cbor \
+  --format cbor \
   --out /tmp/contract.tsa.cbor
 
-./target/release/rta-cli verify timestamp-token \
+./target/ci/rta-cli verify timestamp-token \
   --token /tmp/contract.tsa.cbor \
   --file ./contract.pdf \
   --landmarks /tmp/landmarks.cbor

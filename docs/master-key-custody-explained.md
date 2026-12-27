@@ -22,7 +22,7 @@ A person who controls an unlocked signer can copy its share, epoch keys and node
 | Generate then split | The original generator and any retained copies | Compromise during generation can expose the original key. |
 | Dealerless threshold generation | Independent holders, their hosts and provisioning channels | Collecting enough same-epoch shares compromises that master. A smaller coalition can disrupt service or expose its protocol state. |
 
-Rootance isolates committees by role:
+In the reference deployment, Rootance isolates committees by role (actual authority always follows the on-chain certified roster):
 
 - **Root CA committee**: `11-of-16` (at least 11 of 16 independent signers required);
 - **Issuing CA (ICA) committee**: `9-of-13` (at least 9 of 13 required);
@@ -48,8 +48,8 @@ flowchart TB
    - A **persistent node identity key** (`auth_sk_seed`) used to authenticate protocol messages and protect cross-epoch dispute evidence;
    - An **ephemeral per-epoch key** (`kem_dk`) that the software replaces on committee rotation.
 2. **Per-Master Share Headers (`HEADER` in `vetkd_slots`)**: Holds only this node's **single share** of each live master trapdoor, encrypted under the **epoch-bound** `kem_dk` and authenticated (AAD) against the finalized on-chain anchor commitment.
-3. **One-time slots** are encrypted separately and packed into chunks of at most 64. The writer checks one opening at a time and publishes the header and index after syncing every chunk. The input shares, metadata and crypto workspace contribute separately to memory usage.
-4. **The WAL and dispute records** bind the master, epoch, session, use index, slot and delivered output. Before returning a share, a holder syncs the WAL and retains the public inputs needed for a challenge. Before rotation it computes proofs for still-challengeable deliveries and durably saves them under its persistent identity key. A legacy binding without retained inputs can delay rotation until its dispute window expires.
+3. **One-time blinding slots** are encrypted individually and packed into cold disk chunks of at most 64 slots. During provisioning, ceremony participants verify new slots in batches (up to 22 slots per proof) before syncing every chunk and publishing the updated header and index. The input shares, metadata, and cryptographic workspace occupy memory separately.
+4. **The WAL and dispute records** bind the master, epoch, session, use index, slot, and delivered output. Before returning a share, a signer syncs the WAL and retains the public inputs needed if a delivery is challenged. Before committee rotation, it generates and durably saves proofs for any deliveries still inside their dispute window, encrypted under its persistent identity key. If an older record lacks retained inputs, rotation waits until that record's dispute window expires.
 
 ## 4. What happens after compromise or failure
 
@@ -61,7 +61,7 @@ flowchart TB
 
 ## 5. Rotation and retirement
 
-The active directory supports up to 16 live masters. Rotating a committee requires the complete live set, the next epoch and the target roster's certificate. A retired-master marker is the local commit point. On restart, the vault finishes removing the corresponding runtime metadata before it loads its caches. A previously saved proof can establish what the old holder delivered. It contains public evidence and is usable through the inclusive retention deadline. Fresh ephemeral beacon batches use a dedicated public key per round and consume zero MP12 authorizations for covered rounds.
+The active directory supports up to 16 live masters. Rotating a committee requires the complete live set, the next epoch, and the target roster's certificate. A retired-master marker is the local commit point; on restart, the vault finishes removing the corresponding runtime metadata before loading its caches. A previously saved proof can establish what the old signer delivered using only public evidence, valid through the inclusive retention deadline. Fresh ephemeral beacon decryption batches use a dedicated public key per round and consume zero `PQ-vetKD` master-key authorizations for covered rounds.
 
 ## 6. Deployment boundary
 

@@ -2,7 +2,7 @@
 
 > **Language**: English | [简体中文](merkle-tree-certificates.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-vetKD Guide](pq-vetkd.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
 
-This guide explains **Merkle Tree Certificates (`MTC`)** — how Rootance implements the **IETF PLANTS** architecture (`draft-ietf-plants-merkle-tree-certs`) and **`C2SP tlog-tiles`** to shrink post-quantum HTTPS certificates from bulky `15–25 KB` signature chains down to **under `1 KB` of proof bytes** verified in **under `2 microseconds`**. It is written for web engineers, SREs, and general technical readers.
+This guide explains **Merkle Tree Certificates (`MTC`)** — how Rootance implements the **IETF PLANTS** architecture (`draft-ietf-plants-merkle-tree-certs-09`) and **`C2SP tlog-tiles`** to shrink post-quantum HTTPS certificates from bulky `15–25 KB` signature chains down to **under `1 KB` of proof bytes** verified in **under `2 microseconds`**. It is written for web engineers, SREs, and general technical readers.
 
 ---
 
@@ -63,16 +63,16 @@ flowchart TB
 
 A practical question immediately pops up: *"If Landmarks are published periodically, does a brand-new server have to wait for the next Landmark before it can serve HTTPS traffic?"*
 
-**No.** Following `draft-ietf-plants-merkle-tree-certs`, Rootance supports **both** standard MTC delivery modes seamlessly through standard **RFC 8555 ACME v2**:
+**No.** Following `draft-ietf-plants-merkle-tree-certs-09`, Rootance supports **both** standard MTC delivery modes seamlessly through standard **RFC 8555 ACME v2**:
 
 | Mode | How ACME Delivers It | What's Inside the Proof (`id-alg-mtcProof`) | Typical Size & Speed | When to Use |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Standalone MTC** *(Instant at Second 0)* | Returned immediately (`200 OK`) by `GET /acme/cert/{id}` (or `GET /pki/mtc/{track}/cert/{serial_hex}`) as soon as the order finalizes, with `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` (negotiates `Accept: application/pem-certificate-chain-with-properties` with `trust_anchor_id` and `trust_anchor_groups`) | Merkle inclusion path to the current tree head **plus** `CA + >= 2` independent Mirror Cosigner `ML-DSA` signatures over `"subtree/v1\n\0"` | `~10.3–12.3 KB` total DER (still smaller than a legacy PQ X.509 + SCT chain!) | **Zero-wait startup**: deploy your new pod or domain the instant `acme finalize` completes |
+| **1. Standalone MTC** *(Instant at Second 0)* | Returned immediately (`200 OK`) by `GET /acme/cert/{id}` (or `GET /pki/mtc/{track}/cert/{serial_hex}`) as soon as the order finalizes, with `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"` (negotiates `Accept: application/pem-certificate-chain-with-properties` with `trust_anchor_id` and `trust_anchor_groups`) | Merkle inclusion path to the current tree head **plus** `CA + >= 2` independent Mirror Cosigner C2SP `0x06` **`ML-DSA-44`** signatures (`2,420 B` each) over `"subtree/v1\n\0"` | `~9.7–10.2 KB` total X.509 DER (still smaller than a legacy PQ X.509 + SCT chain!) | **Zero-wait startup**: deploy your new pod or domain the instant `acme finalize` completes |
 | **2. Landmark-Relative MTC** *(0-Signature Steady State)* | Poll `GET /acme/cert/{id}/landmark` (or `GET /pki/mtc/{track}/cert/{serial_hex}?landmark=1`): returns `202 Accepted` + `Retry-After` until a Landmark covers your leaf index, then `200 OK` PEM (also supports `Accept: application/pem-certificate-chain-with-properties`) | **Zero signatures!** Only the left or right covering interval `[start, end)` + raw 32-byte SHA-256 Merkle sibling hashes | Proof **`~300–812 B` (`< 1 KB`)** · Full X.509 DER **`~2.4 KB`** · Verified in **`~1.69 µs`** | **High-speed steady state**: ACME client hot-swaps this in once the next Landmark lands |
 
 ---
 
-## 4. Architecture Highlights in `qtn`
+## 4. Key Architecture Highlights in Rootance
 
 ### 4.1 Strict Dual-Track Physical Isolation (`Track A` vs. `Track B`)
 
@@ -99,11 +99,9 @@ Instead of forcing billions of clients or mirrors to query a live SQL/RPC databa
 - Any off-the-shelf CDN, S3/R2 bucket, or nginx cache can mirror the entire global PKI effortlessly.
 - **Disk-Backed Multi-Host Validator Storage & `O(Δ)` Zero-Clone Rollback**: On multi-host `rta-validator` nodes, the in-memory chain runs in `frontier_only` mode (keeping only `O(log N)` frontier hashes in RAM) while full entries and height-8 tiles persist directly in `StorageEngine.mtc_tiles` (`MtcTiledLogStore`), with speculative `O(Δ)` batch rollback and explicit multi-host checkpoint publishing (`POST /rpc/mtc/{track}/publish-checkpoint`).
 
-Before publishing checkpoints, configure `rta-validator --mtc-trust FILE` once per track. Each local JSON file contains `track` (`track-a` or `track-b`), `caDerHex` (hexadecimal CA certificate DER) and the `mirrorCosigners` array in the format used by `cosigners.json`. Authenticate the keys and operator identities independently. Unconfigured tracks reject external publication. Landmark promotion (`?landmark=1`) additionally requires either the validator's configured operator bearer token or a valid `X-RTA-MTC-Landmark-Sig` header signed by the Track's CA Cosigner over `"QTN-MTC-LANDMARK-ALLOC-V1\n\0"`, while verifying the CA and witness signatures over the same log, size and root. The file may also set `operatorToken` (otherwise `QTN_MTC_OPERATOR_TOKEN` or `QTN_OPERATOR_TOKEN` applies) and `minLandmarkIntervalSecs`, the minimum time between external promotions (default 0, no minimum). Trimmed, lowercased operator names count once. Track A requires two independent operators and Track B requires one.
+- **Multi-host checkpoint publication & Landmark allocation.** Validators verify each submitted checkpoint against the track's trusted CA and independent mirror cosigners (requiring at least two distinct mirror operators on Track A and one on Track B) and enforce witness timestamp proximity and covering-subtree quorums before advancing a Landmark. See the [API Reference](api-reference.md) for validator configuration and checkpoint-publication request details.
 
-At publication the validator derives the covering ranges from the previous and current tree sizes. The full tree and each nonempty covering subtree must independently meet the CA and mirror quorum. Each group lists signer IDs in strictly increasing order. Covering signatures use timestamp zero. Empty ranges carry no signatures. Full-tree witness times must be within 300 seconds of the CA timestamp.
-
-- **Deterministic multi-generation rotation & retirement.** Log rotation (`SystemOp::RotateMtcLog`, `POST /pki/mtc/{track}/rotate-log`) and expired-generation pruning (`SystemOp::PruneExpiredMtcLogs`, `POST /pki/mtc/{track}/prune-expired`) execute as deterministic block-sealed operations so every node and historical block replay computes the exact `ct_mmb_root`. While a rotated generation (`log_number < current_log_number`) is draining, its active Landmarks remain published in `cosigners.json`, anchored proofs remain queryable via `?log=<log_number>`, and `0-Gas` emergency revocations remain fully functional. The maximum lifetime is 47 days for Track A and 90 days for Track B. By default, the standalone scheduler rotates a log once its first landmark is 30 days old and landmarks cover all entries (`--mtc-max-log-age-days`). ACME finalize also checks `--mtc-max-log-entries`. If new entries arrive during rotation, the scheduler can finish publishing their landmarks on the older log. With scheduling disabled, finalize requires full landmark coverage before rotating. An older generation becomes eligible for retirement 7 days after its last certificate expired, which leaves time for monitors that were offline and verifiers with a slow clock. Retired directory deletion runs only after block finalization so speculative rollback remains safe.
+- **Deterministic multi-generation rotation & retirement.** Log rotation and expired-generation pruning execute as deterministic block-sealed operations so every node and historical replay computes the exact same certificate-log root. While a rotated generation is draining, its active Landmarks remain published in `cosigners.json`, anchored proofs remain queryable via `?log=<log_number>`, and unthrottled priority revocations remain fully functional. The maximum lifetime is 47 days for Track A and 90 days for Track B. By default, the standalone scheduler rotates a log once its first landmark is 30 days old and landmarks cover all entries (`--mtc-max-log-age-days`); ACME finalize also checks `--mtc-max-log-entries`. If new entries arrive during rotation, the scheduler finishes publishing their landmarks on the older log. An older generation becomes eligible for retirement 7 days after its last certificate expires, giving offline monitors and skewed clocks ample time, and its tile directory is deleted only after block finalization so rollback stays safe.
 
 - **Shared blocks and checkpoints.** Orders that finalize at about the same time share one block, one append to the log and one set of cosignatures, even when different accounts pay for them. If one order cannot be charged, only that order fails. The gateway never signs a checkpoint over entries that are not yet durable on disk, because mirrors would refuse every later checkpoint if a restart lost those entries.
 
@@ -119,16 +117,16 @@ Because cryptographic trust in MTC comes from cosigned checkpoints and TLS `trus
 
 A subtle pitfall in stateless proof verification is forgetting time and revocation: a structurally valid Merkle hash path proves a certificate was *once* appended, not that it is *currently* valid or unrevoked.
 
-Rootance's offline verifier (`verify_mtc_certificate` in `crates/rta-core/src/mtc_plants/verify.rs`, exposed via `rta-cli mtc-verify`) enforces a **mandatory wall-clock-anchored 12-step check**:
+Rootance's offline verifier (`rta-cli mtc-verify`) enforces a **mandatory wall-clock-anchored 12-step check** grouped into 6 core phases (12 validation checks in `rta-core`):
 
 1. Validates X.509v3 outer/inner algorithm OID (`id-alg-mtcProof = 1.3.6.1.5.5.7.6.67`) and track-specific EKU/SAN rules;
 2. Checks `not_before <= validation_unix_secs <= not_after` and enforces maximum validity caps;
-3. Verifies the CA-signed revocation, retired-generation & active-landmark feed (`GET /pki/mtc/{track}/cosigners.json`, signed over `"QTN-MTC-REVOCATION-STATUS-V3\n\0"` binding `revokedSerials`, `retiredSerialRanges`, and `activeLandmarkSubtrees`), requiring `status_issued_at <= validation_unix_secs <= status_expires_at` (with `--allow-missing-revocation` opt-in strictly for offline structural tests);
+3. Verifies the CA-signed revocation, retired-generation & active-landmark feed (`GET /pki/mtc/{track}/cosigners.json`, binding `revokedSerials`, `retiredSerialRanges`, and `activeLandmarkSubtrees`), requiring `status_issued_at <= validation_unix_secs <= status_expires_at` (with `--allow-missing-revocation` opt-in strictly for offline structural tests);
 4. Runs $O(\log R)$ binary search over `revokedSerials` (`RevokedSerialRange`) and `retiredSerialRanges`, immediately rejecting revoked or retired serials;
 5. Reconstructs the exact `MTCLogEntry` leaf directly from the X.509 `TBS` fields (so a certificate cannot lie about any field);
 6. Recomputes the RFC 9162 / PLANTS SHA-256 Merkle subtree root from the proof hashes and verifies either:
-   - **Landmark-Relative (0-sig)**: exact match against a locally trusted Landmark `(start=0, end, root_hash)`, or
-   - **Standalone**: valid `CA Cosigner` signature **plus** `>= 2` distinct trusted Mirror Cosigner `ML-DSA-44` signatures (`2,420 B` each, matching `c2sp.org/mtc-tlog` & Chrome CQRP, with C2SP `0x06` `signed-note` 4-byte key ID `SHA-256(name || "\n" || 0x06 || pk)[..4]` and independent mirror witness timestamps validated against revocation windows) over `"subtree/v1\n\0"`.
+   - **Landmark-Relative (0-sig)**: exact match against a locally trusted Landmark `(start, end, root_hash)` covering the entry, or
+   - **Standalone**: valid `CA Cosigner` signature **plus** `>= 2` distinct trusted Mirror Cosigner `ML-DSA-44` signatures (`2,420 B` each, matching `c2sp.org/mtc-tlog` & Chrome CQRP, with C2SP `0x06` `signed-note` 4-byte key ID binding and independent mirror witness timestamps validated against revocation windows) over `"subtree/v1\n\0"`.
 
 For air-gapped verification without any HTTP calls, `rta-cli mtc-verify` also accepts local `--checkpoint-file`, `--landmarks-file`, and `--revocation-status` inputs while enforcing the identical trust-pinning and freshness rules.
 
@@ -141,31 +139,34 @@ For air-gapped verification without any HTTP calls, `rta-cli mtc-verify` also ac
 You can issue an IETF PLANTS Merkle Tree Certificate, inspect the tiled checkpoint, advance a Landmark to upgrade into a `< 1 KB` 0-signature certificate, and run the 12-step offline verifier locally:
 
 ```bash
+# 0. Build fast CI-profile binaries (16 GB RAM-safe)
+cargo build --profile ci -p rta-core -p rta-cli
+
 # 1. Start a local development node in Terminal 1 (default HTTP port 18880)
-cargo run --release -p rta-core -- --serve --dev-single-host-direct-sign --dev --data-dir /tmp/qtn-dev
+./target/ci/rta-core --serve --dev-single-host-direct-sign --dev --data-dir /tmp/rta-dev
 
 # 2. Run the live ACME v2 + PLANTS MTC issuance & Landmark upgrade suite in Terminal 2
 #    (or connect any RFC 8555 ACME v2 client to http://127.0.0.1:18880/acme/directory)
-python3 -B scripts/e2e_acme_client.py
+QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 
 # 3. Fetch the Track A RFC 9925 unsigned MTC CA, cosigners/revocation feed, & C2SP checkpoint
-cargo run --release -p rta-cli -- mtc tree-head
-cargo run --release -p rta-cli -- mtc ca --track track-a --out /tmp/track_a_ca.pem
-cargo run --release -p rta-cli -- mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
-cargo run --release -p rta-cli -- mtc checkpoint --track track-a --log 1
-cargo run --release -p rta-cli -- mtc landmarks --track track-a --log 1
+./target/ci/rta-cli mtc tree-head
+./target/ci/rta-cli mtc ca --track track-a --out /tmp/track_a_ca.pem
+./target/ci/rta-cli mtc cosigners --track track-a --out /tmp/track_a_cosigners.json
+./target/ci/rta-cli mtc checkpoint --track track-a --log 1
+./target/ci/rta-cli mtc landmarks --track track-a --log 1
 
 # 4. Export evidence for a certificate issued by this gateway. Verify trust pins independently.
-rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+./target/ci/rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --save-evidence /tmp/issued.json
-rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
+./target/ci/rta-cli mtc-verify --cert issued.pem --ca /tmp/track_a_ca.pem \
   --cosigners /tmp/track_a_cosigners.json --evidence /tmp/issued.json \
   --url http://127.0.0.1:1
 ```
 
 `--evidence` uses local inputs only. Verification still enforces signatures, time and fresh revocation status. Export again after expiry. Standalone needs signed status. Landmark evidence also carries the generation’s signed checkpoint and the target interval’s consistency proof. Raw `mtc landmarks --out` writes C2SP text. The separate `--landmarks-file` input expects JSON with proofs. The two default log numbers are 1 and 32769. Use `--log` after rotation.
 
-In multi-host deployments the log operator collects mirror signatures and submits the checkpoint to the validator publication route. Add `?landmark=1` to allocate a Landmark. On `CHECKPOINT_COMMITTED_LANDMARK_PENDING`, retry the same request to complete allocation. Check that the ACME and tile services agree on track, generation, size and root.
+In multi-host deployments, log operators collect mirror cosignatures and submit the checkpoint to the validator's publication route (see the [API Reference](api-reference.md) for Landmark allocation and retry behavior), verifying that the ACME and tile services agree on track, generation, size, and root.
 
 ### Codebase Map
 
@@ -182,5 +183,5 @@ In multi-host deployments the log operator collects mirror signatures and submit
 Rootance clearly separates what runs in code today from external ecosystem gates required for public browser root inclusion (internal wire-protocol, storage-schema, and vault-format version headers will reset to `1` when the public testnet launches):
 
 1. **Independent External Mirror Cosigner Operators**: In local devnet/simulator runs, mirror cosigner keys run locally for end-to-end testing. On public testnet and mainnet, Track A Mirror Cosigners must be operated by **legally and infrastructurally independent third-party organizations** verifying append-only consistency proofs before cosigning `"subtree/v1\n\0"`.
-2. **Browser TLS `trust_anchors` Handshake Interop**: As browser implementations of `draft-ietf-plants-merkle-tree-certs` and `draft-ietf-tls-trust-anchor-ids` advance in Chromium and BoringSSL/Rustls, wire-level interop testing against upstream browser builds is a continuous pre-mainnet milestone.
+2. **Browser TLS `trust_anchors` Handshake Interop**: As browser implementations of `draft-ietf-plants-merkle-tree-certs-09` and `draft-ietf-tls-trust-anchor-ids` advance in Chromium and BoringSSL/Rustls, wire-level interop testing against upstream browser builds is a continuous pre-mainnet milestone.
 3. **Hardware HSM & Root Program Audits**: Track A production root inclusion requires FIPS 140-3 Level 3 HSM key custody, WebTrust / ETSI CA compliance audits, and formal admission into the Chrome Quantum-resistant Root Program (`CQRP`) / CCADB.

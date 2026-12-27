@@ -57,7 +57,7 @@ flowchart TB
 | **2. L2 Threshold / HSM Signers** | Root/ICA threshold signing & `PQ-vetKD` share custody | Participate in `11-of-16` / `9-of-13` signing & key derivation | Certified HSM / Argon2id vault isolation, WAL tombstones, 28-day exit cooldown | Attributable ZK/MPC fault removal + Track A SLA recourse |
 | **3. L1 Validators & dACME Nodes** | Block finality & multi-ASN domain validation | Propose/finalize Simplex blocks & corroborate dACME challenges | Strict clock bounds (`<= 5 s`), honest finality voting, 14-day exit cooldown | Equivocation fault isolation & validator set removal |
 | **4. MTC Archive & Mirror Cosigners** | Full transparency archiving & CQRP third-party cosigning | Serve `C2SP mtc-tlog` tiles & independent `ML-DSA-44` witness cosignatures | High-availability tile serving & append-only consistency verification | Removal from trusted witness cosigner roster |
-| **5. Enterprise & EAB Provisioners** | Standard RFC 8555 EAB fleet onboarding | Issue scoped `HS256` EAB credentials for automated ACME clients | Organization authorization hygiene (zero consensus privilege) | Revocation of compromised or misused EAB bindings |
+| **5. Enterprise, EAB & Registration Authorities (`RA`)** | Standard RFC 8555 EAB fleet onboarding & opt-in OV/EV organization vetting | Issue scoped `HS256` EAB credentials; approved RAs corroborate organization identity claims | Organization authorization & claim verification hygiene (zero consensus privilege) | Revocation of compromised EAB bindings or suspension/revocation of an RA |
 | **6. Recovery Guardians & Watchtowers** | Opt-in account recovery helpers & log monitors | Co-sign social recovery rotations & audit public checkpoints | Independent key hygiene; zero unilateral control over protected accounts | Guardian replacement by account owner at any time |
 | **7. Subscribers & Protocol Users** | Domain owners, AI-agent networks, encrypted workspaces | Permissionless ACME/MTC issuance, `pq_lock`, **priority emergency revocation** | Truthful domain/identity control & prompt compromise revocation | Mandatory certificate revocation upon key compromise or misuse |
 | **8. Relying Parties & Root Stores** | Verifiers (browsers, service meshes, light clients) | Free offline CRL, MTC, MTB, and TSA proof verification | Verify signature chains, validity windows, and fresh revocation status | Unverified or expired certificate reliance borne at own risk |
@@ -66,12 +66,6 @@ flowchart TB
 ---
 
 ## 3. Detailed Rights and Binding Obligations by Stakeholder
-
-[Team governance](qvsp-reference.md#transparent-team-governance) is optional for application namespaces. The namespace owner signs the initial capability mask, exact target instances, and minimum delay. A vote can signal, change an authorized business record or guard, or update the rules within that grant. The team veto guard can cancel before unlock. A successful team vote grants no authority over protocol upgrades, signer keys, or public PKI. Standing decrypt grants retain their original veto guard.
-
-[Protocol governance](qvsp-reference.md#protocol-governance) separates team permissions from the scheduled protocol instance. Root, ICA, and RA admission require endorsement from a dedicated reviewer before unlock. Three of five current council members can suspend derivations, revoke an RA, or cancel a pending upgrade. Hotfixes still need an L1 validator vote. Restoring service requires ordinary governance.
-
-With [sealed voting](qvsp-reference.md#sealed-voting), two out of three independent mirror accounts must attest each stored envelope. All three and a current council quorum must jointly attest a proposal-wide outage to cancel on that ground. One missing copy cannot cancel a proposal. Class 1 and hotfix votes remain transparent.
 
 ### 3.1 Non-Profit Root Foundation (`Rootance Authority`)
 
@@ -85,7 +79,7 @@ The Foundation serves as the legal bridge between the decentralized BFT ledger a
 Independent cross-jurisdictional operators holding shares of the Root CA (`11-of-16`), Issuing CA (`9-of-13`), and `PQ-vetKD` (`9-of-13`) master keys:
 
 - **No Blind Signing**: Every `rta-signer` replica reconstructs X.509 / CRL / MTC TBS payloads locally from finalized L1 authorization proofs (`local_tbs.rs`) and enforces per-nonce `fsync` WAL tombstones before emitting any share.
-- **Accountability & Handover**: Bound by 58-query `KoalaBear` STARK dispute proofs (`ZkSignDisputeProofV4`, `VetKdExtractShareAir`), a 28-day exit cooldown, and Track A FIPS 140-3 Level 3 HSM dual-control SLAs upon mainnet certification.
+- **Accountability & Handover**: Bound by 58-query `KoalaBear` STARK dispute proofs, a 28-day exit cooldown, and Track A FIPS 140-3 Level 3 HSM dual-control SLAs upon mainnet certification. During a `PQ-vetKD` committee handover, both outgoing and incoming quorums jointly endorse the complete live master set and verify a public self-test extraction per active master before retirement proceeds (wire domain tags and unbonding-reserve rules are detailed in [Threshold Protocol 21](threshold-protocol-21.md)).
 
 ### 3.3 L1 Validators & Multi-Vantage dACME Operators
 
@@ -98,13 +92,14 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 
 - **Transparency & Witnessing**: Replicate immutable `8,192 B` height-8 `C2SP mtc-tlog` tiles and provide independent third-party `0x06` `ML-DSA-44` witness cosignatures (`>= 2` mirrors required alongside the CA cosigner on Track A checkpoints).
 
-### 3.5 Enterprise & RFC 8555 EAB Provisioners
+### 3.5 Enterprise, EAB Provisioners & Registration Authorities (`RA`)
 
-- **EAB provisioners** issue `HS256` credentials for ACME account registration. This role carries no consensus privileges. Clients still need an `ML-DSA-65` CSR to complete issuance.
+- **EAB Provisioners** issue `HS256` credentials for ACME account registration (carrying no consensus privileges; clients still submit an `ML-DSA-65` CSR to finalize issuance).
+- **Registration Authorities (`RA`s)** are reviewer-endorsed organizations admitted under protocol governance to corroborate organization-validated (`OV`/`EV`) identity claims for signed issuance orders; an RA holds no block-finality or threshold-signing key material and can be revoked by council emergency quorum.
 
 ### 3.6 Account Recovery Guardians & Independent Watchtowers
 
-- **Opt-In Social Recovery & Monitoring**: Accounts may designate a guardian `AccountId` (`SetGuardianRecovery`) for time-locked credential recovery without granting unilateral daily signing rights, while public watchtowers continuously audit `C2SP mtc-tlog` consistency proofs and CRL freshness.
+- **Opt-In Social Recovery & Monitoring**: Accounts may designate either a single guardian `AccountId` (`SetGuardianRecovery`) or opt-in multi-party / policy-guarded recovery (48-hour time-lock with a 7-day high-risk freeze, see the [QVSP Reference](qvsp-reference.md#pq-ii-device-login-and-recovery)) without granting unilateral daily signing rights, while public watchtowers continuously audit `C2SP mtc-tlog` consistency proofs and CRL freshness.
 
 ### 3.7 Certificate Subscribers & Confidential Primitive Callers
 
@@ -117,6 +112,15 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 ### 3.9 Core Contributors, Open-Source Developers & Independent Auditors
 
 - **Verifiable Engineering**: Maintain the Apache-2.0 Rust codebase (`rta-zk`, `rta-core`, `rta-mpc`, `rta-node`, `rta-cli`), reproducible lattice/STARK security scripts (`scripts/verify_lattice_security.py`), and independent third-party cryptographic and WebTrust/ETSI compliance audits.
+
+### 3.10 Optional On-Chain Governance Tiers (Stake Sources, Team, Protocol & Sealed Voting)
+
+Rootance separates stake accountability from discretionary governance across four opt-in layers:
+
+- **Per-Source Stake Accounting (`G0`)**: Tracks L1 validator/delegator and L2 signer collateral separately so each source enforces its own cooldown deadline independently.
+- **Transparent Team Governance (`G1`)**: Optional for application namespaces. The namespace owner signs an initial capability mask, target instances, and minimum delay. Team votes can signal, update authorized business records or guards, or amend rules inside that grant—with a team veto guard able to cancel before unlock—while never granting authority over protocol upgrades, signer keys, or public PKI.
+- **Protocol Governance (`G2`)**: Separates team permissions from the scheduled protocol instance. Root CA, Issuing CA, and RA admission require endorsement from a dedicated reviewer before unlock; three of five current council members can suspend derivations, revoke an RA, or cancel a pending upgrade (hotfixes still require an L1 validator vote, and restoring service follows ordinary governance).
+- **Sealed Voting (`G3`)**: Ballot envelopes require attestation from two of three independent mirror accounts (cancelling for a proposal-wide outage requires all three mirrors plus a council quorum). Routine Class 1 votes and hotfixes remain transparent.
 
 ---
 
@@ -135,9 +139,3 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 - Active-secure hardware-accelerated threshold MPC: [`crates/rta-mpc/`](../crates/rta-mpc/README.md)
 - Plonky3 `KoalaBear` dispute & finality STARKs: [`crates/rta-zk/`](../crates/rta-zk/README.md)
 - Wire contract & HTTP / CBOR endpoints: [`docs/api-reference.md`](api-reference.md)
-
-## Certifying a vetKD handover
-
-The active target committee signs the complete live master set, member anchors and master-specific pair commitments. The signed target roster includes the epoch, threshold, account identities, authentication keys and transport keys. A master advances one epoch per handover. An already-authorized delivery can keep a retirement or local erasure pending until its order or dispute window closes.
-
-The outgoing quorum endorses the digest under `QTN-VETKD-HANDOVER-OUTGOING-V1`. L1 pins its threshold, accounts and authentication key digests at registration or the last handover. Both quorums must remain active through inclusion. The outgoing authority may count slashable unbonding funds toward the minimum. Incoming members must meet it with locked bonds. After the ordinary cooldown, an active outgoing signer may withdraw any excess over the minimum. Only the shortfall covered by unbonding funds stays reserved for at most one additional day. Inactive or already insolvent signers have no such reserve. Complete handover before that deadline to avoid losing quorum. Their authentication and transport keys stay pinned until their authority ends. The incoming quorum signs the challenge and exact test outputs under `QTN-VETKD-BATCH-HANDOVER-SIG-V2`. Publish a test key per live master under `chain:<chain_id>|vetkd-handover:<epoch>` with the lower-case hexadecimal handover digest as identity. Use a dedicated single-use slot outside the user pool. Each successful handover consumes one maintenance authorization per key.

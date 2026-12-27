@@ -2,15 +2,15 @@
 
 [English](qvsp.md) · [运行示例](#运行示例) · [Rust 客户端](../sdks/rust/README.md) · [HTTP 与 CBOR](api-reference.md#qvsp) · [协议参考](qvsp-reference.zh-CN.md)
 
-如果安装包和校验值都来自同一个镜像站，更新程序怎么知道下载的确实是发布者指定的文件？一种做法是让发布者用自己的 QTN 账户登记文件摘要。更新程序先验证链上记录，再计算下载文件的摘要，二者一致才安装。
+如果安装包和校验值都来自同一个镜像站，更新程序怎么知道下载的确实是发布者指定的文件？一种做法是让发布者用自己的 Rootance 账户登记文件摘要。更新程序先验证链上记录，再计算下载文件的摘要，二者一致才安装。
 
 这篇指南带你实现更新程序中的发布和校验逻辑。你会创建集合、签名发布两个版本、处理一次写入冲突，并验证客户端能拒绝旧文件。同样的方法也适用于用户名目录、设备登记和配置分发。
 
-QVSP 是 Rootance 提供的**可验证应用状态与策略**接口。你可以发布记录，并指定谁有权修改它。应用定义记录键、数据格式和业务含义。QTN 检查签名、版本和集合规则，将结果写入账本。任何人都能读取公开数据，删除记录后仍能从历史交易看到原文。安装包、私信、个人证件和密钥等内容应保存在链下。
+QVSP 是 Rootance 提供的**可验证应用状态与策略**接口。你可以发布记录，并指定谁有权修改它。应用定义记录键、数据格式和业务含义。Rootance 检查签名、版本和集合规则，将结果写入账本。任何人都能读取公开数据，删除记录后仍能从历史交易看到原文。安装包、私信、个人证件和密钥等内容应保存在链下。
 
 ## 运行示例
 
-安装 Rust 和 Cargo 后，在 QTN 仓库根目录执行以下命令。
+安装 Rust 和 Cargo 后，在 Rootance 仓库根目录执行以下命令。
 
 ```sh
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-qvsp-client --example release_digest
@@ -68,7 +68,7 @@ let install = request(
 
 先[签名并提交](#签名并提交)请求。随后构造 `AppQuery`，使用同一所有者、`slug: TABLE.into()` 和 `key: None`，读取并验证集合描述符。示例中的 `checked_ref` 检查是否只有所有者能写入，并核对变更模式、出资模式和初始策略。保存返回的 `CollectionRef`，随客户端配置一起分发。
 
-创建时实例号和策略序号均填零。QTN 分配非零的 `instance_id`，`policy_seq` 从 1 开始。后续写入都要指定两者。删除后同名重建会改变实例号，更新策略会递增策略序号。遇到变化时，先核实新规则再迁移客户端，不能直接改用网关返回的最新引用。
+创建时实例号和策略序号均填零。Rootance 分配非零的 `instance_id`，`policy_seq` 从 1 开始。后续写入都要指定两者。删除后同名重建会改变实例号，更新策略会递增策略序号。遇到变化时，先核实新规则再迁移客户端，不能直接改用网关返回的最新引用。
 
 ### 按版本发布记录
 
@@ -166,7 +166,7 @@ sha2 = "0.11"
 
 ### 先配置信任锚
 
-通过独立渠道取得预期链 ID、近期已验证高度和共识信任锚。验证 Simplex 验证者签名时，可将可信且已排序的验证者公钥列表传给 `compute_simplex_validator_set_digest`。单机模拟器使用共识公钥摘要。两者都填入 `SimplexVerifierTrust::pinned_validator_set_digest`。其他证明类型可能还需要可信的地标锚等配置，具体见[轻客户端](../crates/rta-core/src/light_client.rs)。
+通过独立渠道取得预期链 ID、近期已验证高度和共识信任锚。验证 Simplex 验证者签名时，可将可信且已排序的验证者公钥列表传给 `compute_simplex_validator_set_digest`。单机模拟器使用共识公钥摘要。两者都填入 `SimplexVerifierTrust::pinned_validator_set_digest`。其他证明类型可能还需要可信的地标锚等配置，具体见 [API 参考](api-reference.md#isomorphic-account-certificate-and-state-proofs-accountproofresponse-certproofresponse-stateproofenvelope)。
 
 ```rust
 let trust = SimplexVerifierTrust {
@@ -187,21 +187,21 @@ GET /chain/app/collection/self:<AccountId>/releases/proof
 GET /chain/app/record/self:<AccountId>/releases/737461626c65/proof
 ```
 
-提交时用 `cbor2::to_canonical_vec(&tx)` 编码请求体，设置 `Content-Type: application/cbor`。查询时设置 `Accept: application/cbor`。拿到响应字节后，使用本地构造的查询和信任配置验证。
+提交时使用 `rta_core::wire_codec::WireFormat`：`WireFormat::Cbor.encode(&tx)` 配 `Content-Type: application/cbor`，或 `WireFormat::Json.encode(&tx)` 配 `Content-Type: application/json`。每次 HTTP 交互必须严格保持单一格式：若将 `?format=cbor` 或 `Content-Type: application/cbor` 与 `Accept: application/json` 混用，服务端会返回 `406 Not Acceptable`。拿到响应字节后，使用本地构造的查询和信任配置验证。
 
 ```rust
-let proof: AppProof = cbor2::from_slice(&bytes).map_err(|e| e.to_string())?;
+let proof: AppProof = WireFormat::Cbor.decode(&bytes)?;
 let view = proof.verify(&query, chain_id, &trust)?;
 if view.height < min_height {
     return Err("stale release proof".into());
 }
 ```
 
-从 `rta_core::qvsp` 导入 `AppProof`。使用 JSON 时改用 `AppProof::from_json(&value)?` 解码，后续验真和业务检查相同。其他语言可按[接口契约](api-reference.md#qvsp)实现，并用[互操作向量](qvsp-reference.zh-CN.md#互操作向量)校对。
+从 `rta_core::qvsp` 导入 `AppProof`。使用 JSON 时改用 `WireFormat::Json.decode(&bytes)?`（或 `AppProof::from_json(&value)?`）解码，后续验真和业务检查相同。其他语言可按[接口契约](api-reference.md#qvsp)实现，并用[互操作向量](qvsp-reference.zh-CN.md#互操作向量)校对。
 
 **一次决策依赖多条记录时**，例如读取清单和分片，向 `read_many(&queries, min_height)` 传入 1–17 个不同的查询。远程调用用 `AppQuery::batch_path` 和 `AppProof::verify_batch`，确保所有记录属于同一个已终结区块。`split_batch` 只拆分证明。如果先读了清单才知道分片的键，批量查询时要把清单一起读回来。清单有变就重新开始。
 
-读取记录时，新发布的版本可能已覆盖你提交的值。要**证明某笔交易确实上链**，先取得交易所在的 Simplex 区块高度和从零开始的序号，请求 `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`。用 `rta_core::light_client` 的 `verify_tx_proof_cbor` 验证，再比对链 ID、高度和序号，确认 `entry.tx_id() == tx.signing_digest()`。查询当前值仍需记录证明。
+读取记录时，新发布的版本可能已覆盖你提交的值。要**证明某笔交易确实上链**，先取得交易所在的 Simplex 区块高度和从零开始的序号，请求 `GET /chain/tx/{height}/{ordinal}/proof?format=cbor`。用 `rta_core::light_client` 的 `verify_tx_proof_wire`（或 `verify_tx_proof_cbor`）验证，再比对链 ID、高度和序号，确认 `entry.tx_id() == tx.signing_digest()`。查询当前值仍需记录证明。
 
 ## 设计自己的集合
 
