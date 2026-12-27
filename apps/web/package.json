@@ -28,6 +28,9 @@
 		"deploy": "pnpm run build && wrangler pages deploy",
 		"cf": "wrangler types src/worker-configuration.d.ts"
 	},
+	"dependencies": {
+		"@noble/post-quantum": "0.8.0"
+	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
 		"@sveltejs/adapter-cloudflare": "^7.2.9",

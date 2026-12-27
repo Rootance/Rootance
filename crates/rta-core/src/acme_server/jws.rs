@@ -5,6 +5,7 @@ pub(super) enum VerifiedJwsCaller {
         jwk: AcmeJwk,
         decoded: DecodedAcmeKey,
     },
+    CertKeyMlDsa44([u8; ML_DSA_44_PK_BYTES]),
     ExistingAccount(AcmeAccount),
 }
 
@@ -13,6 +14,24 @@ pub(super) fn verify_acme_jws(
     expected_path: &str,
     raw_body: &[u8],
     allow_jwk: bool,
+) -> Result<(VerifiedJwsCaller, Vec<u8>), (u16, String, String)> {
+    verify_acme_jws_inner(state, expected_path, raw_body, allow_jwk, false)
+}
+
+pub(super) fn verify_acme_jws_with_cert_keys(
+    state: &mut AcmeGatewayState,
+    expected_path: &str,
+    raw_body: &[u8],
+) -> Result<(VerifiedJwsCaller, Vec<u8>), (u16, String, String)> {
+    verify_acme_jws_inner(state, expected_path, raw_body, true, true)
+}
+
+fn verify_acme_jws_inner(
+    state: &mut AcmeGatewayState,
+    expected_path: &str,
+    raw_body: &[u8],
+    allow_jwk: bool,
+    allow_mldsa44_cert_key: bool,
 ) -> Result<(VerifiedJwsCaller, Vec<u8>), (u16, String, String)> {
     let jws: JwsFlattened = serde_json::from_slice(raw_body).map_err(|e| {
         (
@@ -37,7 +56,10 @@ pub(super) fn verify_acme_jws(
         )
     })?;
 
-    if hdr.alg != "ML-DSA-65" && hdr.alg != "ES256" {
+    let alg_allowed = hdr.alg == "ML-DSA-65"
+        || hdr.alg == "ES256"
+        || (allow_mldsa44_cert_key && hdr.alg == "ML-DSA-44");
+    if !alg_allowed {
         return Err((
             400,
             "urn:ietf:params:acme:error:badSignatureAlgorithm".into(),
@@ -69,7 +91,13 @@ pub(super) fn verify_acme_jws(
         ));
     }
 
-    let (caller, decoded_key) = match (hdr.jwk, hdr.kid) {
+    let (caller, decoded_key, cert_mldsa44_pk) = match (hdr.jwk, hdr.kid) {
+        (Some(jwk), None) if allow_jwk && allow_mldsa44_cert_key && hdr.alg == "ML-DSA-44" => {
+            let pk = jwk
+                .decode_mldsa44_cert_key()
+                .map_err(|e| (400, "urn:ietf:params:acme:error:badPublicKey".into(), e))?;
+            (VerifiedJwsCaller::CertKeyMlDsa44(pk), None, Some(pk))
+        }
         (Some(jwk), None) if allow_jwk => {
             let dk = jwk
                 .decode_key()
@@ -86,10 +114,18 @@ pub(super) fn verify_acme_jws(
                     jwk,
                     decoded: dk.clone(),
                 },
-                dk,
+                Some(dk),
+                None,
             )
         }
         (None, Some(kid)) => {
+            if hdr.alg == "ML-DSA-44" {
+                return Err((
+                    400,
+                    "urn:ietf:params:acme:error:badSignatureAlgorithm".into(),
+                    "ML-DSA-44 JWS is only valid with certificate JWK self-revocation".into(),
+                ));
+            }
             let expected_prefix = format!("{}/acme/acct/", state.base_url);
             let Some(raw_id) = kid.strip_prefix(&expected_prefix) else {
                 return Err((
@@ -168,7 +204,7 @@ pub(super) fn verify_acme_jws(
                     ),
                 ));
             }
-            (VerifiedJwsCaller::ExistingAccount(acct), dk)
+            (VerifiedJwsCaller::ExistingAccount(acct), Some(dk), None)
         }
         _ => {
             return Err((
@@ -187,9 +223,32 @@ pub(super) fn verify_acme_jws(
         )
     })?;
     let signing_input = format!("{}.{}", jws.protected, jws.payload);
-    decoded_key
-        .verify_jws_signature(signing_input.as_bytes(), &sig_vec)
-        .map_err(|e| (403, "urn:ietf:params:acme:error:unauthorized".into(), e))?;
+    if let Some(dk) = decoded_key {
+        dk.verify_jws_signature(signing_input.as_bytes(), &sig_vec)
+            .map_err(|e| (403, "urn:ietf:params:acme:error:unauthorized".into(), e))?;
+    } else if let Some(pk_arr) = cert_mldsa44_pk {
+        let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_vec.as_slice().try_into().map_err(|_| {
+            (
+                403,
+                "urn:ietf:params:acme:error:unauthorized".into(),
+                "invalid ML-DSA-44 JWS signature length (expected 2420 B)".into(),
+            )
+        })?;
+        let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr).map_err(|_| {
+            (
+                403,
+                "urn:ietf:params:acme:error:unauthorized".into(),
+                "malformed ML-DSA-44 public key".into(),
+            )
+        })?;
+        if !pk.verify(signing_input.as_bytes(), &sig_arr, b"") {
+            return Err((
+                403,
+                "urn:ietf:params:acme:error:unauthorized".into(),
+                "ML-DSA-44 JWS signature verification failed".into(),
+            ));
+        }
+    }
 
     let payload_bytes = if jws.payload.is_empty() {
         Vec::new()

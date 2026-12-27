@@ -632,9 +632,10 @@ fn test_wave_l1_2_surgical_pq_segwit_mixed_block_witness_free_replay_and_active_
 
     // 1. Negative security check: 9 valid active dACME attestations + 1 forged active dACME signature
     // MUST reject the entire transaction (`DACME_INVALID_SIGNATURE`) so witness-free replay never diverges!
-    let (cert_pk, _) = keygen_ml_dsa_65(&mut rng);
-    let cert_pk_b = cert_pk.into_bytes();
-    let spki_der = encode_spki_ml_dsa_65(&cert_pk_b);
+    let mut cert_seed = [0u8; 32];
+    rng.fill(&mut cert_seed);
+    let (cert_pk, _) = fips204::ml_dsa_44::KG::keygen_from_seed(&cert_seed);
+    let spki_der = crate::x509::encode_spki_ml_dsa_44(&cert_pk.into_bytes());
     let spki_sha: [u8; 32] = Sha256::digest(&spki_der).into();
     let at_h = live_chain.height;
     let make_atts = |domain: &str, ids: &[u32], tag: u64| -> Vec<DAcmeReplicaAttestation> {

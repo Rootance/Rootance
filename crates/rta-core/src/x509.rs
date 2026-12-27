@@ -15,6 +15,7 @@ use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 
 /// NIST CSOR OID for pure `id-ml-dsa-65`: `2.16.840.1.101.3.4.3.18` (RFC 9881)
+pub const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
 pub const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
 
 // Standard X.500 AttributeType OIDs
@@ -177,6 +178,17 @@ pub fn der_bit_string(raw_bytes: &[u8], unused_bits: u8) -> Vec<u8> {
     body.push(unused_bits);
     body.extend_from_slice(raw_bytes);
     der_tlv(0x03, &body)
+}
+
+/// RFC 9881 Section 2: `AlgorithmIdentifier` for `id-ml-dsa-44` MUST omit `parameters`.
+/// Exact hex: `30 0B 06 09 60 86 48 01 65 03 04 03 11`.
+pub fn alg_id_ml_dsa_44() -> Vec<u8> {
+    der_seq(&[der_oid(OID_ML_DSA_44)])
+}
+
+/// RFC 9881 Section 4: `SubjectPublicKeyInfo` carrying raw 1,312-byte `ML-DSA-44` public key (`1,334 B` total).
+pub fn encode_spki_ml_dsa_44(pk_bytes: &[u8; 1_312]) -> Vec<u8> {
+    der_seq(&[alg_id_ml_dsa_44(), der_bit_string(pk_bytes, 0)])
 }
 
 /// RFC 9881 Section 2: `AlgorithmIdentifier` for `id-ml-dsa-65` MUST omit `parameters`.

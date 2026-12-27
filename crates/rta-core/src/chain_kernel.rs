@@ -114,7 +114,7 @@ use crate::mtc_plants::{
     CertRegistryOverlay, CertRegistrySnapshot, CertRegistryWrite, CtCertRecord, Hash256, MapRead,
     MapWrite, MtcCaTrack, MtcLogEntry, MtcSingleLogFrontier, OverlayMap, OverlaySet,
     RewardLedgerOverlay, TbsCertLogEntryParams, CHROME_CQRP_SHORTLIVED_BLOCKS,
-    DEFAULT_LEAF_VALIDITY_BLOCKS, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+    DEFAULT_LEAF_VALIDITY_BLOCKS, QTN_DEFAULT_PEN,
 };
 use crate::p2p_node::{
     choose_live_signers, is_safe_acme_dns_identifier, slot_nonce_manifest_digest, slot_w1_digest,

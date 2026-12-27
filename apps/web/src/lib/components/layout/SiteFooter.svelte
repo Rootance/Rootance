@@ -49,6 +49,7 @@
 
 		<div>
 			<h2 class="mb-3 text-[0.94rem] font-semibold text-bone">{m.foot.tools}</h2>
+			<a href="/sandbox/mtc" class={linkCls}>{m.nav.sandbox}</a>
 			<a href="/caa" class={linkCls}>{m.tool.caa}</a>
 			<a href={docUrl('master-key-custody-explained', locale)} class={linkCls}>{m.foot.custody}</a>
 			<a href={GITHUB_BRAND_URL} class={linkCls}>{m.foot.brand}</a>

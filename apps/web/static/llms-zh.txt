@@ -8,7 +8,7 @@
 - 证书颁发机构主体（Subject DN）：`O=Rootance Authority, CN=Rootance Root G1` / `CN=Rootance Issuing CA G1`
 - DNS CAA 授权记录：`0 issue "rootance.org"`（ACME 签发完成前 8 小时内强制复核）
 - 英文摘要：`/llms.txt`
-- [本地快速体验](/?lang=zh#quickstart) · [DNS CAA 记录生成器](/caa/?lang=zh)
+- [本地快速体验](/?lang=zh#quickstart) · [MTC 测试网沙盒](/sandbox/mtc/?lang=zh) · [DNS CAA 记录生成器](/caa/?lang=zh)
 
 ## 核心技术能力
 

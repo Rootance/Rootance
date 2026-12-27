@@ -353,7 +353,7 @@ pub(in crate::acme_server) fn revoke(
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
     let mut st = shared_state.lock().unwrap();
-    let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, true) {
+    let (caller, payload) = match verify_acme_jws_with_cert_keys(&mut st, &req.path, &req.body) {
         Ok(v) => v,
         Err((c, t, d)) => {
             send_acme_problem(stream, &mut st, c, &t, &d);
@@ -421,20 +421,31 @@ pub(in crate::acme_server) fn revoke(
         );
         return;
     };
-    let (serial_be, cert_pk_opt): (Vec<u8>, Option<[u8; PK_BYTES]>) =
+    enum CertRevokeKey {
+        MlDsa65([u8; PK_BYTES]),
+        MlDsa44([u8; ML_DSA_44_PK_BYTES]),
+    }
+
+    let (serial_be, cert_pk_opt): (Vec<u8>, Option<CertRevokeKey>) =
         match verify_and_extract_x509_cert_serial_and_pk(
             &cert_der,
             &st.chain.ica_transcript.pk_bytes,
         ) {
-            Ok((s, pk)) => (s, Some(pk)),
+            Ok((s, pk)) => (s, Some(CertRevokeKey::MlDsa65(pk))),
             Err(x509_err) => {
                 // Also support revoking standard IETF PLANTS `id-alg-mtcProof` MTCs at `0 Gas`,
-                // without restricting leaf SPKI algorithm for account-authenticated revocations (`C4`):
+                // supporting `ML-DSA-44` (and legacy `ML-DSA-65`) leaf self-revocation keys (`C4`):
                 let now_unix = unix_now_secs();
                 let mut mtc_verified = None;
                 if let Ok((s_u64, _spki_der)) = extract_mtc_x509_serial_and_spki(&cert_der) {
-                    let opt_mldsa65 =
-                        extract_mtc_x509_serial_and_mldsa65_pk(&cert_der).ok().map(|(_, pk)| pk);
+                    let opt_cert_key = extract_mtc_x509_serial_and_mldsa44_pk(&cert_der)
+                        .ok()
+                        .map(|(_, pk)| CertRevokeKey::MlDsa44(pk))
+                        .or_else(|| {
+                            extract_mtc_x509_serial_and_mldsa65_pk(&cert_der)
+                                .ok()
+                                .map(|(_, pk)| CertRevokeKey::MlDsa65(pk))
+                        });
                     for track in [
                         MtcCaTrack::TrackAPublicWebPki,
                         MtcCaTrack::TrackBSovereignAgent,
@@ -442,13 +453,13 @@ pub(in crate::acme_server) fn revoke(
                         if let Ok(ctx) = st.build_mtc_verifier_context(track, now_unix) {
                             match verify_mtc_certificate(&cert_der, &ctx, now_unix) {
                                 Ok(_) => {
-                                    mtc_verified = Some((s_u64.to_be_bytes().to_vec(), opt_mldsa65));
+                                    mtc_verified = Some((s_u64.to_be_bytes().to_vec(), opt_cert_key));
                                     break;
                                 }
                                 Err(crate::mtc_plants::MtcVerifyError::SerialRevoked(_)) => {
                                     let sb = s_u64.to_be_bytes().to_vec();
                                     if st.unpersisted_revocations.contains(&sb) {
-                                        mtc_verified = Some((sb, opt_mldsa65));
+                                        mtc_verified = Some((sb, opt_cert_key));
                                         break;
                                     }
                                     send_acme_problem(
@@ -483,7 +494,11 @@ pub(in crate::acme_server) fn revoke(
 
     let billing_acct: Option<AccountId> = match caller {
         VerifiedJwsCaller::NewOrJwk { decoded, .. } => {
-            if cert_pk_opt.map(DecodedAcmeKey::MlDsa65) != Some(decoded) {
+            let matches_key = matches!(
+                (cert_pk_opt, decoded),
+                (Some(CertRevokeKey::MlDsa65(c_pk)), DecodedAcmeKey::MlDsa65(j_pk)) if c_pk == j_pk
+            );
+            if !matches_key {
                 send_acme_problem(
                     stream,
                     &mut st,
@@ -494,6 +509,23 @@ pub(in crate::acme_server) fn revoke(
                 return;
             }
             // Emergency self-revocation by compromised cert key: bill owning account if known
+            st.chain.cert_owners.get(&serial_be).copied()
+        }
+        VerifiedJwsCaller::CertKeyMlDsa44(j_pk) => {
+            let matches_key = matches!(
+                cert_pk_opt,
+                Some(CertRevokeKey::MlDsa44(c_pk)) if c_pk == j_pk
+            );
+            if !matches_key {
+                send_acme_problem(
+                    stream,
+                    &mut st,
+                    403,
+                    "urn:ietf:params:acme:error:unauthorized",
+                    "ML-DSA-44 JWK does not match MTC certificate public key",
+                );
+                return;
+            }
             st.chain.cert_owners.get(&serial_be).copied()
         }
         VerifiedJwsCaller::ExistingAccount(acct) => {

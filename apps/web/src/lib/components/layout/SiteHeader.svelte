@@ -29,6 +29,7 @@
 	)
 
 	const isCaaPage = $derived(page.url.pathname.startsWith('/caa'))
+	const isSandboxPage = $derived(page.url.pathname.startsWith('/sandbox'))
 
 	let activeSection = $state<HomeSectionId | null>(null)
 	let mobileOpen = $state(false)
@@ -120,6 +121,18 @@
 							</a>
 						</li>
 					{/each}
+					<li>
+						<a
+							href="/sandbox/mtc"
+							aria-current={isSandboxPage ? 'page' : undefined}
+							class={cn(
+								'inline-flex min-h-10 items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+								isSandboxPage ? 'text-gold underline underline-offset-[7px]' : 'text-gold/90'
+							)}
+						>
+							{m.nav.sandbox}
+						</a>
+					</li>
 					{#if !isHome}
 						<li>
 							<a
@@ -178,6 +191,19 @@
 										</a>
 									</li>
 								{/each}
+								<li>
+									<a
+										href="/sandbox/mtc"
+										aria-current={isSandboxPage ? 'page' : undefined}
+										onclick={() => (mobileOpen = false)}
+										class={cn(
+											'inline-flex min-h-11 w-full items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+											isSandboxPage ? 'text-gold underline underline-offset-[7px]' : 'text-gold/90'
+										)}
+									>
+										{m.nav.sandbox}
+									</a>
+								</li>
 								{#if !isHome}
 									<li>
 										<a

@@ -12,12 +12,12 @@ impl Drop for ActiveMtcFinalizeWorkerGuard {
     }
 }
 
-/// Pre-decodes and cryptographically verifies the `ML-DSA-65` CSR (`~90 us` lattice signature
-/// check) outside `shared_state.lock()` so concurrent `POST /acme/finalize/{id}` workers scale
-/// linearly across CPU cores (`P1`).
+/// Pre-decodes and cryptographically verifies the `ML-DSA-44` or `ML-DSA-65` CSR (`~90 us` lattice
+/// signature check) outside `shared_state.lock()` so concurrent `POST /acme/finalize/{id}` workers
+/// scale linearly across CPU cores (`P1`).
 fn preverify_jws_csr_outside_lock(
     raw_jws_body: &[u8],
-) -> Option<Result<crate::csr::VerifiedPkcs10Csr, (u16, &'static str, String)>> {
+) -> Option<Result<VerifiedMldsaCsr, (u16, &'static str, String)>> {
     let jws: JwsFlattened = serde_json::from_slice(raw_jws_body).ok()?;
     if jws.payload.is_empty() {
         return None;
@@ -33,7 +33,7 @@ fn preverify_jws_csr_outside_lock(
         )));
     };
     Some(
-        parse_and_verify_mldsa65_csr(&csr_der)
+        parse_and_verify_mldsa_csr(&csr_der)
             .map_err(|e| (403, "urn:ietf:params:acme:error:badCSR", e)),
     )
 }
@@ -165,7 +165,7 @@ fn settle_mtc_block(
             serial_u64,
             tbs_entry_der: ByteBuf::from(item.tbs_entry_der.clone()),
             spki_der: ByteBuf::from(item.spki_der.clone()),
-            subject_pk: ByteArray::new(item.subject_pk),
+            subject_pk: ByteBuf::from(item.subject_pk.clone()),
             not_before_unix: item.nb_unix,
             not_after_unix: item.na_unix,
             fee_receipt_json: serde_json::to_string(&receipt).unwrap_or_else(|_| "{}".into()),
@@ -252,7 +252,7 @@ fn unfunded_order_fails_alone_in_a_shared_block() {
                 ip_sans: Vec::new(),
                 uri_sans: Vec::new(),
                 email_sans: Vec::new(),
-                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_alg_tlv: crate::mtc_plants::DER_ALG_ID_ML_DSA_44.to_vec(),
                 spki_sha256: [n as u8; 32],
                 subject_key_id: None,
                 authority_key_id: None,
@@ -279,7 +279,7 @@ fn unfunded_order_fails_alone_in_a_shared_block() {
                 entry_tls: MtcLogEntry::new_tbs_cert(tbs).encode().unwrap(),
                 spki_der: Vec::new(),
                 spki_sha256: [n as u8; 32],
-                subject_pk: [n as u8; PK_BYTES],
+                subject_pk: vec![n as u8; ML_DSA_44_PK_BYTES],
                 outcome: Default::default(),
             }
         })
@@ -468,7 +468,7 @@ pub(in crate::acme_server) fn finalize(
                 );
                 return;
             };
-            let verified_csr = match parse_and_verify_mldsa65_csr(&csr_der) {
+            let verified_csr = match parse_and_verify_mldsa_csr(&csr_der) {
                 Ok(c) => c,
                 Err(e) => {
                     send_acme_problem(
@@ -481,8 +481,8 @@ pub(in crate::acme_server) fn finalize(
                     return;
                 }
             };
-            let expected_pk = *st.pending_settled_mtc_orders[order_id].subject_pk;
-            if verified_csr.subject_pk != expected_pk {
+            let expected_pk = st.pending_settled_mtc_orders[order_id].subject_pk.as_slice();
+            if verified_csr.subject_key.as_bytes() != expected_pk {
                 send_acme_problem(
                     stream,
                     &mut st,
@@ -586,7 +586,7 @@ pub(in crate::acme_server) fn finalize(
                 );
                 return;
             };
-            match parse_and_verify_mldsa65_csr(&csr_der) {
+            match parse_and_verify_mldsa_csr(&csr_der) {
                 Ok(c) => c,
                 Err(e) => {
                     send_acme_problem(
@@ -626,6 +626,29 @@ pub(in crate::acme_server) fn finalize(
                 return;
             }
         };
+    match (mtc_track_opt.is_some(), &verified_csr.subject_key) {
+        (true, CsrSubjectPublicKey::MlDsa44(_)) | (false, CsrSubjectPublicKey::MlDsa65(_)) => {}
+        (true, CsrSubjectPublicKey::MlDsa65(_)) => {
+            send_acme_problem(
+                stream,
+                &mut st,
+                403,
+                "urn:ietf:params:acme:error:badCSR",
+                "MTC profiles require an RFC 9881 ML-DSA-44 CSR (OID 2.16.840.1.101.3.4.3.17)",
+            );
+            return;
+        }
+        (false, CsrSubjectPublicKey::MlDsa44(_)) => {
+            send_acme_problem(
+                stream,
+                &mut st,
+                403,
+                "urn:ietf:params:acme:error:badCSR",
+                "classic X.509 profiles require an RFC 9881 ML-DSA-65 CSR (OID 2.16.840.1.101.3.4.3.18)",
+            );
+            return;
+        }
+    }
     if !allow_uri_sans && !verified_csr.uri_sans.is_empty() {
         send_acme_problem(
             stream,
@@ -784,7 +807,8 @@ pub(in crate::acme_server) fn finalize(
             return;
         }
     }
-    let spki_der = encode_spki_ml_dsa_65(&verified_csr.subject_pk);
+    let spki_der = verified_csr.subject_key.spki_der();
+    let spki_alg_tlv = verified_csr.subject_key.spki_alg_tlv().to_vec();
     let spki_sha256: Hash256 = Sha256::digest(&spki_der).into();
     let target_height = match st.chain.next_block_height() {
         Ok(h) => h,
@@ -915,7 +939,7 @@ pub(in crate::acme_server) fn finalize(
                 ip_sans: Vec::new(),
                 uri_sans: final_uri_sans.clone(),
                 email_sans: Vec::new(),
-                spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                spki_alg_tlv: spki_alg_tlv.clone(),
                 spki_sha256,
                 subject_key_id: None,
                 authority_key_id: None,
@@ -993,7 +1017,7 @@ pub(in crate::acme_server) fn finalize(
                 entry_tls,
                 spki_der,
                 spki_sha256,
-                subject_pk: verified_csr.subject_pk,
+                subject_pk: verified_csr.subject_key.as_bytes().to_vec(),
                 outcome: Arc::new((Mutex::new(None), std::sync::Condvar::new())),
             };
             let (guard, settle_res) =
@@ -1045,6 +1069,16 @@ pub(in crate::acme_server) fn finalize(
     // ---------------------------------------------------------------------
     // Branch B: Threshold-Signed `ML-DSA-65` X.509v3 Certificate
     // ---------------------------------------------------------------------
+    let CsrSubjectPublicKey::MlDsa65(subject_pk_65) = verified_csr.subject_key else {
+        send_acme_problem(
+            stream,
+            &mut st,
+            403,
+            "urn:ietf:params:acme:error:badCSR",
+            "classic X.509 profiles require an RFC 9881 ML-DSA-65 CSR (OID 2.16.840.1.101.3.4.3.18)",
+        );
+        return;
+    };
     let signer_set: Vec<NodeId> = (1..=st.chain.ica_transcript.threshold as u32).collect();
     let serial_be = generate_random_serial_16(&mut st.rng);
     let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
@@ -1066,7 +1100,7 @@ pub(in crate::acme_server) fn finalize(
         subject: sanitized_subject,
         not_before_utc,
         not_after_utc,
-        subject_pk: verified_csr.subject_pk,
+        subject_pk: subject_pk_65,
         issuer_ski: st.chain.ica_ski,
         profile: cert_profile,
         dns_sans: csr_domains.clone(),

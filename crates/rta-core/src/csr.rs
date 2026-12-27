@@ -7,12 +7,16 @@
 //! - Adds `verify_and_extract_x509_cert_serial_and_pk()` verifying the issuer CA's `ML-DSA-65`
 //!   signature over `TBSCertificate` so attackers cannot submit forged certs to `/acme/revoke-cert`.
 
+use crate::mtc_plants::{
+    DER_ALG_ID_ML_DSA_44, DER_ALG_ID_ML_DSA_65, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES,
+};
 use crate::ring::{PK_BYTES, SIG_BYTES};
 use crate::x509::{
-    DistinguishedName, OID_COMMON_NAME, OID_COUNTRY_NAME, OID_EXT_SAN, OID_ML_DSA_65, OID_ORG_NAME,
+    encode_spki_ml_dsa_44, encode_spki_ml_dsa_65, DistinguishedName, OID_COMMON_NAME,
+    OID_COUNTRY_NAME, OID_EXT_SAN, OID_ML_DSA_44, OID_ML_DSA_65, OID_ORG_NAME,
 };
-use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
+use fips204::{ml_dsa_44, ml_dsa_65};
 
 const OID_PKCS9_EXT_REQ: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x0E]; // 1.2.840.113549.1.9.14
 
@@ -99,18 +103,85 @@ pub struct VerifiedPkcs10Csr {
     pub uri_sans: Vec<String>,
 }
 
-fn verify_mldsa65_alg_id(seq_content: &[u8]) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CsrSubjectPublicKey {
+    MlDsa44([u8; ML_DSA_44_PK_BYTES]),
+    MlDsa65([u8; PK_BYTES]),
+}
+
+impl CsrSubjectPublicKey {
+    pub fn spki_der(&self) -> Vec<u8> {
+        match self {
+            Self::MlDsa44(pk) => encode_spki_ml_dsa_44(pk),
+            Self::MlDsa65(pk) => encode_spki_ml_dsa_65(pk),
+        }
+    }
+
+    pub fn spki_alg_tlv(&self) -> &'static [u8] {
+        match self {
+            Self::MlDsa44(_) => &DER_ALG_ID_ML_DSA_44,
+            Self::MlDsa65(_) => &DER_ALG_ID_ML_DSA_65,
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::MlDsa44(pk) => pk.as_slice(),
+            Self::MlDsa65(pk) => pk.as_slice(),
+        }
+    }
+
+    pub fn alg_name(&self) -> &'static str {
+        match self {
+            Self::MlDsa44(_) => "ML-DSA-44",
+            Self::MlDsa65(_) => "ML-DSA-65",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifiedMldsaCsr {
+    pub subject: DistinguishedName,
+    pub subject_key: CsrSubjectPublicKey,
+    pub dns_sans: Vec<String>,
+    pub email_sans: Vec<String>,
+    pub uri_sans: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MldsaCsrAlg {
+    MlDsa44,
+    MlDsa65,
+}
+
+fn parse_mldsa_alg_id(seq_content: &[u8]) -> Result<MldsaCsrAlg, String> {
     let mut r = DerReader::new(seq_content);
     let (oid_bytes, _) = r.expect_tag(0x06)?;
-    if oid_bytes != OID_ML_DSA_65 {
-        return Err("unsupported AlgorithmIdentifier OID (expected RFC 9881 id-ml-dsa-65)".into());
-    }
+    let alg = if oid_bytes == OID_ML_DSA_44 {
+        MldsaCsrAlg::MlDsa44
+    } else if oid_bytes == OID_ML_DSA_65 {
+        MldsaCsrAlg::MlDsa65
+    } else {
+        return Err(
+            "unsupported AlgorithmIdentifier OID (expected RFC 9881 id-ml-dsa-44 or id-ml-dsa-65)"
+                .into(),
+        );
+    };
     if !r.is_empty() {
         return Err(
-            "RFC 9881 violation: ML-DSA-65 AlgorithmIdentifier parameters MUST be absent".into(),
+            "RFC 9881 violation: ML-DSA AlgorithmIdentifier parameters MUST be absent".into(),
         );
     }
-    Ok(())
+    Ok(alg)
+}
+
+fn verify_mldsa65_alg_id(seq_content: &[u8]) -> Result<(), String> {
+    match parse_mldsa_alg_id(seq_content)? {
+        MldsaCsrAlg::MlDsa65 => Ok(()),
+        MldsaCsrAlg::MlDsa44 => {
+            Err("unsupported AlgorithmIdentifier OID (expected RFC 9881 id-ml-dsa-65)".into())
+        }
+    }
 }
 
 fn parse_x500_name(name_seq: &[u8]) -> Result<DistinguishedName, String> {
@@ -215,8 +286,8 @@ fn parse_csr_attributes(
 }
 
 /// Parses an ASN.1 DER PKCS#10 `CertificationRequest` and cryptographically verifies the
-/// applicant's `ML-DSA-65` Proof-of-Possession signature (`ctx = b""` per RFC 9881).
-pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr, String> {
+/// applicant's `ML-DSA-44` or `ML-DSA-65` Proof-of-Possession signature (`ctx = b""` per RFC 9881).
+pub fn parse_and_verify_mldsa_csr(csr_der: &[u8]) -> Result<VerifiedMldsaCsr, String> {
     let mut top = DerReader::new(csr_der);
     let (outer_seq, _) = top.expect_tag(0x30)?;
     if !top.is_empty() {
@@ -226,18 +297,11 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
     let mut r = DerReader::new(outer_seq);
     let (cri_body, cri_full_der) = r.expect_tag(0x30)?;
     let (sig_alg_body, _) = r.expect_tag(0x30)?;
-    verify_mldsa65_alg_id(sig_alg_body)?;
+    let csr_alg = parse_mldsa_alg_id(sig_alg_body)?;
     let (sig_bitstr, _) = r.expect_tag(0x03)?;
     if !r.is_empty() {
         return Err("trailing elements inside PKCS#10 CertificationRequest".into());
     }
-    if sig_bitstr.len() != 1 + SIG_BYTES || sig_bitstr[0] != 0x00 {
-        return Err(format!(
-            "invalid ML-DSA-65 CSR signature BIT STRING length: {}",
-            sig_bitstr.len()
-        ));
-    }
-    let sig_bytes: [u8; SIG_BYTES] = sig_bitstr[1..].try_into().unwrap();
 
     let mut cr = DerReader::new(cri_body);
     let (ver_bytes, _) = cr.expect_tag(0x02)?;
@@ -250,15 +314,61 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
     let (spki_seq, _) = cr.expect_tag(0x30)?;
     let mut spki_r = DerReader::new(spki_seq);
     let (pk_alg_seq, _) = spki_r.expect_tag(0x30)?;
-    verify_mldsa65_alg_id(pk_alg_seq)?;
+    let pk_alg = parse_mldsa_alg_id(pk_alg_seq)?;
+    if pk_alg != csr_alg {
+        return Err("PKCS#10 CSR signatureAlgorithm does not match SPKI algorithm".into());
+    }
     let (pk_bitstr, _) = spki_r.expect_tag(0x03)?;
     if !spki_r.is_empty() {
         return Err("trailing bytes in CSR SubjectPublicKeyInfo".into());
     }
-    if pk_bitstr.len() != 1 + PK_BYTES || pk_bitstr[0] != 0x00 {
-        return Err("invalid ML-DSA-65 SPKI BIT STRING length in CSR".into());
-    }
-    let subject_pk: [u8; PK_BYTES] = pk_bitstr[1..].try_into().unwrap();
+
+    let subject_key = match csr_alg {
+        MldsaCsrAlg::MlDsa44 => {
+            if sig_bitstr.len() != 1 + ML_DSA_44_SIG_BYTES || sig_bitstr[0] != 0x00 {
+                return Err(format!(
+                    "invalid ML-DSA-44 CSR signature BIT STRING length: {}",
+                    sig_bitstr.len()
+                ));
+            }
+            if pk_bitstr.len() != 1 + ML_DSA_44_PK_BYTES || pk_bitstr[0] != 0x00 {
+                return Err("invalid ML-DSA-44 SPKI BIT STRING length in CSR".into());
+            }
+            let sig_bytes: [u8; ML_DSA_44_SIG_BYTES] = sig_bitstr[1..].try_into().unwrap();
+            let subject_pk: [u8; ML_DSA_44_PK_BYTES] = pk_bitstr[1..].try_into().unwrap();
+            let fips_pk = ml_dsa_44::PublicKey::try_from_bytes(subject_pk)
+                .map_err(|_| "malformed ML-DSA-44 public key in CSR")?;
+            if !fips_pk.verify(cri_full_der, &sig_bytes, b"") {
+                return Err(
+                    "PKCS#10 CSR ML-DSA-44 Proof-of-Possession signature verification FAILED"
+                        .into(),
+                );
+            }
+            CsrSubjectPublicKey::MlDsa44(subject_pk)
+        }
+        MldsaCsrAlg::MlDsa65 => {
+            if sig_bitstr.len() != 1 + SIG_BYTES || sig_bitstr[0] != 0x00 {
+                return Err(format!(
+                    "invalid ML-DSA-65 CSR signature BIT STRING length: {}",
+                    sig_bitstr.len()
+                ));
+            }
+            if pk_bitstr.len() != 1 + PK_BYTES || pk_bitstr[0] != 0x00 {
+                return Err("invalid ML-DSA-65 SPKI BIT STRING length in CSR".into());
+            }
+            let sig_bytes: [u8; SIG_BYTES] = sig_bitstr[1..].try_into().unwrap();
+            let subject_pk: [u8; PK_BYTES] = pk_bitstr[1..].try_into().unwrap();
+            let fips_pk = ml_dsa_65::PublicKey::try_from_bytes(subject_pk)
+                .map_err(|_| "malformed ML-DSA-65 public key in CSR")?;
+            if !fips_pk.verify(cri_full_der, &sig_bytes, b"") {
+                return Err(
+                    "PKCS#10 CSR ML-DSA-65 Proof-of-Possession signature verification FAILED"
+                        .into(),
+                );
+            }
+            CsrSubjectPublicKey::MlDsa65(subject_pk)
+        }
+    };
 
     let mut dns_sans = Vec::new();
     let mut email_sans = Vec::new();
@@ -278,21 +388,43 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
         return Err("trailing bytes in CertificationRequestInfo".into());
     }
 
-    let fips_pk = ml_dsa_65::PublicKey::try_from_bytes(subject_pk)
-        .map_err(|_| "malformed ML-DSA-65 public key in CSR")?;
-    if !fips_pk.verify(cri_full_der, &sig_bytes, b"") {
-        return Err(
-            "PKCS#10 CSR ML-DSA-65 Proof-of-Possession signature verification FAILED".into(),
-        );
-    }
-
-    Ok(VerifiedPkcs10Csr {
+    Ok(VerifiedMldsaCsr {
         subject,
-        subject_pk,
+        subject_key,
         dns_sans,
         email_sans,
         uri_sans,
     })
+}
+
+/// Parses an ASN.1 DER PKCS#10 `CertificationRequest` and cryptographically verifies the
+/// applicant's `ML-DSA-44` Proof-of-Possession signature (`ctx = b""` per RFC 9881).
+pub fn parse_and_verify_mldsa44_csr(csr_der: &[u8]) -> Result<VerifiedMldsaCsr, String> {
+    let parsed = parse_and_verify_mldsa_csr(csr_der)?;
+    match parsed.subject_key {
+        CsrSubjectPublicKey::MlDsa44(_) => Ok(parsed),
+        CsrSubjectPublicKey::MlDsa65(_) => Err(
+            "MTC profiles require an RFC 9881 ML-DSA-44 CSR (OID 2.16.840.1.101.3.4.3.17)".into(),
+        ),
+    }
+}
+
+/// Parses an ASN.1 DER PKCS#10 `CertificationRequest` and cryptographically verifies the
+/// applicant's `ML-DSA-65` Proof-of-Possession signature (`ctx = b""` per RFC 9881).
+pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr, String> {
+    let parsed = parse_and_verify_mldsa_csr(csr_der)?;
+    match parsed.subject_key {
+        CsrSubjectPublicKey::MlDsa65(subject_pk) => Ok(VerifiedPkcs10Csr {
+            subject: parsed.subject,
+            subject_pk,
+            dns_sans: parsed.dns_sans,
+            email_sans: parsed.email_sans,
+            uri_sans: parsed.uri_sans,
+        }),
+        CsrSubjectPublicKey::MlDsa44(_) => Err(
+            "unsupported AlgorithmIdentifier OID (expected RFC 9881 id-ml-dsa-65)".into(),
+        ),
+    }
 }
 
 /// Cryptographically verifies that `cert_der` was signed by `issuer_pk_bytes` (`ML-DSA-65`, `ctx = b""`)

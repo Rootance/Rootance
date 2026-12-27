@@ -67,8 +67,8 @@ flowchart TB
 
 | 证书形态 | ACME 获取方式 | 证明字段（`id-alg-mtcProof`）里装了什么 | 体积与验签耗时 | 适用时机 |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Standalone MTC（独立自包含证书）** | 订单 `finalize` 完成后访问 `GET /acme/cert/{id}`（或 `GET /pki/mtc/{track}/cert/{serial_hex}`）**秒级立即返回**（`200 OK`），响应头附带 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"`（支持 `Accept: application/pem-certificate-chain-with-properties` 返回 `trust_anchor_id` 与 `trust_anchor_groups` 属性） | 通向当前最新树头的默克尔路径 **+** `CA + >= 2` 家独立镜像共签者在 `"subtree/v1\n\0"` 上的 C2SP `0x06` **`ML-DSA-44`** 共签（单签名 `2,420 B`） | 完整 X.509 DER 约 `9.7–10.2 KB`（依然显著小于传统后量子多级签名链 + SCT！） | **第 0 秒即刻上线**：新业务启动无需等待任何地标周期 |
-| **2. Landmark-Relative MTC（0 签名地标相对证书）** | 后台轮询 `GET /acme/cert/{id}/landmark`（或 `GET /pki/mtc/{track}/cert/{serial_hex}?landmark=1`）：地标未覆盖前返回 `202 Accepted` + `Retry-After`；一旦地标推进覆盖该叶子，立即返回 `200 OK` PEM（同样支持 `application/pem-certificate-chain-with-properties`） | **0 个签名！** 仅含覆盖目标叶子的左或右子树区间 `[start, end)` + 若干个 32 字节 SHA-256 兄弟哈希 | 证明仅 **`~300–812 B`（`< 1 KB`）** · 完整证书 DER **`~2.4 KB`** · 验签 **`~1.69 µs`** | **稳态极致性能**：ACME 客户端拿到 `200 OK` 后在后台热替换，享受亚千字节极速握手 |
+| **1. Standalone MTC（独立自包含证书）** | 订单 `finalize` 完成后访问 `GET /acme/cert/{id}`（或 `GET /pki/mtc/{track}/cert/{serial_hex}`）**秒级立即返回**（`200 OK`），响应头附带 `Link: <.../acme/cert/{id}/landmark>; rel="acme-optional-alternate"`（支持 `Accept: application/pem-certificate-chain-with-properties` 返回 `trust_anchor_id` 与 `trust_anchor_groups` 属性） | **`ML-DSA-44`** 叶公钥（`1,312 B`）+ 通向当前最新树头的默克尔路径 **+** `CA + >= 2` 家独立镜像共签者在 `"subtree/v1\n\0"` 上的 C2SP `0x06` **`ML-DSA-44`** 共签（单签名 `2,420 B`） | 完整 X.509 DER 约 `9.1–9.6 KB`（依然显著小于传统后量子多级签名链 + SCT！） | **第 0 秒即刻上线**：新业务启动无需等待任何地标周期 |
+| **2. Landmark-Relative MTC（0 签名地标相对证书）** | 后台轮询 `GET /acme/cert/{id}/landmark`（或 `GET /pki/mtc/{track}/cert/{serial_hex}?landmark=1`）：地标未覆盖前返回 `202 Accepted` + `Retry-After`；一旦地标推进覆盖该叶子，立即返回 `200 OK` PEM（同样支持 `application/pem-certificate-chain-with-properties`） | **0 个签名！** **`ML-DSA-44`** 叶公钥 + 覆盖目标叶子的子树区间 `[start, end)` + 若干个 32 字节 SHA-256 兄弟哈希 | 证明仅 **`~300–812 B`（`< 1 KB`）** · 完整证书 DER **`~1.7–2.2 KB`** · 验签 **`~1.69 µs`** | **稳态极致性能**：ACME 客户端拿到 `200 OK` 后在后台热替换，享受亚千字节极速握手 |
 
 ---
 

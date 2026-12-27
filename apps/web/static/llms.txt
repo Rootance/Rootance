@@ -8,7 +8,7 @@
 - Authority Distinguished Names: `O=Rootance Authority, CN=Rootance Root G1` / `CN=Rootance Issuing CA G1`
 - DNS CAA Identity: `0 issue "rootance.org"` (re-verified within 8 h of ACME finalize)
 - Simplified Chinese Summary: `/llms-zh.txt`
-- [Local Devnet guide](/#quickstart) · [DNS CAA generator](/caa/)
+- [Local Devnet guide](/#quickstart) · [MTC Testnet Sandbox](/sandbox/mtc/) · [DNS CAA generator](/caa/)
 
 ## Core Capabilities
 

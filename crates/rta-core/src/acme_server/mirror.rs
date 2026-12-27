@@ -1246,15 +1246,16 @@ fn read_bounded_http_response(
     max_body_bytes: usize,
     err_prefix: &str,
 ) -> Result<(u16, Vec<u8>, Option<TcpStream>), String> {
-    let refresh_deadline = |s: &TcpStream| -> Result<(), String> {
+    let refresh_deadline = |s: &TcpStream, stage: &str| -> Result<(), String> {
         let rem = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or_else(|| format!("{err_prefix}_DEADLINE_EXCEEDED"))?;
-        s.set_read_timeout(Some(rem)).map_err(|e| e.to_string())
+        s.set_read_timeout(Some(rem))
+            .map_err(|e| format!("{err_prefix}_{stage}_FAILED: {e}"))
     };
     let read_hdr_line = |reader: &mut BufReader<TcpStream>| -> Result<String, String> {
-        refresh_deadline(reader.get_ref())?;
+        refresh_deadline(reader.get_ref(), "READ_HEADER")?;
         let mut buf = Vec::new();
         let n = reader
             .take((MAX_HEADER_LINE_BYTES + 1) as u64)
@@ -1321,7 +1322,7 @@ fn read_bounded_http_response(
     let mut chunk = [0u8; 8192];
     if let Some(expected_len) = content_len {
         while body.len() < expected_len {
-            refresh_deadline(reader.get_ref())?;
+            refresh_deadline(reader.get_ref(), "READ_BODY")?;
             let want = (expected_len - body.len()).min(chunk.len());
             let n = reader
                 .read(&mut chunk[..want])
@@ -1333,7 +1334,7 @@ fn read_bounded_http_response(
         }
     } else {
         loop {
-            refresh_deadline(reader.get_ref())?;
+            refresh_deadline(reader.get_ref(), "READ_BODY")?;
             let n = reader
                 .read(&mut chunk)
                 .map_err(|e| format!("{err_prefix}_READ_BODY_FAILED: {e}"))?;
@@ -1371,7 +1372,7 @@ pub(super) fn call_external_mirror_cosigner(
             .checked_duration_since(Instant::now())
             .ok_or_else(|| format!("MIRROR_RPC_DEADLINE_EXCEEDED({})", endpoint.operator_org))?;
         s.set_write_timeout(Some(rem.min(Duration::from_secs(5))))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("MIRROR_RPC_WRITE_FAILED({}): {e}", endpoint.operator_org))?;
         s.write_all(hdr.as_bytes())
             .and_then(|()| s.write_all(req_cbor))
             .map_err(|e| format!("MIRROR_RPC_WRITE_FAILED({}): {e}", endpoint.operator_org))?;
@@ -1444,7 +1445,7 @@ impl MirrorSource {
                 .checked_duration_since(Instant::now())
                 .ok_or("MIRROR_HTTP_DEADLINE_EXCEEDED")?;
             s.set_write_timeout(Some(remaining.min(Duration::from_secs(5))))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("MIRROR_HTTP_WRITE_FAILED: {e}"))?;
             s.write_all(req.as_bytes())
                 .map_err(|e| format!("MIRROR_HTTP_WRITE_FAILED: {e}"))?;
             let (status, body, idle) = read_bounded_http_response(

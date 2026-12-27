@@ -23,10 +23,10 @@ use crate::ring::{ct_eq_bytes, PK_BYTES, SIG_BYTES};
 use crate::time_util::format_x509_time_from_unix;
 use crate::x509::{
     der_bit_string, der_bool, der_octet_string, der_oid, der_seq, der_set, der_tlv, der_uint_u64,
-    der_utf8_string, encode_spki_ml_dsa_65, encode_x509_time, from_pem, to_pem, OID_AD_CA_ISSUERS,
-    OID_EXT_AIA, OID_EXT_AKI, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_CDP, OID_EXT_EKU,
-    OID_EXT_KEY_USAGE, OID_EXT_SAN, OID_EXT_SKI, OID_KP_CLIENT_AUTH, OID_KP_EMAIL_PROTECTION,
-    OID_KP_SERVER_AUTH, OID_ML_DSA_65,
+    der_utf8_string, encode_spki_ml_dsa_44, encode_spki_ml_dsa_65, encode_x509_time, from_pem,
+    to_pem, OID_AD_CA_ISSUERS, OID_EXT_AIA, OID_EXT_AKI, OID_EXT_BASIC_CONSTRAINTS, OID_EXT_CDP,
+    OID_EXT_EKU, OID_EXT_KEY_USAGE, OID_EXT_SAN, OID_EXT_SKI, OID_KP_CLIENT_AUTH,
+    OID_KP_EMAIL_PROTECTION, OID_KP_SERVER_AUTH, OID_ML_DSA_65,
 };
 use cbor2::Cbor;
 use core::cmp::Ordering;
@@ -99,6 +99,11 @@ pub const OID_RDNA_UNSIGNED_RFC9925: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x0
 
 /// NIST CSOR OID for pure `id-ml-dsa-44` (`2.16.840.1.101.3.4.3.17`, RFC 9881).
 pub const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
+
+/// Exact DER `AlgorithmIdentifier` for pure `ML-DSA-44` (`2.16.840.1.101.3.4.3.17`, parameters ABSENT; `13` bytes).
+pub const DER_ALG_ID_ML_DSA_44: [u8; 13] = [
+    0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11,
+];
 
 /// Exact DER `AlgorithmIdentifier` for pure `ML-DSA-65` (`2.16.840.1.101.3.4.3.18`, parameters ABSENT; `13` bytes).
 pub const DER_ALG_ID_ML_DSA_65: [u8; 13] = [
@@ -1920,6 +1925,33 @@ pub struct MtcLeafCertParams {
 }
 
 impl MtcLeafCertParams {
+    /// Convenience constructor for an `ML-DSA-44` Track A public TLS server leaf certificate.
+    pub fn track_a_tls_server_mldsa44(
+        ca_id: TrustAnchorId,
+        subject_der: Vec<u8>,
+        subject_pk: &[u8; ML_DSA_44_PK_BYTES],
+        dns_sans: Vec<String>,
+        ip_sans: Vec<IpAddr>,
+        not_before_unix: u64,
+        not_after_unix: u64,
+    ) -> Self {
+        Self {
+            ca_id,
+            track: MtcCaTrack::TrackAPublicWebPki,
+            subject_der,
+            not_before_unix,
+            not_after_unix,
+            spki_der: encode_spki_ml_dsa_44(subject_pk),
+            dns_sans,
+            ip_sans,
+            uri_sans: Vec::new(),
+            email_sans: Vec::new(),
+            eku_oids: vec![OID_KP_SERVER_AUTH.to_vec()],
+            crl_dp_url: None,
+            ca_issuers_url: None,
+        }
+    }
+
     /// Convenience constructor for an `ML-DSA-65` Track A public TLS server leaf certificate.
     pub fn track_a_tls_server_mldsa65(
         ca_id: TrustAnchorId,
@@ -2559,6 +2591,22 @@ pub fn extract_mtc_x509_serial_and_spki(cert_der: &[u8]) -> Result<(u64, Vec<u8>
     let _ = tr.expect_tag(0x30)?; // subject
     let (_, spki_tlv) = tr.expect_tag(0x30)?;
     Ok((serial, spki_tlv.to_vec()))
+}
+
+/// Extracts `(serial_u64, ml_dsa_44_pk)` from an `id-alg-mtcProof` leaf certificate for
+/// certificate-key-signed revocation flows using an `ML-DSA-44` subject key.
+pub fn extract_mtc_x509_serial_and_mldsa44_pk(
+    cert_der: &[u8],
+) -> Result<(u64, [u8; ML_DSA_44_PK_BYTES]), String> {
+    let (serial, spki_tlv) = extract_mtc_x509_serial_and_spki(cert_der)?;
+    let (alg_tlv, key_bytes) = extract_spki_alg_and_key_bytes(&spki_tlv)?;
+    if alg_tlv != DER_ALG_ID_ML_DSA_44 {
+        return Err("MTC_CERT_SPKI_NOT_ML_DSA_44".into());
+    }
+    let pk: [u8; ML_DSA_44_PK_BYTES] = key_bytes
+        .try_into()
+        .map_err(|_| "INVALID_ML_DSA_44_PK_LEN_IN_MTC".to_string())?;
+    Ok((serial, pk))
 }
 
 /// Extracts `(serial_u64, ml_dsa_65_pk)` from an `id-alg-mtcProof` leaf certificate for

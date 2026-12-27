@@ -842,7 +842,7 @@ def main():
             code, hdrs, _ = http_req("POST", mtc_ch["url"], sign_jws_pq(new_pq_sk, mtc_ch["url"], nonce, {}, kid=es_kid), "application/jose+json")
             assert code == 200
             nonce = get_header_ci(hdrs, "Replay-Nonce")
-            mtc_leaf_sk = mldsa.MLDSA65PrivateKey.generate()
+            mtc_leaf_sk = mldsa.MLDSA44PrivateKey.generate()
             mtc_csr = build_mldsa65_csr_der(mtc_leaf_sk, hostname, [hostname])
             code, hdrs, body = http_req("POST", mtc_ord["finalize"], sign_jws_pq(new_pq_sk, mtc_ord["finalize"], nonce, {"csr": b64u(mtc_csr)}, kid=es_kid), "application/jose+json")
             assert code == 200, body

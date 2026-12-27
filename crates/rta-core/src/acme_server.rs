@@ -51,7 +51,10 @@ use crate::committee::{
     compute_mldsa_share_commitment, mldsa_share_from_u64, mldsa_share_to_u64,
     vetkd_share_from_vault_bytes, vetkd_share_to_vault_bytes, ThresholdKeySlot,
 };
-use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
+use crate::csr::{
+    parse_and_verify_mldsa_csr, verify_and_extract_x509_cert_serial_and_pk, CsrSubjectPublicKey,
+    VerifiedMldsaCsr,
+};
 use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
 use crate::system_ops::{GatewayFeeRecord, SystemOp};
 use crate::fast_plane::{
@@ -71,7 +74,8 @@ use crate::mtc_plants::{
     build_unsigned_mtc_ca_certificate_der_with_log_prefix, cert_smt_key,
     compute_rolling_mtc_ca_serial_bounds, decode_mtc_serial,
     encode_mtc_revocation_status_signing_payload, encode_mtc_serial,
-    extract_mtc_x509_serial_and_mldsa65_pk, extract_mtc_x509_serial_and_spki,
+    extract_mtc_x509_serial_and_mldsa44_pk, extract_mtc_x509_serial_and_mldsa65_pk,
+    extract_mtc_x509_serial_and_spki,
     extract_x509_aki_and_der_serial_content, find_covering_subtrees,
     format_mtc_pem_with_properties, is_valid_subtree_in_tree, leaf_or_mtc_cert_smt_key,
     mtc_issuer_ski_20, sign_cosigned_subtree_mldsa44, verify_mtc_certificate,
@@ -80,7 +84,7 @@ use crate::mtc_plants::{
     MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcLogEntryPayload, MtcVerifierContext,
     RevokedSerialRange, TbsCertLogEntryParams, TbsCertificateLogEntry, TrustAnchorId,
     TrustedCosignerKey, CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
-    DER_ALG_ID_ML_DSA_65, ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES, ML_DSA_44_SK_BYTES,
+    ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES, ML_DSA_44_SK_BYTES,
     MTC_MAX_LOOKAHEAD_GENERATIONS, MTC_MIN_SERIAL, MTC_REVOCATION_STATUS_TTL_SECS, QTN_DEFAULT_PEN,
 };
 use crate::p2p_node::{
@@ -116,9 +120,9 @@ use crate::time_util::{
 };
 use crate::x509::{
     assemble_x509_certificate_der, assemble_x509_crl_der, build_tbs_certificate_der,
-    build_tbs_crl_der, compute_ski_20, encode_spki_ml_dsa_65, generate_random_serial_16, to_pem,
-    validate_subscriber_revocation_reason, CertProfile, DistinguishedName, RevokedEntry,
-    TbsCertParams,
+    build_tbs_crl_der, compute_ski_20, encode_spki_ml_dsa_44, encode_spki_ml_dsa_65,
+    generate_random_serial_16, to_pem, validate_subscriber_revocation_reason, CertProfile,
+    DistinguishedName, RevokedEntry, TbsCertParams,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -497,6 +501,28 @@ impl AcmeJwk {
             x: Some(URL_SAFE_NO_PAD.encode(x)),
             y: Some(URL_SAFE_NO_PAD.encode(y)),
         })
+    }
+
+    pub fn decode_mldsa44_cert_key(&self) -> Result<[u8; ML_DSA_44_PK_BYTES], String> {
+        if self.kty != "AKP" || self.alg.as_deref() != Some("ML-DSA-44") {
+            return Err("AKP JWK requires alg='ML-DSA-44' for MTC certificate self-revocation".into());
+        }
+        let pub_b64 = self
+            .pub_b64
+            .as_deref()
+            .ok_or("AKP JWK missing 'pub' parameter")?;
+        let raw = URL_SAFE_NO_PAD
+            .decode(pub_b64)
+            .map_err(|_| "invalid base64url in AKP JWK 'pub'")?;
+        let arr: [u8; ML_DSA_44_PK_BYTES] = raw.as_slice().try_into().map_err(|_| {
+            format!(
+                "expected {}B ML-DSA-44 public key in JWK",
+                ML_DSA_44_PK_BYTES
+            )
+        })?;
+        ml_dsa_44::PublicKey::try_from_bytes(arr)
+            .map_err(|_| "malformed ML-DSA-44 public key")?;
+        Ok(arr)
     }
 
     pub fn decode_key(&self) -> Result<DecodedAcmeKey, String> {
@@ -952,7 +978,7 @@ pub struct SettledMtcOrderProgress {
     #[cbor(key = 8)]
     pub spki_der: ByteBuf,
     #[cbor(key = 9)]
-    pub subject_pk: ByteArray<PK_BYTES>,
+    pub subject_pk: ByteBuf,
     #[cbor(key = 10)]
     pub not_before_unix: u64,
     #[cbor(key = 11)]
@@ -1134,7 +1160,7 @@ pub use bootstrap::*;
 use checkpoint::{complete_settled_mtc_order_parallel, ensure_checkpoint, CheckpointFor};
 use checkpoint::CheckpointFlight;
 use http::*;
-use jws::{verify_acme_jws, VerifiedJwsCaller};
+use jws::{verify_acme_jws, verify_acme_jws_with_cert_keys, VerifiedJwsCaller};
 pub use mirror::*;
 use persistence::{persist_unlocked, replay_gateway_wal_if_exists, GatewayWalTracker};
 use routes::*;
@@ -1296,7 +1322,7 @@ pub(crate) struct StagedMtcFinalizeItem {
     pub(crate) entry_tls: Vec<u8>,
     pub(crate) spki_der: Vec<u8>,
     pub(crate) spki_sha256: Hash256,
-    pub(crate) subject_pk: [u8; PK_BYTES],
+    pub(crate) subject_pk: Vec<u8>,
     pub(crate) outcome: Arc<(Mutex<Option<Result<(), String>>>, std::sync::Condvar)>,
 }
 
@@ -1730,6 +1756,10 @@ impl AcmeGatewayState {
                     return Ok(spki);
                 }
             }
+        }
+        if meta.subject_pk.len() == ML_DSA_44_PK_BYTES {
+            let pk_arr: [u8; ML_DSA_44_PK_BYTES] = meta.subject_pk.as_slice().try_into().unwrap();
+            return Ok(encode_spki_ml_dsa_44(&pk_arr));
         }
         if meta.subject_pk.len() == PK_BYTES {
             let pk_arr: [u8; PK_BYTES] = meta.subject_pk.as_slice().try_into().unwrap();
@@ -2574,6 +2604,8 @@ fn directory(
             },
             "profiles": profiles_json,
             "pqSignatureSuite": "FIPS-204 ML-DSA-65 (RFC 9881 OID 2.16.840.1.101.3.4.3.18; JOSE/COSE RFC 9964)",
+            "mtcLeafSignatureSuite": "FIPS-204 ML-DSA-44 (RFC 9881 OID 2.16.840.1.101.3.4.3.17)",
+            "mtcCosignerSignatureSuite": "FIPS-204 ML-DSA-44 (C2SP 0x06 signed-note)",
             "fastConsensusPlane": "43-of-64 Lattice BFT (Q_C=2^52-4095, N=2560, >=128-bit PQ)",
             "vetKdPlane": "Module-MP12 Offline FO-IBE + KoalaBear STARK Threshold Extraction (Q_MP12=1073479681, N=256)",
             "cqrpMtcTreeHead": format!("{}/pki/mtc/tree-head", base_url),
@@ -2660,12 +2692,39 @@ fn handle_http_connection(
     }
 }
 
+fn is_public_read_cors_path(path: &str) -> bool {
+    path.starts_with("/mtc/")
+        || path.starts_with("/pki/mtc/")
+        || path == "/acme/directory"
+        || path.starts_with("/acme/renewal-info/")
+        || (path.starts_with("/acme/cert/") && path.ends_with("/landmark"))
+}
+
 fn dispatch_single_http_request(
     mut stream: &mut ResponseBuf,
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
     mtc_http_view: &Arc<RwLock<MtcDualTrackTiledStore>>,
 ) {
+    let read_cors = is_public_read_cors_path(&req.path)
+        && matches!(req.method.as_str(), "GET" | "HEAD" | "OPTIONS");
+    http::set_http_read_cors_for_current_request(read_cors);
+    if req.method == "OPTIONS" && read_cors {
+        write_http_response(
+            &mut stream,
+            204,
+            "No Content",
+            "text/plain",
+            &[
+                ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS".into()),
+                ("Access-Control-Allow-Headers", "Accept, Content-Type".into()),
+                ("Access-Control-Max-Age", "86400".into()),
+            ],
+            b"",
+        );
+        return;
+    }
+
     // Lock-free `C2SP mtc-tlog@v0.2.0` / `tlog-tiles@v1.0.0` static & cacheable endpoints
     // (`/mtc/{track}/{log_no}/{checkpoint,landmarks,consistency,tile/*}`, `M02`, `M03`, `M07`):
     // Served directly from `mtc_http_view` so external HTTP Mirror Cosigners can pull tiles and

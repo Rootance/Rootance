@@ -207,8 +207,14 @@ impl Chain {
                 ..
             } => {
                 if let Some(ref raw_spki) = spki_der {
-                    let (_alg_tlv, actual_sha256, _ski) =
+                    let (alg_tlv, actual_sha256, _ski) =
                         crate::mtc_plants::validate_and_extract_leaf_spki_der(raw_spki)?;
+                    if alg_tlv != crate::mtc_plants::DER_ALG_ID_ML_DSA_44 {
+                        return Err(
+                            "MTC_SPKI_ML_DSA_44_REQUIRED: MTC leaf certificates require RFC 9881 ML-DSA-44 SPKI (OID 2.16.840.1.101.3.4.3.17)"
+                                .into(),
+                        );
+                    }
                     if actual_sha256 != **spki_sha256 {
                         return Err(
                             "MTC_SPKI_SHA256_MISMATCH: SHA-256(spki_der) != spki_sha256".into()
@@ -358,6 +364,12 @@ impl Chain {
                     Some(ref raw_spki) => {
                         let (alg_tlv, actual_sha256, ski) =
                             crate::mtc_plants::validate_and_extract_leaf_spki_der(raw_spki)?;
+                        if alg_tlv != crate::mtc_plants::DER_ALG_ID_ML_DSA_44 {
+                            return Err(
+                                "MTC_SPKI_ML_DSA_44_REQUIRED: MTC leaf certificates require RFC 9881 ML-DSA-44 SPKI (OID 2.16.840.1.101.3.4.3.17)"
+                                    .into(),
+                            );
+                        }
                         if actual_sha256 != *spki_sha256 {
                             return Err(
                                 "MTC_SPKI_SHA256_MISMATCH: SHA-256(spki_der) != spki_sha256".into(),
@@ -365,7 +377,7 @@ impl Chain {
                         }
                         (alg_tlv, Some(ski))
                     }
-                    None => (DER_ALG_ID_ML_DSA_65.to_vec(), None),
+                    None => (crate::mtc_plants::DER_ALG_ID_ML_DSA_44.to_vec(), None),
                 };
                 let issuer_ca_id = mtc_track.ca_id(QTN_DEFAULT_PEN);
                 let tbs_entry = TbsCertLogEntryParams {

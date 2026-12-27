@@ -14,7 +14,7 @@ use rta_core::mtc_plants::{
     build_unsigned_mtc_ca_certificate_der, sign_cosigned_subtree_mldsa44, verify_mtc_certificate,
     CosignedSubtree, MtcAuthMode, MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy,
     MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcVerifierContext, TbsCertLogEntryParams,
-    TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
+    TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_44, MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
     TRACK_A_MAX_SERIAL,
 };
 use rta_core::pki_chain::{DAcmeReplicaAttestation, PkiBlockchain};
@@ -24,7 +24,7 @@ use rta_core::pq_vetkd::{
 use rta_core::ring::os_seeded_rng;
 use rta_core::system_ops::SystemOp;
 use rta_core::time_util::{unix_now_secs, x509_now_utc};
-use rta_core::x509::{encode_spki_ml_dsa_65, to_pem, DistinguishedName};
+use rta_core::x509::{encode_spki_ml_dsa_44, encode_spki_ml_dsa_65, to_pem, DistinguishedName};
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -128,7 +128,11 @@ fn export_webpki_and_mtc_artifacts() {
     let (m2_pk, m2_sk) = ml_dsa_44::KG::keygen_from_seed(&m2_seed);
     let m1_id = TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap();
     let m2_id = TrustAnchorId::from_arc_list(&[56_557, 1]).unwrap();
-    let active_spki_der = encode_spki_ml_dsa_65(&active_pk);
+    let mut mtc_leaf_seed = [0u8; 32];
+    rng.fill(&mut mtc_leaf_seed);
+    let (mtc_leaf_pk, _) = ml_dsa_44::KG::keygen_from_seed(&mtc_leaf_seed);
+    let active_spki_der = encode_spki_ml_dsa_44(&mtc_leaf_pk.into_bytes());
+    let mtc_leaf_spki_hash: [u8; 32] = Sha256::digest(&active_spki_der).into();
     let tbs_entry = (TbsCertLogEntryParams {
         issuer_ca_id: ca_id.clone(),
         track: track_a,
@@ -139,8 +143,8 @@ fn export_webpki_and_mtc_artifacts() {
         ip_sans: vec![],
         uri_sans: vec![],
         email_sans: vec![],
-        spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
-        spki_sha256: active_spki_hash,
+        spki_alg_tlv: DER_ALG_ID_ML_DSA_44.to_vec(),
+        spki_sha256: mtc_leaf_spki_hash,
         subject_key_id: None,
         authority_key_id: None,
         aia_ca_issuers_url: None,

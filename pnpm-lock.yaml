@@ -7,6 +7,10 @@ settings:
 importers:
 
   apps/web:
+    dependencies:
+      '@noble/post-quantum':
+        specifier: 0.8.0
+        version: 0.8.0
     devDependencies:
       '@eslint/js':
         specifier: ^10.0.1

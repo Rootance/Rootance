@@ -435,3 +435,168 @@ html[data-motion='on'] .rta-smt-bar {
 		outline: 3px solid Highlight;
 	}
 }
+
+/* Single-row horizontally scrollable tablist with scroll-driven edge fades (`tabs` guide) */
+@property --fade-start {
+	syntax: '<length>';
+	inherits: false;
+	initial-value: 0px;
+}
+
+@property --fade-end {
+	syntax: '<length>';
+	inherits: false;
+	initial-value: 0px;
+}
+
+@keyframes rta-reveal-fade-start {
+	to {
+		--fade-start: var(--fade-size);
+	}
+}
+
+@keyframes rta-hide-fade-end {
+	from {
+		--fade-end: var(--fade-size);
+	}
+}
+
+.rta-tablist-scroll {
+	display: flex;
+	flex-wrap: nowrap;
+	overflow-x: auto;
+	scroll-snap-type: inline proximity;
+	scroll-padding-inline: 2.25rem;
+	scrollbar-width: none;
+	--fade-size: 2.25rem;
+	mask:
+		linear-gradient(black, black) no-clip subtract,
+		linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+		linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+	animation:
+		rta-reveal-fade-start linear both,
+		rta-hide-fade-end linear both;
+	animation-timeline: scroll(self inline);
+	animation-range:
+		0 var(--fade-size),
+		calc(100% - var(--fade-size)) 100%;
+	transition:
+		--fade-start 0.2s,
+		--fade-end 0.2s;
+}
+
+.rta-tablist-scroll::-webkit-scrollbar {
+	display: none;
+}
+
+.rta-tablist-scroll.more-start {
+	--fade-start: var(--fade-size);
+}
+
+.rta-tablist-scroll.more-end {
+	--fade-end: var(--fade-size);
+}
+
+.rta-tab-trigger {
+	position: relative;
+	flex: none;
+	scroll-snap-align: start;
+}
+
+.rta-tab-trigger:is([aria-selected='true'], [data-state='active'])::after {
+	content: '';
+	position: absolute;
+	inset: auto 0 0;
+	border-block-end: 2px solid var(--color-gold);
+}
+
+/* Responsive data table with sticky headers & container-query stacked cards (`responsive-table` guide) */
+.rta-table-wrap {
+	overflow: auto;
+	max-inline-size: 100%;
+	container-type: inline-size;
+}
+
+.rta-table-wrap table {
+	width: 100%;
+	border-collapse: separate;
+	border-spacing: 0;
+}
+
+.rta-table-wrap thead {
+	position: sticky;
+	inset-block-start: 0;
+	z-index: 1;
+	background: var(--color-basalt-deep);
+}
+
+.rta-table-wrap tbody th {
+	position: sticky;
+	inset-inline-start: 0;
+	background: var(--color-titanium);
+	text-align: left;
+}
+
+@container (width < 600px) {
+	.rta-table-wrap table,
+	.rta-table-wrap thead,
+	.rta-table-wrap tbody,
+	.rta-table-wrap tr,
+	.rta-table-wrap th,
+	.rta-table-wrap td {
+		display: block;
+	}
+
+	.rta-table-wrap thead {
+		display: none;
+	}
+
+	.rta-table-wrap tbody tr {
+		margin-block-end: 0.75rem;
+		border: 1px solid var(--color-line);
+		border-radius: var(--radius-rta);
+		background: var(--color-basalt-deep);
+		overflow: hidden;
+	}
+
+	.rta-table-wrap tbody th {
+		position: sticky;
+		inset-block-start: 0;
+		z-index: 2;
+		background: var(--color-titanium);
+		border-bottom: 1px solid var(--color-line);
+		padding: 0.6rem 0.75rem;
+	}
+
+	.rta-table-wrap tbody td {
+		border-bottom: 1px solid var(--color-line);
+		padding: 0.5rem 0.75rem;
+	}
+
+	.rta-table-wrap tbody td:last-child {
+		border-bottom: none;
+	}
+
+	.rta-table-wrap tbody td[data-label]::before {
+		content: attr(data-label) ': ';
+		display: inline-block;
+		margin-inline-end: 0.35rem;
+		font-family: var(--font-mono);
+		font-size: 0.75rem;
+		color: var(--color-slate);
+	}
+}
+
+/* Deferred post-interaction form validation (`validate-input-after-interaction` guide) */
+.rta-validated-input:is(:user-invalid, .rta-user-invalid) {
+	border-color: var(--color-coral);
+	background-color: var(--color-coral-tint);
+}
+
+.rta-validated-input:is(:user-invalid, .rta-user-invalid) + .rta-field-error {
+	display: block;
+}
+
+.rta-field-error {
+	display: none;
+}

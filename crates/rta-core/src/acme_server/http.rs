@@ -3,10 +3,15 @@ use std::cell::Cell;
 
 thread_local! {
     static HTTP_CONN_KEEP_ALIVE: Cell<bool> = const { Cell::new(false) };
+    static HTTP_READ_CORS: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn set_http_keep_alive_for_current_request(keep_alive: bool) {
     HTTP_CONN_KEEP_ALIVE.with(|c| c.set(keep_alive));
+}
+
+pub(super) fn set_http_read_cors_for_current_request(enabled: bool) {
+    HTTP_READ_CORS.with(|c| c.set(enabled));
 }
 
 pub(super) fn take_http_keep_alive_after_response() -> bool {
@@ -400,14 +405,20 @@ pub(super) fn write_http_response(
     } else {
         "Connection: close\r\n"
     };
+    let cors_hdr = if HTTP_READ_CORS.with(|c| c.replace(false)) {
+        "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Replay-Nonce, Link, Location, Retry-After, X-MTC-Landmark-Number\r\n"
+    } else {
+        ""
+    };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}{}{}",
         status_code,
         status_text,
         content_type,
         body.len(),
         default_cc,
-        conn_hdr
+        conn_hdr,
+        cors_hdr
     );
     for (k, v) in extra_headers {
         let safe_v = v.replace(['\r', '\n'], "");

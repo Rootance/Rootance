@@ -77,6 +77,12 @@
 							<ArrowDown class="text-slate" />
 						</a>
 					</li>
+					<li>
+						<a href="/sandbox/mtc" class={linkCls}>
+							<span>{m.nav.sandbox}</span>
+							<ArrowRight class="size-3.5 text-gold" />
+						</a>
+					</li>
 					<li id="caa">
 						<a href="/caa" class={linkCls}>
 							<span>{m.tool.caa}</span>

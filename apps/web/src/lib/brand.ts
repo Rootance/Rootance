@@ -1,6 +1,7 @@
 import type { Locale } from '$lib/i18n/locales'
 
 export const SITE_ORIGIN = 'https://rootance.org'
+export const TESTNET_ORIGIN = 'https://testnet.rootance.net'
 export const CAA_HOST = 'rootance.org'
 export const GITHUB_REPO_URL = 'https://github.com/Rootance/rootance'
 export const GITHUB_BRAND_URL = `${GITHUB_REPO_URL}/tree/main/brand`

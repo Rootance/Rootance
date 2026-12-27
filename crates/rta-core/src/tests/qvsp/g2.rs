@@ -371,9 +371,11 @@ fn mtc_with_quorum(
 ) -> SignedPasskeyTx {
     use crate::{
         pki_chain::{DAcmeReplicaAttestation, RootTrack},
-        x509::encode_spki_ml_dsa_65,
+        x509::encode_spki_ml_dsa_44,
     };
-    let der = encode_spki_ml_dsa_65(&ml_dsa_65::KG::keygen_from_seed(&[71; 32]).0.into_bytes());
+    let der = encode_spki_ml_dsa_44(
+        &fips204::ml_dsa_44::KG::keygen_from_seed(&[71; 32]).0.into_bytes(),
+    );
     let sha: [u8; 32] = Sha256::digest(&der).into();
     let attestations = sks
         .iter()

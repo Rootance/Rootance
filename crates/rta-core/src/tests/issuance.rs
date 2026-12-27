@@ -1,5 +1,14 @@
 use super::*;
 
+fn keygen_ml_dsa_44(
+    rng: &mut impl rand::Rng,
+) -> (fips204::ml_dsa_44::PublicKey, fips204::ml_dsa_44::PrivateKey) {
+    use fips204::traits::KeyGen;
+    let mut seed = [0u8; 32];
+    rng.fill(&mut seed);
+    fips204::ml_dsa_44::KG::keygen_from_seed(&seed)
+}
+
 #[test]
 fn test_wave4_vetkd_identity_scopes_and_block_replay() {
     use crate::pq_vetkd::{
@@ -455,7 +464,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     );
     assert_eq!(c_ch, 200);
 
-    // 3. Build minimal-DER ML-DSA-65 CSR and finalize `mtc` order
+    // 3. Verify ML-DSA-65 CSR is rejected on MTC profiles (`badCSR`), then finalize with ML-DSA-44 CSR!
     let der_tlv = |tag: u8, content: &[u8]| -> Vec<u8> {
         let mut out = vec![tag];
         let len = content.len();
@@ -469,8 +478,55 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         out.extend_from_slice(content);
         out
     };
-    let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(&mut rng);
-    let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+    let build_mtc_csr_65 = |rng: &mut ChaCha20Rng| -> Vec<u8> {
+        let (pk65, sk65) = keygen_ml_dsa_65(rng);
+        let spki65 = encode_spki_ml_dsa_65(&pk65.into_bytes());
+        let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+        atv.extend_from_slice(&der_tlv(0x0c, b"mtc.qtn.example"));
+        let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
+        let mut cri_body = vec![0x02, 0x01, 0x00];
+        cri_body.extend_from_slice(&subject);
+        cri_body.extend_from_slice(&spki65);
+        let san_val = der_tlv(0x30, &der_tlv(0x82, b"mtc.qtn.example"));
+        let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+        ext.extend_from_slice(&der_tlv(0x04, &san_val));
+        let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
+        let mut attr = vec![0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+        attr.extend_from_slice(&der_tlv(0x31, &exts));
+        cri_body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &attr)));
+        let cri = der_tlv(0x30, &cri_body);
+        let sig = sk65.try_sign(&cri, b"").unwrap();
+        let mut sig_bs = vec![0x00];
+        sig_bs.extend_from_slice(&sig);
+        let mut csr_body = cri;
+        csr_body.extend_from_slice(&crate::mtc_plants::DER_ALG_ID_ML_DSA_65);
+        csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
+        der_tlv(0x30, &csr_body)
+    };
+    let wrong_csr_payload = format!(
+        r#"{{"csr":"{}"}}"#,
+        URL_SAFE_NO_PAD.encode(&build_mtc_csr_65(&mut rng))
+    );
+    let (c_wrong, _, wrong_body) = http_req(
+        "POST",
+        &finalize_path,
+        "application/jose+json",
+        &sign_jws(&finalize_path, Some(&kid), Some(&wrong_csr_payload)),
+    );
+    assert_eq!(c_wrong, 403, "ML-DSA-65 CSR must be rejected on MTC profile: {}", String::from_utf8_lossy(&wrong_body));
+    assert!(String::from_utf8_lossy(&wrong_body).contains("ML-DSA-44"));
+
+    // Verify read-only CORS headers & OPTIONS preflight on public MTC/directory routes
+    let (c_opt, opt_hdrs, _) = http_req("OPTIONS", "/pki/mtc/tree-head", "text/plain", b"");
+    assert_eq!(c_opt, 204);
+    assert!(opt_hdrs.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+    let (c_dir, dir_hdrs, dir_body) = http_req("GET", "/acme/directory", "application/json", b"");
+    assert_eq!(c_dir, 200);
+    assert!(dir_hdrs.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+    assert!(String::from_utf8_lossy(&dir_body).contains("ML-DSA-44"));
+
+    let (leaf_pk, leaf_sk) = keygen_ml_dsa_44(&mut rng);
+    let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk.into_bytes());
     let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
     atv.extend_from_slice(&der_tlv(0x0c, b"mtc.qtn.example"));
     let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
@@ -489,7 +545,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     let mut sig_bs = vec![0x00];
     sig_bs.extend_from_slice(&csr_sig);
     let mut csr_body = cri;
-    csr_body.extend_from_slice(&[0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]);
+    csr_body.extend_from_slice(&crate::mtc_plants::DER_ALG_ID_ML_DSA_44);
     csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
     let csr_der = der_tlv(0x30, &csr_body);
 
@@ -975,7 +1031,7 @@ fn test_mtc_dual_track_atomic_rollback_and_ledger_undo_restores_max_not_after() 
 #[test]
 fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() {
     use crate::mtc_plants::{verify_mtc_certificate, MtcAuthMode, MtcCaTrack};
-    use crate::x509::{encode_spki_ml_dsa_65, from_pem};
+    use crate::x509::from_pem;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use fips204::traits::Signer;
     use rand::SeedableRng;
@@ -1202,8 +1258,8 @@ fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() 
         );
         assert_eq!(c_ch, 200);
 
-        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(&mut rng);
-        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_44(&mut rng);
+        let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk.into_bytes());
         let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
         atv.extend_from_slice(&der_tlv(0x0c, domain.as_bytes()));
         let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
@@ -1222,7 +1278,7 @@ fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() 
         let mut sig_bs = vec![0x00];
         sig_bs.extend_from_slice(&csr_sig);
         let mut csr_body = cri;
-        csr_body.extend_from_slice(&[0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]);
+        csr_body.extend_from_slice(&crate::mtc_plants::DER_ALG_ID_ML_DSA_44);
         csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
         let csr_der = der_tlv(0x30, &csr_body);
         let fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&csr_der));
@@ -1577,8 +1633,8 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     assert_eq!(c_ch, 200);
 
     let build_csr = |cn_opt: Option<&str>, dns_opt: Option<&str>, uri_opt: Option<&str>, rng: &mut ChaCha20Rng| -> Vec<u8> {
-        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(rng);
-        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_44(rng);
+        let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk.into_bytes());
         let subject = if let Some(cn) = cn_opt {
             let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
             atv.extend_from_slice(&der_tlv(0x0c, cn.as_bytes()));
@@ -1608,9 +1664,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
         let mut sig_bs = vec![0x00];
         sig_bs.extend_from_slice(&csr_sig);
         let mut csr_body = cri;
-        csr_body.extend_from_slice(&[
-            0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
-        ]);
+        csr_body.extend_from_slice(&crate::mtc_plants::DER_ALG_ID_ML_DSA_44);
         csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
         der_tlv(0x30, &csr_body)
     };
@@ -2069,7 +2123,7 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
         DEFAULT_DEVNET_OPERATOR_TOKEN,
     };
     use crate::mtc_plants::{verify_mtc_certificate, MtcAuthMode, MtcCaTrack};
-    use crate::x509::{encode_spki_ml_dsa_65, from_pem};
+    use crate::x509::from_pem;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
     use fips204::traits::{SerDes, Signer};
@@ -2383,8 +2437,8 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
         );
         assert_eq!(c_ch, 200);
 
-        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(&mut rng);
-        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_44(&mut rng);
+        let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk.into_bytes());
         let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
         atv.extend_from_slice(&der_tlv(0x0c, domain.as_bytes()));
         let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
@@ -2403,9 +2457,7 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
         let mut sig_bs = vec![0x00];
         sig_bs.extend_from_slice(&csr_sig);
         let mut csr_body = cri;
-        csr_body.extend_from_slice(&[
-            0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
-        ]);
+        csr_body.extend_from_slice(&crate::mtc_plants::DER_ALG_ID_ML_DSA_44);
         csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
         let csr_der = der_tlv(0x30, &csr_body);
         let fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&csr_der));
@@ -2555,8 +2607,8 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
         .next()
         .unwrap()
         .clone();
-    let (key, _) = keygen_ml_dsa_65(&mut rng);
-    let spki = encode_spki_ml_dsa_65(&key.into_bytes());
+    let (key, _) = keygen_ml_dsa_44(&mut rng);
+    let spki = crate::x509::encode_spki_ml_dsa_44(&key.into_bytes());
     let tx = sign_passkey_tx(
         account.account_id,
         &account.active_cred_id,
@@ -3011,7 +3063,7 @@ fn review_mtc_post_17da62d_regressions() {
         MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN,
     };
     use crate::system_ops::SystemOp;
-    use crate::x509::{encode_spki_ml_dsa_65, from_pem};
+    use crate::x509::from_pem;
     use rand::rngs::StdRng;
     use rand::SeedableRng;
     use sha2::{Digest, Sha256};
@@ -3490,8 +3542,8 @@ fn review_mtc_post_17da62d_regressions() {
 
     let wal_path = data_dir.join("gateway.wal");
     let wal_before_tx = std::fs::metadata(&wal_path).unwrap().len() as usize;
-    let (leaf_pk, _) = keygen_ml_dsa_65(&mut rng);
-    let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+    let (leaf_pk, _) = keygen_ml_dsa_44(&mut rng);
+    let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk.into_bytes());
     let tx = sign_passkey_tx(
         acct_id,
         "k1",

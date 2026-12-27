@@ -28,6 +28,7 @@
 		bind:checked
 		{onCheckedChange}
 		{disabled}
+		aria-labelledby="{id}-label"
 		class={cn(
 			'inline-flex size-4 shrink-0 items-center justify-center rounded-[var(--radius-rta)] border border-line-strong bg-basalt-deep text-basalt transition-colors',
 			'hover:border-gold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gold',
@@ -42,6 +43,7 @@
 		{/snippet}
 	</CheckboxPrimitive.Root>
 	<Label.Root
+		id="{id}-label"
 		for={id}
 		class="cursor-pointer font-mono text-[0.8125rem] text-silver select-none hover:text-bone"
 	>

@@ -1920,6 +1920,12 @@ fn proxy_to_acme_upstream(
                 || kn.eq_ignore_ascii_case("retry-after")
                 || kn.eq_ignore_ascii_case("cache-control")
                 || kn.eq_ignore_ascii_case("vary")
+                || kn.eq_ignore_ascii_case("x-mtc-landmark-number")
+                || kn.eq_ignore_ascii_case("access-control-allow-origin")
+                || kn.eq_ignore_ascii_case("access-control-allow-methods")
+                || kn.eq_ignore_ascii_case("access-control-allow-headers")
+                || kn.eq_ignore_ascii_case("access-control-expose-headers")
+                || kn.eq_ignore_ascii_case("access-control-max-age")
             {
                 extra_headers.push((kn.to_string(), vn.to_string()));
             }
@@ -2186,6 +2192,19 @@ fn handle_gateway_connection(
                 &[],
                 timeout,
             );
+        }
+        ("OPTIONS", p) if p.starts_with("/mtc/") => {
+            let head = concat!(
+                "HTTP/1.1 204 No Content\r\n",
+                "Content-Length: 0\r\n",
+                "Access-Control-Allow-Origin: *\r\n",
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n",
+                "Access-Control-Allow-Headers: Accept, Content-Type\r\n",
+                "Access-Control-Max-Age: 86400\r\n",
+                "Connection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
         }
         ("GET", p) if p.starts_with("/mtc/") => {
             let upstream_path =
