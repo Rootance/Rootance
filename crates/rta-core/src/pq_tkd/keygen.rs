@@ -276,6 +276,95 @@ pub(super) fn generate_masked_perturbation_slot_for_members<R: Rng>(
     Ok((per_member, v_tilde_packed))
 }
 
+/// Multi-core Rayon data-parallel offline perturbation pool generator (`RFC-005` §9.1).
+///
+/// Derives independent domain-separated `ChaCha20Rng` sub-seeds per `slot_id` in
+/// `[start_slot_id, start_slot_id + num_slots)` from `master_seed`, pre-warms CDT tables and
+/// `r_ntt` / `CachedMpkNtt` once, generates all `num_slots` masked perturbation slots + Poseidon2
+/// commitments in parallel across Rayon worker threads, and zeroizes `master_seed`, `r_ntt`, and
+/// every per-slot sub-seed before returning. Output is bit-for-bit deterministic across thread counts.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_masked_perturbation_pool_parallel(
+    epoch: u64,
+    start_slot_id: u64,
+    num_slots: usize,
+    threshold: usize,
+    member_ids: &[NodeId],
+    mpk: &TkdIbeMasterPublicKeyV3,
+    r_signed: &[[[i32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
+    lr_q20: &[[[i64; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12],
+    mut master_seed: [u8; 32],
+) -> Result<BTreeMap<NodeId, BTreeMap<u64, Mp12ReplicaPerturbationSlot>>, String> {
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+    use rayon::prelude::*;
+
+    if num_slots == 0 {
+        master_seed.zeroize();
+        return Err("EMPTY_PERTURBATION_POOL_BATCH".into());
+    }
+    if threshold < 2 || threshold > MAX_TKD_THRESHOLD || threshold > member_ids.len() {
+        master_seed.zeroize();
+        return Err("INVALID_TKD_PERTURBATION_POOL_PARAMS".into());
+    }
+    let _ = start_slot_id
+        .checked_add(num_slots as u64)
+        .ok_or("PERTURBATION_SLOT_ID_OVERFLOW")?;
+    let _ = lagrange_mp12_at_zero(member_ids)?;
+
+    warm_sample_g_cdt_tables();
+    let cached = get_cached_mpk_ntt(mpk)?;
+    let mut r_ntt: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_M0_MP12]> = box_array_from_fn(|l| {
+        core::array::from_fn(|n| {
+            PolyMp12(core::array::from_fn(|m| signed_to_mp12(r_signed[l][n][m] as i64))).ntt()
+        })
+    });
+    let seed_copy = master_seed;
+    master_seed.zeroize();
+
+    let slot_results: Result<Vec<(u64, BTreeMap<NodeId, Mp12ReplicaPerturbationSlot>)>, String> =
+        (0..num_slots)
+            .into_par_iter()
+            .map(|offset| {
+                let slot_id = start_slot_id + offset as u64;
+                let mut h = Sha3Hasher::new();
+                h.update(b"QTN-TKD-PAR-PERTURB-SLOT-V1|");
+                h.update(seed_copy);
+                h.update(epoch.to_be_bytes());
+                h.update(slot_id.to_be_bytes());
+                let mut sub_seed = h.finalize();
+                let mut slot_rng = ChaCha20Rng::from_seed(sub_seed);
+                sub_seed.zeroize();
+                let (per_member, _) = generate_masked_perturbation_slot_for_members(
+                    epoch,
+                    slot_id,
+                    threshold,
+                    member_ids,
+                    &cached,
+                    r_signed,
+                    &r_ntt,
+                    lr_q20,
+                    &mut slot_rng,
+                )?;
+                Ok((slot_id, per_member))
+            })
+            .collect();
+
+    r_ntt.zeroize();
+    let generated = slot_results?;
+    let mut per_member_pool: BTreeMap<NodeId, BTreeMap<u64, Mp12ReplicaPerturbationSlot>> =
+        member_ids.iter().map(|&id| (id, BTreeMap::new())).collect();
+    for (slot_id, mut slot_map) in generated {
+        for &id in member_ids {
+            per_member_pool
+                .get_mut(&id)
+                .unwrap()
+                .insert(slot_id, slot_map.remove(&id).unwrap());
+        }
+    }
+    Ok(per_member_pool)
+}
+
 pub(super) fn build_epoch_anchors_and_pool<R: Rng>(
     epoch: u64,
     threshold: usize,

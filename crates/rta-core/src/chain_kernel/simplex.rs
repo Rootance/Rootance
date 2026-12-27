@@ -1435,6 +1435,17 @@ impl Chain {
         &mut self,
         canonical: &StoredCanonicalBlock,
     ) -> Result<(FinalizedPublicBlock, PreparedSimplexBlock), String> {
+        self.prepare_replay_canonical_block_with_prefetch(canonical, None)
+    }
+
+    /// Deterministically replays a witness-pruned [`StoredCanonicalBlock`] against an optional
+    /// verified [`crate::chain_kernel::paged_cache::BlockPrefetchContext`] (`RFC-005` §4.5 & §9.1
+    /// zero-index stateless witness verification).
+    pub fn prepare_replay_canonical_block_with_prefetch(
+        &mut self,
+        canonical: &StoredCanonicalBlock,
+        prefetch: Option<&crate::chain_kernel::paged_cache::BlockPrefetchContext>,
+    ) -> Result<(FinalizedPublicBlock, PreparedSimplexBlock), String> {
         let recorded = canonical.to_witness_free_ledger_block()?;
         verify_block_body_and_invariants_with_clock(&recorded, None, self.genesis_unix_ms)?;
         if recorded.block_mmb_root != self.header_log_frontier.root_hash() {
@@ -1484,9 +1495,11 @@ impl Chain {
                         )
                         .map(|(inputs, _)| inputs);
                 }
-                chain.execute_tx_block_stage123_inner(
+                chain.execute_tx_block_stage123_with_hints_and_prefetch(
                     recorded.pos_seal.proposer_account,
                     recorded.txs.clone(),
+                    None,
+                    prefetch,
                     Some(&recorded),
                     None,
                     None,
@@ -1542,9 +1555,106 @@ impl Chain {
         canonical: &StoredCanonicalBlock,
         external_commitments: Option<ExternalBlockCommitments>,
     ) -> Result<(FinalizedPublicBlock, StateDelta), String> {
-        let (recorded, prepared) = self.prepare_replay_canonical_block(canonical)?;
+        self.replay_canonical_block_with_prefetch(canonical, None, external_commitments)
+    }
+
+    /// Stateless / paged witness-free canonical replay wrapper (`RFC-005` §4.5 & §9.1).
+    pub fn replay_canonical_block_with_prefetch(
+        &mut self,
+        canonical: &StoredCanonicalBlock,
+        prefetch: Option<&crate::chain_kernel::paged_cache::BlockPrefetchContext>,
+        external_commitments: Option<ExternalBlockCommitments>,
+    ) -> Result<(FinalizedPublicBlock, StateDelta), String> {
+        let pre_resident_accounts: Option<BTreeSet<AccountId>> = self
+            .paged_cache
+            .is_some()
+            .then(|| self.accounts.keys().copied().collect());
+        let (recorded, prepared) =
+            self.prepare_replay_canonical_block_with_prefetch(canonical, prefetch)?;
         let delta =
             self.finalize_replayed_simplex_block(prepared, &recorded, external_commitments)?;
+        if let (Some(pre_res), Some(pc)) = (pre_resident_accounts, self.paged_cache.as_deref_mut())
+        {
+            for (id, opt) in &delta.accounts {
+                let was_resident = pre_res.contains(id);
+                let is_created = delta.newly_created_accounts.contains(id);
+                let was_paged = !was_resident && !is_created;
+                let now_resident = opt.as_ref().is_some_and(is_resident_core_account);
+                let now_paged = opt.is_some() && !now_resident;
+                if !was_paged && now_paged {
+                    pc.total_paged_accounts = pc.total_paged_accounts.saturating_add(1);
+                } else if was_paged && !now_paged {
+                    pc.total_paged_accounts = pc.total_paged_accounts.saturating_sub(1);
+                }
+                match opt {
+                    Some(acct) if now_resident => {
+                        self.accounts.insert(*id, acct.clone());
+                        let _ = pc.account_cache.remove(id);
+                    }
+                    Some(acct) => {
+                        let _ = self.accounts.remove(id);
+                        let wlen = paged_cache::approx_account_wire_bytes(acct);
+                        pc.account_cache.put(*id, wlen, Some(acct.clone()));
+                    }
+                    None => {
+                        let _ = self.accounts.remove(id);
+                        pc.account_cache.put(*id, 0, None);
+                    }
+                }
+            }
+            self.app_rows = TrackedMap::default();
+            for (k, opt) in &delta.app_rows {
+                let was_present = match prefetch {
+                    Some(pf) => pf.apps.get_borrowed(k).is_some(),
+                    None => {
+                        pc.active_sealed_proposals.contains_key(k)
+                            || matches!(pc.app_cache.peek(k), Some(Some(_)))
+                    }
+                };
+                let now_present = opt.is_some();
+                if !was_present && now_present {
+                    pc.total_app_rows = pc.total_app_rows.saturating_add(1);
+                } else if was_present && !now_present {
+                    pc.total_app_rows = pc.total_app_rows.saturating_sub(1);
+                }
+                pc.update_sealed_proposal(*k, opt.as_ref());
+                match opt {
+                    Some(val) => {
+                        let wlen = val.wire_len().unwrap_or(256);
+                        pc.app_cache.put(*k, wlen, Some(val.clone()));
+                    }
+                    None => pc.app_cache.put(*k, 0, None),
+                }
+            }
+            self.stake_rows = TrackedMap::default();
+            for (sk, opt) in &delta.stake_rows {
+                let was_present = match prefetch {
+                    Some(pf) => pf.stake.get_borrowed(sk).is_some(),
+                    None => {
+                        pc.checkpoint_keys.contains(sk)
+                            || matches!(pc.stake_cache.peek(sk), Some(Some(_)))
+                    }
+                };
+                let now_present = opt.is_some();
+                if !was_present && now_present {
+                    pc.total_stake_rows = pc.total_stake_rows.saturating_add(1);
+                } else if was_present && !now_present {
+                    pc.total_stake_rows = pc.total_stake_rows.saturating_sub(1);
+                }
+                if now_present && matches!(sk, StakeKey::Checkpoint(_, _)) {
+                    pc.checkpoint_keys.insert(*sk);
+                } else if !now_present {
+                    pc.checkpoint_keys.remove(sk);
+                }
+                match opt {
+                    Some(row) => {
+                        let wlen = row.wire_len().unwrap_or(128);
+                        pc.stake_cache.put(*sk, wlen, Some(row.clone()));
+                    }
+                    None => pc.stake_cache.put(*sk, 0, None),
+                }
+            }
+        }
         Ok((recorded, delta))
     }
 

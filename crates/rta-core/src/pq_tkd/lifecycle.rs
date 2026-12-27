@@ -137,6 +137,76 @@ pub const fn tkd_shards_overlap(bits_a: u8, id_a: u16, bits_b: u8, id_b: u16) ->
     }
 }
 
+/// Consensus-neutral WAN geo-affinity quorum selector for horizontally sharded `PQ-TKD` committees
+/// (`RFC-005` §9.1).
+///
+/// Prefers same-region, lowest-RTT healthy replicas when forming an online `t`-of-`n` `SampleG` /
+/// share-derivation quorum so inter-continental WAN RTT does not sit on the user's critical path,
+/// while preserving consensus replay neutrality (replay verifies the recorded receipt, never who signed).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TkdShardAffinityPolicy {
+    pub local_region: String,
+    pub replica_regions: std::collections::BTreeMap<crate::shamir::NodeId, String>,
+    pub replica_rtt_ewma_ms: std::collections::BTreeMap<crate::shamir::NodeId, u32>,
+}
+
+impl TkdShardAffinityPolicy {
+    pub fn new(local_region: impl Into<String>) -> Self {
+        Self {
+            local_region: local_region.into(),
+            replica_regions: std::collections::BTreeMap::new(),
+            replica_rtt_ewma_ms: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn record_replica(
+        &mut self,
+        node_id: crate::shamir::NodeId,
+        region: impl Into<String>,
+        rtt_ewma_ms: u32,
+    ) {
+        self.replica_regions.insert(node_id, region.into());
+        self.replica_rtt_ewma_ms.insert(node_id, rtt_ewma_ms);
+    }
+
+    /// Selects an exact `threshold`-member quorum `S ⊆ live_members \ excluded`, prioritized by
+    /// `(region != local_region, rtt_ewma_ms, node_id)` and returned in canonical ascending `NodeId` order.
+    pub fn select_affinity_quorum(
+        &self,
+        threshold: usize,
+        live_members: &[crate::shamir::NodeId],
+        excluded: &std::collections::BTreeSet<crate::shamir::NodeId>,
+    ) -> Result<Vec<crate::shamir::NodeId>, String> {
+        if threshold < 2 || threshold > crate::pq_tkd::MAX_TKD_THRESHOLD {
+            return Err(format!("INVALID_TKD_AFFINITY_THRESHOLD: {threshold}"));
+        }
+        let mut candidates: Vec<crate::shamir::NodeId> = live_members
+            .iter()
+            .copied()
+            .filter(|&id| id != 0 && !excluded.contains(&id))
+            .collect();
+        candidates.sort_unstable();
+        candidates.dedup();
+        if candidates.len() < threshold {
+            return Err(format!(
+                "INSUFFICIENT_LIVE_SHARD_REPLICAS: have {}, need {threshold}",
+                candidates.len()
+            ));
+        }
+        candidates.sort_by_key(|id| {
+            let remote = self
+                .replica_regions
+                .get(id)
+                .map_or(true, |r| r != &self.local_region);
+            let rtt = self.replica_rtt_ewma_ms.get(id).copied().unwrap_or(u32::MAX);
+            (remote, rtt, *id)
+        });
+        candidates.truncate(threshold);
+        candidates.sort_unstable();
+        Ok(candidates)
+    }
+}
+
 fn is_zero(v: &u64) -> bool {
     *v == 0
 }

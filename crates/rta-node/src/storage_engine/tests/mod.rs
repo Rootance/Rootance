@@ -24,6 +24,10 @@ use rand_chacha::ChaCha20Rng;
 mod g0;
 mod qvsp_org;
 
+pub(crate) fn make_small_chain_for_stateless_test(seed: u64) -> Box<Chain> {
+    Box::new(make_small_chain(seed))
+}
+
 fn make_small_chain(seed: u64) -> Chain {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let (tr, reps) = run_distributed_keygen("qmdb-test-ica", 2, 3, &mut rng);

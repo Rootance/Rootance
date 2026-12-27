@@ -58,6 +58,13 @@ impl<K: Ord + Clone, V: Clone> BoundedRowCache<K, V> {
         self.entries.is_empty()
     }
 
+    pub fn clear(&mut self) {
+        self.used_bytes = 0;
+        self.tick = 0;
+        self.entries.clear();
+        self.order.clear();
+    }
+
     pub fn peek(&self, key: &K) -> Option<&V> {
         self.entries.get(key).map(|(_, _, v)| v)
     }
@@ -171,6 +178,18 @@ impl PagedChainCache {
             .used_bytes()
             .saturating_add(self.app_cache.used_bytes())
             .saturating_add(self.stake_cache.used_bytes())
+    }
+
+    /// Evicts all cached account, app, and stake row payloads while preserving exact partition
+    /// cardinalities, active G0 `checkpoint_keys`, and `active_sealed_proposals` (`RFC-005` §4.5).
+    pub fn clear_hot_rows(&mut self) {
+        self.account_cache.clear();
+        self.app_cache.clear();
+        self.stake_cache.clear();
+    }
+
+    pub(crate) fn update_sealed_proposal(&mut self, key: Hash256, opt: Option<&AppValue>) {
+        Self::track_sealed_proposal(&mut self.active_sealed_proposals, key, opt);
     }
 
     pub fn seed_account_row(&mut self, id: AccountId, acct: PasskeyAccountState) {
@@ -1189,10 +1208,41 @@ impl Chain {
         self.paged_cache.as_deref_mut()
     }
 
+    /// Converts `self` in-place into a zero-index stateless verification core (`RFC-005` §4.5 & §9.1):
+    /// strips all non-staker ordinary user accounts, `app_rows`, and `stake_rows` from RAM while
+    /// attaching a `0`-byte [`PagedChainCache`] that retains exact partition cardinalities, active
+    /// G0 `checkpoint_keys`, and `active_sealed_proposals`.
+    pub fn strip_to_stateless_core(&mut self) {
+        if self.paged_cache.is_none() {
+            self.enable_paged_row_cache(0, true, true);
+        } else {
+            let non_resident_ids: Vec<AccountId> = self
+                .accounts
+                .iter()
+                .filter(|(_, a)| !is_resident_core_account(a))
+                .map(|(&id, _)| id)
+                .collect();
+            for id in non_resident_ids {
+                let _ = self.accounts.remove(&id);
+            }
+            self.app_rows = TrackedMap::default();
+            self.stake_rows = TrackedMap::default();
+        }
+        if let Some(ref mut pc) = self.paged_cache {
+            pc.clear_hot_rows();
+        }
+    }
+
     /// Returns `(self.app_rows.len(), self.stake_rows.len())` — both are `0` at rest when
     /// `is_paged_mode() == true`.
     pub fn resident_unpaged_row_counts(&self) -> (usize, usize) {
         (self.app_rows.len(), self.stake_rows.len())
+    }
+
+    /// Exposes the unpaged in-memory `stake_rows` map when `!self.is_paged_mode()` so Round-1
+    /// prefetch planning can scan expired G0 checkpoints on unpaged chains.
+    pub fn unpaged_stake_rows_ref(&self) -> Option<&BTreeMap<StakeKey, StakeRow>> {
+        (!self.is_paged_mode()).then_some(&*self.stake_rows)
     }
 
     /// Builds a strict 2-round [`BlockPrefetchContext`] from `self`'s in-memory maps so tests can

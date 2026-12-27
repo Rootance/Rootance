@@ -20,6 +20,7 @@ pub mod pq_transport;
 pub mod signer_beacon;
 pub mod signer_vault;
 pub mod signer_worker;
+pub mod stateless_witness;
 pub mod storage_engine;
 pub mod validator_rpc;
 pub mod worker_rpc;

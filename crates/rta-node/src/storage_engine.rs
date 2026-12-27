@@ -2114,4 +2114,4 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

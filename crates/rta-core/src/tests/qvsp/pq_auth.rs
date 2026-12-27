@@ -1593,3 +1593,132 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
     assert!(good_out.rejected_txs.is_empty());
     replay(&mut c, &mut rep, good_out.accepted_txs);
 }
+
+#[test]
+fn rfc005_wave_s4_parallel_sample_g_perturbation_pool_and_wan_shard_affinity() {
+    use crate::pq_tkd::lifecycle::TkdShardAffinityPolicy;
+    use crate::pq_tkd::{
+        compute_schur_factor_lr_q20_for_draws, generate_masked_perturbation_pool_parallel,
+        run_pq_tkd_dkg_with_ids, sample_g_syndrome, sample_g_syndrome_batch_parallel,
+        sample_schur_perturbation_batch_parallel, sample_schur_perturbation_signed_for_draws,
+        PolyMp12, MP12_N, Q_MP12, TKD_GADGET_BASE, TKD_GADGET_DIGITS, TKD_K_MP12, TKD_M0_MP12,
+        TKD_M1_MP12, TKD_MP12_PERTURB_POLYS,
+    };
+    use rand::{RngExt, SeedableRng};
+    use std::collections::BTreeSet;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(20261229);
+
+    // 1. Multi-core `sample_g_syndrome_batch_parallel` bit-for-bit equality & `G * z ≡ w (mod Q)`
+    let mut g_batch = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let w: [PolyMp12; TKD_K_MP12] = std::array::from_fn(|_| {
+            PolyMp12(std::array::from_fn(|_| rng.random_range(0..Q_MP12)))
+        });
+        let mut seed_g = [0u8; 32];
+        rng.fill(&mut seed_g);
+        g_batch.push((w, seed_g));
+    }
+    let par_g = sample_g_syndrome_batch_parallel(&g_batch);
+    assert_eq!(par_g.len(), 16);
+    for (idx, (w_syn, seed_g)) in g_batch.iter().enumerate() {
+        let (seq_signed, seq_modq) = sample_g_syndrome(w_syn, seed_g);
+        assert_eq!(par_g[idx].0, seq_signed);
+        assert_eq!(par_g[idx].1, seq_modq);
+        for row in 0..TKD_K_MP12 {
+            for m in 0..MP12_N {
+                let mut acc = 0u64;
+                let mut base_pow = 1u64;
+                for d in 0..TKD_GADGET_DIGITS {
+                    let z_c = par_g[idx].1[row * TKD_GADGET_DIGITS + d][m] as u64;
+                    acc = (acc + (base_pow * z_c) % (Q_MP12 as u64)) % (Q_MP12 as u64);
+                    base_pow = (base_pow * (TKD_GADGET_BASE as u64)) % (Q_MP12 as u64);
+                }
+                assert_eq!(acc as u32, w_syn[row].0[m]);
+            }
+        }
+    }
+
+    // 2. Multi-core `sample_schur_perturbation_batch_parallel` & `generate_masked_perturbation_pool_parallel`
+    let r_signed: Box<[[[i32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> = crate::pq_tkd::box_array_from_fn(|_| {
+        std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-2..=2)))
+    });
+    let lr_q20 = compute_schur_factor_lr_q20_for_draws(&r_signed, 1);
+    let seeds: Vec<[u8; 32]> = (0..6u8).map(|i| [0x40 + i; 32]).collect();
+    let par_perturb = sample_schur_perturbation_batch_parallel(&r_signed, &lr_q20, &seeds, 1);
+    assert_eq!(par_perturb.len(), 6);
+    for (idx, seed_p) in seeds.iter().enumerate() {
+        let seq_p = sample_schur_perturbation_signed_for_draws(&r_signed, &lr_q20, seed_p, 1);
+        assert_eq!(par_perturb[idx].0, seq_p.0);
+        assert_eq!(par_perturb[idx].1, seq_p.1);
+    }
+
+    let members = [1u32, 2, 3, 4];
+    let prf = crate::shamir::setup_pairwise_prf_network(4, &mut rng);
+    let (mpk, _) = run_pq_tkd_dkg_with_ids(1, 3, &members, 1, &prf, &mut rng).unwrap();
+    let pool_a = generate_masked_perturbation_pool_parallel(
+        1,
+        100,
+        4,
+        3,
+        &members,
+        &mpk,
+        &r_signed,
+        &lr_q20,
+        [0x77; 32],
+    )
+    .unwrap();
+    let pool_b = generate_masked_perturbation_pool_parallel(
+        1,
+        100,
+        4,
+        3,
+        &members,
+        &mpk,
+        &r_signed,
+        &lr_q20,
+        [0x77; 32],
+    )
+    .unwrap();
+    for id in members {
+        assert_eq!(pool_a[&id].len(), 4);
+        for slot_id in 100..104u64 {
+            let sa = &pool_a[&id][&slot_id];
+            let sb = &pool_b[&id][&slot_id];
+            assert_eq!(sa.perturbation_commitment, sb.perturbation_commitment);
+            assert_eq!(sa.v_off_packed, sb.v_off_packed);
+            assert_eq!(sa.v_off_share_packed, sb.v_off_share_packed);
+            let mut flat = Vec::with_capacity(TKD_MP12_PERTURB_POLYS * MP12_N);
+            for poly in sa.perturb_polys.iter() {
+                flat.extend_from_slice(poly);
+            }
+            let recomputed = rta_zk::compute_mp12_perturbation_commitment(
+                1,
+                slot_id,
+                id,
+                &flat,
+                &sa.salt_perturb,
+            )
+            .unwrap();
+            assert_eq!(recomputed, sa.perturbation_commitment);
+        }
+    }
+
+    // 3. Consensus-neutral WAN geo-affinity quorum selector (`TkdShardAffinityPolicy`)
+    let mut affinity = TkdShardAffinityPolicy::new("ap-northeast-1");
+    affinity.record_replica(1, "eu-central-1", 165);
+    affinity.record_replica(2, "ap-northeast-1", 14);
+    affinity.record_replica(3, "us-west-2", 110);
+    affinity.record_replica(4, "ap-northeast-1", 8);
+    affinity.record_replica(5, "ap-northeast-1", 22);
+
+    let q_local = affinity
+        .select_affinity_quorum(3, &[1, 2, 3, 4, 5], &BTreeSet::new())
+        .unwrap();
+    assert_eq!(q_local, vec![2, 4, 5]);
+
+    let q_fallback = affinity
+        .select_affinity_quorum(3, &[1, 2, 3, 4, 5], &BTreeSet::from([5]))
+        .unwrap();
+    assert_eq!(q_fallback, vec![2, 3, 4]);
+}

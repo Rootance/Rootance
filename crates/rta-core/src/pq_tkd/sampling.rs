@@ -355,6 +355,64 @@ pub fn sample_g_syndrome(
     (z_signed, z_modq)
 }
 
+/// Pre-warms both pure-integer CDT `OnceLock` tables (`D_{Z, 2.20}` and `N(0, 1)`) so multi-core
+/// Rayon worker threads never contend on cold initialization (`RFC-005` §9.1).
+#[inline]
+pub fn warm_sample_g_cdt_tables() {
+    let _ = dgauss_cdt_table();
+    let _ = unit_gauss_cdt_table();
+}
+
+/// Data-parallel multi-core `SampleG` batch evaluator over `rayon::prelude::*` (`RFC-005` §9.1).
+///
+/// Produces bit-for-bit identical `(z_signed, z_modq)` outputs to sequential [`sample_g_syndrome`]
+/// for every `(w_syndrome, seed_g)` pair regardless of the active Rayon thread count.
+pub fn sample_g_syndrome_batch_parallel(
+    batch: &[([PolyMp12; TKD_K_MP12], [u8; 32])],
+) -> Vec<(Box<[[i32; MP12_N]; TKD_M1_MP12]>, Box<[[u32; MP12_N]; TKD_M1_MP12]>)> {
+    use rayon::prelude::*;
+    warm_sample_g_cdt_tables();
+    batch
+        .par_iter()
+        .map(|(w_syndrome, seed_g)| sample_g_syndrome(w_syndrome, seed_g))
+        .collect()
+}
+
+/// Data-parallel multi-core Schur-complement perturbation batch sampler (`RFC-005` §9.1).
+///
+/// Expands `r_ntt` once, fans out across `seeds` in parallel on Rayon threads, zeroizes `r_ntt`
+/// before returning, and matches [`sample_schur_perturbation_signed_for_draws`] bit-for-bit.
+pub fn sample_schur_perturbation_batch_parallel(
+    r_signed: &[[[i32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
+    lr_q20: &[[[i64; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12],
+    seeds: &[[u8; 32]],
+    sample_g_draws: usize,
+) -> Vec<(
+    Box<[[i32; MP12_N]; TKD_M0_MP12]>,
+    Box<[[i32; MP12_N]; TKD_M1_MP12]>,
+)> {
+    use rayon::prelude::*;
+    warm_sample_g_cdt_tables();
+    let mut r_ntt: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_M0_MP12]> = box_array_from_fn(|l| {
+        core::array::from_fn(|n| {
+            PolyMp12(core::array::from_fn(|m| signed_to_mp12(r_signed[l][n][m] as i64))).ntt()
+        })
+    });
+    let out = seeds
+        .par_iter()
+        .map(|seed_p| {
+            sample_schur_perturbation_signed_with_r_ntt_for_draws(
+                &r_ntt,
+                lr_q20,
+                seed_p,
+                sample_g_draws,
+            )
+        })
+        .collect();
+    r_ntt.zeroize();
+    out
+}
+
 // ============================================================================
 // Deterministic Fixed-Point `12 x 12` Schur-Complement Factor `L_R` (ZERO `f64`)
 // ============================================================================
