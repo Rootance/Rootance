@@ -1,4 +1,5 @@
 import { delegation, signedDelegation, hybridCredential } from "./delegation.mjs";
+import { createSyncInitiator, respondSyncBundle, finishSyncInitiator } from "./sync.mjs";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 const utf8 = (v) => new TextEncoder().encode(v);
@@ -179,6 +180,77 @@ async function device(data) {
 
 async function handle(data) {
   if (data.action === "vectors") return vectors();
+  if (data.action === "ctap-sync-init") {
+    const s = await createSyncInitiator();
+    return {
+      qrUri: s.qrUri,
+      encapsulationKey: s.encapsulationKey,
+      sessionState: {
+        sessionId: s.sessionId,
+        ekSha256: s.ekSha256,
+        decapsulationKey: s.decapsulationKey,
+        qrSecret: s.qrSecret,
+      },
+    };
+  }
+  if (data.action === "ctap-sync-respond") {
+    const { ctx, prf, wrapped, qrUri, encapsulationKey, level2Sites = [] } = data;
+    const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(ctx));
+    const key = await wrappingKey(prf, additionalData);
+    let root;
+    try {
+      root = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: wrapped.iv, additionalData },
+          key,
+          wrapped.ciphertext,
+        ),
+      );
+      return {
+        wireResponse: await respondSyncBundle(qrUri, encapsulationKey, {
+          chain: ctx.chain,
+          account: ctx.account,
+          activeGen: ctx.generation,
+          rootSecret: root,
+          level2Sites,
+        }),
+      };
+    } finally {
+      prf?.fill?.(0);
+      root?.fill(0);
+    }
+  }
+  if (data.action === "ctap-sync-finish") {
+    const { ctx, prf, sessionState, wireResponse } = data;
+    let opened;
+    try {
+      opened = await finishSyncInitiator(sessionState, wireResponse);
+      const syncedCtx = {
+        ...ctx,
+        chain: opened.chain,
+        account: opened.account,
+        generation: opened.activeGen,
+      };
+      const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(syncedCtx));
+      const key = await wrappingKey(prf, additionalData);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ciphertext = await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData },
+        key,
+        opened.rootSecret,
+      );
+      return {
+        chain: opened.chain,
+        account: opened.account,
+        activeGen: opened.activeGen,
+        wrapped: { iv, ciphertext },
+        level2SiteCount: opened.level2Sites.length,
+      };
+    } finally {
+      prf?.fill?.(0);
+      opened?.rootSecret?.fill(0);
+    }
+  }
   const { action, ctx, prf, secret, wrapped, independent } = data;
   let root, seed, keys;
   try {

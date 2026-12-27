@@ -10,6 +10,53 @@ pub const PRIMARY_CONTEXT: &[u8] = b"QTN-WEBAUTHN-TX-V1";
 pub const REGISTER_CONTEXT: &[u8] = b"QTN-WEBAUTHN-REGISTER-V1";
 pub const POP_CONTEXT: &[u8] = b"QTN-CREDENTIAL-POP-V1";
 
+/// Classified WebAuthn / native mobile Passkey assertion origin (`RFC-005` §8.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorizedOriginKind<'a> {
+    /// Canonical `https://<host>[:<port>]` web origin (primary portal or W3C Level 3 Related Origin).
+    HttpsWeb { host: &'a str },
+    /// Android Digital Asset Links native app origin `android:apk-key-hash:<base64url_sha256>`.
+    AndroidApkKeyHash { b64_sha256: &'a str },
+    /// Apple iOS / macOS native app origin `ios:bundle-id:<reverse.dns.app>`.
+    AppleAppOrigin { bundle_id: &'a str },
+}
+
+/// Validates canonical syntax for WebAuthn HTTPS origins, W3C Related Origins, Android
+/// `android:apk-key-hash:<base64url_sha256>`, and iOS `ios:bundle-id:<app_id>` (`RFC-005` §8.1).
+pub fn validate_authorized_passkey_origin(origin: &str) -> Result<AuthorizedOriginKind<'_>, String> {
+    if let Some(b64) = origin.strip_prefix("android:apk-key-hash:") {
+        let decoded = URL_SAFE_NO_PAD
+            .decode(b64)
+            .map_err(|_| "invalid Android apk-key-hash base64url")?;
+        if decoded.len() != 32
+            || decoded.iter().all(|&b| b == 0)
+            || URL_SAFE_NO_PAD.encode(&decoded) != b64
+        {
+            return Err("noncanonical Android apk-key-hash origin".into());
+        }
+        return Ok(AuthorizedOriginKind::AndroidApkKeyHash { b64_sha256: b64 });
+    }
+    if let Some(bundle_id) = origin.strip_prefix("ios:bundle-id:") {
+        if !(3..=128).contains(&bundle_id.len())
+            || !bundle_id.contains('.')
+            || bundle_id.split('.').any(|seg| {
+                seg.is_empty()
+                    || seg.len() > 63
+                    || seg.starts_with('-')
+                    || seg.ends_with('-')
+                    || !seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return Err("invalid iOS bundle-id Passkey origin".into());
+        }
+        return Ok(AuthorizedOriginKind::AppleAppOrigin { bundle_id });
+    }
+    let host = https_host(origin)?;
+    Ok(AuthorizedOriginKind::HttpsWeb { host })
+}
+
 pub fn https_host(origin: &str) -> Result<&str, String> {
     let authority = origin
         .strip_prefix("https://")
@@ -187,9 +234,18 @@ impl PasskeyCredential {
             || client.cross_origin
             || client.top_origin.is_some()
             || client.challenge != URL_SAFE_NO_PAD.encode(challenge)
-            || Hash256::from(Sha256::digest(client.origin.as_bytes())) != *config.origin_sha256
-            || Hash256::from(Sha256::digest(https_host(&client.origin)?.as_bytes())) != *rp
         {
+            return Err("WebAuthn challenge, type or origin mismatch".into());
+        }
+        let origin_kind = validate_authorized_passkey_origin(&client.origin)?;
+        let origin_hash = Hash256::from(Sha256::digest(client.origin.as_bytes()));
+        let matches_primary = origin_hash == *config.origin_sha256
+            && matches!(
+                origin_kind,
+                AuthorizedOriginKind::HttpsWeb { host }
+                    if Hash256::from(Sha256::digest(host.as_bytes())) == *rp
+            );
+        if !matches_primary && !config.allows_extra_origin(&origin_hash) {
             return Err("WebAuthn challenge, type or origin mismatch".into());
         }
         let mut msg = data.to_vec();

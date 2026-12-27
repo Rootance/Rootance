@@ -1,7 +1,27 @@
 //! The reservation is a proposer preference. Only the maintenance ceiling is consensus-critical.
 use super::{AccountId, MempoolTxEntry, SignedPasskeyTx, MAX_PROPOSAL_USER_TXS};
+use rta_core::chain_kernel::{
+    SystemPrimitivePayload, MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD, MAX_BLOCK_TOTAL_THRESHOLD_ORDERS,
+    MAX_BLOCK_X509_ADMISSIONS,
+};
 use rta_core::qvsp::{EMERGENCY_RESERVE, MAX_BACKGROUND_TXS, MAX_REVEALS_PER_BLOCK};
 use std::collections::{BTreeMap, VecDeque};
+
+fn threshold_bucket_kind(payload: &SystemPrimitivePayload) -> Option<Option<[u8; 32]>> {
+    if let Some(master) = payload.governance_pulse_master() {
+        return Some(Some(master));
+    }
+    match payload {
+        SystemPrimitivePayload::DeriveTkdByKey { master_key_id, .. } => {
+            Some(Some(**master_key_id))
+        }
+        SystemPrimitivePayload::CallAppVaultDerive { .. }
+        | SystemPrimitivePayload::CallTimelockDerive { .. }
+        | SystemPrimitivePayload::DeriveTkdIdentityKey { .. } => Some(Some([0u8; 32])),
+        SystemPrimitivePayload::RequestThresholdX509Cert { .. } => Some(None),
+        _ => None,
+    }
+}
 
 pub(crate) fn tx_wire_cost(tx: &SignedPasskeyTx) -> Option<usize> {
     let bytes = cbor2::serialized_size(tx).ok()?;
@@ -163,6 +183,18 @@ pub(super) fn select_entries(
         })
         .collect();
     let mut sender_blocked = vec![false; sender_queues.len()];
+    let mut threshold_total = 0usize;
+    let mut threshold_x509 = 0usize;
+    let mut threshold_tkd_by_key: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    for (tx_chosen, _) in &result {
+        if let Some(tkd_opt) = threshold_bucket_kind(&tx_chosen.payload) {
+            threshold_total += 1;
+            match tkd_opt {
+                Some(k) => *threshold_tkd_by_key.entry(k).or_insert(0) += 1,
+                None => threshold_x509 += 1,
+            }
+        }
+    }
     for (scan, &scan_idx) in order.iter().enumerate() {
         if result.len() == MAX_PROPOSAL_USER_TXS {
             return result;
@@ -198,7 +230,19 @@ pub(super) fn select_entries(
             }
             let background = q1 && tx.payload.is_background_maintenance();
             let reveal = tx.payload.is_governance_reveal();
-            if (reveal && reveals == MAX_REVEALS_PER_BLOCK)
+            let thresh_kind = threshold_bucket_kind(&tx.payload);
+            let thresh_capped = thresh_kind.is_some_and(|tkd_opt| {
+                threshold_total >= MAX_BLOCK_TOTAL_THRESHOLD_ORDERS
+                    || match tkd_opt {
+                        Some(k) => {
+                            threshold_tkd_by_key.get(&k).copied().unwrap_or(0)
+                                >= MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD
+                        }
+                        None => threshold_x509 >= MAX_BLOCK_X509_ADMISSIONS,
+                    }
+            });
+            if thresh_capped
+                || (reveal && reveals == MAX_REVEALS_PER_BLOCK)
                 || (background && maintenance == MAX_BACKGROUND_TXS)
                 || (reveal
                     && tx
@@ -215,6 +259,13 @@ pub(super) fn select_entries(
             };
             if let Some(ballot_id) = tx.payload.governance_reveal_ballot_id() {
                 seen_reveal_ballots.insert(ballot_id);
+            }
+            if let Some(tkd_opt) = thresh_kind {
+                threshold_total += 1;
+                match tkd_opt {
+                    Some(k) => *threshold_tkd_by_key.entry(k).or_insert(0) += 1,
+                    None => threshold_x509 += 1,
+                }
             }
             sender_queues[g].pop_front();
             chosen[idx] = true;

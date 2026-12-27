@@ -1113,3 +1113,187 @@ fn qvsp_phase3_parallel_witness_preverify_and_same_block_rotation_fallback() {
         out2.rejected_txs[0].4
     );
 }
+
+#[test]
+fn rfc005_wave_s2_federated_related_origins_mobile_passkeys_and_dual_bucket_isolation() {
+    use crate::chain_kernel::{MAX_BLOCK_GAS, MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD};
+    use crate::pq_tkd::{generate_transport_keypair, TkdIdentityScope, ENVELOPE_FORMAT, EXACT_SUITE};
+
+    assert_eq!(MAX_BLOCK_GAS, 32_000);
+    assert_eq!(MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD, 16);
+
+    // 1. Federated WebAuthn Related Origins (ROR) + Android `apk-key-hash` + iOS `bundle-id`:
+    let (mut c, users) = boot_headless_test_chain();
+    let _ = users;
+    let roster: Vec<User> = (700..735).map(|i| User::fund(&mut c, i)).collect();
+    c.pending_system_ops.clear();
+    c.beacon_window_blocks = 0;
+    c.beacon_window_slots = 0;
+    c.genesis_unix_ms = 1_750_000_000_000;
+    c.last_block_timestamp_ms = c.genesis_unix_ms;
+    let mut s = c.export_ledger_snapshot();
+    s.set_target_gas_per_window(100_000).unwrap();
+    s.schedule_qvsp(1).unwrap();
+    s.schedule_qvsp_q1(1).unwrap();
+    s.schedule_qvsp_q2(1, true).unwrap();
+    let publishers: [AccountId; 5] = std::array::from_fn(|i| roster[i].0);
+    let apk_hash_b64 = URL_SAFE_NO_PAD.encode((1u8..=32).collect::<Vec<u8>>());
+    let android_origin = format!("android:apk-key-hash:{apk_hash_b64}");
+    let ios_origin = "ios:bundle-id:org.rootance.pqauth";
+    let related_web_origin = "https://auth-backup.rootance.test";
+    s.schedule_qvsp_q4_federated(
+        1,
+        publishers[0],
+        publishers,
+        ORIGIN,
+        &[related_web_origin, &android_origin, ios_origin],
+    )
+    .unwrap();
+    c.restore_ledger_snapshot(s).unwrap();
+
+    let dev = Device::new(41);
+    let acct = derive_account_id(dev.cred.alg, &dev.cred.public_key_bytes, 0);
+    let reg_digest = account_registration_pop_digest(&c.chain_id, acct, 0, "k", true);
+    // Register using Android native Passkey origin assertion (`authenticator_data[..32] == Sha256("id.example.test")`):
+    let android_pop = wire(&dev.proof(REGISTER_CONTEXT, &reg_digest, &android_origin, 5, ""));
+    let reg_tx = tx(
+        &c,
+        &roster[0],
+        P::RegisterAccount {
+            new_account_id: acct,
+            initial_cred: dev.cred.clone(),
+            derivation_nonce: 0,
+            initial_pop: android_pop,
+            pq_lock: true,
+            initial_bond_uqtn: 0,
+            initial_liquid_uqtn: 0,
+        },
+    );
+    let feed_tx = tx(
+        &c,
+        &roster[1],
+        P::TransferGas {
+            to: acct,
+            amount: 10,
+        },
+    );
+    let mut rep = replica(&c);
+    replay(&mut c, &mut rep, vec![reg_tx, feed_tx]);
+
+    // Exercise assertions from W3C Related Origin (`https://auth-backup.rootance.test`),
+    // iOS native origin (`ios:bundle-id:org.rootance.pqauth`), and primary `ORIGIN`, while
+    // rejecting unlisted web origins and cross-RP `authenticator_data[..32]` spoofing!
+    let sign_from_origin = |chain: &Chain, nonce: u64, gen: u64, origin: &str, tamper_rp: bool| {
+        let mut unsigned = SignedPasskeyTx {
+            chain_id: chain.chain_id.clone(),
+            sender: acct,
+            cred_id: "k".into(),
+            nonce,
+            payload: P::SetInlinePqAuthAnchor {
+                inline_anchor: InlinePqAuthAnchor::new(
+                    gen,
+                    [0x30 + gen as u8; 32],
+                    [0x44; 32],
+                    ENVELOPE_FORMAT,
+                    EXACT_SUITE,
+                    vec![],
+                )
+                .unwrap(),
+            },
+            qvsp_witness: None,
+            signature: ByteBuf::new(),
+        };
+        let d = unsigned.signing_digest();
+        let mut assertion = dev.proof(PRIMARY_CONTEXT, &d, origin, 5, "");
+        if tamper_rp {
+            let wrong_rp: [u8; 32] = Sha256::digest(b"auth-backup.rootance.test").into();
+            assertion.authenticator_data[..32].copy_from_slice(&wrong_rp);
+        }
+        unsigned.signature = wire(&assertion);
+        unsigned
+    };
+
+    let adm = ChainAuthSnapshot::from_chain(&c);
+    let bad_unlisted = sign_from_origin(&c, 1, 1, "https://unlisted.rootance.test", false);
+    assert!(adm.verify_mempool_tx_admission(&bad_unlisted).is_err());
+    let bad_cross_rp = sign_from_origin(&c, 1, 1, related_web_origin, true);
+    assert!(adm.verify_mempool_tx_admission(&bad_cross_rp).is_err());
+
+    let ok_ror = sign_from_origin(&c, 1, 1, related_web_origin, false);
+    let ok_ios = sign_from_origin(&c, 2, 2, ios_origin, false);
+    let ok_primary = sign_from_origin(&c, 3, 3, ORIGIN, false);
+    adm.verify_mempool_tx_admission(&ok_ror).unwrap();
+    replay(&mut c, &mut rep, vec![ok_ror, ok_ios, ok_primary]);
+    assert_eq!(
+        c.accounts[&acct].inline_pq_auth_anchor.as_ref().unwrap().active_gen,
+        3
+    );
+
+    // 2. Dual-Bucket Block Resource Isolation (`RFC-005` §7.1):
+    //    Submit 20 `DeriveTkdIdentityKey` orders (50 Gas each = 1,000 Gas << 32,000 L1 State Gas!)
+    //    PLUS 10 lightweight `1-Gas` `SetInlinePqAuthAnchor` transactions in the same proposal.
+    //    Bucket 2 caps per-shard TKD admissions at `16`, deferring 4 TKD orders with
+    //    `BLOCK_THRESHOLD_BUCKET_EXCEEDED` while ALL 10 lightweight L1 transactions still commit!
+    let (tpk, _) = generate_transport_keypair(&mut ChaCha20Rng::seed_from_u64(2026));
+    let mut candidates = Vec::with_capacity(30);
+    for u in &roster[5..25] {
+        candidates.push(tx(
+            &c,
+            u,
+            P::DeriveTkdIdentityKey {
+                app_read_deps: vec![],
+                scope: TkdIdentityScope::AccountPrivate { owner: u.0 },
+                sub_identity: "pq-auth/vault-v1/g1".into(),
+                tpk: tpk.clone(),
+                dacme_attestations: vec![],
+            },
+        ));
+    }
+    for (j, u) in roster[25..35].iter().enumerate() {
+        candidates.push(tx(
+            &c,
+            u,
+            P::SetInlinePqAuthAnchor {
+                inline_anchor: InlinePqAuthAnchor::new(
+                    1,
+                    [0x60 + j as u8; 32],
+                    [0x77; 32],
+                    ENVELOPE_FORMAT,
+                    EXACT_SUITE,
+                    vec![],
+                )
+                .unwrap(),
+            },
+        ));
+    }
+    let h = c.height + 1;
+    let ts = c.last_block_timestamp_ms + 2_000;
+    let randao = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(&c));
+    let filtered = c
+        .prepare_simplex_block_filtered_with_randao(
+            PROPOSER,
+            h,
+            ts,
+            h,
+            [0x88; 32],
+            randao,
+            vec![],
+            vec![],
+            vec![],
+            candidates,
+            false,
+        )
+        .unwrap();
+    assert_eq!(filtered.accepted_txs.len(), 16 + 10);
+    assert_eq!(filtered.rejected_txs.len(), 4);
+    for (_, _, _, _, reason) in &filtered.rejected_txs {
+        assert!(
+            reason.contains("BLOCK_THRESHOLD_BUCKET_EXCEEDED"),
+            "expected Bucket-2 threshold deferral, got: {reason}"
+        );
+    }
+    replay(&mut c, &mut rep, filtered.accepted_txs);
+}

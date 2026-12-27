@@ -4,6 +4,84 @@ use super::*;
 use sha2::{Digest, Sha256};
 pub const PORTAL_SLUG: &str = "releases";
 pub const PORTAL_DELAY_MS: u64 = 86_400_000;
+/// Maximum additional federated Related Origins + native mobile app Passkey origins (`RFC-005` §8.1).
+pub const MAX_FEDERATED_PORTAL_ORIGINS: usize = 8;
+
+/// Copyable fixed-capacity set of authorized federated WebAuthn Related Origins and native
+/// mobile app Passkey origin SHA-256 digests (`RFC-005` §8.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Cbor)]
+pub struct PortalFederatedOrigins {
+    #[cbor(key = 1)]
+    pub count: u8,
+    #[cbor(key = 2)]
+    pub origin_sha256s: [ByteArray<32>; MAX_FEDERATED_PORTAL_ORIGINS],
+}
+
+impl PortalFederatedOrigins {
+    pub fn from_origins(primary_origin_sha256: &Hash256, origins: &[&str]) -> Result<Option<Self>, String> {
+        if origins.is_empty() {
+            return Ok(None);
+        }
+        if origins.len() > MAX_FEDERATED_PORTAL_ORIGINS {
+            return Err(format!(
+                "too many federated portal origins: {} > {}",
+                origins.len(),
+                MAX_FEDERATED_PORTAL_ORIGINS
+            ));
+        }
+        let mut hashes = Vec::with_capacity(origins.len());
+        for &orig in origins {
+            let _ = validate_authorized_passkey_origin(orig)?;
+            let h: Hash256 = Sha256::digest(orig.as_bytes()).into();
+            if &h == primary_origin_sha256 {
+                return Err("duplicate primary portal origin in federated list".into());
+            }
+            hashes.push(h);
+        }
+        hashes.sort_unstable();
+        if hashes.windows(2).any(|w| w[0] == w[1]) {
+            return Err("duplicate federated portal origin".into());
+        }
+        let mut arr = [ByteArray::new([0u8; 32]); MAX_FEDERATED_PORTAL_ORIGINS];
+        for (i, h) in hashes.iter().enumerate() {
+            arr[i] = ByteArray::new(*h);
+        }
+        Ok(Some(Self {
+            count: hashes.len() as u8,
+            origin_sha256s: arr,
+        }))
+    }
+
+    pub fn validate(&self, primary_origin_sha256: Option<&Hash256>) -> Result<(), String> {
+        let n = self.count as usize;
+        if n == 0 || n > MAX_FEDERATED_PORTAL_ORIGINS {
+            return Err("invalid PortalFederatedOrigins count".into());
+        }
+        for i in 0..n {
+            let cur = &*self.origin_sha256s[i];
+            if *cur == [0u8; 32] || primary_origin_sha256.is_some_and(|p| p == cur) {
+                return Err("zero or duplicate primary digest in PortalFederatedOrigins".into());
+            }
+            if i > 0 && *self.origin_sha256s[i - 1] >= *cur {
+                return Err("unsorted or duplicate PortalFederatedOrigins".into());
+            }
+        }
+        for i in n..MAX_FEDERATED_PORTAL_ORIGINS {
+            if *self.origin_sha256s[i] != [0u8; 32] {
+                return Err("non-zero tail in PortalFederatedOrigins".into());
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn contains(&self, digest: &Hash256) -> bool {
+        let n = (self.count as usize).min(MAX_FEDERATED_PORTAL_ORIGINS);
+        self.origin_sha256s[..n]
+            .binary_search_by(|probe| (**probe).cmp(digest))
+            .is_ok()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub struct Q4Schedule {
@@ -19,6 +97,9 @@ pub struct Q4Schedule {
     pub sponsor: AccountId,
     #[cbor(key = 6)]
     pub instance_id: u64,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub federated_origins: Option<PortalFederatedOrigins>,
 }
 
 impl NamespaceOwner {
@@ -41,6 +122,13 @@ impl Q4Schedule {
             expected_policy_seq: 1,
         }
     }
+    #[inline]
+    pub fn allows_extra_origin(&self, digest: &Hash256) -> bool {
+        self.federated_origins
+            .as_ref()
+            .is_some_and(|f| f.contains(digest))
+    }
+
     pub(super) fn validate(self, q: QvspEconomics) -> Result<(), String> {
         if !q.q2_active(self.activation_height)
             || self.instance_id != if q.q3.is_some() { 3 } else { 1 }
@@ -52,6 +140,9 @@ impl Q4Schedule {
             || *self.origin_sha256 == [0; 32]
         {
             return Err("invalid Q4 test genesis".into());
+        }
+        if let Some(ref fed) = self.federated_origins {
+            fed.validate(Some(&self.origin_sha256))?;
         }
         Ok(())
     }
@@ -176,8 +267,19 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
         &mut self,
         activation_height: u64,
         sponsor: AccountId,
+        publishers: [AccountId; 5],
+        origin: &str,
+    ) -> Result<(), String> {
+        self.schedule_qvsp_q4_federated(activation_height, sponsor, publishers, origin, &[])
+    }
+
+    pub fn schedule_qvsp_q4_federated(
+        &mut self,
+        activation_height: u64,
+        sponsor: AccountId,
         mut publishers: [AccountId; 5],
         origin: &str,
+        extra_origins: &[&str],
     ) -> Result<(), String> {
         let mut q = self.qvsp.ok_or("schedule Q2 first")?;
         if !self.unsealed_head()
@@ -188,13 +290,16 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
             return Err("Q4 requires unsealed test genesis".into());
         }
         publishers.sort();
+        let origin_hash: Hash256 = Sha256::digest(origin.as_bytes()).into();
+        let federated_origins = PortalFederatedOrigins::from_origins(&origin_hash, extra_origins)?;
         let config = Q4Schedule {
             activation_height,
             sponsor,
             publishers,
             instance_id: q.next_collection_instance_id,
             rp_id_sha256: Hash256::from(Sha256::digest(https_host(origin)?.as_bytes())).into(),
-            origin_sha256: Hash256::from(Sha256::digest(origin.as_bytes())).into(),
+            origin_sha256: origin_hash.into(),
+            federated_origins,
         };
         config.check_accounts(&self.accounts)?;
         let value = AppValue::Collection(AppCollectionValueWire::new(config.table()))

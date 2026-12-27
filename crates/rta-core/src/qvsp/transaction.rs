@@ -747,6 +747,9 @@ impl SystemPrimitivePayload {
     pub fn is_zero_gas(&self) -> bool {
         self.is_emergency() || self.is_background_maintenance()
     }
+    pub fn governance_pulse_master(&self) -> Option<[u8; 32]> {
+        self.governance_pulse().map(|r| *r.master)
+    }
     pub(crate) fn governance_pulse(&self) -> Option<SealRequest> {
         if let Self::Qvsp { request } = self {
             if let QvspAction::GovernanceV1 { command } = &request.action {

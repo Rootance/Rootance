@@ -387,6 +387,23 @@ impl Execution<'_, '_> {
                 }
                 rt.paused = false;
             }
+            UpdatePortalOrigins {
+                extra_portal_origins,
+            } => {
+                let q4 = q.q4.ok_or("Q4 portal schedule inactive")?;
+                let refs: Vec<&str> = extra_portal_origins.iter().map(String::as_str).collect();
+                let next_fed = if refs.is_empty() {
+                    // Explicit empty list clears governed extra origins (even overriding genesis extras).
+                    PortalFederatedOrigins::default()
+                } else {
+                    PortalFederatedOrigins::from_origins(&q4.origin_sha256, &refs)?
+                        .expect("non-empty validated federated origins")
+                };
+                if rt.portal_federated_origins == Some(next_fed) {
+                    return Err("redundant portal origins update".into());
+                }
+                rt.portal_federated_origins = Some(next_fed);
+            }
             ScheduleProtocolUpgrade { spec, hotfix } => {
                 if rt.pending.is_some()
                     || spec.upgrade_id <= rt.last_upgrade_id

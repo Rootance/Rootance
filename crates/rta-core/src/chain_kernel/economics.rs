@@ -103,8 +103,22 @@ pub const GAS_COST_THRESHOLD_X509_SHORTLIVED: u64 = 80;
 /// 90-day standard `9-of-13` threshold `ML-DSA-65` X.509 issuance (includes 90d CRL + prepaid revocation).
 pub const GAS_COST_THRESHOLD_X509: u64 = 120;
 
-/// Maximum `Gas` consumed across transactions inside a single 2-second finalized block.
-pub const MAX_BLOCK_GAS: u64 = 10_000;
+/// Maximum L1 state & bandwidth `Gas` consumed across transactions inside a single finalized block
+/// (`RFC-005` §7.1 Bucket 1: `32,000` units, decoupled from Bucket 2 L2 threshold order concurrency).
+pub const MAX_BLOCK_STATE_GAS: u64 = 32_000;
+/// Canonical block `Gas` ceiling alias ([`MAX_BLOCK_STATE_GAS`]).
+pub const MAX_BLOCK_GAS: u64 = MAX_BLOCK_STATE_GAS;
+/// Maximum `PQ-TKD` extraction orders admitted per shard / master bucket inside a single block
+/// (`RFC-005` §7.1 Bucket 2: `16` orders/block/shard = `8/s` steady-state per shard committee).
+pub const MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD: usize = 16;
+/// Maximum threshold `ML-DSA-65` X.509 certificate issuance orders admitted inside a single block.
+pub const MAX_BLOCK_X509_ADMISSIONS: usize = 64;
+/// Hard ceiling on total L2 threshold orders (`PQ-TKD` + `X.509`) admitted inside a single block
+/// (`RFC-005` §7.1 Bucket 2: prevents onboarding surges or `32,000` Gas blocks from flooding L2 MPC).
+pub const MAX_BLOCK_TOTAL_THRESHOLD_ORDERS: usize = 256;
+/// Additional per-window `Gas` target contributed by each active horizontal `PQ-TKD` shard beyond shard 0
+/// (`RFC-005` §7.1: `T_per_shard = 100,000 Gas/h`).
+pub const TKD_SHARD_WINDOW_GAS_CAPACITY: u64 = 100_000;
 
 /// Dynamic `QTN -> Gas` rate-adjustment window (`1,800` 2s blocks ≈ `1 hour`).
 pub const GAS_RATE_WINDOW_BLOCKS: u64 = 1_800;
@@ -251,6 +265,19 @@ impl GasRateState {
             reserve_epoch: start_height / EPOCH_BLOCKS,
             reserve_rate_uqtn: INITIAL_GAS_MINT_RATE_UQTN,
             window_open_height: start_height,
+        }
+    }
+
+    /// Effective window target scaling linearly with active `PQ-TKD` horizontal shards (`RFC-005` §7.1):
+    /// `T_eff = target_gas_per_window` when `active_tkd_shards <= 1`, or
+    /// `target_gas_per_window + active_tkd_shards * TKD_SHARD_WINDOW_GAS_CAPACITY` when sharded.
+    pub fn effective_target_gas_per_window_for_shards(&self, active_tkd_shards: usize) -> u64 {
+        if active_tkd_shards <= 1 {
+            self.target_gas_per_window
+        } else {
+            self.target_gas_per_window.saturating_add(
+                (active_tkd_shards as u64).saturating_mul(TKD_SHARD_WINDOW_GAS_CAPACITY),
+            )
         }
     }
 

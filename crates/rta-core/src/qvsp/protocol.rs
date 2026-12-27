@@ -71,6 +71,9 @@ pub struct ProtocolRuntime {
     pub last_upgrade_id: u64,
     #[cbor(key = 7)]
     pub revision: u64,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portal_federated_origins: Option<PortalFederatedOrigins>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ProtocolUpgradeSpec {
@@ -178,6 +181,12 @@ pub enum SystemGovAction {
     ResumeDerivations {
         #[cbor(key = 23)]
         reason_digest: ByteArray<32>,
+    },
+    /// Governed 72-hour timelocked update of federated WebAuthn Related Origins and native
+    /// mobile app (`android:apk-key-hash:`, `ios:bundle-id:`) Passkey origins (`RFC-005` §8.1).
+    UpdatePortalOrigins {
+        #[cbor(key = 27)]
+        extra_portal_origins: Vec<String>,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -296,6 +305,18 @@ impl QvspEconomics {
                         && !(32..=1024).contains(&p.storage_bytes_per_gas))
                 {
                     return Err("invalid G2 schedule".into());
+                }
+                if let Some(ref fed) = p.portal_federated_origins {
+                    let q4 = self.q4.ok_or("portal origins without Q4 schedule")?;
+                    if fed.count > 0 {
+                        fed.validate(Some(&q4.origin_sha256))?;
+                    } else if fed
+                        .origin_sha256s
+                        .iter()
+                        .any(|d| **d != [0u8; 32])
+                    {
+                        return Err("non-zero tail in cleared portal_federated_origins".into());
+                    }
                 }
                 Ok(())
             }

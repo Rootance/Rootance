@@ -59,6 +59,68 @@ pub fn pq_auth_public_vectors() -> String {
         .to_string()
 }
 
+#[uniffi::export]
+pub fn pq_auth_ctap_sync_vectors() -> String {
+    crate::pq_auth::pq_ctap_sync_vectors()
+        .expect("valid PQ-CTAP-Sync fixture")
+        .to_string()
+}
+
+#[derive(uniffi::Record)]
+pub struct MobileSyncLevel2Site {
+    pub blind_tag: Vec<u8>,
+    pub site_seed: Vec<u8>,
+}
+
+#[derive(uniffi::Record)]
+pub struct MobileSyncBundle {
+    pub chain: String,
+    pub account: Vec<u8>,
+    pub active_gen: u64,
+    pub root_secret: Vec<u8>,
+    pub level2_sites: Vec<MobileSyncLevel2Site>,
+}
+
+#[uniffi::export]
+pub fn pq_auth_ctap_sync_respond(
+    qr_uri: String,
+    received_ek: Vec<u8>,
+    bundle: MobileSyncBundle,
+) -> Option<Vec<u8>> {
+    use crate::pq_auth::{
+        encapsulate_pq_ctap_sync_response, PqCtapSyncBundle, PqCtapSyncLevel2Entry,
+        PqCtapSyncQrPayload,
+    };
+    let qr = PqCtapSyncQrPayload::from_uri(&qr_uri).ok()?;
+    let root_vec = Zeroizing::new(bundle.root_secret);
+    let mut root_arr = Zeroizing::new([0u8; 96]);
+    if root_vec.len() != 96 {
+        return None;
+    }
+    root_arr.copy_from_slice(&root_vec);
+    let mut l2 = Vec::with_capacity(bundle.level2_sites.len());
+    for entry in bundle.level2_sites {
+        let seed_vec = Zeroizing::new(entry.site_seed);
+        if entry.blind_tag.len() != 32 || seed_vec.len() != 32 {
+            return None;
+        }
+        let mut seed_arr = Zeroizing::new([0u8; 32]);
+        seed_arr.copy_from_slice(&seed_vec);
+        l2.push(PqCtapSyncLevel2Entry {
+            blind_tag: entry.blind_tag.try_into().ok()?,
+            site_seed: seed_arr,
+        });
+    }
+    let domain_bundle = PqCtapSyncBundle {
+        chain_id: bundle.chain,
+        account_id: AccountId::from_bytes(bundle.account.try_into().ok()?),
+        active_gen: bundle.active_gen,
+        root_secret: root_arr,
+        level2_sites: l2,
+    };
+    encapsulate_pq_ctap_sync_response(&qr, &received_ek, &domain_bundle).ok()
+}
+
 #[test]
 fn qvsp_q4_uniffi_mobile_site() {
     use sha2::{Digest, Sha256};

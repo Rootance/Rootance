@@ -155,8 +155,15 @@ impl QvspEconomics {
     }
 
     pub fn q4_at(self, height: u64) -> Option<Q4Schedule> {
-        self.q4
-            .filter(|s| self.q2_active(height) && height >= s.activation_height)
+        let mut s = self
+            .q4
+            .filter(|s| self.q2_active(height) && height >= s.activation_height)?;
+        if self.g2_at(height).is_some() {
+            if let Some(gov_origins) = self.protocol.and_then(|p| p.portal_federated_origins) {
+                s.federated_origins = (gov_origins.count > 0).then_some(gov_origins);
+            }
+        }
+        Some(s)
     }
     pub fn validate(self, height: u64, total: u64) -> Result<(), String> {
         self.validate_g2(height)?;

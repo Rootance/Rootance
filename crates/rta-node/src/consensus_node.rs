@@ -128,8 +128,8 @@ mod proposal;
 
 mod scheduling;
 
-/// Maximum user transactions considered in a single Simplex block proposal (`RFC-004` §5.2).
-pub const MAX_PROPOSAL_USER_TXS: usize = 1_024;
+/// Maximum user transactions considered in a single Simplex block proposal (`RFC-004` §5.2 & `RFC-005` §7.1).
+pub const MAX_PROPOSAL_USER_TXS: usize = 2_048;
 /// One serialized 36,544-byte KEM, encrypted seed, scope and CBOR framing.
 const BEACON_SEED_WIRE_RESERVE_BYTES: usize = 42 * 1024;
 
@@ -1271,6 +1271,7 @@ fn transient_proposal_error(err: &str) -> bool {
     [
         "QVSP_BACKGROUND_LIMIT",
         "BLOCK_GAS_LIMIT_EXCEEDED",
+        "BLOCK_THRESHOLD_BUCKET_EXCEEDED",
         "GAS_WINDOW_MINT_CAP_EXCEEDED",
         "BLOCK_RATE_LIMITED",
         "SIGNING_DISPUTE_STILL_OPEN",

@@ -511,3 +511,152 @@ fn rfc005_wave_s1_vault_inline_anchor_and_public_net_mode1_guard() {
         client_recover_and_verify_identity_key(&mpk, &tsk, &tag, &header.identity, &agg).unwrap();
     assert_eq!(verified.open(&active, &key).unwrap()[..], root[..]);
 }
+
+#[test]
+fn rfc005_wave_s2_pq_ctap_sync_and_256_shard_onboarding_pool() {
+    use rta_core::chain_kernel::{
+        derive_account_id, sign_account_registration_item_pop, AccountRegistrationItem,
+        CosePasskeyAlg, PasskeyCredential, SystemPrimitivePayload, MAX_BATCH_REGISTER_ACCOUNTS,
+    };
+    use zeroize::Zeroizing;
+
+    // 1. Cross-language deterministic vector parity (Rust == TypeScript == Swift CryptoKit!):
+    let vec_json = pq_ctap_sync_vectors().unwrap();
+    assert_eq!(
+        vec_json["qr_uri"],
+        "rta-pqsync://v1/ARAREhMUFRYXGBkaGxwdHh8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5v"
+    );
+    assert_eq!(
+        vec_json["k_sync"],
+        "e8be37c2b70ddf9af3f7088b66c5d275121c6b741cce5f910fbb9730e93a7c5f"
+    );
+    assert_eq!(vec_json["nonce"], "c3c30da3c23f48f923adc1e0");
+    assert_eq!(
+        vec_json["aead"],
+        "31c528c02b93d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce88251a3c92a539681f6f4b6ee38c49c20ec54"
+    );
+
+    // 2. End-to-end `PQ-CTAP-Sync` `ML-KEM-768` + `256-bit` QR secret near-field transfer:
+    let initiator = PqCtapSyncInitiatorSession::generate();
+    let scanned_qr = PqCtapSyncQrPayload::from_uri(&initiator.qr_uri()).unwrap();
+    let mitm_session = PqCtapSyncInitiatorSession::generate();
+    let root = fresh_root(None);
+    let l2_seed = fresh_site();
+    let bundle = PqCtapSyncBundle {
+        chain_id: CHAIN.into(),
+        account_id: owner(),
+        active_gen: 7,
+        root_secret: root.clone(),
+        level2_sites: vec![PqCtapSyncLevel2Entry {
+            blind_tag: site().blind_tag(&root).unwrap(),
+            site_seed: l2_seed.clone(),
+        }],
+    };
+    // Relay MITM key substitution MUST fail constant-time `SHA-256(ek)` verification!
+    assert!(encapsulate_pq_ctap_sync_response(
+        &scanned_qr,
+        mitm_session.encapsulation_key(),
+        &bundle
+    )
+    .unwrap_err()
+    .contains("PQ_CTAP_SYNC_EK_HASH_MISMATCH"));
+
+    let wire_resp =
+        encapsulate_pq_ctap_sync_response(&scanned_qr, initiator.encapsulation_key(), &bundle)
+            .unwrap();
+    assert!(wire_resp.len() < 4096);
+    // Remote eavesdropper without the physical screen QR secret (`s_qr`) cannot open even with `dk`:
+    let mut wrong_qr = scanned_qr.clone();
+    wrong_qr.qr_secret = Zeroizing::new([0xEE; 32]);
+    let wrong_wire =
+        encapsulate_pq_ctap_sync_response(&wrong_qr, initiator.encapsulation_key(), &bundle)
+            .unwrap();
+    assert!(initiator.decapsulate_response(&wrong_wire).is_err());
+
+    let recovered = initiator.decapsulate_response(&wire_resp).unwrap();
+    assert_eq!(recovered.account_id, owner());
+    assert_eq!(recovered.active_gen, 7);
+    assert_eq!(*recovered.root_secret, *root);
+    assert_eq!(*recovered.level2_sites[0].site_seed, *l2_seed);
+
+    // 3. `K = 256` `ShardedOnboardingPool` (`524,288` concurrent in-flight capacity!):
+    let (base_pk, base_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x44; 32]);
+    let base_pk_b = base_pk.into_bytes();
+    let shards: Vec<_> = (0..DEFAULT_ONBOARDING_POOL_SHARDS)
+        .map(|i| {
+            let aid = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &base_pk_b, i as u128);
+            OnboardingSubAccount::new(aid, "faucet", base_sk.clone(), 0, 5_000, 0)
+        })
+        .collect();
+    // Confirm senders hash across all 64 L1 validators' MicroBatch pipelines:
+    let covered_validators: std::collections::BTreeSet<usize> = shards
+        .iter()
+        .map(|s| micro_batch_primary_validator(&s.account_id, 64))
+        .collect();
+    assert!(
+        covered_validators.len() >= 56,
+        "256 sub-accounts must spread across >=56/64 validators, got {}",
+        covered_validators.len()
+    );
+
+    let mut pool = ShardedOnboardingPool::new(CHAIN, shards).unwrap();
+    assert_eq!(pool.max_concurrent_inflight_registrations(), 524_288);
+
+    // Enqueue 40 registrations landing on the SAME shard (forcing a 32-item batch + an 8-item batch!):
+    let (u_pk, u_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x77; 32]);
+    let u_pk_b = u_pk.into_bytes();
+    let mut target_shard_count = 0usize;
+    let mut nonce_cursor = 0u128;
+    while target_shard_count < 40 {
+        let aid = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &u_pk_b, nonce_cursor);
+        nonce_cursor += 1;
+        if onboarding_shard_for_account(&aid, DEFAULT_ONBOARDING_POOL_SHARDS) != 3 {
+            continue;
+        }
+        let item = AccountRegistrationItem {
+            new_account_id: aid,
+            initial_cred: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: "d0".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: u_pk_b.to_vec().into(),
+            },
+            derivation_nonce: nonce_cursor - 1,
+            pq_lock: true,
+            initial_bond_uqtn: 0,
+            initial_liquid_uqtn: 0,
+            initial_received_gas: 2,
+            inline_pq_auth_anchor: Some(
+                InlinePqAuthAnchor::new(
+                    1,
+                    [0x11; 32],
+                    [0x22; 32],
+                    ENVELOPE_FORMAT,
+                    EXACT_SUITE,
+                    vec![],
+                )
+                .unwrap(),
+            ),
+        };
+        let pop = sign_account_registration_item_pop(CHAIN, &item, Some(&u_sk), None);
+        assert_eq!(pool.enqueue(item, pop).unwrap(), 3);
+        target_shard_count += 1;
+    }
+    let batches = pool.flush_ready_batches().unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].0, 3);
+    assert_eq!(batches[0].1.nonce, 1);
+    assert_eq!(batches[1].1.nonce, 2);
+    match &batches[0].1.payload {
+        SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+            assert_eq!(reg_items.len(), MAX_BATCH_REGISTER_ACCOUNTS);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    match &batches[1].1.payload {
+        SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+            assert_eq!(reg_items.len(), 8);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}

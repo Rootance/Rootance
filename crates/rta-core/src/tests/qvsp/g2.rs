@@ -1422,3 +1422,28 @@ fn qvsp_g2_aborted_reshare_consumes_mandate_and_unblocks_replacement() {
     assert_eq!(outcome.accepted_txs.len(), 1);
     assert_eq!(outcome.accepted_txs[0].signing_digest(), valid_tx.signing_digest());
 }
+
+#[test]
+fn rfc005_wave_s2_g2_governed_portal_origins_72h_timelock() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let (mut c, u) = boot();
+    let apk_b64 = URL_SAFE_NO_PAD.encode([0x5Au8; 32]);
+    let android_orig = format!("android:apk-key-hash:{apk_b64}");
+    let mirror_orig = "https://id-eu.rootance.test".to_string();
+
+    let action = Sys::UpdatePortalOrigins {
+        extra_portal_origins: vec![mirror_orig.clone(), android_orig.clone()],
+    };
+    assert_eq!(action.class(), ProtocolClass::Authority);
+    assert_eq!(action.class().terms().2, 3 * DAY_MS);
+
+    let p = open(&mut c, &u, 1, action);
+    execute(&mut c, &u, &p);
+
+    let q4 = c.qvsp_economics().unwrap().q4_at(c.height).unwrap();
+    let mirror_hash: [u8; 32] = Sha256::digest(mirror_orig.as_bytes()).into();
+    let android_hash: [u8; 32] = Sha256::digest(android_orig.as_bytes()).into();
+    assert!(q4.allows_extra_origin(&mirror_hash));
+    assert!(q4.allows_extra_origin(&android_hash));
+    assert_eq!(c.v8_state_root(), cold(&c).v8_state_root());
+}

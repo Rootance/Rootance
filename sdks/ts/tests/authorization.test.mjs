@@ -189,3 +189,61 @@ test("authorization server bounds pending code table capacity", async () => {
     "s3",
   );
 });
+
+test("RFC-005 Wave S2 PQ-CTAP-Sync cross-language vectors and ML-KEM-768 near-field roundtrip", async () => {
+  const {
+    createSyncInitiator,
+    deriveSyncKeyAndNonce,
+    finishSyncInitiator,
+    formatSyncQrUri,
+    openSyncAead,
+    respondSyncBundle,
+    sealSyncAead,
+  } = await import("../sync.mjs");
+
+  const seq = (n, s) => Uint8Array.from({ length: n }, (_, i) => s + i);
+  const hex = (b) => Buffer.from(b).toString("hex");
+  const sessionId = seq(16, 0x10);
+  const ekSha256 = seq(32, 0x30);
+  const qrSecret = seq(32, 0x50);
+  const kemSs = seq(32, 0x70);
+  const ctSha256 = seq(32, 0x90);
+  const qrUri = formatSyncQrUri({ sessionId, ekSha256, qrSecret });
+  assert.equal(
+    qrUri,
+    "rta-pqsync://v1/ARAREhMUFRYXGBkaGxwdHh8wMTIzNDU2Nzg5Ojs8PT4_QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5v",
+  );
+  const { key, nonce } = await deriveSyncKeyAndNonce(kemSs, qrSecret, sessionId, ekSha256, ctSha256);
+  assert.equal(hex(key), "e8be37c2b70ddf9af3f7088b66c5d275121c6b741cce5f910fbb9730e93a7c5f");
+  assert.equal(hex(nonce), "c3c30da3c23f48f923adc1e0");
+  const bundle = {
+    chain: "qtn-test",
+    account: seq(16, 1),
+    activeGen: 7n,
+    rootSecret: seq(96, 0),
+    level2Sites: [{ blindTag: seq(32, 0xa0), siteSeed: seq(32, 0xc0) }],
+  };
+  const aead = await sealSyncAead(kemSs, qrSecret, sessionId, ekSha256, ctSha256, bundle);
+  assert.equal(
+    hex(aead),
+    "31c528c02b93d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce88251a3c92a539681f6f4b6ee38c49c20ec54",
+  );
+  const openedVec = await openSyncAead(kemSs, qrSecret, sessionId, ekSha256, ctSha256, aead);
+  assert.deepEqual(openedVec.rootSecret, seq(96, 0));
+
+  // Full end-to-end ML-KEM-768 + QR proximity secret roundtrip & MITM rejection:
+  const init = await createSyncInitiator();
+  const attacker = await createSyncInitiator();
+  await assert.rejects(
+    respondSyncBundle(init.qrUri, attacker.encapsulationKey, bundle),
+    /PQ_CTAP_SYNC_EK_HASH_MISMATCH/,
+  );
+  const wire = await respondSyncBundle(init.qrUri, init.encapsulationKey, bundle);
+  assert.ok(wire.length < 4096);
+  const recovered = await finishSyncInitiator(init, wire);
+  assert.equal(recovered.chain, "qtn-test");
+  assert.equal(recovered.activeGen, 7n);
+  assert.deepEqual(recovered.rootSecret, seq(96, 0));
+  assert.equal(recovered.level2Sites.length, 1);
+  assert.deepEqual(recovered.level2Sites[0].siteSeed, seq(32, 0xc0));
+});
