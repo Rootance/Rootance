@@ -2,7 +2,7 @@
 
 **[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 多节点架构](multi-node-architecture-rfc.zh-CN.md) · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [API 参考](api-reference.md)
 
-- **状态**：已全量落地实施（PR-1 ~ PR-4 及 `RFC-004` L1 默克尔树区块 `L1HeaderTiledLog` 与冷热分层 `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore` 全部完成并通过确定性 `storage::faulty` 页撕裂测试）
+- **状态**：已全量落地实施（PR-1 ~ PR-4、`RFC-004` L1 默克尔树区块 `L1HeaderTiledLog` 与冷热分层归档，以及 `RFC-005` `p16m + FourCap` 百亿键级 `StateDb`、`NS_ACCT` 普通账户全面分页、一致性前缀分片 `PQ-TKD` 目录与零索引 `StatelessWitnessValidator` 全部完成并通过验证）
 - **适用基线**：`rta-core` / `rta-node`（基于 `commonware-*`；公开测试网启动时存储与密钥库内部版本号将统一重置为 `1`）
 - **核心模块**：`crates/rta-core/src/state_delta.rs`、`crates/rta-core/src/mtc_plants/`、`crates/rta-node/src/mtc_tiled_store.rs`、`crates/rta-node/src/storage_engine.rs`、`crates/rta-node/src/consensus_node.rs`、`crates/rta-node/src/validator_rpc.rs`、`crates/rta-node/src/signer_vault.rs`
 
@@ -45,7 +45,7 @@ flowchart TB
 
 | 支柱组件 | Commonware 具体类型 | 承载数据 | 核心读写与证明特征 |
 | :--- | :--- | :--- | :--- |
-| **`StateDb`** | `qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, EightCap, 32, S>` | 全部活跃可变账本状态（22 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；`65,536` 分区（`P = 2`，约 3,300 万键内联无溢写）；单根 `StateDb::root()` 同时产出 `KeyValueProof` 与 `ExclusionProof`。 |
+| **`StateDb`** | `PartitionedDb<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, FourCap, 3, 32, S>`（`TenBillionScaleStateDb`；笔记本多节点仿真使用 `P = 2` `SimPartitionedStateDb`） | 全部活跃可变账本状态（22 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；生产模式 `16,777,216` 分区（`P = 3` + 4 字节 `FourCap` = `56-bit` 有序前缀，单键索引内存仅 `~12 B`，约 `85.9 亿` 键内联无溢写），与 `P = 2` 仿真模式产出逐比特完全一致的 `StateDb::root()`、`KeyValueProof` 与 `ExclusionProof`。 |
 | **`ColdCanonicalArchive` + `PrunableAuthArchive`** | `archive::prunable::Archive` / `archive::immutable::Archive`（`zstd` 级别 `3`）+ 永久追加式 `LandmarkAnchorStore`（`journal::contiguous::variable::Journal`；`HeadMeta` `META_PREFIX_LANDMARK = 4` 仅保存热窗口裁剪水位） | `ColdCanonicalArchive` 存放外科手术式后量子分离见证后的紧凑 `StoredCanonicalBlock`（体积缩减 `92–96%`）；`PrunableAuthArchive` 仅保留最近 24 小时热窗口（`AUTH_HOT_RETENTION_BLOCKS = 43,200`）内的 `MlDsa65Certificate` 与 `DetachedWitnessBundle`；永久 `L1LandmarkRecord`（58-query `Stark` 或 `QuorumCert`）锚定冷追块与 `< 1 KB` 0 签名地标证明 | 零 Compaction 写放大，按 `height` 与 `simplex_digest` 双索引并受 Window-A 可见性屏障保护；落后超 24 小时的节点通过 `BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block` 无死锁追平。 |
 | **`L1HeaderTiledLog`（`parent_header_log_root`）** | 高度-8（`8,192 B` 不可变瓦片）RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>`（彻底取代原 `BlockMmb`） | 按高度递增的 32 字节终局区块头叶哈希 `mtc_leaf_hash(b"QTN-L1-HDR|" \|\| SimplexHeader.simplex_digest())`（`leaf_idx = H - 1`） | 单树大一统：跨代祖先终局证明（`< 1.1 KB` `SimplexAncestryProof`）、`< 1 KB` 0 签名地标证明、`/chain/tlog/tile/*` 静态瓦片与 `rta-cli` 离线校验（`< 2 µs`，严格零 `commonware-*` 依赖）共享同一套纯 SHA-256 RFC 9162 代码。 |
 | **`MtcTiledLogStore`（`ct_mmb_root`）** | 高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨日志存储 + `journal::contiguous::variable::Journal<E, Vec<u8>>`（按 `leaf_ordinal` 定序） | 按块内执行顺序追加的 `AppendedMtcEntry`（`Track A log 1..=32768` 与 `Track B log 32769..=65535` 规范 `MTCLogEntry` 流） | 投机期 `3,104 B` `Copy` `MtcDualTrackFrontier` 实现单机网关与 Simplex 共识 `ct_mmb_root` 逐比特统一；原生提供 `AnchoredMtcInclusionProof`、`C2SP tlog-tiles` 静态瓦片服务与按代退休、后台删除目录。 |
@@ -63,14 +63,21 @@ flowchart TB
 - 物理删除 `crates/rta-core/src/smt_ct.rs` 与 `crates/rta-core/src/mtc_cqrp.rs`，将原 256 层稀疏默克尔树全面切换为 `crates/rta-core/src/mtc_plants/`（`draft-ietf-plants-merkle-tree-certs`）、零全表拷贝 `OverlayMap` / `CertRegistryOverlay` 与高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨 `MtcTiledLogStore`。
 - 区块头升级为 `QTN-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根（其中 `block_mmb_root` 映射自已取代 `BlockMmb` 的 RFC 9162 `L1HeaderTiledLog` 根 `parent_header_log_root`）；`rta-cli` 保持零 `commonware-*` 依赖。
 
-## 3. `StateDb` 22 命名空间规范与 `p64k` 分区均衡
+### 2.3 零索引无状态见证验证模式（`StatelessWitnessValidator`）
 
-所有键统一采用 **域分离 SHA-256 摘要 `FixedBytes<32>`**：`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，前两字节在 `0x0000..=0xFFFF`（`65,536` 分区）均匀分布，可在 Commonware 每分区 `512` 键溢写阈值内内联容纳约 `3,300` 万键；同时值编码携带标签与规范键原像，支持 `StateDb::stream_range(..)` 无损流式反序列化与防原像串改校验。
+面向 `30 亿 ～ 100 亿+` 账户超大规模场景下追求 **`0 GB` 内存 `StateDb` 键索引开销** 的验证角色，`crates/rta-node/src/stateless_witness.rs` 提供 `StatelessWitnessValidator<E, S>`：
+
+- **见证生成端（`StorageEngine::build_stateless_block_witness`）**：基于父块已提交的 `parent_state_root` 运行确定性两轮 `BlockPrefetchContext` 键发现算法，为 `GLOBAL` 以及本块触及的全部非常驻普通账户、`APPC`/`APPR` 应用行与 `G0` 质押行提取自验证 `VerifiableStateProof`（`KeyValueProof` 或 `ExclusionProof`），组装为紧凑 `StatelessBlockWitness`。
+- **零索引验证端（`StatelessWitnessValidator::verify_and_apply_block`）**：跨块持有 `0` 个 `PartitionedDb` 分区与 `0` 条常驻普通账户 / 应用行 / 质押行（`Chain::strip_to_stateless_core`），先针对本地锚定的 `head_state_root` 逐条密码学核验块前状态证明，再独立重算两轮必需键集以拒绝任何漏报或重复注入的恶意见证，随后调用无见证 `Chain::replay_canonical_block_with_prefetch` 复核全部共识与 E-RoT 守恒不变量，并将紧凑状态转移摘要 `StatelessTransitionRecord` 追加写入 Commonware 仅保留 `O(log H)` 峰值的 `qmdb::keyless::variable::CompactDb<mmb::Family, E, Vec<u8>, Sha256, S>`（自动推进 `inactivity_floor` 裁剪历史日志）。
+
+## 3. `StateDb` 22 命名空间规范、`p16m + FourCap` 索引与 `NS_ACCT` 分页
+
+生产模式 `StateDb`（`TenBillionScaleStateDb`）按 32 字节键的前 3 字节 `key[0..3]` 路由至 `16,777,216` 个分区（在 Commonware 每分区 `512` 键溢写阈值内可内联容纳约 `85.9 亿` 键），并以 `FourCap`（`u32`）紧凑编码后续 4 字节 `key[3..7]`，构成 `56-bit`（`7 B`）有序前缀，将单键内存索引开销压降至 `~12 B/键`（多节点单机仿真模式 `SimPartitionedStateDb` 采用 `P = 2` + `FourCap` 以避免在 16 GB 开发机上为多个仿真节点预分配 `1,677 万` 个分区头，且两者的 `StateDb::root()` 与状态证明逐比特恒等）。所有键统一采用 **`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`**（`FixedBytes<32>`），值编码携带标签与规范键原像。启用 `--app-cache-mb > 0`（`PagedChainCache`）时，无质押普通用户账户（`!is_resident_core_account`）随 `APPC`/`APPR`/`STKE`/`STKCP` 一并移出常驻内存，`HeadMeta` 前缀 `7`（`PersistedPagedCoreIndex`）记录精确的 `total_paged_accounts`、`total_app_rows` 与 `total_stake_rows`，`ChainAuthSnapshot` 则将热 `rpds` 账户树限制在 `<= 16,384` 户并配合 `64 MiB` 冷 QMDB 预热缓存工作。
 
 | 逻辑域标签 (`<NS>`) | 键原像 (`canonical_id`) | 值结构 | 轻客户端证明语义 |
 | :--- | :--- | :--- | :--- |
 | `GLOBAL` | 空串 `b""` | 大小有界的 `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
-| `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额、质押、Gas 和凭证。`ExclusionProof` 证明账户未注册。[PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 4 绑定 RP。账户键 28–30 承诺守护策略、未决恢复和冻结截止时间。持有证明存放在分离见证中。 |
+| `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额、质押、Gas 和凭证。`ExclusionProof` 证明账户未注册。[PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 4 绑定 RP，账户键 28–30 承诺守护策略、未决恢复和冻结截止时间，账户键 33 承诺可选的 `128 B` `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
 | `DELEG` | 委托人 16 字节 ‖ 验证者 16 字节 | 旧金额或 G0 `0x17` 委托边 | H 前后键不变。逐份保存本金、日期与原验证者责任，归零删除。 |
 | `STKCP` | 规范 CBOR `[window_id, object]` | `0x18` 检查点 | 证明旧本金和成熟权重，含零值。活动窗口未写入检查点时还需验证当前对象的证明。 |
 | `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |
@@ -79,7 +86,7 @@ flowchart TB
 | `DACME` | `attestation_digest`（`32 B`），或空 `b""` | `u64`（`expires_at_height`，到期即物理 `delete`），或 `0x19` + 治理名录 | 防单次 `dACME` 凭据重放并自动回收活跃集。空原像对应的值证明治理名录中各证明者的公钥。 |
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `Tkd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
-| `TKD` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签，K 是 32 字节密钥 ID。 |
+| `TKD` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签（`K` 为 32 字节主钥 ID，目录上限 `2,048` 把主钥），同时支持全局 `Purpose::Identity` 与一致性前缀水平分片 `Purpose::IdentitySharded`（`1..=10` 位前缀、即 `2..=1,024` 个独立分片，活跃分片表承诺于 `TkdDirectorySummary` 键 6）。 |
 | `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP](qvsp.zh-CN.md) 的实例、策略序号、行数、托管池和可选派生守卫（键 12）及固定组织模板摘要（键 21）。 |
 | `APPR` | APPC 前像 ‖ 槽号 ‖ 带长度的记录键 | `0x16` 记录 | 正式槽 `0x00` 与暂存槽 `0x01` 分别证明，恢复时核对键前像和所属实例。 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
