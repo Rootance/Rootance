@@ -6,7 +6,7 @@ use crate::{
     mldsa_air::*,
     poseidon::*,
     stark_config::{Val, AIR_ID_DKG_BIND, AIR_ID_NONCE_BIND, AIR_ID_SIGN_AND_SHARE},
-    vetkd_air::*,
+    tkd_air::*,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_bytes::{ByteArray, Bytes};
@@ -144,7 +144,7 @@ impl Drop for Opening {
 
 enum Relation {
     Ml(u8, Vec<StatementBlockMeta>, MlDsaPublicStatement),
-    Vet(u8, Vec<StatementBlockMeta>, VetKdPublicStatement),
+    Vet(u8, Vec<StatementBlockMeta>, TkdPublicStatement),
 }
 
 impl Relation {
@@ -177,13 +177,13 @@ impl Relation {
                 let w: Vec<_> = meta
                     .into_iter()
                     .zip(values)
-                    .map(|(meta, o)| VetKdBlockWitness {
+                    .map(|(meta, o)| TkdBlockWitness {
                         meta,
                         coeffs: o.coeffs.clone(),
                         salt: o.salt,
                     })
                     .collect();
-                prove_vetkd_linear_relation_with_id(air_id, &w, &s)
+                prove_tkd_linear_relation_with_id(air_id, &w, &s)
             }
             _ => Err("incorrect number of openings".into()),
         }
@@ -195,7 +195,7 @@ impl Relation {
         }
         match self {
             Self::Ml(air_id, _, s) => verify_mldsa_linear_relation_with_id(air_id, proof, &s),
-            Self::Vet(air_id, _, s) => verify_vetkd_linear_relation_with_id(air_id, proof, &s),
+            Self::Vet(air_id, _, s) => verify_tkd_linear_relation_with_id(air_id, proof, &s),
         }
     }
 }
@@ -323,7 +323,7 @@ impl Bind<'_> {
                     target[j],
                     mul_qc(
                         eta,
-                        eval_vetkd_share_qc(&self.folded[c], alphas[j], gammas[j]),
+                        eval_tkd_share_qc(&self.folded[c], alphas[j], gammas[j]),
                     ),
                 );
             }
@@ -331,7 +331,7 @@ impl Bind<'_> {
         for (meta, w) in metas.iter_mut().zip(weights) {
             meta.weight = qc_triple_to_limbs(w);
         }
-        let stmt = VetKdPublicStatement {
+        let stmt = TkdPublicStatement {
             num_blocks: metas.len(),
             stmt_digest: compute_statement_digest(&metas),
             target_grand_sum: target,

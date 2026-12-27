@@ -1,4 +1,4 @@
-//! A valid vetKD order through the actual block executor. Only the committee
+//! A valid TKD order through the actual block executor. Only the committee
 //! side has shares. The follower replays with the public genesis and block body.
 use fips204::{
     ml_dsa_65,
@@ -6,25 +6,25 @@ use fips204::{
 };
 use rta_core::{
     chain_kernel::{
-        compute_kernel_vetkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
+        compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
         PasskeyCredential, SystemPrimitivePayload as Tx, ThresholdSyscallReceipt as Receipt,
         MIN_L2_SIGNER_BOND_UQTN,
     },
     committee::{
-        compute_vetkd_share_commitment, CommitteeEpochState, L2SignerRegistration,
+        compute_tkd_share_commitment, CommitteeEpochState, L2SignerRegistration,
         ThresholdKeySlot as Slot,
     },
     p2p_node::sign_threshold_vote,
-    pq_vetkd::{
-        client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
-        protocol::Session, run_pq_vetkd_dkg_with_ids,
+    pq_tkd::{
+        client_decrypt_with_tkd_share, generate_transport_keypair, pq_tkd_encrypt,
+        protocol::Session, run_pq_tkd_dkg_with_ids,
     },
     shamir::setup_pairwise_prf_network,
     system_ops::SystemOp,
-    threshold::{Accounting, Action, Command, Id, Roster, VetKdAggregatedReceipt, Votes},
+    threshold::{Accounting, Action, Command, Id, Roster, TkdAggregatedReceipt, Votes},
 };
 use rta_node::consensus_node::GenesisTemplate;
-use rta_zk::{threshold::hash, vetkd_air::pair};
+use rta_zk::{threshold::hash, tkd_air::pair};
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use serde_bytes::{ByteArray, ByteBuf};
@@ -40,13 +40,13 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let books = setup_pairwise_prf_network(13, &mut rng);
     let committee_ids: Vec<u32> = (1..=13).collect();
     let (master, replicas) =
-        run_pq_vetkd_dkg_with_ids(1, 9, &committee_ids, 4, &books, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, 9, &committee_ids, 4, &books, &mut rng).unwrap();
     let master_id = Id::new(master.master_key_id().unwrap());
     let mut leader = genesis
         .instantiate_chain(&genesis.genesis_snapshot)
         .unwrap();
-    genesis.vetkd_mpk = Arc::new(master.clone());
-    leader.vetkd_mpk = master.clone();
+    genesis.tkd_mpk = Arc::new(master.clone());
+    leader.tkd_mpk = master.clone();
     leader.threshold_accounting = Accounting::genesis(*master_id);
     let mut auth = BTreeMap::new();
     let mut secrets = BTreeMap::new();
@@ -95,7 +95,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         let rep = &replicas[&id];
         roots.insert(
             id,
-            Id::new(compute_vetkd_share_commitment(1, id, rep).unwrap()),
+            Id::new(compute_tkd_share_commitment(1, id, rep).unwrap()),
         );
         for j in 1..id {
             versions.insert((j, id), 1);
@@ -113,7 +113,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let caller = members[&1];
     leader
         .bootstrap_committee_epoch(CommitteeEpochState {
-            key_slot: Slot::VetKd,
+            key_slot: Slot::Tkd,
             epoch: 1,
             threshold: 9,
             public_key_bytes: cbor2::to_canonical_vec(&master).unwrap().into(),
@@ -130,9 +130,9 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let mut follower = genesis
         .instantiate_chain(&genesis.genesis_snapshot)
         .unwrap();
-    let scope = compute_kernel_vetkd_scope("dmsg-vault");
+    let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{caller}:receipt");
-    let ct = pq_vetkd_encrypt(&master, &scope, &identity, b"verified", &mut rng);
+    let ct = pq_tkd_encrypt(&master, &scope, &identity, b"verified", &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let key = ml_dsa_65::PrivateKey::try_from_bytes(*secrets[&1]).unwrap();
     let sign = |nonce, payload| {
@@ -162,7 +162,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     follower.replay_simplex_block(&order).unwrap();
     let ids = vec![1, 2, 4, 6, 8, 9, 10, 11, 13];
     let roster = Roster {
-        state: &leader.committee_epochs[&Slot::VetKd],
+        state: &leader.committee_epochs[&Slot::Tkd],
         registrations: &leader.l2_signers,
     };
     let entry = leader.pending_syscalls[0].execution().unwrap();
@@ -184,9 +184,9 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             command: Command { call_id: 1, action },
         }]
     };
-    let reserve = command(Action::AuthorizeVetKdAttempt {
+    let reserve = command(Action::AuthorizeTkdAttempt {
         signers: ids.clone(),
-        votes: votes("AuthorizeVetKdAttempt", &authorization.authorization_id),
+        votes: votes("AuthorizeTkdAttempt", &authorization.authorization_id),
     });
     let decision = leader
         .execute_simplex_block(caller, 2, ts + 4000, 2, [9; 32], reserve, vec![])
@@ -229,7 +229,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         sid: d.session_id,
         use_index: d.use_index,
         slot_id: d.slot_id,
-        decision: hash("VetKdDecision", d).unwrap(),
+        decision: hash("TkdDecision", d).unwrap(),
         request: *entry.context.request_digest,
         signers: &d.signers,
         master: &master,
@@ -239,7 +239,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         tpk: &tpk,
         versions: &versions,
     };
-    let (delta_z_packed, _) = rta_core::pq_vetkd::run_quorum_distributed_sample_g(
+    let (delta_z_packed, _) = rta_core::pq_tkd::run_quorum_distributed_sample_g(
         &replicas,
         &ids,
         d.session_id,
@@ -259,7 +259,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         );
     }
     use rta_core::{
-        pq_vetkd::protocol::{Contribution, ShareInput},
+        pq_tkd::protocol::{Contribution, ShareInput},
         threshold_history::{EvidenceRecord, FraudEvidence},
     };
     let input = ShareInput::from_call(&leader.pending_syscalls[0], d).unwrap();
@@ -270,7 +270,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         .unwrap()
         .0;
     let judge = |input, contribution| {
-        let wire = cbor2::to_canonical_vec(&FraudEvidence::InvalidVetKdShareProof {
+        let wire = cbor2::to_canonical_vec(&FraudEvidence::InvalidTkdShareProof {
             anchor,
             input,
             contribution,
@@ -284,10 +284,10 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             .unwrap()
             .message(session.decision, d.session_id, d.use_index)
             .unwrap();
-        c.signature = sign_threshold_vote(c.node, "VetKdShare", &msg, &secrets[&c.node]).unwrap();
+        c.signature = sign_threshold_vote(c.node, "TkdShare", &msg, &secrets[&c.node]).unwrap();
     };
-    // Optimistic (`0`-STARK) shares are domain-separated under `"VetKdOptimisticShare"` and cannot
-    // be falsely slashed by `InvalidVetKdShareProof`.
+    // Optimistic (`0`-STARK) shares are domain-separated under `"TkdOptimisticShare"` and cannot
+    // be falsely slashed by `InvalidTkdShareProof`.
     assert!(judge(input.clone(), contributions[0].clone()).is_err());
     let mut bad = session
         .prove_dispute_contribution(
@@ -317,16 +317,16 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         .iter()
         .map(|c| (c.node, Id::new(*c.claim().unwrap().output_digest)))
         .collect();
-    let contributions_root = Id::new(hash("VetKdContributions", &contributions).unwrap());
+    let contributions_root = Id::new(hash("TkdContributions", &contributions).unwrap());
     let ack = hash(
-        "VetKdAggregatedReceipt",
+        "TkdAggregatedReceipt",
         &(d, contributions_root, &output_digests, &aggregate),
     )
     .unwrap();
-    let receipt = VetKdAggregatedReceipt {
+    let receipt = TkdAggregatedReceipt {
         contributions_root,
         aggregate,
-        witnesses: votes("VetKdAggregatedReceipt", &ack),
+        witnesses: votes("TkdAggregatedReceipt", &ack),
         output_digests,
     };
     let mut invalid = receipt.clone();
@@ -338,13 +338,13 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             ts + 6000,
             3,
             [10; 32],
-            command(Action::DeliverVetKdReceipt {
+            command(Action::DeliverTkdReceipt {
                 derivation: invalid
             }),
             vec![]
         )
         .is_err());
-    let ops = command(Action::DeliverVetKdReceipt {
+    let ops = command(Action::DeliverTkdReceipt {
         derivation: receipt,
     });
     let result = leader
@@ -354,14 +354,14 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     assert!(follower.pending_syscalls.is_empty());
     assert_eq!(follower.v8_state_root(), leader.v8_state_root());
     assert_eq!(follower.threshold_accounting.master.used, 1);
-    let Receipt::VetKdDerived {
+    let Receipt::TkdDerived {
         aggregated_share, ..
     } = &follower.completed_receipts[&1]
     else {
         panic!("unexpected receipt")
     };
     assert_eq!(
-        client_decrypt_with_vetkd_share(&master, &tsk, &ct, aggregated_share).unwrap(),
+        client_decrypt_with_tkd_share(&master, &tsk, &ct, aggregated_share).unwrap(),
         b"verified"
     );
     let delivered_agg = aggregated_share.clone();
@@ -374,8 +374,8 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     {
         use rta_core::{
             block::StoredCanonicalBlock,
-            pq_vetkd::{
-                derive_public_transport_keypair, VetKdIdentityScope, DEFAULT_STRONG_BEACON_IDENTITY,
+            pq_tkd::{
+                derive_public_transport_keypair, TkdIdentityScope, DEFAULT_STRONG_BEACON_IDENTITY,
             },
             state_delta::{beacon_round_state_key, BeaconNamespaceEntry},
         };
@@ -383,7 +383,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             .instantiate_chain(&leader.export_ledger_snapshot())
             .unwrap();
         live.beacon_window_slots = 6;
-        let validators: Vec<_> = live.committee_epochs[&Slot::VetKd]
+        let validators: Vec<_> = live.committee_epochs[&Slot::Tkd]
             .members
             .values()
             .copied()
@@ -394,7 +394,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             .instantiate_chain(&live.export_ledger_snapshot())
             .unwrap();
         let scope =
-            VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(chain_id);
+            TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(chain_id);
         let identity = DEFAULT_STRONG_BEACON_IDENTITY;
         let (tpk, _) = derive_public_transport_keypair(chain_id, &scope, identity);
         for h in 4..=8u64 {
@@ -402,7 +402,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             let ops = match h {
                 4 | 5 => {
                     let mut ct =
-                        pq_vetkd_encrypt(&master, &scope, identity, &[h as u8; 32], &mut rng);
+                        pq_tkd_encrypt(&master, &scope, identity, &[h as u8; 32], &mut rng);
                     if h == 5 {
                         ct.encrypted_payload[0] ^= 1;
                     }
@@ -418,15 +418,15 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
                     assert_eq!(entry.beacon_round, Some(1));
                     let action = if h == 7 {
                         let roster = Roster {
-                            state: &live.committee_epochs[&Slot::VetKd],
+                            state: &live.committee_epochs[&Slot::Tkd],
                             registrations: &live.l2_signers,
                         };
                         let request = entry
                             .authorization(&roster, &(&ids, roster.pair_root().unwrap()))
                             .unwrap();
-                        Action::AuthorizeVetKdAttempt {
+                        Action::AuthorizeTkdAttempt {
                             signers: ids.clone(),
-                            votes: votes("AuthorizeVetKdAttempt", &request.authorization_id),
+                            votes: votes("AuthorizeTkdAttempt", &request.authorization_id),
                         }
                     } else {
                         let attempt = entry.derivation.as_ref().unwrap();
@@ -438,7 +438,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
                             sid: attempt.session_id,
                             use_index: attempt.use_index,
                             slot_id: attempt.slot_id,
-                            decision: hash("VetKdDecision", attempt).unwrap(),
+                            decision: hash("TkdDecision", attempt).unwrap(),
                             request: *entry.context.request_digest,
                             signers: &attempt.signers,
                             master: &master,
@@ -448,7 +448,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
                             tpk: &tpk,
                             versions: &versions,
                         };
-                        let (masks, _) = rta_core::pq_vetkd::run_quorum_distributed_sample_g(
+                        let (masks, _) = rta_core::pq_tkd::run_quorum_distributed_sample_g(
                             &replicas,
                             &ids,
                             attempt.session_id,
@@ -472,18 +472,18 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
                             .map(|c| (c.node, Id::new(*c.claim().unwrap().output_digest)))
                             .collect();
                         let contributions_root =
-                            Id::new(hash("VetKdContributions", &shares).unwrap());
+                            Id::new(hash("TkdContributions", &shares).unwrap());
                         let ack = hash(
-                            "VetKdAggregatedReceipt",
+                            "TkdAggregatedReceipt",
                             &(attempt, contributions_root, &output_digests, &aggregate),
                         )
                         .unwrap();
-                        Action::DeliverVetKdReceipt {
-                            derivation: VetKdAggregatedReceipt {
+                        Action::DeliverTkdReceipt {
+                            derivation: TkdAggregatedReceipt {
                                 contributions_root,
                                 aggregate,
                                 output_digests,
-                                witnesses: votes("VetKdAggregatedReceipt", &ack),
+                                witnesses: votes("TkdAggregatedReceipt", &ack),
                             },
                         }
                     };
@@ -528,11 +528,11 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
 
     // Post-delivery challenge (`V05`) regressions:
     // 1. Open challenge without revealing `tsk`, exonerate honest `ids[0]`, reject false refund
-    //    claim on valid aggregate, and verify `FinalizeVetKdChallenge(None)` never slashes silence.
+    //    claim on valid aggregate, and verify `FinalizeTkdChallenge(None)` never slashes silence.
     let delivery_anchor = *leader
         .threshold_history
         .iter()
-        .find(|(_, entry)| matches!(entry.body, EvidenceRecord::VetKdDelivery { .. }))
+        .find(|(_, entry)| matches!(entry.body, EvidenceRecord::TkdDelivery { .. }))
         .unwrap()
         .0;
     let challenge_blk = leader
@@ -543,7 +543,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             4,
             [11; 32],
             vec![],
-            vec![sign(3, Tx::ChallengeDeliveredVetKd { delivery_anchor })],
+            vec![sign(3, Tx::ChallengeDeliveredTkd { delivery_anchor })],
         )
         .unwrap();
     follower.replay_simplex_block(&challenge_blk).unwrap();
@@ -562,7 +562,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             vec![],
             vec![sign(
                 4,
-                Tx::SubmitVetKdDisputeProof {
+                Tx::SubmitTkdDisputeProof {
                     delivery_anchor,
                     share_input: share_input_for_challenge.clone(),
                     contribution: honest_proved,
@@ -578,7 +578,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             .execute_simplex_block(caller, h, ts + h * 2000, h, [12; 32], vec![], vec![])
             .unwrap();
     }
-    let false_refund = rta_core::chain_kernel::VetKdInvalidDeliveryProof {
+    let false_refund = rta_core::chain_kernel::TkdInvalidDeliveryProof {
         share_input: share_input_for_challenge.clone(),
         delivered_aggregate: delivered_agg,
         tsk_cbor: ByteBuf::from(tsk.to_cbor_bytes().unwrap()),
@@ -593,7 +593,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             vec![],
             vec![sign(
                 5,
-                Tx::FinalizeVetKdChallenge {
+                Tx::FinalizeTkdChallenge {
                     delivery_anchor,
                     refund_proof: Some(false_refund),
                 },
@@ -601,7 +601,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         )
         .unwrap_err();
     assert!(
-        false_refund_err.contains("VETKD_DELIVERED_AGGREGATE_IS_VALID"),
+        false_refund_err.contains("TKD_DELIVERED_AGGREGATE_IS_VALID"),
         "expected honest aggregate refund proof rejection, got: {false_refund_err}"
     );
     let pre_finalize_bond = silent_fork.accounts[&caller].locked_bond_uqtn;
@@ -615,7 +615,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             vec![],
             vec![sign(
                 5,
-                Tx::FinalizeVetKdChallenge {
+                Tx::FinalizeTkdChallenge {
                     delivery_anchor,
                     refund_proof: None,
                 },
@@ -644,7 +644,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             vec![],
             vec![sign(
                 4,
-                Tx::SubmitVetKdDisputeProof {
+                Tx::SubmitTkdDisputeProof {
                     delivery_anchor,
                     share_input: share_input_for_challenge,
                     contribution: bad,

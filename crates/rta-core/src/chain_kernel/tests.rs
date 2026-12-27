@@ -123,7 +123,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
         rho_tpk: hash,
         b_tpk_packed: ByteBuf::from(vec![7; 128]).into(),
     };
-    let ct = PqVetKdCiphertext {
+    let ct = PqTkdCiphertext {
         version: 1,
         canister_scope: "scope".into(),
         identity: "id".into(),
@@ -208,9 +208,9 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             ciphertext: ct.clone(),
             tpk: tpk.clone(),
         },
-        P::DeriveVetKdIdentityKey {
+        P::DeriveTkdIdentityKey {
             app_read_deps: vec![],
-            scope: VetKdIdentityScope::AccountPrivate { owner: id },
+            scope: TkdIdentityScope::AccountPrivate { owner: id },
             sub_identity: "example.test".into(),
             tpk: tpk.clone(),
             dacme_attestations: vec![att.clone()],
@@ -341,26 +341,26 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             beacon_round: 42,
             ciphertext: ct.clone(),
         },
-        P::ReplenishVetKdPerturbationPool {
+        P::ReplenishTkdPerturbationPool {
             epoch: 42,
             new_capacity: 42,
             new_share_commitments: Default::default(),
             votes: Default::default(),
         },
-        P::ChallengeDeliveredVetKd {
+        P::ChallengeDeliveredTkd {
             delivery_anchor: hash,
         },
-        P::SubmitVetKdDisputeProof {
+        P::SubmitTkdDisputeProof {
             delivery_anchor: hash,
-            share_input: crate::pq_vetkd::protocol::ShareInput {
+            share_input: crate::pq_tkd::protocol::ShareInput {
                 context: hash,
                 scope: "scope".into(),
                 identity: "id".into(),
                 tpk: tpk.clone(),
             },
-            contribution: crate::pq_vetkd::protocol::Contribution {
+            contribution: crate::pq_tkd::protocol::Contribution {
                 node: 1,
-                output: crate::pq_vetkd::AggregatedEncryptedVetKdShare {
+                output: crate::pq_tkd::AggregatedEncryptedTkdShare {
                     u_sum_packed: ByteBuf::new(),
                     v_sum_packed: ByteBuf::new(),
                     share_count: 1,
@@ -368,7 +368,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
                 commitments: vec![hash],
                 proof: vec![2].into(),
                 signature: vec![3].into(),
-                anchor_opening: crate::pq_vetkd::VetKdAnchorSlotOpeningV3 {
+                anchor_opening: crate::pq_tkd::TkdAnchorSlotOpeningV3 {
                     yr_packed: ByteBuf::new(),
                     zr_packed: ByteBuf::new(),
                     epoch_pad_commitment: hash,
@@ -383,28 +383,28 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
                 delta_z_packed: ByteBuf::new(),
             },
         },
-        P::FinalizeVetKdChallenge {
+        P::FinalizeTkdChallenge {
             delivery_anchor: hash,
             refund_proof: Default::default(),
         },
         P::AnchorTimestampDigest { digest: hash },
     ];
     for payload in fixtures {
-        if let P::SubmitVetKdDisputeProof {
+        if let P::SubmitTkdDisputeProof {
             share_input,
             contribution,
             ..
         } = &payload
         {
             assert_eq!(
-                hash_ordered_threshold_value("VetKdShareInput", share_input),
+                hash_ordered_threshold_value("TkdShareInput", share_input),
                 *share_input.digest().unwrap()
             );
             assert_eq!(
                 cbor2::to_vec(contribution).unwrap(),
                 cbor2::to_canonical_vec(contribution).unwrap()
             );
-            let refund = VetKdInvalidDeliveryProof {
+            let refund = TkdInvalidDeliveryProof {
                 share_input: share_input.clone(),
                 delivered_aggregate: contribution.output.clone(),
                 tsk_cbor: vec![9].into(),

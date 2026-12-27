@@ -154,8 +154,8 @@ export const en = {
 		mtcVal: 'IETF PLANTS · < 1 KB offline proof',
 		x509: 'Threshold X.509 & ACME v2',
 		x509Val: '11/16 Root · 9/13 ICA (ML-DSA-65)',
-		vetkd: 'Identity key derivation',
-		vetkdVal: 'Offline Module-MP12 PQ-vetKD',
+		tkd: 'Identity key derivation',
+		tkdVal: 'Offline Module-MP12 PQ-TKD',
 		time: 'Trusted time & timelocks',
 		timeVal: 'Verifiable timestamps · Public UTC timelocks',
 		custody: 'Master key custody',
@@ -200,7 +200,7 @@ export const en = {
 		title: 'Network status',
 		ready: 'Available in repository',
 		readyDesc:
-			'Verify ACME v2, Merkle Tree Certificates, offline Module-MP12 PQ-vetKD, trusted timestamps, and multi-host Simplex BFT locally.',
+			'Verify ACME v2, Merkle Tree Certificates, offline Module-MP12 PQ-TKD, trusted timestamps, and multi-host Simplex BFT locally.',
 		next: 'Before public production',
 		nextDesc:
 			'Independent cryptographic and consensus audits, multi-vantage MPIC validation, and certified HSM ceremonies remain required.',

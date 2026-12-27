@@ -1,6 +1,6 @@
 # RFC-001: Multi-Node Byzantine-Tolerant Architecture & Accountable `ML-DSA-65` Committee Resharing
 
-**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
+**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
 - **Baseline**: `rta-core` + `rta-zk` + `rta-mpc` + `rta-node` (Clean-Slate core subsystems & [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage; internal wire, storage, and vault version headers reset to `1` at public testnet launch)
@@ -45,7 +45,7 @@ where $s_{1,i}^{(e)} \in R_q^L$ consists of $5 \times 256 = 1{,}280$ canonical 2
 - **Hiding**: $\rho_i^{(e)}$ hides $s_{1,i}^{(e)}$ with zero information leakage in the random oracle model.
 - **Post-Quantum Binding**: 128-bit collision resistance; no invertible matrix $B$ exists, so no adversary can open $C_i^{(e)}$ to any $\tilde{s}_{1,i} \neq s_{1,i}^{(e)}$.
 - **Unbounded Epochs**: Re-committing each epoch avoids all norm growth across arbitrary sequences of $(t, n) \to (t', n')$ transitions.
-- **Multi-Modulus Reuse**: Switching the circuit modulus between $q = 8{,}380{,}417$ (`ML-DSA-65`) and $Q = 2^{30} - 2^{18} + 1$ (Module-MP12 `PQ-vetKD`, alongside legacy $Q_C = 2^{52} - 4095$ support) covers both **`ML-DSA-65`** and **`PQ-vetKD`** committee resharing under one protocol.
+- **Multi-Modulus Reuse**: Switching the circuit modulus between $q = 8{,}380{,}417$ (`ML-DSA-65`) and $Q = 2^{30} - 2^{18} + 1$ (Module-MP12 `PQ-TKD`, alongside legacy $Q_C = 2^{52} - 4095$ support) covers both **`ML-DSA-65`** and **`PQ-TKD`** committee resharing under one protocol.
 
 Every L2 signer registers two long-term keys on-chain:
 1. `node_auth_pk`: Persistent `ML-DSA-65` identity key (every protocol message is `COSE_Sign1`-signed and non-repudiable).
@@ -115,15 +115,15 @@ sequenceDiagram
 ### 2.3 Unified Plonky3 Subsystem (`crates/rta-zk`)
 
 Standardizing on **Plonky3** over the 31-bit **`KoalaBear`** prime field ($p = 2^{31} - 2^{24} + 1$) with its quintic extension (`QuinticTrinomialExtensionField<KoalaBear>`, $p^5 \approx 2^{154.94}$), `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>`, and SIMD vectorized LogUp range tables (`Range13` / `Range15`) explicitly distinguishes two FRI soundness profiles (`ZK-01`):
-- `SignAndShareAir`, signing dispute proofs, resharing proofs and `VetKdExtractShareAir` use 58 FRI queries with a Johnson-bound estimate. The [parameter check](../scripts/verify_lattice_security.py) gives per-circuit assumptions.
+- `SignAndShareAir`, signing dispute proofs, resharing proofs and `TkdExtractShareAir` use 58 FRI queries with a Johnson-bound estimate. The [parameter check](../scripts/verify_lattice_security.py) gives per-circuit assumptions.
 - Offline `DkgBind` and `NonceBind` proofs use 30 queries and rely on the FRI proximity-gap conjecture for the higher estimate.
 
 | Circuit in `crates/rta-zk` | Frequency | Purpose | Measured / Target Cost Envelope |
 | :--- | :--- | :--- | :--- |
 | **`MlDsaKoalaAir`** | DKG, nonce binding and dispute response | 130 main columns, 41 quintic permutation columns and 168 rows per block | [Worker measurements](threshold-protocol-21.md#measurements-and-limits) |
-| **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2, upgraded to `KoalaBear`)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{p^5}$) and `PQ-vetKD` committee resharing with full ZK hiding (`HidingFriPcs`, `129.35`-bit composite soundness) | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
+| **`ReshareDealAir` & `ReshareAccAir`** *(Shipped in M2, upgraded to `KoalaBear`)* | Infrequent (committee rotation) | Verifiable `ML-DSA-65` ($q$, $\mathbb{F}_{p^5}$) and `PQ-TKD` committee resharing with full ZK hiding (`HidingFriPcs`, `129.35`-bit composite soundness) | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
 | **`SignDisputeAir` (On-Demand)** *(Circuit M2; online P2P & on-chain pipeline completed in M3)* | Fault-only | Fault-only proof (`128.93`-bit composite soundness) closing compensated-tampering attribution with **0 ms happy-path overhead** | **Measured (`--release`)**: `0 ms` normal path |
-| **`VetKdExtractShareAir`** *(online disputes and separate offline anchor proofs)* | On-demand dispute resolution for `PQ-vetKD` identity-key extraction (`0` STARKs on optimistic happy path) | `112 cols × 4,096 rows` (`133.30`-bit conjectured composite soundness) proving 1-round dense-ternary `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE transport-blinded Module-MP12 key-share extraction over $Q = 2^{30} - 2^{18} + 1$ | Supports arbitrary dynamic `t-of-n` & `NodeId > 20`; `<= 384 KiB` streamed witness envelope |
+| **`TkdExtractShareAir`** *(online disputes and separate offline anchor proofs)* | On-demand dispute resolution for `PQ-TKD` identity-key extraction (`0` STARKs on optimistic happy path) | `112 cols × 4,096 rows` (`133.30`-bit conjectured composite soundness) proving 1-round dense-ternary `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE transport-blinded Module-MP12 key-share extraction over $Q = 2^{30} - 2^{18} + 1$ | Supports arbitrary dynamic `t-of-n` & `NodeId > 20`; `<= 384 KiB` streamed witness envelope |
 | **`FinalityAggregateAir`** *(Shipped in M4, upgraded to `KoalaBear`)* | Optional (light-client checkpoints) | Compresses `43-of-64` post-quantum WOTS-C finality checkpoint signatures (`133.46`-bit composite soundness) below `43` raw `ML-DSA-65` votes (`142 KB`) into a single STARK verified in milliseconds | Compact light-client finality checkpoint |
 
 #### Slot-0 diagnostics in the simulator
@@ -147,7 +147,7 @@ In the single-host simulator, `rta-core::stash` generates nonce vectors $y$ insi
 | :--- | :---: | :--- | :--- |
 | **L1 BFT Consensus (`43-of-64`)** | No (validators verify individually; light clients use STARK checkpoints) | **Commonware `simplex` + attributable independent `ML-DSA-65` signatures** (+ optional Plonky3 `FinalityAggregateAir`) | **None.** Eliminates `fast_plane.rs` unproved ROS/Wagner surface; equivocation is directly attributable for slashing. |
 | **Track A Public Root & PLANTS MTC Checkpoints** | No for MTC cosignatures; ultra-low frequency for Root CA cert/CRL signing | **Off-the-shelf FIPS 140-3 Level 3 HSMs executing `CA + >= 2` independent C2SP `0x06` `ML-DSA-44` Mirror Cosignatures** (`rta-core::mtc_plants`; Root/ICA X.509 remain `ML-DSA-65`) | **None.** Aligns directly with `draft-ietf-plants-merkle-tree-certs-09` & Chrome CQRP hardware compliance. |
-| **Module-MP12 Offline `PQ-vetKD` (`t-of-n`)** | Fixed long-lived `MPK = (rho_A, B)`, **0 online rejection sampling** | 0-STARK offline FO-IBE + optimistic 0-STARK derive (dispute-only `VetKdExtractShareAir`) + Schur-complement trapdoor DKG & MPK-invariant resharing | **Linear trapdoor reshare** (no `ML-DSA-65` `HighBits` nonce MPC). |
+| **Module-MP12 Offline `PQ-TKD` (`t-of-n`)** | Fixed long-lived `MPK = (rho_A, B)`, **0 online rejection sampling** | 0-STARK offline FO-IBE + optimistic 0-STARK derive (dispute-only `TkdExtractShareAir`) + Schur-complement trapdoor DKG & MPK-invariant resharing | **Linear trapdoor reshare** (no `ML-DSA-65` `HighBits` nonce MPC). |
 | **Online X.509 ICA & Track B Threshold CA (`9-of-13` / `11-of-16`)** | **Yes** — RFC 9881 X.509v3 / CRL wire format permits exactly one 3,309 B FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 offline MPC pre-signature pool** + 1-round online signing + short-lived rotating ICAs | **Required** (primary target of `crates/rta-mpc`). |
 
 ### 3.2 Evaluation of Dealerless Threshold `ML-DSA-65` Designs
@@ -171,7 +171,7 @@ Profile P2 requires **no TEE attestation, no third-party vendor hardware, and no
 3. **Private MPC Rejection Evaluation**:
    - Online, the signing quorum evaluates candidate slots inside a lightweight MPC norm gate (sequentially or in 4-slot waves, matching the worker circuit and `Network::presign` default width `4`) checking $\|z\|_\infty < \gamma_1 - \beta$ and $\|\mathsf{LowBits}(w - c s_2)\|_\infty < \gamma_2 - \beta$. **Only the single winning slot's `z_sum` is opened** and passed through the independent `fips204` release gate; all rejected candidates remain secret-shared and are immediately zeroized.
 4. **Short-Lived Rotating ICAs as Operational Relief**:
-   - Routine online Issuing CA keys rotate on a **30–90 day cadence** (fresh distributed DKG by the incoming committee → Root signs a new ICA certificate → retired ICA stops issuing and signs only CRLs until existing leaf certificates expire). This reserves Plonky3 ZK-VSR resharing for **mid-cycle emergency evictions after slashing** and **non-rotatable long-lived keys** (Track B Sovereign Root CA and `PQ-vetKD` MPK).
+   - Routine online Issuing CA keys rotate on a **30–90 day cadence** (fresh distributed DKG by the incoming committee → Root signs a new ICA certificate → retired ICA stops issuing and signs only CRLs until existing leaf certificates expire). This reserves Plonky3 ZK-VSR resharing for **mid-cycle emergency evictions after slashing** and **non-rotatable long-lived keys** (Track B Sovereign Root CA and `PQ-TKD` MPK).
 
 ---
 
@@ -202,7 +202,7 @@ flowchart TB
         KERN <--> CW_STR
     end
 
-    subgraph L2["L2 Threshold & vetKD Committee — Standalone rta-signer (9-of-13 / 11-of-16)"]
+    subgraph L2["L2 Threshold & TKD Committee — Standalone rta-signer (9-of-13 / 11-of-16)"]
         direction LR
         S_SYNC["L1 Finality Subscriber\nDeterministic Local TBS Reconstruction"]
         S_VAULT["Isolated Encrypted Vault + fsync WAL\nLocal Epoch Share + ek/dk Only"]
@@ -220,7 +220,7 @@ flowchart TB
     GW -->|"Signed User Txs / Read Finalized State & Certs"| L1
     L1 -->|"Finalized Block Events (Syscall / Reshare / Complaint / Slash)"| S_SYNC
     S_ZK -->|"COSE_Sign1 Txs (Dealing / Complaint / AccCommit / FraudProof)"| L1
-    S_MPC -->|"Finalized X.509 / CRL / vetKD Receipts"| L1
+    S_MPC -->|"Finalized X.509 / CRL / TKD Receipts"| L1
 ```
 
 ### 4.1 Mapping Commonware Primitives onto `rta-core`
@@ -228,7 +228,7 @@ flowchart TB
 | Commonware Primitive | Replaces in Single-Host Simulator | Integration Design |
 | :--- | :--- | :--- |
 | **`commonware-consensus::simplex`** | In-process `rta-core::fast_plane` (`43-of-64`) & single-host block loop in `rta-core::chain_kernel` | Implement a custom post-quantum attributable **`Scheme`** wrapping FIPS 204 `ML-DSA-65` (enabling direct per-validator equivocation slashing), wire `Chain` as the `Automaton` (reusing `replay_block` for deterministic verification), and use `Marshal` for ordered finalized block delivery and backfill (2-hop notarization, 3-hop finalization within the `2.0 s` slot budget). |
-| **`commonware-p2p`** | Hub-and-spoke localhost TCP in `rta-core::p2p_node` | Separate dedicated multiplexed channels (`CH_CONSENSUS_*`, `CH_BACKFILL`, `CH_DACME`, `CH_RESHARE`, `CH_SIGNING`, `CH_MPC_OFFLINE`, `CH_VETKD`, `CH_MEMPOOL_BATCH = 9`, `CH_LANDMARK_WOTS = 10`) to decouple bulk micro-batch dissemination (`primary 50 ms` / `backup 250 ms` silent dedup), `CompactProposal` assembly, piggybacked WOTS landmark STARK aggregation, and offline MPC payloads from consensus votes; enforce PQ-hybrid transport encryption (`X25519MLKEM768` / `Noise_PQ`) and `COSE_Sign1` signatures on every replica response. |
+| **`commonware-p2p`** | Hub-and-spoke localhost TCP in `rta-core::p2p_node` | Separate dedicated multiplexed channels (`CH_CONSENSUS_*`, `CH_BACKFILL`, `CH_DACME`, `CH_RESHARE`, `CH_SIGNING`, `CH_MPC_OFFLINE`, `CH_TKD`, `CH_MEMPOOL_BATCH = 9`, `CH_LANDMARK_WOTS = 10`) to decouple bulk micro-batch dissemination (`primary 50 ms` / `backup 250 ms` silent dedup), `CompactProposal` assembly, piggybacked WOTS landmark STARK aggregation, and offline MPC payloads from consensus votes; enforce PQ-hybrid transport encryption (`X25519MLKEM768` / `Noise_PQ`) and `COSE_Sign1` signatures on every replica response. |
 | **`commonware-storage` (Four-Pillar `StorageEngine`)** | Monolithic `state.cbor` snapshot in `rta-core::storage` & in-memory 128-block buffer | Persist active state in `p64k` `QMDB Current` over `mmb::Family`, header ancestry in height-8 RFC 9162 `L1HeaderTiledLog`, certificates in dual-track `MtcTiledLogStore`, and blocks/witnesses/anchors in `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore`. |
 | **`commonware-runtime`** | Ad-hoc local threads & fixed-seed unit tests | Run Tokio in production and switch zero-code-change to Commonware's **deterministic simulation runtime** in CI to fuzz 64 L1 validators + 13 L2 signers under packet loss, partitions, clock skew, malicious dealings, false complaints, compensated share tampering, and crash-restarts — with 100% single-seed reproducibility. |
 
@@ -246,9 +246,9 @@ The monolithic `rta-core` daemon splits into three independent binaries with str
    - Epoch 0 starts at genesis. For `--epoch N` with `N > 0`, `PublicGenesis` must carry CBOR key 11, `{1: epoch, 2: height, 3: digest}`, naming the finalized block that the epoch continues from. Stop all validators, then run each one alone in the old epoch, where it cannot finalize new blocks, and compare the committed heights. Take the highest block and its `digest` from `/rpc/block/{height}`. A BFT quorum of validators signs `PublicGenesis::validator_vote_digest()`, which covers the genesis digest and key 11. The genesis digest itself does not change, so committee votes and validator directories stay valid. A validator refuses to start if `--epoch` differs from the signed epoch, if its own block at that height is a different one, or if it committed later blocks in another epoch. A validator that has not reached the height yet starts and fetches the missing blocks from its peers.
    - Pin the CA certificate and mirror roster for each track with `--mtc-trust FILE`. Unconfigured tracks reject publication. The WOTS aggregator follows local landmark progress and retains up to 512 proven IDs and 32 sets of early shares.
    - Verifies signed dACME evidence using keys pinned independently of the validator and L2 rosters. The signed public genesis specifies the attestor keys.
-2. **`rta-signer` (L2 Threshold Signing & `PQ-vetKD` Replica)**:
+2. **`rta-signer` (L2 Threshold Signing & `PQ-TKD` Replica)**:
    - Stores separate encrypted active and candidate payloads (vault format version resets to `1` at public testnet launch) in Commonware metadata and a 128-byte fixed-frame journal. Initialization creates identity and transport keys. An initialized vault alone has no active share.
-   - The daemon serves status; `--ceremony` runs dealerless setup and `--driver` supervises worker pipes for threshold issuance and `PQ-vetKD` orders. The worker library verifies current authorization, dACME, CAA and the exact TBS before releasing a share. Network scheduling and full distributed preprocessing remain open.
+   - The daemon serves status; `--ceremony` runs dealerless setup and `--driver` supervises worker pipes for threshold issuance and `PQ-TKD` orders. The worker library verifies current authorization, dACME, CAA and the exact TBS before releasing a share. Network scheduling and full distributed preprocessing remain open.
 3. **`rta-gateway` (stateless proxy)**
    - Forwards the implemented chain, `C2SP /mtc/*` & `/chain/tlog/*` tile, binary CBOR/JSON proof, and `POST /chain/tx` & `POST /chain/tx/batch` routes over a persistent `UpstreamKeepAlivePool` with sender-hashed `(primary, backup)` dual-delivery (participant indices are mapped to `--validators` entries via `/rpc/validators` and each upstream's `/rpc/status` `validator_pk`, falling back to hashing over the configured upstreams). The complete local ACME and PKI surface runs in `rta-core` (proxied via `--acme-upstream`).
    - Preserve `Accept` and `Cache-Control`. A 32 MiB edge cache reuses sealed tiles only with explicit public immutable caching directives. Account and state proofs use the same three finality tiers as transactions. Clients also verify the QMDB path against the authenticated state root.
@@ -256,10 +256,10 @@ The monolithic `rta-core` daemon splits into three independent binaries with str
 
 ### 4.3 On-Chain Committee Epoch & Slashing State Machine
 
-`Chain` tracks a unified `CommitteeEpochState` for each managed threshold key slot (`Root`, `ICA`, `VetKD`), committed inside `aux_root` and fully deterministic under `replay_block` and `replay_simplex_block`:
+`Chain` tracks a unified `CommitteeEpochState` for each managed threshold key slot (`Root`, `ICA`, `TKD`), committed inside `aux_root` and fully deterministic under `replay_block` and `replay_simplex_block`:
 
 - **State Transitions**:
-  `Active(e)` → `Dealing(e→e+1, deadline_1)` → *(first `t` valid dealings)* → `ComplaintWindow(deadline_2)` → *(no unresolved disputes)* → `Accumulating(deadline_3)` → *(all `n'` valid commitments)* → `SelfTest(deadline_4)` → *(`fips204` verification for `Root`/`Ica`, or `>= t'` `VetKdSelfTestAttestation` `ML-DSA-65` cosignatures for `VetKd`)* → `Active(e+1)`.
+  `Active(e)` → `Dealing(e→e+1, deadline_1)` → *(first `t` valid dealings)* → `ComplaintWindow(deadline_2)` → *(no unresolved disputes)* → `Accumulating(deadline_3)` → *(all `n'` valid commitments)* → `SelfTest(deadline_4)` → *(`fips204` verification for `Root`/`Ica`, or `>= t'` `TkdSelfTestAttestation` `ML-DSA-65` cosignatures for `Tkd`)* → `Active(e+1)`.
 - **New `SystemPrimitivePayload` Transactions** (all `COSE_Sign1`-signed by registered validator/signer accounts):
   1. `RegisterL2Signer { auth_pk, kem_ek, endpoint_hint }` (enforces `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` and 28-day unbonding cooldown);
   2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold, consent }`
@@ -268,14 +268,14 @@ The monolithic `rta-core` daemon splits into three independent binaries with str
   5. `CommitResharedEpoch { key_slot, rotation_id, epoch_next, new_share_commitment, acc_stark_proof }`;
   6. `ActivateResharedEpoch { key_slot, rotation_id, epoch_next, test_msg_sig }`;
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }` (`BundleEquivocation`, `PairwiseMaskForgery`, `L1ConsensusEquivocation`; replay protection keys each offense only by the fields its evidence binds, so relabelled evidence cannot slash twice);
-  8. `OpenSigningDispute`, `RespondSigningDispute` and `FinalizeSigningDispute` remain available for the reference protocol. A timeout closes the dispute without penalizing absent signers. `ReportThresholdFraud` carries signed headers, anchored ML-DSA or vetKD proof violations, pair conflicts or verified delivery evidence for the Simplex threshold protocol.
+  8. `OpenSigningDispute`, `RespondSigningDispute` and `FinalizeSigningDispute` remain available for the reference protocol. A timeout closes the dispute without penalizing absent signers. `ReportThresholdFraud` carries signed headers, anchored ML-DSA or TKD proof violations, pair conflicts or verified delivery evidence for the Simplex threshold protocol.
 - The ledger verifies evidence against the recorded committee and deduplicates proven offenses. A proven slash is split equally between burning and `INSURANCE_POOL`.
 
 ---
 
 ## 5. Implementation Roadmap (M1–M4 → First Public Multi-Host Testnet)
 
-Deploy separate vaults and supervisors for Root, ICA and vetKD. The two issuers consume offline job files. The vetKD driver handles both user and StrongBeacon extractions. Retain the command outboxes across restarts. Workers verify proofs at approval, sampling start and derivation. With `mpc_peers`, selected holders exchange sampling data directly and the supervisor streams witness contributions. See [operating instructions](threshold-protocol-21.md#issuer-driver).
+Deploy separate vaults and supervisors for Root, ICA and TKD. The two issuers consume offline job files. The TKD driver handles both user and StrongBeacon extractions. Retain the command outboxes across restarts. Workers verify proofs at approval, sampling start and derivation. With `mpc_peers`, selected holders exchange sampling data directly and the supervisor streams witness contributions. See [operating instructions](threshold-protocol-21.md#issuer-driver).
 
 All four milestones are 100% self-contained pure-Rust engineering with **zero external hardware, vendor, or regulatory blockers**. The first public multi-host testnet launches only after M1–M4 are complete so the network debuts directly on its zero-hardware-trust endgame architecture.
 
@@ -309,6 +309,6 @@ The Simplex threshold protocol binds the rotation ID in signed resharing operati
 
 ## Registered-key extraction across hosts
 
-The public gateway routes both JSON and canonical CBOR `DeriveVetKdByKey` passkey transactions (`POST /chain/tx` and `POST /pki/vetkd/derive`) to the sender's primary and backup validators. A signer proves the finalized order, master record and committee under one root. Operators provision the corresponding member share and pair seeds on the selected holders. The handover commits to the target roster, every live master’s new anchors and its starting slot capacity. An unprovisioned holder cannot approve the next physical slot. [Wire contract](api-reference.md)
+The public gateway routes both JSON and canonical CBOR `DeriveTkdByKey` passkey transactions (`POST /chain/tx` and `POST /pki/tkd/derive`) to the sender's primary and backup validators. A signer proves the finalized order, master record and committee under one root. Operators provision the corresponding member share and pair seeds on the selected holders. The handover commits to the target roster, every live master’s new anchors and its starting slot capacity. An unprovisioned holder cannot approve the next physical slot. [Wire contract](api-reference.md)
 
-The current beacon driver requires joint custody of all local worker pipes during dealing. Every member signs the raw commitment and masked check. Registered key handovers require both quorums and a public self-test per master. The incoming signatures cover the exact test outputs. MP12 holders verify offline STARKs and masked responses from the whole roster before signing a refill. Joint custody adds direct checks of the private shares. See [preprocessing and dispute limits](pq-vetkd.md). See [operator setup](threshold-protocol-21.md#issuer-driver).
+The current beacon driver requires joint custody of all local worker pipes during dealing. Every member signs the raw commitment and masked check. Registered key handovers require both quorums and a public self-test per master. The incoming signatures cover the exact test outputs. MP12 holders verify offline STARKs and masked responses from the whole roster before signing a refill. Joint custody adds direct checks of the private shares. See [preprocessing and dispute limits](pq-tkd.md). See [operator setup](threshold-protocol-21.md#issuer-driver).

@@ -113,8 +113,8 @@ fn certify(
 
 pub(super) fn order(
     wallet: &MlDsa65PrivateKey,
-    master: PqVetKdMasterPublicKey,
-    ct: PqVetKdCiphertext,
+    master: PqTkdMasterPublicKey,
+    ct: PqTkdCiphertext,
     tpk: PqTransportPublicKey,
 ) -> Check {
     let keys: Vec<_> = (0..4)
@@ -130,9 +130,9 @@ pub(super) fn order(
     let accounts = keys.iter().map(|k| (k.public_key(), account(k))).collect();
     let mut genesis = GenesisTemplate::deterministic(CHAIN, 31, START, accounts);
     let mut chain = genesis.instantiate_chain(&genesis.genesis_snapshot)?;
-    genesis.vetkd_mpk = std::sync::Arc::new(master.clone());
+    genesis.tkd_mpk = std::sync::Arc::new(master.clone());
     chain.threshold_accounting = Accounting::genesis(master.master_key_id()?);
-    chain.vetkd_mpk = master;
+    chain.tkd_mpk = master;
     chain.clock = ChainClock::WallClock {
         genesis_unix_ms: START,
     };

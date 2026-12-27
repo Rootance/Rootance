@@ -1515,13 +1515,13 @@ mod tests {
         )
         .is_err());
         assert!(validate_committee_membership_for_slot(
-            ThresholdKeySlot::VetKd,
+            ThresholdKeySlot::Tkd,
             &members16,
             16
         )
         .is_err());
         assert!(validate_committee_membership_for_slot(
-            ThresholdKeySlot::VetKd,
+            ThresholdKeySlot::Tkd,
             &members16,
             11
         )

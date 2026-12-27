@@ -3,7 +3,7 @@
 use rta_core::{
     chain_kernel::{AccountId, SignedPasskeyTx, SystemPrimitivePayload},
     light_client::{verify_app_master_wire, AppMasterUse, SimplexVerifierTrust},
-    pq_vetkd::{PqTransportPublicKey, TransportKeyRef, VetKdEnvelope, VetKdIdentityScope},
+    pq_tkd::{PqTransportPublicKey, TransportKeyRef, TkdEnvelope, TkdIdentityScope},
     qvsp::*,
     wire_codec::{to_json_value, AdmissionResponse, ApiError, WireFormat},
 };
@@ -20,7 +20,7 @@ use std::{
 pub mod dmsg;
 #[cfg(feature = "mobile")]
 pub mod mobile;
-pub mod pqii;
+pub mod pq_auth;
 #[cfg(feature = "mobile")]
 uniffi::setup_scaffolding!();
 
@@ -402,13 +402,13 @@ impl LocalClient<'_> {
                 certificate_days(*shortlived, *validity_days_override, Some(claim), *profile)?;
                 true
             }
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
-                scope: VetKdIdentityScope::AccountPrivate { owner },
+            SystemPrimitivePayload::DeriveTkdIdentityKey {
+                scope: TkdIdentityScope::AccountPrivate { owner },
                 dacme_attestations,
                 app_read_deps,
                 ..
             } => *owner == tx.sender && dacme_attestations.is_empty() && app_read_deps.is_empty(),
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 scope,
                 app_read_deps,
                 transport: TransportKeyRef::Inline { .. },
@@ -416,7 +416,7 @@ impl LocalClient<'_> {
             } => {
                 scope.validate_app_deps(app_read_deps)?;
                 scope.app_reference()?.is_some()
-                    || matches!(scope,VetKdIdentityScope::AccountPrivate{owner} if *owner==tx.sender)
+                    || matches!(scope,TkdIdentityScope::AccountPrivate{owner} if *owner==tx.sender)
             }
             _ => false,
         };
@@ -437,8 +437,8 @@ impl LocalClient<'_> {
         target: CollectionRef,
         suffix: &str,
         plaintext: &[u8],
-    ) -> Result<VetKdEnvelope, String> {
-        let scope = VetKdIdentityScope::from(target);
+    ) -> Result<TkdEnvelope, String> {
+        let scope = TkdIdentityScope::from(target);
         scope.extraction_input(self.chain_id, suffix)?;
         let (_, _, mpk) = self.app_master(&master, min_height, AppMasterUse::Encrypt)?;
         mpk.seal(
@@ -458,7 +458,7 @@ impl LocalClient<'_> {
         tpk: PqTransportPublicKey,
         deps: Vec<[u8; 32]>,
     ) -> Result<SystemPrimitivePayload, String> {
-        let e = VetKdEnvelope::from_canonical_bytes(envelope)?;
+        let e = TkdEnvelope::from_canonical_bytes(envelope)?;
         if e.chain_id != self.chain_id || e.scope.app_reference()?.is_none() {
             return Err("wrong application envelope".into());
         }
@@ -466,7 +466,7 @@ impl LocalClient<'_> {
         e.scope.validate_app_deps(&app_read_deps)?;
         tpk.validate()?;
         self.app_master(&e.master_key_id, min_height, AppMasterUse::Extract)?;
-        Ok(SystemPrimitivePayload::DeriveVetKdByKey {
+        Ok(SystemPrimitivePayload::DeriveTkdByKey {
             master_key_id: e.master_key_id,
             scope: e.scope,
             sub_identity: e.identity,
@@ -480,8 +480,8 @@ impl LocalClient<'_> {
         key: &[u8; 32],
         min_height: u64,
         usage: AppMasterUse,
-    ) -> Result<rta_core::light_client::VerifiedVetKdMaster, String> {
-        let path = format!("/pki/vetkd/keys/{}", hex::encode(key));
+    ) -> Result<rta_core::light_client::VerifiedTkdMaster, String> {
+        let path = format!("/pki/tkd/keys/{}", hex::encode(key));
         let raw = self.exchange(&path, None, true)?;
         verify_app_master_wire(
             WireFormat::Cbor,

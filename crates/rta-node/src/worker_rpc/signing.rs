@@ -17,7 +17,7 @@ impl WorkerNetwork {
             .as_ref()
             .ok_or("missing local DKG transcript")?;
         if key.chain != self.genesis.chain_id
-            || v.data.key_slot == Slot::VetKd
+            || v.data.key_slot == Slot::Tkd
             || ids.iter().any(|i| !m.holders.contains(i))
             || m.width == 0
         {
@@ -193,7 +193,7 @@ impl WorkerNetwork {
         step: SigningStep,
     ) -> Result<Reply, String> {
         let node = v.data.node_id;
-        if id == 0 || v.data.key_slot == Slot::VetKd {
+        if id == 0 || v.data.key_slot == Slot::Tkd {
             return Err("not a signing holder".into());
         }
         let stage = match &step {
@@ -229,7 +229,7 @@ impl WorkerNetwork {
                 return Err("wrong historical head".into());
             }
             g.threshold_accounting
-                .validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+                .validate(self.genesis.tkd_mpk.master_key_id()?)?;
             let (_, _, _, scope) = v
                 .verified_checkpoint()?
                 .ok_or("missing signer checkpoint")?;
@@ -297,7 +297,7 @@ impl WorkerNetwork {
                 *decision,
                 locked,
                 proposal,
-                crate::authorization::VetKdAuthStage::PreReleaseLiveGuard,
+                crate::authorization::TkdAuthStage::PreReleaseLiveGuard,
             )
         };
         let auth = authorize(v, proposal)?;

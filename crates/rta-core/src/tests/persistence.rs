@@ -109,7 +109,7 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
             data_dir: Some(dir.clone()),
             dev_simulation_acknowledged: true,
             initial_presig_bundles: 1,
-            vetkd_pool_slots: 4,
+            tkd_pool_slots: 4,
             ..GatewayConfig::default()
         };
         let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
@@ -328,7 +328,7 @@ fn test_faucet_pop_gate_blocks_account_takeover() {
 
 #[test]
 fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
-    use crate::chain_kernel::{QueuedThresholdSyscall, GAS_COST_PQ_VETKD};
+    use crate::chain_kernel::{QueuedThresholdSyscall, GAS_COST_PQ_TKD};
     let mut rng = ChaCha20Rng::seed_from_u64(4_242);
     let (mut chain, _) = boot_test_sovereign_chain();
     let val_acct = AccountId::GATEWAY_PROPOSER;
@@ -353,9 +353,9 @@ fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
     chain
         .mint_gas_by_burning_qtn(caller, caller, 60, 60 * INITIAL_GAS_MINT_RATE_UQTN)
         .unwrap();
-    let scope = compute_kernel_vetkd_scope("dmsg-vault");
+    let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{}:inbox/1", caller);
-    let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"vault secret", &mut rng);
+    let ct = pq_tkd_encrypt(&chain.tkd_mpk, &scope, &identity, b"vault secret", &mut rng);
     let (tpk, _tsk) = generate_transport_keypair(&mut rng);
     let height0 = chain.height;
     let gas0 = chain.accounts[&caller].total_gas();
@@ -386,7 +386,7 @@ fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
         assert!(chain
             .produce_and_finalize_block(val_acct, vec![vault_tx(bad, tpk.clone())])
             .unwrap_err()
-            .contains("INVALID_VETKD_IDENTITY"));
+            .contains("INVALID_TKD_IDENTITY"));
     }
     assert_eq!(chain.height, height0);
     assert!(chain.pending_syscalls.is_empty());
@@ -397,15 +397,15 @@ fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
         .produce_and_finalize_block(val_acct, vec![vault_tx("inbox/1", tpk)])
         .unwrap();
     assert_eq!(chain.pending_syscalls.len(), 1);
-    assert_eq!(chain.pending_syscalls[0].paid_gas(), GAS_COST_PQ_VETKD);
+    assert_eq!(chain.pending_syscalls[0].paid_gas(), GAS_COST_PQ_TKD);
     assert_eq!(chain.pending_syscalls[0].caller_account(), caller);
     let call_id = chain.pending_syscalls[0].call_id();
-    assert!(gas0 - chain.accounts[&caller].total_gas() >= GAS_COST_PQ_VETKD);
+    assert!(gas0 - chain.accounts[&caller].total_gas() >= GAS_COST_PQ_TKD);
 
     // (d) Simulate a post-finality replica failure: corrupt the queued request so every
     //     replica rejects it. The block must still finalize, emit exactly one
     //     `SyscallFailed` receipt and refund the prepaid Gas into consume-only `received_gas`.
-    if let QueuedThresholdSyscall::VetKdDerive { tpk, .. } = &mut chain.pending_syscalls[0] {
+    if let QueuedThresholdSyscall::TkdDerive { tpk, .. } = &mut chain.pending_syscalls[0] {
         tpk.b_tpk_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]).into();
     }
     let recv_before = chain.accounts[&caller].received_gas;
@@ -425,12 +425,12 @@ fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
     };
     assert_eq!(*failed_id, call_id);
     assert_eq!(*caller_account, caller);
-    assert_eq!(*refunded_gas, GAS_COST_PQ_VETKD);
+    assert_eq!(*refunded_gas, GAS_COST_PQ_TKD);
     assert!(!error.is_empty() && error.len() <= 256);
-    assert_eq!(chain.accounts[&caller].received_gas, recv_before + GAS_COST_PQ_VETKD);
+    assert_eq!(chain.accounts[&caller].received_gas, recv_before + GAS_COST_PQ_TKD);
     assert_eq!(chain.accounts[&caller].minted_gas, minted_before);
-    assert_eq!(chain.total_gas_supply, supply_before + GAS_COST_PQ_VETKD);
-    assert_eq!(chain.cumulative_gas_refunded, GAS_COST_PQ_VETKD);
+    assert_eq!(chain.total_gas_supply, supply_before + GAS_COST_PQ_TKD);
+    assert_eq!(chain.cumulative_gas_refunded, GAS_COST_PQ_TKD);
     assert!(matches!(
         chain.completed_receipts.get(&call_id),
         Some(ThresholdSyscallReceipt::SyscallFailed { .. })

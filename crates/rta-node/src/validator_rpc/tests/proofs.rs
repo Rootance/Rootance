@@ -166,7 +166,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             add_gas: 5_000,
         })
         .unwrap();
-    let mut vetkd_rng = <rand_chacha::ChaCha20Rng as rand::SeedableRng>::seed_from_u64(0x61);
+    let mut tkd_rng = <rand_chacha::ChaCha20Rng as rand::SeedableRng>::seed_from_u64(0x61);
     let mut l2_seeds = BTreeMap::new();
     let mut l2_members = BTreeMap::new();
     let mut l2_coms = BTreeMap::new();
@@ -209,10 +209,10 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         l2_coms.insert(nid, ByteArray::new([nid as u8; 32]));
         l2_seeds.insert(nid, l2_sk);
     }
-    let mpk_cbor = cbor2::to_canonical_vec(&genesis_chain.vetkd_mpk).unwrap();
+    let mpk_cbor = cbor2::to_canonical_vec(&genesis_chain.tkd_mpk).unwrap();
     genesis_chain
         .bootstrap_committee_epoch(rta_core::committee::CommitteeEpochState {
-            key_slot: rta_core::committee::ThresholdKeySlot::VetKd,
+            key_slot: rta_core::committee::ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor),
@@ -229,31 +229,31 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         })
         .unwrap();
     genesis_chain.pending_system_ops.clear();
-    // Keep legacy `K_0` `vetkd_policy == None` to verify `[P0-2]` Simplex multi-master RPCs!
-    genesis_chain.threshold_accounting.vetkd_policy = None;
+    // Keep legacy `K_0` `tkd_policy == None` to verify `[P0-2]` Simplex multi-master RPCs!
+    genesis_chain.threshold_accounting.tkd_policy = None;
     let legacy_k0_id = *genesis_chain.threshold_accounting.master.master_key_id;
-    let books_k1 = rta_core::shamir::setup_pairwise_prf_network(4, &mut vetkd_rng);
-    let (k1_mpk, k1_shares) = rta_core::pq_vetkd::run_pq_vetkd_dkg_with_rho(
+    let books_k1 = rta_core::shamir::setup_pairwise_prf_network(4, &mut tkd_rng);
+    let (k1_mpk, k1_shares) = rta_core::pq_tkd::run_pq_tkd_dkg_with_rho(
         1,
         3,
         &[1, 2, 3, 4],
         2,
         &books_k1,
-        *genesis_chain.vetkd_mpk.rho_a,
-        &mut vetkd_rng,
+        *genesis_chain.tkd_mpk.rho_a,
+        &mut tkd_rng,
     )
     .unwrap();
     let k1_id = k1_mpk.master_key_id().unwrap();
-    let k1_purpose = rta_core::pq_vetkd::lifecycle::Purpose::UtcLong {
+    let k1_purpose = rta_core::pq_tkd::lifecycle::Purpose::UtcLong {
         first_year: 2025,
         span_years: 2,
         tiered: true,
     };
-    let k1_rec = rta_core::state_delta::VetKdMasterRecord {
+    let k1_rec = rta_core::state_delta::TkdMasterRecord {
         master_key_id: ByteArray::new(k1_id),
         generation: 1,
         purpose: k1_purpose,
-        status: rta_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Active,
+        status: rta_core::pq_tkd::lifecycle::MasterLifecycleStatus::Active,
         plan_id: ByteArray::new([0x51; 32]),
         activated_height: 1,
         activated_epoch: 1,
@@ -267,7 +267,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 )
             })
             .collect(),
-        budget: rta_core::pq_vetkd::lifecycle::MasterBudget::prepare(
+        budget: rta_core::pq_tkd::lifecycle::MasterBudget::prepare(
             ByteArray::new(k1_id),
             k1_purpose,
         )
@@ -277,7 +277,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         pair_commitments: pairs
             .into_iter()
             .map(|(i, j)| {
-                let root = rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                let root = rta_core::pq_tkd::protocol::epoch_pair_commitment(
                     &genesis_chain.chain_id,
                     &k1_id,
                     1,
@@ -294,7 +294,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         authority: None,
     };
     let k1_ready_digest =
-        rta_core::chain_kernel::Chain::vetkd_master_readiness_digest(
+        rta_core::chain_kernel::Chain::tkd_master_readiness_digest(
             &genesis_chain.chain_id,
             &k1_rec,
         )
@@ -312,7 +312,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                     fips204::traits::Signer::try_sign(
                         &fips_l2_sk,
                         &k1_ready_digest,
-                        b"QTN-VETKD-MASTER-READY-SIG-V1",
+                        b"QTN-TKD-MASTER-READY-SIG-V1",
                     )
                     .unwrap()
                     .to_vec(),
@@ -320,7 +320,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             )
         })
         .collect();
-    let reg_k1_op = SystemOp::RegisterVetKdMaster {
+    let reg_k1_op = SystemOp::RegisterTkdMaster {
         master_record: k1_rec,
         readiness_signatures: k1_ready_sigs,
     };
@@ -924,11 +924,11 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 "inactive_peaks > 0 must be rejected with 400 Bad Request until headers commit it"
             );
 
-            // 5. `[P0-2]` Simplex `/pki/vetkd/keys*` & `POST /pki/vetkd/derive` via stateless gateway!
+            // 5. `[P0-2]` Simplex `/pki/tkd/keys*` & `POST /pki/tkd/derive` via stateless gateway!
             let (dir_code, _, _, dir_body) = forward_http_once(
                 &gw_clone,
                 "GET",
-                "/pki/vetkd/keys",
+                "/pki/tkd/keys",
                 "",
                 &[],
                 Duration::from_secs(2),
@@ -936,7 +936,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             .unwrap();
             assert_eq!(dir_code, 200);
             let dir_json: serde_json::Value = serde_json::from_slice(&dir_body).unwrap();
-            let (dir_h, verified_dir) = rta_core::light_client::verify_vetkd_directory_json(
+            let (dir_h, verified_dir) = rta_core::light_client::verify_tkd_directory_json(
                 &dir_json,
                 &chain_id_for_rpc,
                 2,
@@ -949,7 +949,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             let (leg_code, _, _, leg_body) = forward_http_once(
                 &gw_clone,
                 "GET",
-                &format!("/pki/vetkd/keys/{}", hex::encode(legacy_k0_id)),
+                &format!("/pki/tkd/keys/{}", hex::encode(legacy_k0_id)),
                 "",
                 &[],
                 Duration::from_secs(2),
@@ -957,7 +957,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             .unwrap();
             assert_eq!(leg_code, 200);
             let leg_json: serde_json::Value = serde_json::from_slice(&leg_body).unwrap();
-            let (leg_h, verified_leg) = rta_core::light_client::verify_vetkd_legacy_key_json(
+            let (leg_h, verified_leg) = rta_core::light_client::verify_tkd_legacy_key_json(
                 &leg_json,
                 &chain_id_for_rpc,
                 2,
@@ -971,7 +971,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             let (k1_code, _, _, k1_body) = forward_http_once(
                 &gw_clone,
                 "GET",
-                &format!("/pki/vetkd/keys/{}", hex::encode(k1_id)),
+                &format!("/pki/tkd/keys/{}", hex::encode(k1_id)),
                 "",
                 &[],
                 Duration::from_secs(2),
@@ -980,7 +980,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             assert_eq!(k1_code, 200);
             let k1_json: serde_json::Value = serde_json::from_slice(&k1_body).unwrap();
             let (k1_h, verified_rec, verified_mpk) =
-                rta_core::light_client::verify_vetkd_master_json(
+                rta_core::light_client::verify_tkd_master_json(
                     &k1_json,
                     &chain_id_for_rpc,
                     2,
@@ -1000,7 +1000,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                     .forward_http(
                         &gw_clone,
                         "GET",
-                        &format!("/pki/vetkd/keys/{}", hex::encode(k1_id)),
+                        &format!("/pki/tkd/keys/{}", hex::encode(k1_id)),
                         "",
                         "application/cbor",
                         &[],
@@ -1008,7 +1008,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                     )
                     .unwrap();
             assert_eq!((k1_cbor_code, k1_cbor_ct.as_str()), (200, "application/cbor"));
-            let (k1_ch, k1_crec, _) = rta_core::light_client::verify_vetkd_master_wire(
+            let (k1_ch, k1_crec, _) = rta_core::light_client::verify_tkd_master_wire(
                 WireFormat::Cbor,
                 &k1_cbor_body,
                 &chain_id_for_rpc,
@@ -1023,7 +1023,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             let (nf_code, _, _, _) = forward_http_once(
                 &gw_clone,
                 "GET",
-                &format!("/pki/vetkd/keys/{}", hex::encode([0xDD; 32])),
+                &format!("/pki/tkd/keys/{}", hex::encode([0xDD; 32])),
                 "",
                 &[],
                 Duration::from_secs(2),
@@ -1032,14 +1032,14 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             assert_eq!(nf_code, 404);
 
             let derive_payload =
-                rta_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey {
+                rta_core::chain_kernel::SystemPrimitivePayload::DeriveTkdByKey {
                     app_read_deps: vec![],
                     master_key_id: ByteArray::new(k1_id),
-                    scope: rta_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
+                    scope: rta_core::pq_tkd::TkdIdentityScope::TimeLockUnixSec {
                         unlock_unix_secs: 1_750_000_600,
                     },
                     sub_identity: String::new(),
-                    transport: rta_core::pq_vetkd::TransportKeyRef::PublicDeterministic,
+                    transport: rta_core::pq_tkd::TransportKeyRef::PublicDeterministic,
                 };
             let derive_tx = rta_core::chain_kernel::sign_passkey_tx_for_chain(
                 &chain_id_for_rpc,
@@ -1054,7 +1054,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             let (drv_code, _, _, drv_body) = forward_http_once(
                 &gw_clone,
                 "POST",
-                "/pki/vetkd/derive",
+                "/pki/tkd/derive",
                 "application/cbor",
                 &derive_cbor,
                 Duration::from_secs(2),
@@ -1063,17 +1063,17 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             assert_eq!(
                 drv_code,
                 202,
-                "POST /pki/vetkd/derive failed: {}",
+                "POST /pki/tkd/derive failed: {}",
                 String::from_utf8_lossy(&drv_body)
             );
 
             // `[P2-9]`: Direct `SignedPasskeyTx` JSON is routed properly through stateless gateway,
-            // while non-`DeriveVetKdByKey` transactions are rejected with 400 on BOTH gateway & validator!
+            // while non-`DeriveTkdByKey` transactions are rejected with 400 on BOTH gateway & validator!
             let derive_json = WireFormat::Json.encode(&derive_tx).unwrap();
             let (drv_json_code, _, drv_json_ct, drv_json_body) = forward_http_once(
                 &gw_clone,
                 "POST",
-                "/pki/vetkd/derive",
+                "/pki/tkd/derive",
                 "application/json",
                 &derive_json,
                 Duration::from_secs(2),
@@ -1082,7 +1082,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             assert_eq!(
                 drv_json_code,
                 202,
-                "POST /pki/vetkd/derive JSON failed: {}",
+                "POST /pki/tkd/derive JSON failed: {}",
                 String::from_utf8_lossy(&drv_json_body)
             );
             assert_eq!(drv_json_ct, "application/json");
@@ -1104,7 +1104,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 let (bad_drv_code, _, _, _) = forward_http_once(
                     target,
                     "POST",
-                    "/pki/vetkd/derive",
+                    "/pki/tkd/derive",
                     "application/cbor",
                     &wrong_cbor,
                     Duration::from_secs(2),
@@ -1112,7 +1112,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 .unwrap();
                 assert_eq!(
                     bad_drv_code, 400,
-                    "POST /pki/vetkd/derive must reject non-DeriveVetKdByKey txs on {target}"
+                    "POST /pki/tkd/derive must reject non-DeriveTkdByKey txs on {target}"
                 );
             }
         });

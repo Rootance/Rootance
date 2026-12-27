@@ -5,10 +5,10 @@ use crate::ceremony_net::MeshAbort;
 use rta_mpc::active::{MpcTransport, Packet};
 
 pub(crate) const DOMAIN: u8 = 47;
-pub(crate) const MAX_PACKET: usize = 4 * rta_core::mp12_mpc::MAX_VETKD_MPC_PACKET_SCALARS + 4096;
+pub(crate) const MAX_PACKET: usize = 4 * rta_core::mp12_mpc::MAX_TKD_MPC_PACKET_SCALARS + 4096;
 
 impl WorkerNetwork {
-    pub(super) fn authorize_vetkd<E: Context>(
+    pub(super) fn authorize_tkd<E: Context>(
         &self,
         v: &IsolatedSignerVault<E>,
         call_id: u64,
@@ -61,7 +61,7 @@ impl WorkerNetwork {
         let net = Network {
             plan: Plan {
                 chain: e.context.chain_id.clone(),
-                slot: Slot::VetKd,
+                slot: Slot::Tkd,
                 key: e.context.key_id,
                 epoch: auth.state.epoch,
                 number: d.session_id,
@@ -72,7 +72,7 @@ impl WorkerNetwork {
             },
             peers,
         };
-        let session = hash("vetkd-sample-g", &(decision, net.plan.roster_root))?;
+        let session = hash("tkd-sample-g", &(decision, net.plan.roster_root))?;
         let io = SealedDelivery::for_network(&net, &v.data)?;
         Ok((Mesh::connect_online(&net, &v.data, &io, session)?, session))
     }
@@ -82,7 +82,7 @@ pub(super) fn run(
     mesh: &mut Mesh,
     session: Hash,
     mut state: InteractiveObliviousSampleG,
-    mut msg: VetKdSampleGRoundMsg,
+    mut msg: TkdSampleGRoundMsg,
 ) -> Result<(Vec<u8>, (Hash, Hash)), String> {
     let node = state.node_id;
     let start = std::time::Instant::now();
@@ -113,7 +113,7 @@ pub(super) fn run(
             .collect::<Result<_, _>>()?;
         let mut incoming = Vec::with_capacity(state.signer_set.len());
         for p in mesh.exchange(packets)? {
-            let m: VetKdSampleGRoundMsg = decode(&p.payload, MAX_PACKET)?;
+            let m: TkdSampleGRoundMsg = decode(&p.payload, MAX_PACKET)?;
             if m.sender_id != p.sender
                 || !m.auth_sig.is_empty()
                 || !p.signature.is_empty()
@@ -153,7 +153,7 @@ pub(super) fn run(
                     return Err("SampleG transcript mismatch".into());
                 }
                 eprintln!(
-                    "[vetkd] sample_g_rounds={round} elapsed_ms={}",
+                    "[tkd] sample_g_rounds={round} elapsed_ms={}",
                     start.elapsed().as_millis()
                 );
                 return Ok((delta_z_packed, (delta_z_digest, final_transcript_digest)));
@@ -203,7 +203,7 @@ impl Preparation {
         let seeds = mesh.preparation_seeds()?;
         let members = ids.clone();
         let task = std::thread::Builder::new()
-            .name("vetkd-prepare".into())
+            .name("tkd-prepare".into())
             .spawn(move || {
                 prepare_group(
                     &mut mesh,
@@ -378,7 +378,7 @@ impl WorkerNetwork {
         }
         let node = v.data.node_id;
         let epoch = v.data.epoch;
-        if v.data.key_slot != Slot::VetKd
+        if v.data.key_slot != Slot::Tkd
             || v.pending_rotation()?.is_some()
             || ids.len() < 3
             || !ids.contains(&node)
@@ -409,7 +409,7 @@ impl WorkerNetwork {
                 )?,
             )?;
             let DecodedStateEntry::CommitteeEpoch(state) =
-                head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+                head.lookup(&proofs, comm_state_key(Slot::Tkd))?
             else {
                 return Err("missing committee for SampleG preparation".into());
             };
@@ -443,7 +443,7 @@ impl WorkerNetwork {
                 select_preparation_peers(&self.peers, &self.successor_peers, &ids, &roster_pins)?;
             (chain, key_id, state.threshold, peers)
         } else {
-            let key = self.vetkd_key(v)?;
+            let key = self.tkd_key(v)?;
             if key.chain != self.genesis.chain_id
                 || ids.len() < key.threshold()
                 || ids.len() > key.roster.len()
@@ -457,7 +457,7 @@ impl WorkerNetwork {
         let net = Network {
             plan: Plan {
                 chain,
-                slot: Slot::VetKd,
+                slot: Slot::Tkd,
                 key: key_id,
                 epoch,
                 number: seq_num,
@@ -468,7 +468,7 @@ impl WorkerNetwork {
             },
             peers,
         };
-        let session = hash("VetKdPreparation", &net.plan)?;
+        let session = hash("TkdPreparation", &net.plan)?;
         let io = SealedDelivery::for_network(&net, &v.data)?;
         let mesh = Mesh::connect_online(&net, &v.data, &io, session)?;
         while live
@@ -623,20 +623,20 @@ fn cancelling_preparation_releases_the_listener_port() {
 #[test]
 fn mesh_routes_private_sample_g_and_recovers_the_identity() {
     use crate::signer_vault::SignerVaultData;
-    use rta_core::pq_vetkd::*;
+    use rta_core::pq_tkd::*;
     use rand::SeedableRng;
 
     let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(4321);
     let books = rta_core::shamir::setup_pairwise_prf_network(7, &mut rng);
     let (master, reps) =
-        run_pq_vetkd_dkg_with_ids(1, 5, &[1, 2, 3, 4, 5, 6, 7], 1, &books, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, 5, &[1, 2, 3, 4, 5, 6, 7], 1, &books, &mut rng).unwrap();
     let ids = vec![1, 2, 4, 5, 7];
     let mut peers = BTreeMap::new();
     let mut vaults = Vec::new();
     let mut sockets = Vec::new();
     for &node in &ids {
         let v =
-            SignerVaultData::generate_fresh(node, Slot::VetKd, 1, vec![], vec![], BTreeMap::new());
+            SignerVaultData::generate_fresh(node, Slot::Tkd, 1, vec![], vec![], BTreeMap::new());
         let key = MlDsa65PrivateKey::from_seed_bytes(*v.auth_sk_seed);
         let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         peers.insert(
@@ -653,7 +653,7 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
     let net = Network {
         plan: Plan {
             chain: "bench".into(),
-            slot: Slot::VetKd,
+            slot: Slot::Tkd,
             key: Id::new(master.master_key_id().unwrap()),
             epoch: 1,
             number: 42,
@@ -664,10 +664,10 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
         },
         peers,
     };
-    let session = hash("vetkd-sample-g", &(Id::new([9; 32]), net.plan.roster_root)).unwrap();
+    let session = hash("tkd-sample-g", &(Id::new([9; 32]), net.plan.roster_root)).unwrap();
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     drop(sockets);
-    let preparation = hash("VetKdPreparation", &net.plan).unwrap();
+    let preparation = hash("TkdPreparation", &net.plan).unwrap();
     let threshold = master.threshold;
     let mut jobs = std::thread::scope(|scope| {
         let mut handles = vec![];
@@ -713,7 +713,7 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
                 )
                 .unwrap();
                 let (delta, _) = run(&mut mesh, session, state, msg).unwrap();
-                replica_derive_encrypted_vetkd_share_with_delta(
+                replica_derive_encrypted_tkd_share_with_delta(
                     rep, ids, 42, 0, "test", "alice", None, tpk, &delta,
                 )
                 .unwrap()
@@ -724,6 +724,6 @@ fn mesh_routes_private_sample_g_and_recovers_the_identity() {
             .map(|t| t.join().unwrap())
             .collect::<Vec<_>>()
     });
-    let agg = aggregate_encrypted_vetkd_shares(&shares, ids.len()).unwrap();
+    let agg = aggregate_encrypted_tkd_shares(&shares, ids.len()).unwrap();
     client_recover_and_verify_identity_key(&master, &tsk, "test", "alice", &agg).unwrap();
 }

@@ -204,7 +204,7 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
     let kp = get_opt_checked(args, "--key")?.ok_or("tx requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&kp)?;
     let (fmt, staged_payload) = match sub.as_str() {
-        "replenish-vetkd" => {
+        "replenish-tkd" => {
             let file = get_opt_checked(args, "--file")?
                 .or(get_opt_checked(args, "--cbor-file")?)
                 .ok_or("expected --file <pool.json|cbor> (or --cbor-file)")?;
@@ -213,13 +213,13 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
             let fmt = resolve_input_wire_format(args, &file, file_fmt)?;
             if !matches!(
                 payload,
-                SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
+                SystemPrimitivePayload::ReplenishTkdPerturbationPool { .. }
             ) {
-                return Err("expected canonical ReplenishVetKdPerturbationPool".into());
+                return Err("expected canonical ReplenishTkdPerturbationPool".into());
             }
             (fmt, Some(payload))
         }
-        "submit-vetkd-dispute" => {
+        "submit-tkd-dispute" => {
             let file = get_opt_checked(args, "--file")?
                 .or(get_opt_checked(args, "--cbor-file")?)
                 .ok_or("expected --file <dispute.json|cbor> (or --cbor-file)")?;
@@ -228,9 +228,9 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
             let fmt = resolve_input_wire_format(args, &file, file_fmt)?;
             if !matches!(
                 payload,
-                SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
+                SystemPrimitivePayload::SubmitTkdDisputeProof { .. }
             ) {
-                return Err("expected canonical SubmitVetKdDisputeProof".into());
+                return Err("expected canonical SubmitTkdDisputeProof".into());
             }
             (fmt, Some(payload))
         }
@@ -238,7 +238,7 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
     };
     let (chain_id, nonce) = fetch_next_nonce_with_format(base_url, &kf.account_id, fmt)?;
     let payload = match sub.as_str() {
-        "replenish-vetkd" | "submit-vetkd-dispute" => {
+        "replenish-tkd" | "submit-tkd-dispute" => {
             staged_payload.expect("loaded before nonce fetch")
         }
         "burn-gas" => {

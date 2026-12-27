@@ -99,7 +99,7 @@ class LightAcceptanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "RSS exceeded 2000 MiB .*2001 MiB"):
                     light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())
             with self.assertRaisesRegex(RuntimeError, "RSS exceeded 768 MiB"):
-                light.run_phase({"name": "vetkd"}, cmd, 5, light.RUN_MIB)
+                light.run_phase({"name": "tkd"}, cmd, 5, light.RUN_MIB)
             for mib in (2059, 3072):
                 rss.return_value = mib * 1024
                 light.run_phase({"name": "build"}, cmd, 5, light.build_limit_mib())

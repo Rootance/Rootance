@@ -24,11 +24,11 @@ pub struct Q4Schedule {
 impl NamespaceOwner {
     pub fn portal() -> Self {
         Self::SystemAuthority {
-            authority_slug: "ii-portal".into(),
+            authority_slug: "auth-portal".into(),
         }
     }
     pub fn is_portal(&self) -> bool {
-        matches!(self,Self::SystemAuthority{authority_slug} if authority_slug=="ii-portal")
+        matches!(self,Self::SystemAuthority{authority_slug} if authority_slug=="auth-portal")
     }
 }
 
@@ -86,7 +86,7 @@ impl Q4Schedule {
             write_guard: guard(3),
             veto_guard: Some(guard(1)),
             revoke_or_delete_guard: None,
-            vetkd_read_guard: None,
+            tkd_read_guard: None,
             spec_locked_bond_gas: 0,
             active_record_count: 0,
             instance_id: self.instance_id,
@@ -247,7 +247,7 @@ pub struct PortalRelease {
 }
 impl PortalRelease {
     pub fn schema() -> ByteArray<32> {
-        Hash256::from(Sha256::digest(b"QTN-PQII-PORTAL-V1")).into()
+        Hash256::from(Sha256::digest(b"QTN-PQAUTH-PORTAL-V1")).into()
     }
     pub fn record(&self, expires_at_unix_ms: u64) -> Result<RecordInput, String> {
         let body = encode(self)?;

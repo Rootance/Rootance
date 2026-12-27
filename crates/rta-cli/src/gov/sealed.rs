@@ -55,9 +55,9 @@ pub(super) fn proposal(args: &[String], cmd: Cmd) -> Result<Cmd, String> {
         reservation,
     })
 }
-fn master(args: &[String]) -> Result<ValidatedVetKdMpk, String> {
+fn master(args: &[String]) -> Result<ValidatedTkdMpk, String> {
     required(args, "--mpk")?;
-    ValidatedVetKdMpk::try_new(load_vetkd_mpk(args, "")?)
+    ValidatedTkdMpk::try_new(load_tkd_mpk(args, "")?)
 }
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut f =

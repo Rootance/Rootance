@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn vetkd_output_conflict_preserves_the_existing_transport_key_pair() {
+fn tkd_output_conflict_preserves_the_existing_transport_key_pair() {
     let dir = env::temp_dir().join(format!("rta-cli-keypair-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let public = dir.join("public.json");
@@ -9,7 +9,7 @@ fn vetkd_output_conflict_preserves_the_existing_transport_key_pair() {
     fs::write(&public, b"old public").unwrap();
     fs::write(&secret, b"old secret").unwrap();
     let args = [
-        "vetkd",
+        "tkd",
         "keygen-tpk",
         "--format",
         "json",
@@ -19,7 +19,7 @@ fn vetkd_output_conflict_preserves_the_existing_transport_key_pair() {
         secret.to_str().unwrap(),
     ]
     .map(String::from);
-    assert!(vetkd::run(&args, "").unwrap_err().contains("conflicts"));
+    assert!(tkd::run(&args, "").unwrap_err().contains("conflicts"));
     let preserved =
         fs::read(&public).unwrap() == b"old public" && fs::read(&secret).unwrap() == b"old secret";
     fs::remove_file(public).unwrap();
@@ -62,12 +62,12 @@ fn cbor_chain_queries_use_the_selected_format() {
     chain::status(&args, &url).unwrap();
     chain::audit_smt(&args, &url).unwrap();
     chain::reserve_votes(&args, &url).unwrap();
-    assert_eq!(vetkd_chain_id(&args, &url, false).unwrap(), "standalone");
+    assert_eq!(tkd_chain_id(&args, &url, false).unwrap(), "standalone");
     server.join().unwrap();
 }
 
 #[test]
-fn vetkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
+fn tkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
@@ -98,12 +98,12 @@ fn vetkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
     });
 
     let mismatch_args = vec!["--chain-id".into(), "qtn-wrong-9".into()];
-    let err = vetkd_chain_id(&mismatch_args, &url, false).unwrap_err();
+    let err = tkd_chain_id(&mismatch_args, &url, false).unwrap_err();
     assert!(err.contains("does not match gateway chain"), "{err}");
 
     let ok_args = vec!["--chain-id".into(), "qtn-devnet-1".into()];
     assert_eq!(
-        vetkd_chain_id(&ok_args, &url, false).unwrap(),
+        tkd_chain_id(&ok_args, &url, false).unwrap(),
         "qtn-devnet-1"
     );
     server.join().unwrap();
@@ -123,7 +123,7 @@ fn long_post_waits_for_a_delayed_response_without_reposting() {
     use std::sync::mpsc;
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/pki/vetkd/derive", listener.local_addr().unwrap());
+    let url = format!("http://{}/pki/tkd/derive", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
     let client = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(240);
@@ -145,7 +145,7 @@ fn long_post_waits_for_a_delayed_response_without_reposting() {
         let mut reader = BufReader::new(&mut stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(line, "POST /pki/vetkd/derive HTTP/1.1\r\n");
+        assert_eq!(line, "POST /pki/tkd/derive HTTP/1.1\r\n");
         loop {
             line.clear();
             assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -611,23 +611,23 @@ fn allow_unpinned_tofu_still_rejects_forged_or_empty_stark_landmarks() {
 }
 
 #[test]
-fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
+fn verify_tkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
     use rta_core::chain_kernel::{EmissionEmaState, GasRateState};
     use rta_core::light_client::{
         test_single_leaf_qmdb_inclusion_proof, test_stark_landmark, SimplexProofAuthCbor,
     };
-    use rta_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_rho;
     use rta_core::shamir::setup_pairwise_prf_network;
     use rta_core::state_delta::{encode_global_value, global_state_key, GlobalEconomicsState};
 
     let mut rng = os_seeded_rng();
     let books = setup_pairwise_prf_network(3, &mut rng);
     let (mpk, _) =
-        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &books, [0x59; 32], &mut rng).unwrap();
+        run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &books, [0x59; 32], &mut rng).unwrap();
     let key_id = mpk.master_key_id().unwrap();
     let mpk_cbor = cbor2::to_canonical_vec(&mpk).unwrap();
 
-    let dir = std::env::temp_dir().join(format!("qtn-verify-vetkd-key-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("qtn-verify-tkd-key-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let out_mpk = dir.join("mpk.cbor");
     let landmarks_file = dir.join("landmarks.cbor");
@@ -694,7 +694,7 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
                 inclusion_proof: vec![].into(),
             }
         };
-        let keys_resp = rta_core::light_client::VetKdKeysResponse {
+        let keys_resp = rta_core::light_client::TkdKeysResponse {
             legacy_master_key_id: key_id.into(),
             master_key_id: None,
             mpk: Some(mpk.clone()),
@@ -724,11 +724,11 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let expected_path = if use_landmark {
             format!(
-                "GET /pki/vetkd/keys/{}?known_landmark=1 HTTP/1.1",
+                "GET /pki/tkd/keys/{}?known_landmark=1 HTTP/1.1",
                 hex::encode(key_id)
             )
         } else {
-            format!("GET /pki/vetkd/keys/{} HTTP/1.1", hex::encode(key_id))
+            format!("GET /pki/tkd/keys/{} HTTP/1.1", hex::encode(key_id))
         };
         let expected_accept = format!("Accept: {}", wire_fmt.content_type());
         let ct = wire_fmt.content_type();
@@ -749,7 +749,7 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
         });
 
         let mut args = vec![
-            "vetkd".to_string(),
+            "tkd".to_string(),
             "verify-key".to_string(),
             "--chain-id".to_string(),
             header.chain_id.clone(),
@@ -771,14 +771,14 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
         } else {
             args.extend(["--wots-root".to_string(), hex::encode(wots_pin)]);
         }
-        let report = verify_cli_vetkd_key(&args, &url).unwrap();
+        let report = verify_cli_tkd_key(&args, &url).unwrap();
         server.join().unwrap();
 
         assert_eq!(report["status"], if retired { "Retired" } else { "Active" });
         if use_landmark {
             assert_eq!(fs::read(&target_out).unwrap(), mpk_cbor);
         } else {
-            let decoded_mpk: PqVetKdMasterPublicKey =
+            let decoded_mpk: PqTkdMasterPublicKey =
                 WireFormat::Json.decode(&fs::read(&target_out).unwrap()).unwrap();
             assert_eq!(decoded_mpk, mpk);
         }
@@ -786,7 +786,7 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
 
     // Reject missing trust or `--allow-unpinned`.
     let unpinned_args = [
-        "vetkd",
+        "tkd",
         "verify-key",
         "--chain-id",
         DEFAULT_CHAIN_ID,
@@ -798,10 +798,10 @@ fn verify_vetkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
         out_mpk.to_str().unwrap(),
     ]
     .map(String::from);
-    assert!(verify_cli_vetkd_key(&unpinned_args, "http://127.0.0.1:9").is_err());
+    assert!(verify_cli_tkd_key(&unpinned_args, "http://127.0.0.1:9").is_err());
     let mut allow_flag = unpinned_args.to_vec();
     allow_flag.push("--allow-unpinned".into());
-    assert!(verify_cli_vetkd_key(&allow_flag, "http://127.0.0.1:9").is_err());
+    assert!(verify_cli_tkd_key(&allow_flag, "http://127.0.0.1:9").is_err());
 
     fs::remove_dir_all(dir).unwrap();
 }
@@ -1130,8 +1130,8 @@ fn threshold_order_and_staged_tx_reject_cross_format_mixing_and_honor_rta_format
     .unwrap_err();
     assert!(err_json_vs_cbor.contains("conflicts"), "{err_json_vs_cbor}");
 
-    // Staged `tx replenish-vetkd` must also reject format conflicts before fetching account nonce.
-    let pool_payload = SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+    // Staged `tx replenish-tkd` must also reject format conflicts before fetching account nonce.
+    let pool_payload = SystemPrimitivePayload::ReplenishTkdPerturbationPool {
         epoch: 1,
         new_capacity: 16,
         new_share_commitments: BTreeMap::new(),
@@ -1142,7 +1142,7 @@ fn threshold_order_and_staged_tx_reject_cross_format_mixing_and_honor_rta_format
     let err_tx_mix = chain::tx(
         &[
             "tx".into(),
-            "replenish-vetkd".into(),
+            "replenish-tkd".into(),
             "--key".into(),
             key_path.to_str().unwrap().into(),
             "--file".into(),

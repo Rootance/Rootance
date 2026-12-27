@@ -46,7 +46,7 @@ mod state_proofs;
 mod status;
 mod threshold;
 mod transactions;
-mod vetkd;
+mod tkd;
 pub(crate) use beacon::TipBeaconBundleCache;
 pub(crate) use transactions::{decode_tx_batch, tx_batch_status};
 
@@ -62,7 +62,7 @@ fn body_limit(method: &str, path: &str, default: usize) -> usize {
     match (method, path, default) {
         (
             "POST",
-            "/rpc/tx" | "/chain/tx" | "/pki/vetkd/derive" | "/rpc/tx/batch" | "/chain/tx/batch",
+            "/rpc/tx" | "/chain/tx" | "/pki/tkd/derive" | "/rpc/tx/batch" | "/chain/tx/batch",
             MAX_RPC_BODY_BYTES,
         ) => MAX_TX_HTTP_BYTES,
         (
@@ -1543,14 +1543,14 @@ fn handle_validator_rpc_connection(
             transactions::batch(stream, &req, state, auth_handle)
         }
         ("GET", p)
-            if p == "/pki/vetkd/keys"
-                || p.starts_with("/pki/vetkd/keys/")
-                || p == "/rpc/vetkd/keys"
-                || p.starts_with("/rpc/vetkd/keys/") =>
+            if p == "/pki/tkd/keys"
+                || p.starts_with("/pki/tkd/keys/")
+                || p == "/rpc/tkd/keys"
+                || p.starts_with("/rpc/tkd/keys/") =>
         {
-            vetkd::keys(stream, &req, state, archive, p)
+            tkd::keys(stream, &req, state, archive, p)
         }
-        ("POST", "/rpc/tx" | "/chain/tx" | "/pki/vetkd/derive") => {
+        ("POST", "/rpc/tx" | "/chain/tx" | "/pki/tkd/derive") => {
             transactions::submit(stream, req, state, auth_handle)
         }
         _ => {

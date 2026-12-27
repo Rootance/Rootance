@@ -1,6 +1,6 @@
 # Rootance · Ecosystem Stakeholders, Governance Boundaries & Rights-Obligations Specification
 
-**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
+**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 > **Status**: Active pre-testnet baseline (grounded in the `rootance` repository implementation; internal protocol and schema version headers reset to `1` at public testnet launch)
 > **Scope**: Multi-party governance topology upon `Rootance` mainnet launch, on-chain cryptographic rights and obligations, and off-chain legal contract mappings required for public browser root-store inclusion (CCADB / Chrome CQRP / Mozilla / Apple).
@@ -12,7 +12,7 @@
 
 Rootance bridges **two distinct enforcement regimes** across a unified deterministic ledger:
 
-1. **On-Chain Cryptographic Accountability Regime (Code-Enforced)**: Governed deterministically by checked-integer Simplex BFT consensus (`43-of-64`), threshold lattice committees (`11-of-16` Root CA / `9-of-13` Issuing CA & `PQ-vetKD`), attributable zero-knowledge / active-MPC dispute proofs, and dedicated priority revocation—requiring zero discretionary human intervention.
+1. **On-Chain Cryptographic Accountability Regime (Code-Enforced)**: Governed deterministically by checked-integer Simplex BFT consensus (`43-of-64`), threshold lattice committees (`11-of-16` Root CA / `9-of-13` Issuing CA & `PQ-TKD`), attributable zero-knowledge / active-MPC dispute proofs, and dedicated priority revocation—requiring zero discretionary human intervention.
 2. **Off-Chain Public WebPKI Legal & Audit Regime (Law & Audit-Enforced)**: Public browser root programs (CCADB / Chrome CQRP) **only recognize an accountable legal entity (`O=Rootance Authority`)** bound by an RFC 3647 Certificate Policy / Certification Practice Statement (**CP/CPS**), certified `FIPS 140-3 Level 3 HSM` custody, and annual WebTrust / ETSI audits—they do not enter legal trust relationships with an anonymous validator set.
 
 Across **Track A (Public WebPKI Compliance Root)** and **Track B (Sovereign Native Root, launching first for machine-to-machine zero-trust identity and confidential key derivation)**, the ecosystem comprises **9 core stakeholder groups**:
@@ -42,7 +42,7 @@ flowchart TB
   Guard -->|"Social Recovery Attestation & Transparency Monitoring"| OnChain
   Sub -->|"RFC 8555 ACME / EAB or COSE_Sign1 Authorization"| Sponsor
   Sponsor -->|"Standard EAB Enrollment (Zero Consensus Privilege)"| OnChain
-  OnChain -->|"ACME v2 Issuance / PQ-vetKD Derivation / Priority Revocation"| Sub
+  OnChain -->|"ACME v2 Issuance / PQ-TKD Derivation / Priority Revocation"| Sub
   Sub -->|"Present Certificates & <1 KB Merkle Proofs"| RP
   Arc -->|"Historical Tree Proofs & Independent Mirror Cosignatures"| RP
 ```
@@ -54,7 +54,7 @@ flowchart TB
 | Stakeholder Group | Ecosystem Role | Primary Rights & Authority | Operational / Legal Obligations | Consequence of Breach or Fault |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. Root Foundation** (`Rootance Authority`) | Track A legal CA entity & neutral protocol steward | Represents `O=Rootance Authority` in CCADB / browser root programs | RFC 3647 CP/CPS maintenance, annual WebTrust/ETSI audits, zero backdoor keys | Browser root distrust; regulatory & audit liability |
-| **2. L2 Threshold / HSM Signers** | Root/ICA threshold signing & `PQ-vetKD` share custody | Participate in `11-of-16` / `9-of-13` signing & key derivation | Certified HSM / Argon2id vault isolation, WAL tombstones, 28-day exit cooldown | Attributable ZK/MPC fault removal + Track A SLA recourse |
+| **2. L2 Threshold / HSM Signers** | Root/ICA threshold signing & `PQ-TKD` share custody | Participate in `11-of-16` / `9-of-13` signing & key derivation | Certified HSM / Argon2id vault isolation, WAL tombstones, 28-day exit cooldown | Attributable ZK/MPC fault removal + Track A SLA recourse |
 | **3. L1 Validators & dACME Nodes** | Block finality & multi-ASN domain validation | Propose/finalize Simplex blocks & corroborate dACME challenges | Strict clock bounds (`<= 5 s`), honest finality voting, 14-day exit cooldown | Equivocation fault isolation & validator set removal |
 | **4. MTC Archive & Mirror Cosigners** | Full transparency archiving & CQRP third-party cosigning | Serve `C2SP mtc-tlog` tiles & independent `ML-DSA-44` witness cosignatures | High-availability tile serving & append-only consistency verification | Removal from trusted witness cosigner roster |
 | **5. Enterprise, EAB & Registration Authorities (`RA`)** | Standard RFC 8555 EAB fleet onboarding & opt-in OV/EV organization vetting | Issue scoped `HS256` EAB credentials; approved RAs corroborate organization identity claims | Organization authorization & claim verification hygiene (zero consensus privilege) | Revocation of compromised EAB bindings or suspension/revocation of an RA |
@@ -76,10 +76,10 @@ The Foundation serves as the legal bridge between the decentralized BFT ledger a
 
 ### 3.2 L2 Threshold & FIPS HSM Signer Operators
 
-Independent cross-jurisdictional operators holding shares of the Root CA (`11-of-16`), Issuing CA (`9-of-13`), and `PQ-vetKD` (`9-of-13`) master keys:
+Independent cross-jurisdictional operators holding shares of the Root CA (`11-of-16`), Issuing CA (`9-of-13`), and `PQ-TKD` (`9-of-13`) master keys:
 
 - **No Blind Signing**: Every `rta-signer` replica reconstructs X.509 / CRL / MTC TBS payloads locally from finalized L1 authorization proofs (`local_tbs.rs`) and enforces per-nonce `fsync` WAL tombstones before emitting any share.
-- **Accountability & Handover**: Bound by 58-query `KoalaBear` STARK dispute proofs, a 28-day exit cooldown, and Track A FIPS 140-3 Level 3 HSM dual-control SLAs upon mainnet certification. During a `PQ-vetKD` committee handover, both outgoing and incoming quorums jointly endorse the complete live master set and verify a public self-test extraction per active master before retirement proceeds (wire domain tags and unbonding-reserve rules are detailed in [Threshold Protocol 21](threshold-protocol-21.md)).
+- **Accountability & Handover**: Bound by 58-query `KoalaBear` STARK dispute proofs, a 28-day exit cooldown, and Track A FIPS 140-3 Level 3 HSM dual-control SLAs upon mainnet certification. During a `PQ-TKD` committee handover, both outgoing and incoming quorums jointly endorse the complete live master set and verify a public self-test extraction per active master before retirement proceeds (wire domain tags and unbonding-reserve rules are detailed in [Threshold Protocol 21](threshold-protocol-21.md)).
 
 ### 3.3 L1 Validators & Multi-Vantage dACME Operators
 
@@ -99,11 +99,11 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 
 ### 3.6 Account Recovery Guardians & Independent Watchtowers
 
-- **Opt-In Social Recovery & Monitoring**: Accounts may designate either a single guardian `AccountId` (`SetGuardianRecovery`) or opt-in multi-party / policy-guarded recovery (48-hour time-lock with a 7-day high-risk freeze, see the [QVSP Reference](qvsp-reference.md#pq-ii-device-login-and-recovery)) without granting unilateral daily signing rights, while public watchtowers continuously audit `C2SP mtc-tlog` consistency proofs and CRL freshness.
+- **Opt-In Social Recovery & Monitoring**: Accounts may designate either a single guardian `AccountId` (`SetGuardianRecovery`) or opt-in multi-party / policy-guarded recovery (48-hour time-lock with a 7-day high-risk freeze, see the [QVSP Reference](qvsp-reference.md#pq-auth-device-login-and-recovery)) without granting unilateral daily signing rights, while public watchtowers continuously audit `C2SP mtc-tlog` consistency proofs and CRL freshness.
 
 ### 3.7 Certificate Subscribers & Confidential Primitive Callers
 
-- **Rights & Duties**: Obtain standards-compliant X.509 / MTC certificates, lock accounts permanently to post-quantum authentication (`pq_lock`), derive `PQ-vetKD` identity keys, and invoke **unthrottled priority revocation** immediately upon any suspected key compromise.
+- **Rights & Duties**: Obtain standards-compliant X.509 / MTC certificates, lock accounts permanently to post-quantum authentication (`pq_lock`), derive `PQ-TKD` identity keys, and invoke **unthrottled priority revocation** immediately upon any suspected key compromise.
 
 ### 3.8 Relying Parties & Root Store Operators
 
@@ -128,13 +128,13 @@ Rootance separates stake accountability from discretionary governance across fou
 
 1. **Pre-Issuance Threshold Authorization vs. Post-Issuance Transparency**: L1 validators verify CAA and domain control before finalizing an order; L2 threshold signers independently reconstruct TBS payloads before releasing shares; independent Mirror Cosigners witness every MTC checkpoint before Track A clients accept Standalone proofs.
 2. **Emergency revocation** takes priority at the gateway. Subscribers use `/acme/revoke-cert` for X.509 and MTC certificates, and owners use `/pki/iccsa/revoke` for agent identities. Monitors should check the issuing CA’s CRL, the track’s MTC status or the identity record respectively.
-3. **Legal-to-Cryptographic Non-Interference**: `Rootance Authority` maintains Track A CP/CPS legal standing and audit compliance while threshold math prevents any single entity, court order, or compromised operator vault from unilaterally forging a root signature or decrypting `PQ-vetKD` ciphertexts.
+3. **Legal-to-Cryptographic Non-Interference**: `Rootance Authority` maintains Track A CP/CPS legal standing and audit compliance while threshold math prevents any single entity, court order, or compromised operator vault from unilaterally forging a root signature or decrypting `PQ-TKD` ciphertexts.
 
 ---
 
 ## 5. Codebase & Specification Cross-References
 
-- Core consensus, dual-track MTC, ACME v2 & `PQ-vetKD`: [`crates/rta-core/`](../crates/rta-core/README.md)
+- Core consensus, dual-track MTC, ACME v2 & `PQ-TKD`: [`crates/rta-core/`](../crates/rta-core/README.md)
 - Multi-host Simplex BFT, four-pillar storage & threshold daemons: [`crates/rta-node/`](../crates/rta-node/README.md)
 - Active-secure hardware-accelerated threshold MPC: [`crates/rta-mpc/`](../crates/rta-mpc/README.md)
 - Plonky3 `KoalaBear` dispute & finality STARKs: [`crates/rta-zk/`](../crates/rta-zk/README.md)

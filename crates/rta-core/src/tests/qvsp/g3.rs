@@ -5,7 +5,7 @@ use super::{
     g2::{nonce, rejected},
 };
 use crate::{
-    pq_vetkd::{
+    pq_tkd::{
         self as pq,
         lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose},
     },
@@ -19,22 +19,22 @@ use VoteRole as Role;
 fn material(
     rho: [u8; 32],
 ) -> (
-    pq::PqVetKdMasterPublicKey,
-    BTreeMap<u32, pq::ReplicaVetKdShare>,
+    pq::PqTkdMasterPublicKey,
+    BTreeMap<u32, pq::ReplicaTkdShare>,
 ) {
     let mut rng = ChaCha20Rng::seed_from_u64(768);
-    pq::run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 1, &BTreeMap::new(), rho, &mut rng).unwrap()
+    pq::run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 1, &BTreeMap::new(), rho, &mut rng).unwrap()
 }
 pub(super) fn register(s: &mut ChainLedgerSnapshot, rho: [u8; 32]) {
     let (mpk, reps) = material(rho);
     let id = mpk.master_key_id().unwrap();
     let purpose = Purpose::Utc { first_year: 2024 };
     let status = MasterLifecycleStatus::Active;
-    s.vetkd_directory = Some(VetKdDirectorySummary {
+    s.tkd_directory = Some(TkdDirectorySummary {
         version: 1,
         rho_a: mpk.rho_a,
         active_identity_key: None,
-        entries: vec![VetKdDirectoryEntry {
+        entries: vec![TkdDirectoryEntry {
             master_key_id: id.into(),
             generation: 1,
             purpose,
@@ -44,7 +44,7 @@ pub(super) fn register(s: &mut ChainLedgerSnapshot, rho: [u8; 32]) {
         }],
         planned_identity_generation: None,
     });
-    s.vetkd_masters.push(VetKdMasterRecord {
+    s.tkd_masters.push(TkdMasterRecord {
         master_key_id: id.into(),
         generation: 1,
         purpose,
@@ -84,7 +84,7 @@ pub(super) fn register(s: &mut ChainLedgerSnapshot, rho: [u8; 32]) {
 }
 fn reserve(c: &Chain, period: u64, slots: u32) -> SealRequest {
     SealRequest {
-        master: (*c.vetkd_masters.keys().next().unwrap()).into(),
+        master: (*c.tkd_masters.keys().next().unwrap()).into(),
         end_secs: ((c.last_block_timestamp_ms + 2000 + period) / 600_000) * 600,
         slots,
         reveal_period_ms: DAY_MS,
@@ -177,8 +177,8 @@ fn start(
     step(c, vec![a]).unwrap();
     pending(c, t, 1)
 }
-fn mpk(c: &Chain) -> pq::ValidatedVetKdMpk {
-    pq::ValidatedVetKdMpk::try_new(c.vetkd_masters.values().next().unwrap().mpk.clone()).unwrap()
+fn mpk(c: &Chain) -> pq::ValidatedTkdMpk {
+    pq::ValidatedTkdMpk::try_new(c.tkd_masters.values().next().unwrap().mpk.clone()).unwrap()
 }
 fn opening(a: &User, role: Role, choice: Choice) -> BallotOpening {
     BallotOpening {
@@ -233,11 +233,11 @@ fn execute(p: &GovernanceProposal) -> Cmd {
     }
 }
 fn archive(c: &mut Chain, r: SealRequest, ms: u64) -> PublicTimelockKeyRecord {
-    let (mpk, reps) = material(*c.vetkd_mpk.rho_a);
+    let (mpk, reps) = material(*c.tkd_mpk.rho_a);
     let tag = r.scope().canonical_scope_for_chain(&c.chain_id);
     let (tpk, tsk) = pq::derive_public_transport_keypair(&c.chain_id, &tag, "public");
     let mut rng = ChaCha20Rng::seed_from_u64(127);
-    let (shares, _) = pq::derive_quorum_encrypted_vetkd_shares(
+    let (shares, _) = pq::derive_quorum_encrypted_tkd_shares(
         &reps,
         &[1, 2, 3],
         1,
@@ -249,7 +249,7 @@ fn archive(c: &mut Chain, r: SealRequest, ms: u64) -> PublicTimelockKeyRecord {
         &mut rng,
     )
     .unwrap();
-    let agg = pq::aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
+    let agg = pq::aggregate_encrypted_tkd_shares(&shares, 3).unwrap();
     let sk = pq::client_recover_and_verify_identity_key(&mpk, &tsk, &tag, "public", &agg).unwrap();
     c.apply_system_op(SystemOp::ArchivePublicTimelockKey {
         unlock_unix_secs: r.end_secs,
@@ -819,7 +819,7 @@ fn qvsp_phase1_security_and_governance_invariants() {
                         write: VerifyGuard::owner(u[6].0),
                         revoke_or_delete: Some(VerifyGuard::owner(u[6].0)),
                         veto: None,
-                        vetkd_read_guard: None,
+                        tkd_read_guard: None,
                     }),
                 }),
             }),

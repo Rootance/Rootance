@@ -508,8 +508,8 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
 
 #[test]
 fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
-    use rta_core::pq_vetkd::ValidatedVetKdMpk;
-    use rta_qvsp_client::pqii::{Object, Vault, VAULT};
+    use rta_core::pq_tkd::ValidatedTkdMpk;
+    use rta_qvsp_client::pq_auth::{Object, Vault, VAULT};
     let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, chain, pin, mpk) = {
         let mut st = shared.lock().unwrap();
@@ -533,7 +533,7 @@ fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
             app,
             c.chain_id.clone(),
             c.fast_consensus.pk.digest(),
-            ValidatedVetKdMpk::try_new(c.vetkd_mpk.clone()).unwrap(),
+            ValidatedTkdMpk::try_new(c.tkd_mpk.clone()).unwrap(),
         )
     };
     let client = LocalClient {
@@ -739,7 +739,7 @@ fn qvsp_dmsg_device_renewal_and_nonempty_policy_upgrade() {
                         write: VerifyGuard::new(renewable_nodes),
                         revoke_or_delete: existing.revoke_or_delete_guard,
                         veto: None,
-                        vetkd_read_guard: None,
+                        tkd_read_guard: None,
                     },
                 },
                 20,

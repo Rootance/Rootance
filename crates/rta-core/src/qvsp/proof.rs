@@ -74,7 +74,7 @@ impl AppQuery {
         };
         let owner = if who == "sys:gov" {
             NamespaceOwner::gov()
-        } else if who == "sys:ii-portal" {
+        } else if who == "sys:auth-portal" {
             NamespaceOwner::portal()
         } else if who == "sys:ra" {
             accreditation_ref().ns_owner
@@ -99,7 +99,7 @@ impl AppQuery {
         let owner = if self.owner.is_gov() {
             "sys:gov".into()
         } else if self.owner.is_portal() {
-            "sys:ii-portal".into()
+            "sys:auth-portal".into()
         } else if self.owner.is_ra() {
             "sys:ra".into()
         } else {

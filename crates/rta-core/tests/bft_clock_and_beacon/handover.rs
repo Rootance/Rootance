@@ -3,10 +3,10 @@ use super::*;
 #[test]
 fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     use fips204::traits::Signer;
-    use rta_core::light_client::{verify_vetkd_directory_json, verify_vetkd_master_json};
-    use rta_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
-    use rta_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
-    use rta_core::state_delta::VetKdMasterRecord;
+    use rta_core::light_client::{verify_tkd_directory_json, verify_tkd_master_json};
+    use rta_core::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_rho;
+    use rta_core::state_delta::TkdMasterRecord;
 
     let (mut chain, mut rng) = build_headless_test_chain(0x5A5E_0005);
     let genesis_ms = 1_780_000_000_000u64;
@@ -16,7 +16,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     chain.beacon_window_slots = 0;
 
     let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
-    let rho = *chain.vetkd_mpk.rho_a;
+    let rho = *chain.tkd_mpk.rho_a;
     let chain_id_for_master = chain.chain_id.clone();
     let prf_e1 = setup_pairwise_prf_network(4, &mut rng);
 
@@ -48,7 +48,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                        rho_val: [u8; 32],
                        r: &mut ChaCha20Rng| {
         let (mpk, shares) =
-            run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf_e1, rho_val, r).unwrap();
+            run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf_e1, rho_val, r).unwrap();
         let kid = mpk.master_key_id().unwrap();
         let anchors: BTreeMap<u32, ByteArray<32>> = shares
             .iter()
@@ -64,7 +64,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             .map(|(i, j)| {
                 (
                     (i, j),
-                    rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                    rta_core::pq_tkd::protocol::epoch_pair_commitment(
                         &chain_id_for_master,
                         &kid,
                         1,
@@ -77,7 +77,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 )
             })
             .collect();
-        let rec = VetKdMasterRecord {
+        let rec = TkdMasterRecord {
             master_key_id: ByteArray::new(kid),
             generation: gen,
             purpose,
@@ -124,11 +124,11 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     history.epoch_pool_capacity = [(1, 128), (2, 64)].into();
     assert_eq!(history.pool_capacity(), 64);
     let view = history.order_accounting(&chain.threshold_accounting);
-    assert_eq!(view.vetkd_epoch_capacity[&1], 128);
-    assert_eq!(view.vetkd_epoch_capacity[&2], 64);
-    let decode = |record: &rta_core::state_delta::VetKdMasterRecord| {
-        use rta_core::state_delta::{decode_state_db_entry, encode_vetkd_master_value, vetkd_master_state_key};
-        decode_state_db_entry(&vetkd_master_state_key(&record.master_key_id), &encode_vetkd_master_value(record).unwrap())
+    assert_eq!(view.tkd_epoch_capacity[&1], 128);
+    assert_eq!(view.tkd_epoch_capacity[&2], 64);
+    let decode = |record: &rta_core::state_delta::TkdMasterRecord| {
+        use rta_core::state_delta::{decode_state_db_entry, encode_tkd_master_value, tkd_master_state_key};
+        decode_state_db_entry(&tkd_master_state_key(&record.master_key_id), &encode_tkd_master_value(record).unwrap())
     };
     decode(&history).unwrap();
     history.epoch_pool_capacity.insert(1, 99);
@@ -136,7 +136,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     let mut malformed = k1_rec.clone();
     malformed.retired_effective_height = Some(42);
-    let bad = SystemOp::RegisterVetKdMaster {
+    let bad = SystemOp::RegisterTkdMaster {
         master_record: malformed,
         readiness_signatures: BTreeMap::new(),
     };
@@ -146,25 +146,25 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             .unwrap()
             .verify(&bad)
             .unwrap_err(),
-        "INVALID_INITIAL_VETKD_EPOCH_SLOTS"
+        "INVALID_INITIAL_TKD_EPOCH_SLOTS"
     );
     assert_eq!(
         chain.apply_system_op(bad).unwrap_err(),
-        "INVALID_INITIAL_VETKD_EPOCH_SLOTS"
+        "INVALID_INITIAL_TKD_EPOCH_SLOTS"
     );
 
-    let d1 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
-    let d2 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k2_rec).unwrap();
+    let d1 = Chain::tkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
+    let d2 = Chain::tkd_master_readiness_digest(&chain.chain_id, &k2_rec).unwrap();
     chain
-        .apply_system_op(SystemOp::RegisterVetKdMaster {
+        .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: k1_rec,
-            readiness_signatures: sign_quorum(&d1, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&d1, b"QTN-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     chain
-        .apply_system_op(SystemOp::RegisterVetKdMaster {
+        .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: k2_rec,
-            readiness_signatures: sign_quorum(&d2, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&d2, b"QTN-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     blocks.push(
@@ -173,7 +173,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             .unwrap(),
     );
 
-    let dir = chain.vetkd_directory.as_ref().unwrap();
+    let dir = chain.tkd_directory.as_ref().unwrap();
     assert_eq!(dir.entries.len(), 2);
     assert_eq!(dir.active_identity_key, Some(ByteArray::new(k2_id)));
 
@@ -187,50 +187,50 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         &mut rng,
     );
     let do_ov =
-        Chain::vetkd_master_readiness_digest(&chain.chain_id, &overlap_rec).unwrap();
+        Chain::tkd_master_readiness_digest(&chain.chain_id, &overlap_rec).unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::RegisterVetKdMaster {
+            .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: overlap_rec,
-                readiness_signatures: sign_quorum(&do_ov, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&do_ov, b"QTN-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
-        "OVERLAPPING_VETKD_MASTER_RANGE"
+        "OVERLAPPING_TKD_MASTER_RANGE"
     );
 
     let (_, mut stale, _) =
         make_master(1, Purpose::Utc { first_year: 2058 }, next_h2, rho, &mut rng);
-    let valid = Chain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
+    let valid = Chain::tkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::RegisterVetKdMaster {
+            .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: stale.clone(),
-                readiness_signatures: sign_quorum(&valid, b"QTN-VETKD-MASTER-READY-SIG-V1")
+                readiness_signatures: sign_quorum(&valid, b"QTN-TKD-MASTER-READY-SIG-V1")
             })
             .unwrap_err(),
-        "STALE_VETKD_DIRECTORY"
+        "STALE_TKD_DIRECTORY"
     );
     stale.generation = 7;
     stale.purpose = Purpose::Utc { first_year: 2023 };
     stale.budget = MasterBudget::prepare(stale.master_key_id, stale.purpose).unwrap();
-    let valid = Chain::vetkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
+    let valid = Chain::tkd_master_readiness_digest(&chain.chain_id, &stale).unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::RegisterVetKdMaster {
+            .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: stale,
-                readiness_signatures: sign_quorum(&valid, b"QTN-VETKD-MASTER-READY-SIG-V1")
+                readiness_signatures: sign_quorum(&valid, b"QTN-TKD-MASTER-READY-SIG-V1")
             })
             .unwrap_err(),
-        "OVERLAPPING_VETKD_MASTER_RANGE"
+        "OVERLAPPING_TKD_MASTER_RANGE"
     );
 
     let (k3_id, k3_rec, k3_shares) = make_master(3, Purpose::Identity, next_h2, rho, &mut rng);
-    let d3 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k3_rec).unwrap();
+    let d3 = Chain::tkd_master_readiness_digest(&chain.chain_id, &k3_rec).unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::RegisterVetKdMaster {
+            .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: k3_rec.clone(),
-                readiness_signatures: sign_quorum(&d3, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&d3, b"QTN-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
         "PREMATURE_IDENTITY_MASTER_SWITCH"
@@ -249,15 +249,15 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         &mut rng,
     );
     let d_bad =
-        Chain::vetkd_master_readiness_digest(&chain.chain_id, &bad_rho_rec).unwrap();
+        Chain::tkd_master_readiness_digest(&chain.chain_id, &bad_rho_rec).unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::RegisterVetKdMaster {
+            .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: bad_rho_rec,
-                readiness_signatures: sign_quorum(&d_bad, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&d_bad, b"QTN-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
-        "VETKD_MASTER_KEY_OR_RHO_MISMATCH"
+        "TKD_MASTER_KEY_OR_RHO_MISMATCH"
     );
 
     // 3. Unauthorized status transition MUST fail; quorum-signed Active -> ExtractOnly succeeds,
@@ -267,16 +267,16 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         sunset_height: sunset_h,
     };
     assert!(chain
-        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+        .apply_system_op(SystemOp::TransitionTkdMasterStatus {
             target_master_key_id: ByteArray::new(k2_id),
             new_status: extract_only,
             height: next_h2,
             readiness_signatures: BTreeMap::new(),
         })
         .unwrap_err()
-        .contains("VETKD_COMMITTEE_QUORUM_INSUFFICIENT"));
+        .contains("TKD_COMMITTEE_QUORUM_INSUFFICIENT"));
 
-    let t_digest = Chain::vetkd_master_status_transition_digest(
+    let t_digest = Chain::tkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         extract_only,
@@ -284,26 +284,26 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     )
     .unwrap();
     chain
-        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+        .apply_system_op(SystemOp::TransitionTkdMasterStatus {
             target_master_key_id: ByteArray::new(k2_id),
             new_status: extract_only,
             height: next_h2,
-            readiness_signatures: sign_quorum(&t_digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+            readiness_signatures: sign_quorum(&t_digest, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
         })
         .unwrap();
     // K2 in ExtractOnly is still permitted for extraction!
-    let id_scope = VetKdIdentityScope::AccountPrivate {
+    let id_scope = TkdIdentityScope::AccountPrivate {
         owner: AccountId::from_bytes([7; 16]),
     };
     assert!(chain
-        .resolve_vetkd_master_for_extraction(&k2_id, &id_scope)
+        .resolve_tkd_master_for_extraction(&k2_id, &id_scope)
         .is_ok());
 
     // Now K3 can activate as Identity gen 3!
     chain
-        .apply_system_op(SystemOp::RegisterVetKdMaster {
+        .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: k3_rec,
-            readiness_signatures: sign_quorum(&d3, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&d3, b"QTN-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     blocks.push(
@@ -312,13 +312,13 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             .unwrap(),
     );
     assert_eq!(
-        chain.vetkd_directory.as_ref().unwrap().active_identity_key,
+        chain.tkd_directory.as_ref().unwrap().active_identity_key,
         Some(ByteArray::new(k3_id))
     );
-    assert_eq!(chain.vetkd_directory.as_ref().unwrap().entries.len(), 3);
+    assert_eq!(chain.tkd_directory.as_ref().unwrap().entries.len(), 3);
 
     // This is the last head at which the next block can extract under the old master.
-    let app_scope = VetKdIdentityScope::AppStateGuarded {
+    let app_scope = TkdIdentityScope::AppStateGuarded {
         ns_owner: rta_core::qvsp::NamespaceOwner::Account {
             owner_account: AccountId::from_bytes([7; 16]),
         },
@@ -327,10 +327,10 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         expected_policy_seq: 1,
     };
     let old = chain
-        .resolve_vetkd_master_for_extraction(&k2_id, &app_scope)
+        .resolve_tkd_master_for_extraction(&k2_id, &app_scope)
         .unwrap();
     assert_eq!(old.master_key_id.as_slice(), k2_id);
-    let original = build_standalone_vetkd_master_bundle(&chain, &k2_id, true);
+    let original = build_standalone_tkd_master_bundle(&chain, &k2_id, true);
     let original_pin = chain.fast_consensus.pk.digest();
     let trust = SimplexVerifierTrust {
         pinned_validator_set_digest: Some(&original_pin),
@@ -349,7 +349,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         [1u32, 2, 3, 4]
             .into_iter()
             .map(|nid| {
-                let d = rta_zk::vetkd_air::pair::derive(&[tag; 32], &[nid as u8; 32]);
+                let d = rta_zk::tkd_air::pair::derive(&[tag; 32], &[nid as u8; 32]);
                 (nid, ByteArray::new(d))
             })
             .collect()
@@ -379,25 +379,25 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .keys()
         .map(|&k| (k, if *k == k1_id { 3 } else { 64 }))
         .collect();
-    let dh = Chain::vetkd_batch_handover_digest(
+    let dh = Chain::tkd_batch_handover_digest(
         &chain.chain_id,
         2,
         &full_anchors,
         &pairs,
         &capacities,
-        &chain.vetkd_handover_roster_root().unwrap(),
+        &chain.tkd_handover_roster_root().unwrap(),
     )
     .unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+            .apply_system_op(SystemOp::CompleteTkdBatchHandover {
                 target_epoch: 2,
                 master_anchors: full_anchors.clone(),
                 master_pairs: pairs.clone(),
                 master_capacities: capacities.clone(),
-                outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+                outgoing_signatures: sign_quorum(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
                 test_keys: BTreeMap::new(),
-                readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+                readiness_signatures: sign_quorum(&dh, b"QTN-TKD-BATCH-HANDOVER-SIG-V1"),
             })
             .unwrap_err(),
         "INVALID_HANDOVER_EPOCH"
@@ -405,7 +405,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let premature_retirement = MasterLifecycleStatus::Retired {
         retired_height: sunset_h,
     };
-    let digest = Chain::vetkd_master_status_transition_digest(
+    let digest = Chain::tkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         premature_retirement,
@@ -413,11 +413,11 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     )
     .unwrap();
     assert!(chain
-        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+        .apply_system_op(SystemOp::TransitionTkdMasterStatus {
             target_master_key_id: k2_id.into(),
             new_status: premature_retirement,
             height: sunset_h,
-            readiness_signatures: sign_quorum(&digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1")
+            readiness_signatures: sign_quorum(&digest, b"QTN-TKD-MASTER-STATUS-SIG-V1")
         })
         .is_err());
     // Replay the epoch-one prefix before installing a fixture for the independently activated target committee.
@@ -430,19 +430,19 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert_eq!(chain.v8_state_root(), end);
     chain
         .committee_epochs
-        .get_mut(&ThresholdKeySlot::VetKd)
+        .get_mut(&ThresholdKeySlot::Tkd)
         .unwrap()
         .epoch = 2;
     let pre_snap = chain.export_ledger_snapshot();
     assert!(chain
-        .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+        .apply_system_op(SystemOp::CompleteTkdBatchHandover {
             target_epoch: 2,
             master_anchors: full_anchors.clone(),
             master_pairs: pairs.clone(),
             master_capacities: capacities.clone(),
-            outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_quorum(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
             test_keys: BTreeMap::new(),
-            readiness_signatures: sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+            readiness_signatures: sign_quorum(&dh, b"QTN-TKD-BATCH-HANDOVER-SIG-V1"),
         })
         .is_err());
     let (_, mut extra, _) = make_master(
@@ -457,51 +457,51 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     );
     extra.activated_epoch = 2;
     extra.epoch_pool_capacity = [(2, 64)].into();
-    let early_register = SystemOp::RegisterVetKdMaster {
+    let early_register = SystemOp::RegisterTkdMaster {
         master_record: extra,
         readiness_signatures: BTreeMap::new(),
     };
     assert!(
-        matches!(chain.capture_beacon_op_preflight(&early_register), Err(e) if e == "VETKD_PREVIOUS_HANDOVER_INCOMPLETE")
+        matches!(chain.capture_beacon_op_preflight(&early_register), Err(e) if e == "TKD_PREVIOUS_HANDOVER_INCOMPLETE")
     );
     assert_eq!(
         chain.apply_system_op(early_register).unwrap_err(),
-        "VETKD_PREVIOUS_HANDOVER_INCOMPLETE"
+        "TKD_PREVIOUS_HANDOVER_INCOMPLETE"
     );
     // Incomplete handover (missing K3) MUST fail!
     let mut partial_anchors = full_anchors.clone();
     partial_anchors.remove(&ByteArray::new(k3_id));
-    let dp = Chain::vetkd_batch_handover_digest(
+    let dp = Chain::tkd_batch_handover_digest(
         &chain.chain_id,
         2,
         &partial_anchors,
         &pairs,
         &capacities,
-        &chain.vetkd_handover_roster_root().unwrap(),
+        &chain.tkd_handover_roster_root().unwrap(),
     )
     .unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+            .apply_system_op(SystemOp::CompleteTkdBatchHandover {
                 target_epoch: 2,
                 master_anchors: partial_anchors,
                 master_pairs: pairs.clone(),
                 master_capacities: capacities.clone(),
-                outgoing_signatures: sign_quorum(&dp, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+                outgoing_signatures: sign_quorum(&dp, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
                 test_keys: BTreeMap::new(),
-                readiness_signatures: sign_quorum(&dp, b"QTN-VETKD-BATCH-HANDOVER-SIG-V1"),
+                readiness_signatures: sign_quorum(&dp, b"QTN-TKD-BATCH-HANDOVER-SIG-V1"),
             })
             .unwrap_err(),
-        "INCOMPLETE_VETKD_BATCH_HANDOVER"
+        "INCOMPLETE_TKD_BATCH_HANDOVER"
     );
 
-    let dh = Chain::vetkd_batch_handover_digest(
+    let dh = Chain::tkd_batch_handover_digest(
         &chain.chain_id,
         2,
         &full_anchors,
         &pairs,
         &capacities,
-        &chain.vetkd_handover_roster_root().unwrap(),
+        &chain.tkd_handover_roster_root().unwrap(),
     )
     .unwrap();
     let test_keys = [
@@ -519,25 +519,25 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         ),
     ]
     .into();
-    let ready = Chain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
-    let handover = SystemOp::CompleteVetKdBatchHandover {
+    let ready = Chain::tkd_handover_readiness_digest(&dh, &test_keys).unwrap();
+    let handover = SystemOp::CompleteTkdBatchHandover {
         target_epoch: 2,
         master_anchors: full_anchors.clone(),
         master_pairs: pairs.clone(),
         master_capacities: capacities.clone(),
-        outgoing_signatures: sign_three(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+        outgoing_signatures: sign_three(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
         test_keys,
-        readiness_signatures: sign_quorum(&ready, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2"),
+        readiness_signatures: sign_quorum(&ready, b"QTN-TKD-BATCH-HANDOVER-SIG-V2"),
     };
     assert!(!chain.is_beacon_pool_op_stale(&handover));
     let mut stale = handover.clone();
-    if let SystemOp::CompleteVetKdBatchHandover { master_anchors, .. } = &mut stale {
+    if let SystemOp::CompleteTkdBatchHandover { master_anchors, .. } = &mut stale {
         master_anchors.remove(&ByteArray::new(k3_id));
     }
     assert!(chain.is_beacon_pool_op_stale(&stale));
     // A still slashable outgoing signer can authorize the handover. Only the
     // bonded signers count for readiness on the incoming side.
-    let outgoing = chain.vetkd_masters[&k1_id]
+    let outgoing = chain.tkd_masters[&k1_id]
         .authority
         .as_ref()
         .unwrap()
@@ -571,7 +571,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let err = chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![claim])
         .unwrap_err();
-    assert!(err.contains("VETKD_HANDOVER_BOND_LOCKED"), "{err}");
+    assert!(err.contains("TKD_HANDOVER_BOND_LOCKED"), "{err}");
     {
         let mut a = chain.accounts.get_mut(&outgoing).unwrap();
         (a.unbond_unlock_height, a.unbond_unlock_unix_ms, a.unbonding_uqtn) = old_deadlines;
@@ -580,14 +580,14 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     // the active roster and its ordinary key-change cooldown has elapsed.
     let member = chain
         .committee_epochs
-        .get_mut(&ThresholdKeySlot::VetKd)
+        .get_mut(&ThresholdKeySlot::Tkd)
         .unwrap()
         .members
         .remove(&1)
         .unwrap();
     assert_eq!(outgoing, member);
     let replacement =
-        &chain.l2_signers[&chain.committee_epochs[&ThresholdKeySlot::VetKd].members[&2]];
+        &chain.l2_signers[&chain.committee_epochs[&ThresholdKeySlot::Tkd].members[&2]];
     let rotate = sign_passkey_tx(
         outgoing,
         "l2-p4-1",
@@ -611,7 +611,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     assert!(err.contains("L2_SIGNER_KEYS_LOCKED"), "{err}");
     chain
         .committee_epochs
-        .get_mut(&ThresholdKeySlot::VetKd)
+        .get_mut(&ThresholdKeySlot::Tkd)
         .unwrap()
         .members
         .insert(1, member);
@@ -653,7 +653,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         (a.unbond_unlock_height, a.unbond_unlock_unix_ms, _) = old_deadlines;
     }
     let mut invalid = handover.clone();
-    if let SystemOp::CompleteVetKdBatchHandover {
+    if let SystemOp::CompleteTkdBatchHandover {
         outgoing_signatures,
         ..
     } = &mut invalid
@@ -670,55 +670,55 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .unwrap_err()
         .contains("QUORUM_INSUFFICIENT"));
     let mut stale_readiness = handover.clone();
-    if let SystemOp::CompleteVetKdBatchHandover {
+    if let SystemOp::CompleteTkdBatchHandover {
         readiness_signatures,
         ..
     } = &mut stale_readiness
     {
-        *readiness_signatures = sign_quorum(&dh, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2");
+        *readiness_signatures = sign_quorum(&dh, b"QTN-TKD-BATCH-HANDOVER-SIG-V2");
     }
     assert!(chain
         .capture_beacon_op_preflight(&stale_readiness)
         .unwrap()
         .verify(&stale_readiness)
         .unwrap_err()
-        .contains("INVALID_VETKD_QUORUM_SIG"));
+        .contains("INVALID_TKD_QUORUM_SIG"));
     let mut wrong_test = handover.clone();
-    if let SystemOp::CompleteVetKdBatchHandover { test_keys, .. } = &mut wrong_test {
+    if let SystemOp::CompleteTkdBatchHandover { test_keys, .. } = &mut wrong_test {
         test_keys.values_mut().next().unwrap().identity.push('0');
     }
     assert_eq!(
         chain.apply_system_op(wrong_test).unwrap_err(),
-        "INVALID_VETKD_HANDOVER_CHALLENGE"
+        "INVALID_TKD_HANDOVER_CHALLENGE"
     );
-    assert_eq!(chain.vetkd_masters[&k1_id].budget.used, 0);
+    assert_eq!(chain.tkd_masters[&k1_id].budget.used, 0);
     chain
         .capture_beacon_op_preflight(&handover)
         .unwrap()
         .verify(&handover)
         .unwrap();
     chain.apply_system_op(handover).unwrap();
-    assert_eq!(chain.vetkd_masters[&k1_id].budget.used, 1);
+    assert_eq!(chain.tkd_masters[&k1_id].budget.used, 1);
     blocks.push(
         chain
             .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
             .unwrap(),
     );
     for id in [k1_id, k2_id, k3_id] {
-        assert_eq!(chain.vetkd_masters[&id].activated_epoch, 2);
+        assert_eq!(chain.tkd_masters[&id].activated_epoch, 2);
         assert_eq!(
-            chain.vetkd_masters[&id].anchor_commitments,
+            chain.tkd_masters[&id].anchor_commitments,
             full_anchors[&ByteArray::new(id)]
         );
     }
 
-    assert_eq!(chain.vetkd_masters[&k1_id].pool_capacity(), 3);
+    assert_eq!(chain.tkd_masters[&k1_id].pool_capacity(), 3);
     // 5. Retire K2 via bounded transition window (`signed_h < retire_h <= signed_h + 64`, `[P1-5]`),
     //    verify `Opt-4` retired `b_packed` pruning, and replenish K3's pool online (`[P1-3]`)!
     let retire_h = chain.next_block_height().unwrap();
     assert_eq!(retire_h, sunset_h);
     // Advance 2 extra blocks first so `signed_h = sunset_h` is strictly `< next_block_height()`
-    // while still within `VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS = 64`!
+    // while still within `TKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS = 64`!
     for _ in 0..2 {
         blocks.push(
             chain
@@ -730,7 +730,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let retired_stale = MasterLifecycleStatus::Retired {
         retired_height: stale_h,
     };
-    let stale_digest = Chain::vetkd_master_status_transition_digest(
+    let stale_digest = Chain::tkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         retired_stale,
@@ -739,11 +739,11 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     .unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+            .apply_system_op(SystemOp::TransitionTkdMasterStatus {
                 target_master_key_id: ByteArray::new(k2_id),
                 new_status: retired_stale,
                 height: stale_h,
-                readiness_signatures: sign_quorum(&stale_digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+                readiness_signatures: sign_quorum(&stale_digest, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
             })
             .unwrap_err(),
         "INVALID_TRANSITION_HEIGHT"
@@ -761,7 +761,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let backdated_retired = MasterLifecycleStatus::Retired {
         retired_height: retire_h,
     };
-    let backdated_d = Chain::vetkd_master_status_transition_digest(
+    let backdated_d = Chain::tkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         backdated_retired,
@@ -770,20 +770,20 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     .unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+            .apply_system_op(SystemOp::TransitionTkdMasterStatus {
                 target_master_key_id: ByteArray::new(k2_id),
                 new_status: backdated_retired,
                 height: signed_retire_h,
-                readiness_signatures: sign_quorum(&backdated_d, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+                readiness_signatures: sign_quorum(&backdated_d, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
             })
             .unwrap_err(),
-        "VETKD_MASTER_BEFORE_SUNSET"
+        "TKD_MASTER_BEFORE_SUNSET"
     );
 
     let retired_status = MasterLifecycleStatus::Retired {
         retired_height: signed_retire_h,
     };
-    let r_digest = Chain::vetkd_master_status_transition_digest(
+    let r_digest = Chain::tkd_master_status_transition_digest(
         &chain.chain_id,
         &k2_id,
         retired_status,
@@ -791,20 +791,20 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     )
     .unwrap();
     chain
-        .apply_system_op(SystemOp::TransitionVetKdMasterStatus {
+        .apply_system_op(SystemOp::TransitionTkdMasterStatus {
             target_master_key_id: ByteArray::new(k2_id),
             new_status: retired_status,
             height: signed_retire_h,
-            readiness_signatures: sign_quorum(&r_digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+            readiness_signatures: sign_quorum(&r_digest, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
         })
         .unwrap();
     // `[P1-8]` & `[P2-12]`: Retired master preserves read-only `mpk.b_packed` for historical
     // timelock verification while clearing mutable epoch anchors/pairs and recording effective height!
-    assert!(!chain.vetkd_masters[&k2_id].mpk.b_packed.is_empty());
-    assert!(chain.vetkd_masters[&k2_id].anchor_commitments.is_empty());
-    assert!(chain.vetkd_masters[&k2_id].pair_commitments.is_empty());
+    assert!(!chain.tkd_masters[&k2_id].mpk.b_packed.is_empty());
+    assert!(chain.tkd_masters[&k2_id].anchor_commitments.is_empty());
+    assert!(chain.tkd_masters[&k2_id].pair_commitments.is_empty());
     assert_eq!(
-        chain.vetkd_masters[&k2_id].retired_effective_height,
+        chain.tkd_masters[&k2_id].retired_effective_height,
         Some(signed_retire_h)
     );
 
@@ -813,7 +813,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .into_iter()
         .map(|nid| (nid, ByteArray::new([0xFF; 32])))
         .collect();
-    let bad_repl_d = Chain::vetkd_master_pool_replenish_digest(
+    let bad_repl_d = Chain::tkd_master_pool_replenish_digest(
         &chain.chain_id,
         &k3_id,
         2,
@@ -823,24 +823,24 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     .unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::ReplenishVetKdMasterPool {
+            .apply_system_op(SystemOp::ReplenishTkdMasterPool {
                 target_master_key_id: ByteArray::new(k3_id),
                 target_epoch: 2,
                 new_pool_slots: 160,
                 anchor_commitments: bad_poseidon_anchors,
                 readiness_signatures: sign_quorum(
                     &bad_repl_d,
-                    b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+                    b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
                 ),
             })
             .unwrap_err(),
-        "INVALID_VETKD_MASTER_ANCHORS"
+        "INVALID_TKD_MASTER_ANCHORS"
     );
 
     // `[P1-6]`: Online intra-epoch perturbation pool replenishment for K3 (`32 -> 160` slots)
     // with canonical Poseidon2 anchor commitments!
     let repl_anchors = make_epoch2_anchors(0xD8);
-    let repl_digest = Chain::vetkd_master_pool_replenish_digest(
+    let repl_digest = Chain::tkd_master_pool_replenish_digest(
         &chain.chain_id,
         &k3_id,
         2,
@@ -849,19 +849,19 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     )
     .unwrap();
     chain
-        .apply_system_op(SystemOp::ReplenishVetKdMasterPool {
+        .apply_system_op(SystemOp::ReplenishTkdMasterPool {
             target_master_key_id: ByteArray::new(k3_id),
             target_epoch: 2,
             new_pool_slots: 160,
             anchor_commitments: repl_anchors.clone(),
             readiness_signatures: sign_quorum(
                 &repl_digest,
-                b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+                b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
             ),
         })
         .unwrap();
-    assert_eq!(chain.vetkd_masters[&k3_id].pool_capacity(), 160);
-    assert_eq!(chain.vetkd_masters[&k3_id].anchor_commitments, repl_anchors);
+    assert_eq!(chain.tkd_masters[&k3_id].pool_capacity(), 160);
+    assert_eq!(chain.tkd_masters[&k3_id].anchor_commitments, repl_anchors);
 
     // `[P1-4]`: Unconditional `validate_pair_roots` rejects empty `pair_commitments`!
     let (_, mut bad_pair_rec, _) = make_master(
@@ -878,15 +878,15 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     bad_pair_rec.epoch_pool_capacity = [(2, 64)].into();
     bad_pair_rec.pair_commitments.clear();
     let bad_pair_d =
-        Chain::vetkd_master_readiness_digest(&chain.chain_id, &bad_pair_rec).unwrap();
+        Chain::tkd_master_readiness_digest(&chain.chain_id, &bad_pair_rec).unwrap();
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::RegisterVetKdMaster {
+            .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: bad_pair_rec,
-                readiness_signatures: sign_quorum(&bad_pair_d, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&bad_pair_d, b"QTN-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
-        "INVALID_VETKD_MASTER_PAIR_ROOTS"
+        "INVALID_TKD_MASTER_PAIR_ROOTS"
     );
 
     blocks.push(
@@ -894,27 +894,27 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
             .unwrap(),
     );
-    assert_eq!(chain.vetkd_directory.as_ref().unwrap().entries.len(), 2);
+    assert_eq!(chain.tkd_directory.as_ref().unwrap().entries.len(), 2);
     assert_eq!(
         chain
-            .resolve_vetkd_master_for_extraction(&k2_id, &id_scope)
+            .resolve_tkd_master_for_extraction(&k2_id, &id_scope)
             .unwrap_err(),
-        "VETKD_MASTER_RETIRED"
+        "TKD_MASTER_RETIRED"
     );
 
-    // 6. Verify light-client V8 state proofs for directory (`/pki/vetkd/keys`) and master (`/pki/vetkd/keys/{K3}`)!
+    // 6. Verify light-client V8 state proofs for directory (`/pki/tkd/keys`) and master (`/pki/tkd/keys/{K3}`)!
     let pin = chain.fast_consensus.pk.digest();
-    let dir_outer = build_standalone_vetkd_directory_bundle(&chain);
+    let dir_outer = build_standalone_tkd_directory_bundle(&chain);
     let (dir_h, verified_dir) =
-        verify_vetkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &pin).unwrap();
+        verify_tkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &pin).unwrap();
     assert_eq!(dir_h, chain.height);
     assert_eq!(verified_dir.entries.len(), 2);
     assert_eq!(verified_dir.active_identity_key, Some(ByteArray::new(k3_id)));
-    assert!(verify_vetkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &[0u8; 32]).is_err());
+    assert!(verify_tkd_directory_json(&dir_outer, &chain.chain_id, chain.height, &[0u8; 32]).is_err());
 
-    let mut k3_bundle = build_standalone_vetkd_master_bundle(&chain, &k3_id, false);
+    let mut k3_bundle = build_standalone_tkd_master_bundle(&chain, &k3_id, false);
     let (m_h, verified_rec, validated_mpk) =
-        verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k3_id).unwrap();
+        verify_tkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k3_id).unwrap();
     assert_eq!(m_h, chain.height);
     assert_eq!(verified_rec.activated_epoch, 2);
     assert_eq!(validated_mpk.master_key_id(), k3_id);
@@ -943,15 +943,15 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     mixed["directory_proof"] = original["directory_proof"].clone();
     assert!(app_master(&mixed, &k3_id, AppMasterUse::Encrypt).is_err());
     assert!(
-        verify_vetkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k1_id).is_err()
+        verify_tkd_master_json(&k3_bundle, &chain.chain_id, chain.height, &pin, &k1_id).is_err()
     );
 
     // `[P1-8]`: Retired master `k2_id` remains light-client verifiable and returns its full
-    // read-only `ValidatedVetKdMpk` for historical timelock decryption!
-    let k2_bundle = build_standalone_vetkd_master_bundle(&chain, &k2_id, true);
+    // read-only `ValidatedTkdMpk` for historical timelock decryption!
+    let k2_bundle = build_standalone_tkd_master_bundle(&chain, &k2_id, true);
     assert!(app_master(&k2_bundle, &k2_id, AppMasterUse::Extract).is_err());
     let (k2_h, k2_verified_rec, k2_validated_mpk) =
-        verify_vetkd_master_json(&k2_bundle, &chain.chain_id, chain.height, &pin, &k2_id).unwrap();
+        verify_tkd_master_json(&k2_bundle, &chain.chain_id, chain.height, &pin, &k2_id).unwrap();
     assert_eq!(k2_h, chain.height);
     assert_eq!(
         k2_verified_rec.status,
@@ -963,7 +963,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     // 7. Replay EVERY block & cold restore from raw KV entries — assert bit-exact V8 roots!
     let expected_root = chain.v8_state_root();
-    let expected_dir = chain.vetkd_directory.clone();
+    let expected_dir = chain.tkd_directory.clone();
     let exported_entries: Vec<([u8; 32], Vec<u8>)> = chain
         .export_full_state_delta()
         .to_kv_writes()
@@ -981,7 +981,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         assert_eq!(chain.v8_state_root(), blk.state_root);
     }
     assert_eq!(chain.v8_state_root(), expected_root);
-    assert_eq!(chain.vetkd_directory, expected_dir);
+    assert_eq!(chain.tkd_directory, expected_dir);
 
     // Guardrail: Simplex proposal filter under `signed_genesis = true` MUST accept
     // Phase 4-5 quorum-signed `SystemOp`s (not silently drop them).
@@ -995,12 +995,12 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         rho,
         &mut rng,
     );
-    k4_rec.activated_epoch = chain.committee_epochs[&ThresholdKeySlot::VetKd].epoch;
+    k4_rec.activated_epoch = chain.committee_epochs[&ThresholdKeySlot::Tkd].epoch;
     k4_rec.epoch_pool_capacity = [(k4_rec.activated_epoch, 64)].into();
-    let d4 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &k4_rec).unwrap();
-    let reg_k4_op = SystemOp::RegisterVetKdMaster {
+    let d4 = Chain::tkd_master_readiness_digest(&chain.chain_id, &k4_rec).unwrap();
+    let reg_k4_op = SystemOp::RegisterTkdMaster {
         master_record: k4_rec,
-        readiness_signatures: sign_quorum(&d4, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+        readiness_signatures: sign_quorum(&d4, b"QTN-TKD-MASTER-READY-SIG-V1"),
     };
     let proposer = *chain
         .accounts
@@ -1033,10 +1033,10 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     chain.accounts.get_mut(&proposer).unwrap().randao_commit = prev_randao_commit;
     assert!(
         filt.rejected_pre_sys_ops.is_empty(),
-        "Simplex filter must accept RegisterVetKdMaster under signed_genesis=true"
+        "Simplex filter must accept RegisterTkdMaster under signed_genesis=true"
     );
     assert!(
-        filt.prepared.state_delta().vetkd_masters.contains_key(&k4_id),
+        filt.prepared.state_delta().tkd_masters.contains_key(&k4_id),
         "Simplex filter delta must include newly registered multi-master"
     );
 
@@ -1045,26 +1045,26 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .restore_from_state_entries(&static_anchor, last_hdr, exported_entries)
         .unwrap();
     assert_eq!(restored.v8_state_root(), expected_root);
-    assert_eq!(restored.vetkd_directory, expected_dir);
-    assert_eq!(restored.vetkd_masters.len(), 3);
-    assert_eq!(restored.vetkd_masters[&k3_id].activated_epoch, 2);
-    assert_eq!(restored.vetkd_masters[&k3_id].pool_capacity(), 160);
-    assert!(!restored.vetkd_masters[&k2_id].mpk.b_packed.is_empty());
-    assert!(restored.vetkd_masters[&k2_id].retired_effective_height.is_some());
+    assert_eq!(restored.tkd_directory, expected_dir);
+    assert_eq!(restored.tkd_masters.len(), 3);
+    assert_eq!(restored.tkd_masters[&k3_id].activated_epoch, 2);
+    assert_eq!(restored.tkd_masters[&k3_id].pool_capacity(), 160);
+    assert!(!restored.tkd_masters[&k2_id].mpk.b_packed.is_empty());
+    assert!(restored.tkd_masters[&k2_id].retired_effective_height.is_some());
 }
 
 #[test]
 fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     use fips204::traits::Signer;
     use rta_core::committee::CommitteeEpochState;
-    use rta_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
-    use rta_core::pq_vetkd::{
-        compute_transport_key_id, generate_transport_keypair, reshare_pq_vetkd_committee_with_ids,
-        run_pq_vetkd_dkg_with_rho, TransportKeyRef,
+    use rta_core::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use rta_core::pq_tkd::{
+        compute_transport_key_id, generate_transport_keypair, reshare_pq_tkd_committee_with_ids,
+        run_pq_tkd_dkg_with_rho, TransportKeyRef,
     };
     use rta_core::state_delta::{
-        registered_tpk_state_key, vetkd_plan_state_key, vetkd_reservation_state_key,
-        VetKdMasterRecord,
+        registered_tpk_state_key, tkd_plan_state_key, tkd_reservation_state_key,
+        TkdMasterRecord,
     };
     use rta_core::threshold::MASTER_LIMIT;
 
@@ -1076,7 +1076,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     chain.beacon_window_slots = 0;
 
     let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
-    let rho = *chain.vetkd_mpk.rho_a;
+    let rho = *chain.tkd_mpk.rho_a;
     let prf_e1 = setup_pairwise_prf_network(4, &mut rng);
 
     let sign_subset =
@@ -1094,10 +1094,10 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         };
 
     // 1. Register Identity gen 1: `< n` signatures (missing node 4) MUST fail with
-    //    `INCOMPLETE_VETKD_ANCHOR_CONSENT`; `4-of-4` consent succeeds (`二.3`).
+    //    `INCOMPLETE_TKD_ANCHOR_CONSENT`; `4-of-4` consent succeeds (`二.3`).
     let h1 = chain.next_block_height().unwrap();
     let (mpk1, shares1) =
-        run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf_e1, rho, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf_e1, rho, &mut rng).unwrap();
     let k1_id = mpk1.master_key_id().unwrap();
     let anchors1: BTreeMap<u32, ByteArray<32>> = shares1
         .iter()
@@ -1113,7 +1113,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         .map(|(i, j)| {
             (
                 (i, j),
-                rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                rta_core::pq_tkd::protocol::epoch_pair_commitment(
                     &chain.chain_id,
                     &k1_id,
                     1,
@@ -1126,7 +1126,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             )
         })
         .collect();
-    let rec1 = VetKdMasterRecord {
+    let rec1 = TkdMasterRecord {
         master_key_id: ByteArray::new(k1_id),
         generation: 1,
         purpose: Purpose::Identity,
@@ -1144,31 +1144,31 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         authority: None,
         plan_id: ByteArray::new([1u8; 32]),
     };
-    let d1 = Chain::vetkd_master_readiness_digest(&chain.chain_id, &rec1).unwrap();
+    let d1 = Chain::tkd_master_readiness_digest(&chain.chain_id, &rec1).unwrap();
     let err = chain
-        .apply_system_op(SystemOp::RegisterVetKdMaster {
+        .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: rec1.clone(),
-            readiness_signatures: sign_subset(&[1, 2, 3], &d1, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_subset(&[1, 2, 3], &d1, b"QTN-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap_err();
-    assert!(err.contains("INCOMPLETE_VETKD_ANCHOR_CONSENT"), "{err}");
+    assert!(err.contains("INCOMPLETE_TKD_ANCHOR_CONSENT"), "{err}");
 
     chain
-        .apply_system_op(SystemOp::RegisterVetKdMaster {
+        .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: rec1,
-            readiness_signatures: sign_subset(&[1, 2, 3, 4], &d1, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_subset(&[1, 2, 3, 4], &d1, b"QTN-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
         .unwrap();
 
-    // 2. `ReplenishVetKdMasterPool` mutating node 4's anchor without node 4's signature MUST fail
-    //    with `UNATTESTED_VETKD_ANCHOR_MUTATION`, while `3-of-4` (`m-of-n`) refill leaving node 4's
+    // 2. `ReplenishTkdMasterPool` mutating node 4's anchor without node 4's signature MUST fail
+    //    with `UNATTESTED_TKD_ANCHOR_MUTATION`, while `3-of-4` (`m-of-n`) refill leaving node 4's
     //    anchor unchanged succeeds (`二.3`, `四.2`)!
     let mut forged_anchors = anchors1.clone();
     forged_anchors.insert(4, ByteArray::new([4u8; 32]));
-    let forged_dig = Chain::vetkd_master_pool_replenish_digest(
+    let forged_dig = Chain::tkd_master_pool_replenish_digest(
         &chain.chain_id,
         &k1_id,
         1,
@@ -1177,7 +1177,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     )
     .unwrap();
     let err = chain
-        .apply_system_op(SystemOp::ReplenishVetKdMasterPool {
+        .apply_system_op(SystemOp::ReplenishTkdMasterPool {
             target_master_key_id: ByteArray::new(k1_id),
             target_epoch: 1,
             new_pool_slots: 96,
@@ -1185,17 +1185,17 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &forged_dig,
-                b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+                b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
             ),
         })
         .unwrap_err();
-    assert!(err.contains("UNATTESTED_VETKD_ANCHOR_MUTATION"), "{err}");
+    assert!(err.contains("UNATTESTED_TKD_ANCHOR_MUTATION"), "{err}");
 
     let mut subset_anchors = anchors1.clone();
     for nid in [1u32, 2, 3] {
         subset_anchors.insert(nid, ByteArray::new([nid as u8; 32]));
     }
-    let sub_dig = Chain::vetkd_master_pool_replenish_digest(
+    let sub_dig = Chain::tkd_master_pool_replenish_digest(
         &chain.chain_id,
         &k1_id,
         1,
@@ -1204,7 +1204,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     )
     .unwrap();
     chain
-        .apply_system_op(SystemOp::ReplenishVetKdMasterPool {
+        .apply_system_op(SystemOp::ReplenishTkdMasterPool {
             target_master_key_id: ByteArray::new(k1_id),
             target_epoch: 1,
             new_pool_slots: 96,
@@ -1212,13 +1212,13 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &sub_dig,
-                b"QTN-VETKD-MASTER-REPLENISH-SIG-V1",
+                b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
             ),
         })
         .unwrap();
-    assert_eq!(chain.vetkd_masters[&k1_id].pool_capacity(), 96);
+    assert_eq!(chain.tkd_masters[&k1_id].pool_capacity(), 96);
 
-    // 3. `RegisterVetKdTransportKey` (`NS_TPK`), `ReserveVetKdUse`, and `DeriveVetKdByKey` via
+    // 3. `RegisterTkdTransportKey` (`NS_TPK`), `ReserveTkdUse`, and `DeriveTkdByKey` via
     //    `TransportKeyRef::Registered { tpk_id }` (`三.3.1`, `三.3.2`)!
     let pre_order_snap = chain.export_ledger_snapshot();
     {
@@ -1234,13 +1234,13 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             })
             .unwrap();
         chain.pending_system_ops.clear();
-        chain.threshold_accounting.vetkd_policy =
-            Some(rta_core::threshold::VetKdPolicy::at_height(1).unwrap());
+        chain.threshold_accounting.tkd_policy =
+            Some(rta_core::threshold::TkdPolicy::at_height(1).unwrap());
         chain.threshold_accounting.signed_genesis = true;
         {
             let st = chain
                 .committee_epochs
-                .get_mut(&ThresholdKeySlot::VetKd)
+                .get_mut(&ThresholdKeySlot::Tkd)
                 .unwrap();
             for &(i, j) in [(1u32, 2u32), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)].iter() {
                 st.pair_versions.insert((i, j), 1);
@@ -1249,7 +1249,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             }
         }
         chain.threshold_accounting.ceremonies.insert(
-            ThresholdKeySlot::VetKd,
+            ThresholdKeySlot::Tkd,
             rta_core::threshold::CeremonyState {
                 active_epoch: 1,
                 sequence: 1,
@@ -1289,7 +1289,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             alice,
             "alice-tpk",
             alice_nonce,
-            SystemPrimitivePayload::RegisterVetKdTransportKey {
+            SystemPrimitivePayload::RegisterTkdTransportKey {
                 tpk: tpk.clone(),
                 periods: 1,
             },
@@ -1300,7 +1300,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             alice,
             "alice-tpk",
             alice_nonce + 1,
-            SystemPrimitivePayload::ReserveVetKdUse {
+            SystemPrimitivePayload::ReserveTkdUse {
                 master_key_id: ByteArray::new(k1_id),
                 from_recovery: false,
                 periods: 1,
@@ -1316,17 +1316,17 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             .contains_key(&registered_tpk_state_key(&tpk_id)));
         assert!(chain
             .beacon_entries
-            .contains_key(&vetkd_reservation_state_key(&k1_id, &alice)));
-        assert_eq!(chain.vetkd_masters[&k1_id].budget.targeted, 5);
+            .contains_key(&tkd_reservation_state_key(&k1_id, &alice)));
+        assert_eq!(chain.tkd_masters[&k1_id].budget.targeted, 5);
 
         let tx_derive_reg = sign_passkey_tx(
             alice,
             "alice-tpk",
             alice_nonce + 2,
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: vec![],
                 master_key_id: ByteArray::new(k1_id),
-                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                scope: TkdIdentityScope::AccountPrivate { owner: alice },
                 sub_identity: "doc-1".into(),
                 transport: TransportKeyRef::Registered {
                     tpk_id: ByteArray::new(tpk_id),
@@ -1336,10 +1336,10 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             None,
         );
         seal_simplex(&mut chain, vec![tx_derive_reg]);
-        assert_eq!(chain.vetkd_masters[&k1_id].budget.targeted, 0);
-        assert_eq!(chain.vetkd_masters[&k1_id].budget.pending, 5);
-        match &chain.beacon_entries[&vetkd_reservation_state_key(&k1_id, &alice)] {
-            BeaconNamespaceEntry::VetKdUseReservation { slots, .. } => {
+        assert_eq!(chain.tkd_masters[&k1_id].budget.targeted, 0);
+        assert_eq!(chain.tkd_masters[&k1_id].budget.pending, 5);
+        match &chain.beacon_entries[&tkd_reservation_state_key(&k1_id, &alice)] {
+            BeaconNamespaceEntry::TkdUseReservation { slots, .. } => {
                 assert_eq!(slots.len(), 1);
                 assert!(slots[0].in_use);
             }
@@ -1351,26 +1351,26 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     }
     chain.restore_ledger_snapshot(pre_order_snap).unwrap();
     {
-        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
-        // Simulate >= 60% lifetime usage (`400_000 / 500_000` >= 60%) for `PlanVetKdMaster`,
+        let m = chain.tkd_masters.get_mut(&k1_id).unwrap();
+        // Simulate >= 60% lifetime usage (`400_000 / 500_000` >= 60%) for `PlanTkdMaster`,
         // then exhaust both `used = MASTER_LIMIT` and `maintenance = 0` in `ExtractOnly`!
         m.budget.used = 400_000;
         m.epoch_slots_used.insert(1, 400_000);
     }
     let plan_h = chain.next_block_height().unwrap();
     let plan_dig =
-        Chain::vetkd_master_plan_digest(&chain.chain_id, Purpose::Identity, 2, plan_h).unwrap();
-    // Below 60% (`400_000 < 60% * MASTER_LIMIT`), `PlanVetKdMaster` MUST reject prematurely!
+        Chain::tkd_master_plan_digest(&chain.chain_id, Purpose::Identity, 2, plan_h).unwrap();
+    // Below 60% (`400_000 < 60% * MASTER_LIMIT`), `PlanTkdMaster` MUST reject prematurely!
     assert_eq!(
         chain
-            .apply_system_op(SystemOp::PlanVetKdMaster {
+            .apply_system_op(SystemOp::PlanTkdMaster {
                 purpose: Purpose::Identity,
                 target_generation: 2,
                 height: plan_h,
                 readiness_signatures: sign_subset(
                     &[1, 2, 3],
                     &plan_dig,
-                    b"QTN-VETKD-MASTER-PLAN-SIG-V1",
+                    b"QTN-TKD-MASTER-PLAN-SIG-V1",
                 ),
             })
             .unwrap_err(),
@@ -1378,30 +1378,30 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     );
     {
         let sixty_pct = (MASTER_LIMIT * 3) / 5 + 1_000;
-        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
+        let m = chain.tkd_masters.get_mut(&k1_id).unwrap();
         m.budget.used_new = sixty_pct;
         m.budget.used = sixty_pct;
         m.epoch_slots_used.insert(1, sixty_pct);
         m.epoch_pool_capacity.insert(1, MASTER_LIMIT);
     }
     chain
-        .apply_system_op(SystemOp::PlanVetKdMaster {
+        .apply_system_op(SystemOp::PlanTkdMaster {
             purpose: Purpose::Identity,
             target_generation: 2,
             height: plan_h,
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &plan_dig,
-                b"QTN-VETKD-MASTER-PLAN-SIG-V1",
+                b"QTN-TKD-MASTER-PLAN-SIG-V1",
             ),
         })
         .unwrap();
     assert!(chain
         .beacon_entries
-        .contains_key(&vetkd_plan_state_key(Purpose::Identity, 2)));
+        .contains_key(&tkd_plan_state_key(Purpose::Identity, 2)));
     assert_eq!(
         chain
-            .vetkd_directory
+            .tkd_directory
             .as_ref()
             .unwrap()
             .planned_identity_generation,
@@ -1410,7 +1410,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
 
     let prf_e2 = setup_pairwise_prf_network(4, &mut rng);
     let (_, shares2) =
-        reshare_pq_vetkd_committee_with_ids(&shares1, 2, 3, &[1, 2, 3, 4], 2, &prf_e2, &mut rng)
+        reshare_pq_tkd_committee_with_ids(&shares1, 2, 3, &[1, 2, 3, 4], 2, &prf_e2, &mut rng)
             .unwrap();
     let anchors2: BTreeMap<u32, ByteArray<32>> = shares2
         .iter()
@@ -1426,7 +1426,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         .map(|(i, j)| {
             (
                 (i, j),
-                rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                rta_core::pq_tkd::protocol::epoch_pair_commitment(
                     &chain.chain_id,
                     &k1_id,
                     2,
@@ -1445,33 +1445,33 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     let empty_tests = BTreeMap::new();
 
     // While `k1_id` still has remaining maintenance & lifetime budget (`maintenance > 0 && used < MASTER_LIMIT`),
-    // omitting its self-test from `test_keys` MUST fail with `INCOMPLETE_VETKD_HANDOVER_SELF_TEST`!
+    // omitting its self-test from `test_keys` MUST fail with `INCOMPLETE_TKD_HANDOVER_SELF_TEST`!
     let pre_handover_snap = chain.export_ledger_snapshot();
     {
-        let maint_before = chain.vetkd_masters[&k1_id].budget.maintenance;
-        let used_before = chain.vetkd_masters[&k1_id].budget.used;
+        let maint_before = chain.tkd_masters[&k1_id].budget.maintenance;
+        let used_before = chain.tkd_masters[&k1_id].budget.used;
         assert!(maint_before > 0 && used_before < MASTER_LIMIT);
-        let e1_state = chain.committee_epochs[&ThresholdKeySlot::VetKd].clone();
+        let e1_state = chain.committee_epochs[&ThresholdKeySlot::Tkd].clone();
         chain.committee_epochs.insert(
-            ThresholdKeySlot::VetKd,
+            ThresholdKeySlot::Tkd,
             CommitteeEpochState {
                 epoch: 2,
                 ..e1_state
             },
         );
-        let dh_active = Chain::vetkd_batch_handover_digest(
+        let dh_active = Chain::tkd_batch_handover_digest(
             &chain.chain_id,
             2,
             &full_anchors,
             &full_pairs,
             &full_caps,
-            &chain.vetkd_handover_roster_root().unwrap(),
+            &chain.tkd_handover_roster_root().unwrap(),
         )
         .unwrap();
         let ready_active =
-            Chain::vetkd_handover_readiness_digest(&dh_active, &empty_tests).unwrap();
+            Chain::tkd_handover_readiness_digest(&dh_active, &empty_tests).unwrap();
         let err = chain
-            .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+            .apply_system_op(SystemOp::CompleteTkdBatchHandover {
                 target_epoch: 2,
                 master_anchors: full_anchors.clone(),
                 master_pairs: full_pairs.clone(),
@@ -1479,24 +1479,24 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
                 outgoing_signatures: sign_subset(
                     &[1, 2, 3],
                     &dh_active,
-                    b"QTN-VETKD-HANDOVER-OUTGOING-V1",
+                    b"QTN-TKD-HANDOVER-OUTGOING-V1",
                 ),
                 test_keys: empty_tests.clone(),
                 readiness_signatures: sign_subset(
                     &[1, 2, 3, 4],
                     &ready_active,
-                    b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
+                    b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
                 ),
             })
             .unwrap_err();
-        assert!(err.contains("INCOMPLETE_VETKD_HANDOVER_SELF_TEST"), "{err}");
+        assert!(err.contains("INCOMPLETE_TKD_HANDOVER_SELF_TEST"), "{err}");
     }
     chain.restore_ledger_snapshot(pre_handover_snap).unwrap();
 
     // Also exhaust `k1_id` completely (`used = MASTER_LIMIT, maintenance = 0`) in `ExtractOnly`,
-    // rotate committee to epoch 2, and execute `CompleteVetKdBatchHandover` with `test_keys = empty`!
+    // rotate committee to epoch 2, and execute `CompleteTkdBatchHandover` with `test_keys = empty`!
     {
-        let m = chain.vetkd_masters.get_mut(&k1_id).unwrap();
+        let m = chain.tkd_masters.get_mut(&k1_id).unwrap();
         m.status = MasterLifecycleStatus::ExtractOnly {
             sunset_height: chain.height + 500,
         };
@@ -1507,81 +1507,81 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         m.budget.used = MASTER_LIMIT;
         // `sum(epoch_slots_used) + (MAINTENANCE - 0) == MASTER_LIMIT`.
         m.epoch_slots_used
-            .insert(1, MASTER_LIMIT - rta_core::pq_vetkd::lifecycle::MAINTENANCE);
+            .insert(1, MASTER_LIMIT - rta_core::pq_tkd::lifecycle::MAINTENANCE);
     }
-    let e1_state = chain.committee_epochs[&ThresholdKeySlot::VetKd].clone();
+    let e1_state = chain.committee_epochs[&ThresholdKeySlot::Tkd].clone();
     chain.committee_epochs.insert(
-        ThresholdKeySlot::VetKd,
+        ThresholdKeySlot::Tkd,
         CommitteeEpochState {
             epoch: 2,
             ..e1_state
         },
     );
-    let dh = Chain::vetkd_batch_handover_digest(
+    let dh = Chain::tkd_batch_handover_digest(
         &chain.chain_id,
         2,
         &full_anchors,
         &full_pairs,
         &full_caps,
-        &chain.vetkd_handover_roster_root().unwrap(),
+        &chain.tkd_handover_roster_root().unwrap(),
     )
     .unwrap();
-    let ready = Chain::vetkd_handover_readiness_digest(&dh, &empty_tests).unwrap();
+    let ready = Chain::tkd_handover_readiness_digest(&dh, &empty_tests).unwrap();
 
-    // Missing node 4's readiness signature MUST fail (`INCOMPLETE_VETKD_ANCHOR_CONSENT`).
+    // Missing node 4's readiness signature MUST fail (`INCOMPLETE_TKD_ANCHOR_CONSENT`).
     let err = chain
-        .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+        .apply_system_op(SystemOp::CompleteTkdBatchHandover {
             target_epoch: 2,
             master_anchors: full_anchors.clone(),
             master_pairs: full_pairs.clone(),
             master_capacities: full_caps.clone(),
-            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
             test_keys: empty_tests.clone(),
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &ready,
-                b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
+                b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
             ),
         })
         .unwrap_err();
-    assert!(err.contains("INCOMPLETE_VETKD_ANCHOR_CONSENT"), "{err}");
+    assert!(err.contains("INCOMPLETE_TKD_ANCHOR_CONSENT"), "{err}");
 
     // Full `4-of-4` target consent + `0 U, 0 M` (`test_keys = empty`) succeeds even at `used == MASTER_LIMIT, maintenance == 0`!
     chain
-        .apply_system_op(SystemOp::CompleteVetKdBatchHandover {
+        .apply_system_op(SystemOp::CompleteTkdBatchHandover {
             target_epoch: 2,
             master_anchors: full_anchors,
             master_pairs: full_pairs,
             master_capacities: full_caps,
-            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
             test_keys: empty_tests,
             readiness_signatures: sign_subset(
                 &[1, 2, 3, 4],
                 &ready,
-                b"QTN-VETKD-BATCH-HANDOVER-SIG-V2",
+                b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
             ),
         })
         .unwrap();
-    assert_eq!(chain.vetkd_masters[&k1_id].activated_epoch, 2);
-    assert_eq!(chain.vetkd_masters[&k1_id].budget.used, MASTER_LIMIT);
-    assert_eq!(chain.vetkd_masters[&k1_id].budget.maintenance, 0);
+    assert_eq!(chain.tkd_masters[&k1_id].activated_epoch, 2);
+    assert_eq!(chain.tkd_masters[&k1_id].budget.used, MASTER_LIMIT);
+    assert_eq!(chain.tkd_masters[&k1_id].budget.maintenance, 0);
 }
 
 #[test]
-fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
+fn tkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
     use fips204::ml_dsa_65;
     use fips204::traits::{KeyGen, Signer};
-    use rta_core::pq_vetkd::lifecycle::{
+    use rta_core::pq_tkd::lifecycle::{
         MasterBudget, MasterLifecycleStatus, Purpose, GAS_PER_RESERVATION_PERIOD,
         GAS_PER_TPK_PERIOD, MAX_ACCOUNT_REGISTERED_TPKS, MAX_RESERVATION_SLOTS_PER_ACCOUNT,
-        VETKD_LIMIT_PERIOD_MS,
+        TKD_LIMIT_PERIOD_MS,
     };
-    use rta_core::pq_vetkd::{
-        compute_transport_key_id, generate_transport_keypair, run_pq_vetkd_dkg_with_rho,
+    use rta_core::pq_tkd::{
+        compute_transport_key_id, generate_transport_keypair, run_pq_tkd_dkg_with_rho,
         TransportKeyRef,
     };
     use rta_core::state_delta::{
-        registered_tpk_state_key, vetkd_reservation_state_key, VetKdMasterRecord,
+        registered_tpk_state_key, tkd_reservation_state_key, TkdMasterRecord,
     };
 
     let (mut chain, mut rng) = build_headless_test_chain(0x5A5E_7711);
@@ -1592,7 +1592,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
     chain.beacon_window_slots = 0;
 
     let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
-    let rho = *chain.vetkd_mpk.rho_a;
+    let rho = *chain.tkd_mpk.rho_a;
     let prf = setup_pairwise_prf_network(4, &mut rng);
     let sign_all = |digest: &[u8; 32], domain: &[u8]| -> BTreeMap<u32, ByteBuf> {
         [1u32, 2, 3, 4]
@@ -1609,7 +1609,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
 
     let h1 = chain.next_block_height().unwrap();
     let (mpk, shares) =
-        run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf, rho, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &prf, rho, &mut rng).unwrap();
     let k_id = mpk.master_key_id().unwrap();
     let anchors: BTreeMap<u32, ByteArray<32>> = shares
         .iter()
@@ -1625,7 +1625,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         .map(|(i, j)| {
             (
                 (i, j),
-                rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                rta_core::pq_tkd::protocol::epoch_pair_commitment(
                     &chain.chain_id,
                     &k_id,
                     1,
@@ -1638,7 +1638,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             )
         })
         .collect();
-    let rec = VetKdMasterRecord {
+    let rec = TkdMasterRecord {
         master_key_id: ByteArray::new(k_id),
         generation: 1,
         purpose: Purpose::Identity,
@@ -1656,11 +1656,11 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         authority: None,
         plan_id: ByteArray::new([7u8; 32]),
     };
-    let d_reg = Chain::vetkd_master_readiness_digest(&chain.chain_id, &rec).unwrap();
+    let d_reg = Chain::tkd_master_readiness_digest(&chain.chain_id, &rec).unwrap();
     chain
-        .apply_system_op(SystemOp::RegisterVetKdMaster {
+        .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: rec,
-            readiness_signatures: sign_all(&d_reg, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_all(&d_reg, b"QTN-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     chain
@@ -1683,13 +1683,13 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             .unwrap();
     }
     chain.pending_system_ops.clear();
-    chain.threshold_accounting.vetkd_policy =
-        Some(rta_core::threshold::VetKdPolicy::at_height(1).unwrap());
+    chain.threshold_accounting.tkd_policy =
+        Some(rta_core::threshold::TkdPolicy::at_height(1).unwrap());
     chain.threshold_accounting.signed_genesis = true;
     {
         let st = chain
             .committee_epochs
-            .get_mut(&ThresholdKeySlot::VetKd)
+            .get_mut(&ThresholdKeySlot::Tkd)
             .unwrap();
         for &(i, j) in [(1u32, 2u32), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)].iter() {
             st.pair_versions.insert((i, j), 1);
@@ -1698,7 +1698,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         }
     }
     chain.threshold_accounting.ceremonies.insert(
-        ThresholdKeySlot::VetKd,
+        ThresholdKeySlot::Tkd,
         rta_core::threshold::CeremonyState {
             active_epoch: 1,
             sequence: 1,
@@ -1743,7 +1743,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             alice,
             "alice-lim",
             n,
-            SystemPrimitivePayload::RegisterVetKdTransportKey {
+            SystemPrimitivePayload::RegisterTkdTransportKey {
                 tpk: tpk0.clone(),
                 periods: bad_p,
             },
@@ -1752,7 +1752,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         );
         let ts = chain.last_block_timestamp_ms + 2_000;
         let err = seal_at(&mut chain, ts, vec![], vec![tx]).unwrap_err();
-        assert!(err.contains("INVALID_VETKD_TPK_PERIODS"), "{err}");
+        assert!(err.contains("INVALID_TKD_TPK_PERIODS"), "{err}");
     }
     for bad_p in [0u8, 37u8] {
         let n = chain.accounts[&alice].tx_nonce + 1;
@@ -1760,7 +1760,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             alice,
             "alice-lim",
             n,
-            SystemPrimitivePayload::ReserveVetKdUse {
+            SystemPrimitivePayload::ReserveTkdUse {
                 master_key_id: ByteArray::new(k_id),
                 from_recovery: false,
                 periods: bad_p,
@@ -1770,7 +1770,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         );
         let ts = chain.last_block_timestamp_ms + 2_000;
         let err = seal_at(&mut chain, ts, vec![], vec![tx]).unwrap_err();
-        assert!(err.contains("INVALID_VETKD_RESERVATION_PERIODS"), "{err}");
+        assert!(err.contains("INVALID_TKD_RESERVATION_PERIODS"), "{err}");
     }
 
     // 2. Per-account TPK cap (`16` succeeds, `17`th fails) + renewal horizon clamping + third-party
@@ -1793,7 +1793,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
                 alice,
                 "alice-lim",
                 base_nonce + 1 + i as u64,
-                SystemPrimitivePayload::RegisterVetKdTransportKey { tpk: t, periods },
+                SystemPrimitivePayload::RegisterTkdTransportKey { tpk: t, periods },
                 Some(&alice_sk),
                 None,
             ));
@@ -1804,14 +1804,14 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             12 * GAS_PER_TPK_PERIOD + (MAX_ACCOUNT_REGISTERED_TPKS as u64 - 1) * GAS_PER_TPK_PERIOD;
         assert_eq!(gas_pre - chain.accounts[&alice].total_gas(), expected_gas);
     }
-    // 17th distinct TPK for Alice MUST fail with `ACCOUNT_VETKD_TPK_LIMIT_REACHED`!
+    // 17th distinct TPK for Alice MUST fail with `ACCOUNT_TKD_TPK_LIMIT_REACHED`!
     {
         let (t17, _) = generate_transport_keypair(&mut rng);
         let tx17 = sign_passkey_tx(
             alice,
             "alice-lim",
             chain.accounts[&alice].tx_nonce + 1,
-            SystemPrimitivePayload::RegisterVetKdTransportKey {
+            SystemPrimitivePayload::RegisterTkdTransportKey {
                 tpk: t17.clone(),
                 periods: 1,
             },
@@ -1819,19 +1819,19 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             None,
         );
         let err = seal_at(&mut chain, base_ts + 2_000, vec![], vec![tx17]).unwrap_err();
-        assert!(err.contains("ACCOUNT_VETKD_TPK_LIMIT_REACHED"), "{err}");
+        assert!(err.contains("ACCOUNT_TKD_TPK_LIMIT_REACHED"), "{err}");
 
         // Advance `0.4` period (`11.6` periods remaining on `tpk0`):
-        // - Renewing `tpk0` with `periods = 2` fails `VETKD_TPK_RENEWAL_EXCEEDS_MAX_HORIZON`;
+        // - Renewing `tpk0` with `periods = 2` fails `TKD_TPK_RENEWAL_EXCEEDS_MAX_HORIZON`;
         // - Bob renewing `tpk0` with `periods = 1` succeeds, tops up `tpk0` to `now + 12` periods,
         //   AND transfers quota ownership of `tpk0` to Bob, freeing 1 of Alice's 16 slots so Alice
         //   can immediately register `t17`!
-        let ts_mid = base_ts + (VETKD_LIMIT_PERIOD_MS * 2) / 5;
+        let ts_mid = base_ts + (TKD_LIMIT_PERIOD_MS * 2) / 5;
         let tx_over = sign_passkey_tx(
             alice,
             "alice-lim",
             chain.accounts[&alice].tx_nonce + 1,
-            SystemPrimitivePayload::RegisterVetKdTransportKey {
+            SystemPrimitivePayload::RegisterTkdTransportKey {
                 tpk: tpk0.clone(),
                 periods: 2,
             },
@@ -1840,7 +1840,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         );
         let err = seal_at(&mut chain, ts_mid, vec![], vec![tx_over]).unwrap_err();
         assert!(
-            err.contains("VETKD_TPK_RENEWAL_EXCEEDS_MAX_HORIZON"),
+            err.contains("TKD_TPK_RENEWAL_EXCEEDS_MAX_HORIZON"),
             "{err}"
         );
 
@@ -1848,7 +1848,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             bob,
             "bob-lim",
             chain.accounts[&bob].tx_nonce + 1,
-            SystemPrimitivePayload::RegisterVetKdTransportKey {
+            SystemPrimitivePayload::RegisterTkdTransportKey {
                 tpk: tpk0.clone(),
                 periods: 1,
             },
@@ -1859,7 +1859,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             alice,
             "alice-lim",
             chain.accounts[&alice].tx_nonce + 1,
-            SystemPrimitivePayload::RegisterVetKdTransportKey {
+            SystemPrimitivePayload::RegisterTkdTransportKey {
                 tpk: t17,
                 periods: 1,
             },
@@ -1874,7 +1874,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
                 ..
             } => {
                 assert_eq!(*owner, bob);
-                assert_eq!(*expires_at_unix_ms, ts_mid + 12 * VETKD_LIMIT_PERIOD_MS);
+                assert_eq!(*expires_at_unix_ms, ts_mid + 12 * TKD_LIMIT_PERIOD_MS);
             }
             other => panic!("unexpected entry: {other:?}"),
         }
@@ -1887,7 +1887,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
     assert!(chain
         .beacon_entries
         .contains_key(&registered_tpk_state_key(&expired_tpk_id)));
-    let expiry_ts = base_ts + VETKD_LIMIT_PERIOD_MS;
+    let expiry_ts = base_ts + TKD_LIMIT_PERIOD_MS;
     let (cleanup_blk, cleanup_delta) = seal_at(&mut chain, expiry_ts, vec![], vec![]).unwrap();
     assert!(!chain
         .beacon_entries
@@ -1921,10 +1921,10 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             alice,
             "alice-lim",
             chain.accounts[&alice].tx_nonce + 1,
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: vec![],
                 master_key_id: ByteArray::new(k_id),
-                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                scope: TkdIdentityScope::AccountPrivate { owner: alice },
                 sub_identity: "expired-tpk".into(),
                 transport: TransportKeyRef::Registered {
                     tpk_id: ByteArray::new(expired_tpk_id),
@@ -1951,7 +1951,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
                 alice,
                 "alice-lim",
                 base_n + 1 + idx as u64,
-                SystemPrimitivePayload::ReserveVetKdUse {
+                SystemPrimitivePayload::ReserveTkdUse {
                     master_key_id: ByteArray::new(k_id),
                     from_recovery: false,
                     periods: p,
@@ -1967,14 +1967,14 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             gas_pre - chain.accounts[&alice].total_gas(),
             total_p * GAS_PER_RESERVATION_PERIOD
         );
-        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 40);
+        assert_eq!(chain.tkd_masters[&k_id].budget.targeted, 40);
 
-        // 9th slot for `(k_id, alice)` MUST fail with `ACCOUNT_VETKD_RESERVATION_SLOTS_FULL`!
+        // 9th slot for `(k_id, alice)` MUST fail with `ACCOUNT_TKD_RESERVATION_SLOTS_FULL`!
         let tx9 = sign_passkey_tx(
             alice,
             "alice-lim",
             chain.accounts[&alice].tx_nonce + 1,
-            SystemPrimitivePayload::ReserveVetKdUse {
+            SystemPrimitivePayload::ReserveTkdUse {
                 master_key_id: ByteArray::new(k_id),
                 from_recovery: false,
                 periods: 1,
@@ -1983,20 +1983,20 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             None,
         );
         let err = seal_at(&mut chain, res_start_ts + 2_000, vec![], vec![tx9]).unwrap_err();
-        assert!(err.contains("ACCOUNT_VETKD_RESERVATION_SLOTS_FULL"), "{err}");
+        assert!(err.contains("ACCOUNT_TKD_RESERVATION_SLOTS_FULL"), "{err}");
     }
 
-    // Submit private `DeriveVetKdByKey` using `tpk0_id` (12-period live handle): MUST select
+    // Submit private `DeriveTkdByKey` using `tpk0_id` (12-period live handle): MUST select
     // `slot_id == 1` (1-period earliest expiry) rather than `slot_id == 0` (36-period)!
     {
         let tx_d1 = sign_passkey_tx(
             alice,
             "alice-lim",
             chain.accounts[&alice].tx_nonce + 1,
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: vec![],
                 master_key_id: ByteArray::new(k_id),
-                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                scope: TkdIdentityScope::AccountPrivate { owner: alice },
                 sub_identity: "order-unexpired-close".into(),
                 transport: TransportKeyRef::Registered {
                     tpk_id: ByteArray::new(tpk0_id),
@@ -2006,8 +2006,8 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             None,
         );
         seal_at(&mut chain, res_start_ts + 4_000, vec![], vec![tx_d1]).unwrap();
-        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 35);
-        assert_eq!(chain.vetkd_masters[&k_id].budget.pending, 5);
+        assert_eq!(chain.tkd_masters[&k_id].budget.targeted, 35);
+        assert_eq!(chain.tkd_masters[&k_id].budget.pending, 5);
         let exp_h = chain.pending_syscalls[0]
             .execution()
             .unwrap()
@@ -2027,21 +2027,21 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             seal_at(&mut chain, next_ts, vec![], vec![]).unwrap();
         }
         assert!(chain.pending_syscalls.is_empty());
-        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 40);
-        assert_eq!(chain.vetkd_masters[&k_id].budget.pending, 0);
+        assert_eq!(chain.tkd_masters[&k_id].budget.targeted, 40);
+        assert_eq!(chain.tkd_masters[&k_id].budget.pending, 0);
 
         // Case B: Re-claim `slot 1` right before its 30-day deadline, then let the order expire
-        // AFTER `res_start_ts + VETKD_LIMIT_PERIOD_MS` -> 0-attempt order settlement MUST delete
+        // AFTER `res_start_ts + TKD_LIMIT_PERIOD_MS` -> 0-attempt order settlement MUST delete
         // `slot 1` and return all 5 attempts to `Free` (`targeted == 35`, 7 slots left)!
-        let free_before_claim = chain.vetkd_masters[&k_id].budget.free().unwrap();
+        let free_before_claim = chain.tkd_masters[&k_id].budget.free().unwrap();
         let tx_d2 = sign_passkey_tx(
             alice,
             "alice-lim",
             chain.accounts[&alice].tx_nonce + 1,
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: vec![],
                 master_key_id: ByteArray::new(k_id),
-                scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+                scope: TkdIdentityScope::AccountPrivate { owner: alice },
                 sub_identity: "order-expired-close".into(),
                 transport: TransportKeyRef::Registered {
                     tpk_id: ByteArray::new(tpk0_id),
@@ -2052,7 +2052,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         );
         seal_at(
             &mut chain,
-            res_start_ts + VETKD_LIMIT_PERIOD_MS - 10_000,
+            res_start_ts + TKD_LIMIT_PERIOD_MS - 10_000,
             vec![],
             vec![tx_d2],
         )
@@ -2064,13 +2064,13 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             .expires_at_height;
         while chain.height <= exp_h2 {
             let next_ts = (chain.last_block_timestamp_ms + 5_000)
-                .max(res_start_ts + VETKD_LIMIT_PERIOD_MS + 1_000);
+                .max(res_start_ts + TKD_LIMIT_PERIOD_MS + 1_000);
             seal_at(&mut chain, next_ts, vec![], vec![]).unwrap();
         }
         assert!(chain.pending_syscalls.is_empty());
-        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 35);
+        assert_eq!(chain.tkd_masters[&k_id].budget.targeted, 35);
         assert_eq!(
-            chain.vetkd_masters[&k_id].budget.free().unwrap(),
+            chain.tkd_masters[&k_id].budget.free().unwrap(),
             free_before_claim + 5
         );
     }
@@ -2079,7 +2079,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
     //    - Lingering `targeted_free == 35` does NOT block `from_recovery = true` reservations,
     //      even when `recovery` is shrunk to `10` (`< targeted_free == 35`)!
     //    - Half-pool cap on `Recovery` (`recovery == 10` -> 1st `from_recovery` reservation succeeds
-    //      leaving `recovery == 5 == targeted_recovery`; 2nd fails `VETKD_RESERVATION_POOL_CAP_EXCEEDED`)!
+    //      leaving `recovery == 5 == targeted_recovery`; 2nd fails `TKD_RESERVATION_POOL_CAP_EXCEEDED`)!
     //    - When Alice's 2-period `Active`-phase slots (`6 × 5 = 30` attempts) expire during
     //      `ExtractOnly`, they merge into `Recovery` (`+30`, zero dead capacity in `Free`!)!
     //    - Transitioning `k_id` to `Retired` after `sunset_height` immediately purges all remaining
@@ -2087,7 +2087,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
     let sunset_h = chain.height + 20;
     {
         let h_eo = chain.height + 1;
-        let d_eo = Chain::vetkd_master_status_transition_digest(
+        let d_eo = Chain::tkd_master_status_transition_digest(
             &chain.chain_id,
             &k_id,
             MasterLifecycleStatus::ExtractOnly {
@@ -2096,20 +2096,20 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             h_eo,
         )
         .unwrap();
-        let op_eo = SystemOp::TransitionVetKdMasterStatus {
+        let op_eo = SystemOp::TransitionTkdMasterStatus {
             target_master_key_id: ByteArray::new(k_id),
             new_status: MasterLifecycleStatus::ExtractOnly {
                 sunset_height: sunset_h,
             },
             height: h_eo,
-            readiness_signatures: sign_all(&d_eo, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+            readiness_signatures: sign_all(&d_eo, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
         };
         let ts = chain.last_block_timestamp_ms + 2_000;
         seal_at(&mut chain, ts, vec![op_eo], vec![]).unwrap();
     }
     {
         // Shrink `recovery` to `10` while keeping budget accounting exact (`used` + `epoch_slots_used`).
-        let m = chain.vetkd_masters.get_mut(&k_id).unwrap();
+        let m = chain.tkd_masters.get_mut(&k_id).unwrap();
         let drain_r = m.budget.recovery - 10;
         m.budget.recovery = 10;
         m.budget.used += drain_r;
@@ -2119,13 +2119,13 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         assert_eq!(m.budget.recovery, 10);
     }
     // Bob reserves 1 recovery slot (`5` out of `10` < `targeted_free == 35`!) -> succeeds;
-    // Bob's 2nd recovery slot fails `VETKD_RESERVATION_POOL_CAP_EXCEEDED`!
+    // Bob's 2nd recovery slot fails `TKD_RESERVATION_POOL_CAP_EXCEEDED`!
     {
         let tx_r1 = sign_passkey_tx(
             bob,
             "bob-lim",
             chain.accounts[&bob].tx_nonce + 1,
-            SystemPrimitivePayload::ReserveVetKdUse {
+            SystemPrimitivePayload::ReserveTkdUse {
                 master_key_id: ByteArray::new(k_id),
                 from_recovery: true,
                 periods: 6,
@@ -2135,15 +2135,15 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         );
         let ts = chain.last_block_timestamp_ms + 2_000;
         seal_at(&mut chain, ts, vec![], vec![tx_r1]).unwrap();
-        assert_eq!(chain.vetkd_masters[&k_id].budget.recovery, 5);
-        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted_recovery, 5);
-        assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 40);
+        assert_eq!(chain.tkd_masters[&k_id].budget.recovery, 5);
+        assert_eq!(chain.tkd_masters[&k_id].budget.targeted_recovery, 5);
+        assert_eq!(chain.tkd_masters[&k_id].budget.targeted, 40);
 
         let tx_r2 = sign_passkey_tx(
             bob,
             "bob-lim",
             chain.accounts[&bob].tx_nonce + 1,
-            SystemPrimitivePayload::ReserveVetKdUse {
+            SystemPrimitivePayload::ReserveTkdUse {
                 master_key_id: ByteArray::new(k_id),
                 from_recovery: true,
                 periods: 1,
@@ -2153,30 +2153,30 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         );
         let err = seal_at(&mut chain, ts + 2_000, vec![], vec![tx_r2]).unwrap_err();
         assert!(
-            err.contains("VETKD_RESERVATION_POOL_CAP_EXCEEDED"),
+            err.contains("TKD_RESERVATION_POOL_CAP_EXCEEDED"),
             "{err}"
         );
     }
 
-    // Advance timestamp past `res_start_ts + 2 * VETKD_LIMIT_PERIOD_MS`: Alice's 6 two-period
+    // Advance timestamp past `res_start_ts + 2 * TKD_LIMIT_PERIOD_MS`: Alice's 6 two-period
     // `Active`-phase slots (`30` attempts) expire while `k_id` is `ExtractOnly` -> all `30` attempts
     // MUST return to `Recovery` (`5 + 30 == 35`), NOT dead `Free`!
-    let free_eo_before = chain.vetkd_masters[&k_id].budget.free().unwrap();
+    let free_eo_before = chain.tkd_masters[&k_id].budget.free().unwrap();
     seal_at(
         &mut chain,
-        res_start_ts + 2 * VETKD_LIMIT_PERIOD_MS + 2_000,
+        res_start_ts + 2 * TKD_LIMIT_PERIOD_MS + 2_000,
         vec![],
         vec![],
     )
     .unwrap();
     assert_eq!(
-        chain.vetkd_masters[&k_id].budget.free().unwrap(),
+        chain.tkd_masters[&k_id].budget.free().unwrap(),
         free_eo_before
     );
-    assert_eq!(chain.vetkd_masters[&k_id].budget.recovery, 35);
+    assert_eq!(chain.tkd_masters[&k_id].budget.recovery, 35);
     // Remaining targeted: Alice's 36-period `slot 0` (`5` free-targeted) + Bob's 6-period recovery slot (`5` recovery-targeted) == `10`.
-    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 10);
-    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted_recovery, 5);
+    assert_eq!(chain.tkd_masters[&k_id].budget.targeted, 10);
+    assert_eq!(chain.tkd_masters[&k_id].budget.targeted_recovery, 5);
 
     // Advance height to `sunset_h` and retire `k_id`: remaining reservations for BOTH Alice and Bob
     // MUST be purged in the retirement block and `targeted` / `targeted_recovery` zeroed!
@@ -2185,7 +2185,7 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         seal_at(&mut chain, ts, vec![], vec![]).unwrap();
     }
     let h_ret = chain.height + 1;
-    let d_ret = Chain::vetkd_master_status_transition_digest(
+    let d_ret = Chain::tkd_master_status_transition_digest(
         &chain.chain_id,
         &k_id,
         MasterLifecycleStatus::Retired {
@@ -2194,24 +2194,24 @@ fn vetkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         h_ret,
     )
     .unwrap();
-    let op_ret = SystemOp::TransitionVetKdMasterStatus {
+    let op_ret = SystemOp::TransitionTkdMasterStatus {
         target_master_key_id: ByteArray::new(k_id),
         new_status: MasterLifecycleStatus::Retired {
             retired_height: h_ret,
         },
         height: h_ret,
-        readiness_signatures: sign_all(&d_ret, b"QTN-VETKD-MASTER-STATUS-SIG-V1"),
+        readiness_signatures: sign_all(&d_ret, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
     };
     let ts_ret = chain.last_block_timestamp_ms + 2_000;
     seal_at(&mut chain, ts_ret, vec![op_ret], vec![]).unwrap();
     assert!(!chain
         .beacon_entries
-        .contains_key(&vetkd_reservation_state_key(&k_id, &alice)));
+        .contains_key(&tkd_reservation_state_key(&k_id, &alice)));
     assert!(!chain
         .beacon_entries
-        .contains_key(&vetkd_reservation_state_key(&k_id, &bob)));
-    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted, 0);
-    assert_eq!(chain.vetkd_masters[&k_id].budget.targeted_recovery, 0);
+        .contains_key(&tkd_reservation_state_key(&k_id, &bob)));
+    assert_eq!(chain.tkd_masters[&k_id].budget.targeted, 0);
+    assert_eq!(chain.tkd_masters[&k_id].budget.targeted_recovery, 0);
 
     // Final snapshot round-trip verifies all budget, queue, and derived index invariants!
     let final_snap = chain.export_ledger_snapshot();

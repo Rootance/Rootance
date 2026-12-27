@@ -681,8 +681,8 @@ impl QvspAction {
             Self::ApplyAppBlueprint { blueprint } => blueprint
                 .collections
                 .iter()
-                .any(|d| d.policy.vetkd_read_guard.is_some()),
-            Self::UpdateAppPolicy { policy } => policy.vetkd_read_guard.is_some(),
+                .any(|d| d.policy.tkd_read_guard.is_some()),
+            Self::UpdateAppPolicy { policy } => policy.tkd_read_guard.is_some(),
             _ => false,
         }
     }

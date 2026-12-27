@@ -3,7 +3,7 @@ use crate::light_client::{
     BeaconProofEnvelope, PublicTimelockKeyResponse, StandaloneBeaconProof,
     StandaloneFinalityAnchor,
 };
-use crate::pq_vetkd::PackedVetKdIdentityKeyV3;
+use crate::pq_tkd::PackedTkdIdentityKeyV3;
 use crate::wire_codec::ApiError;
 
 pub(in crate::acme_server) fn latest(
@@ -268,7 +268,7 @@ pub(in crate::acme_server) fn timelock(
                 .ok()
                 .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
             match parsed {
-                Some(kid) if st.chain.vetkd_masters.contains_key(&kid) => Some(kid),
+                Some(kid) if st.chain.tkd_masters.contains_key(&kid) => Some(kid),
                 _ => {
                     write_wire_error(
                         stream,
@@ -321,7 +321,7 @@ pub(in crate::acme_server) fn timelock(
         }
     };
     if let Ok((chain_id, timelock_key, idx_opt)) = fetched {
-        let Ok(packed_sk) = cbor2::from_slice::<PackedVetKdIdentityKeyV3>(&timelock_key.packed_sk_cbor) else {
+        let Ok(packed_sk) = cbor2::from_slice::<PackedTkdIdentityKeyV3>(&timelock_key.packed_sk_cbor) else {
             write_wire_error(
                 stream,
                 fmt,
@@ -332,7 +332,7 @@ pub(in crate::acme_server) fn timelock(
             );
             return;
         };
-        let enforced_scope = VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }
+        let enforced_scope = TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs }
             .canonical_scope_for_chain(&chain_id);
         let resp = PublicTimelockKeyResponse {
             status: "unlocked".to_string(),
@@ -342,7 +342,7 @@ pub(in crate::acme_server) fn timelock(
             extracted_timestamp_unix_ms: timelock_key.resolved_timestamp_unix_ms,
             mpk_digest: timelock_key.mpk_digest,
             enforced_scope,
-            identity: crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string(),
+            identity: crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY.to_string(),
             packed_sk,
             proof: idx_opt.map(|idx| state_proof_envelope_from_index(&idx, &tl_key)),
         };
@@ -389,7 +389,7 @@ pub(in crate::acme_server) fn timelock(
         error: "TIMELOCK_NOT_ARCHIVED_YET".to_string(),
         status: Some("awaiting_extraction".to_string()),
         detail: Some(
-            "timelock UTC reached; extract once via POST /pki/vetkd/derive with public tpk to archive permanently"
+            "timelock UTC reached; extract once via POST /pki/tkd/derive with public tpk to archive permanently"
                 .to_string(),
         ),
         unlock_unix_secs: Some(unlock_unix_secs),

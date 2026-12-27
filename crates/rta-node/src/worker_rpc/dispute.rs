@@ -1,6 +1,6 @@
 //! Recheck the finalized delivery after proving, regardless of where the input was loaded.
 use super::*;
-use rta_core::pq_vetkd::protocol::ShareInput;
+use rta_core::pq_tkd::protocol::ShareInput;
 
 impl WorkerNetwork {
     pub(super) async fn prove_retained<E: Context>(
@@ -9,8 +9,8 @@ impl WorkerNetwork {
         delivery_anchor: Id,
         supplied: Option<(ShareInput, ByteBuf)>,
     ) -> Result<Reply, String> {
-        if v.data.key_slot != Slot::VetKd {
-            return Err("expected vetKD holder".into());
+        if v.data.key_slot != Slot::Tkd {
+            return Err("expected TKD holder".into());
         }
         let action = action_digest("ProveRetainedDelivery", v.data.node_id, &delivery_anchor)?;
         let (head, proofs) = self.fresh_with_history(v, 0, action, Some(delivery_anchor))?;
@@ -24,7 +24,7 @@ impl WorkerNetwork {
         if share_input.digest()? != input {
             return Err("wrong historical delivery input".into());
         }
-        let mpk: rta_core::pq_vetkd::PqVetKdMasterPublicKey =
+        let mpk: rta_core::pq_tkd::PqTkdMasterPublicKey =
             cbor2::from_slice(&state.public_key_bytes).map_err(|e| e.to_string())?;
         let contribution = v
             .prove_disputed_derivation_post_delivery(
@@ -43,7 +43,7 @@ impl WorkerNetwork {
         if !automatic {
             return Ok(Reply::Share { contribution });
         }
-        let tx_payload = rta_core::chain_kernel::SystemPrimitivePayload::SubmitVetKdDisputeProof {
+        let tx_payload = rta_core::chain_kernel::SystemPrimitivePayload::SubmitTkdDisputeProof {
             delivery_anchor,
             share_input,
             contribution,

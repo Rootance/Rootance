@@ -64,7 +64,7 @@ pub(in crate::acme_server) fn status(
             "mtcShortlived": GAS_COST_MTC_SHORTLIVED,
             "mtcEntry": GAS_COST_MTC_ENTRY,
             "revocation": GAS_COST_REVOCATION,
-            "pqVetkd": GAS_COST_PQ_VETKD,
+            "pqTkd": GAS_COST_PQ_TKD,
             "thresholdX509Shortlived": GAS_COST_THRESHOLD_X509_SHORTLIVED,
             "thresholdX509": GAS_COST_THRESHOLD_X509,
         },

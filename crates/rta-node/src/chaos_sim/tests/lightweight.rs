@@ -2,17 +2,17 @@ use super::*;
 
 /// Lightweight 16 GB-safe V3 end-to-end Byzantine chaos suite (`W5.1`):
 /// - **Scenario 1 (`f` Silent / Crashed L2 Signers -> 1-Retry Automatic Exclusion & `0` False Slashing)**:
-///   `f = 2` silent signers in a `3-of-5` committee (`ML-DSA-65` + Module-MP12 `PQ-vetKD`) trigger
+///   `f = 2` silent signers in a `3-of-5` committee (`ML-DSA-65` + Module-MP12 `PQ-TKD`) trigger
 ///   `ExcludeSilent` on attempt 0, automatically switch to the live `3-of-5` quorum on retry #1,
-///   emit valid `ML-DSA-65` signatures & offline-decryptable `PQ-vetKD` identity keys, and inflict
+///   emit valid `ML-DSA-65` signatures & offline-decryptable `PQ-TKD` identity keys, and inflict
 ///   **`0` false slashing** on any signer.
 /// - **Scenario 2 (`f` Active Byzantine Signers -> `0` Secret Leakage & 100% Accurate On-Chain Slashing)**:
 ///   (a) Active AEAD broadcast equivocation (`EchoTranscriptHasher` divergence) freezes BEFORE
 ///       `OpenWinner` (`0` `z` opened) and attributes `ThresholdDisputeEvidence::Equivocation`;
 ///   (b) Active MPC share poisoning is caught privately inside the in-MPC carry-envelope / SPDZ
 ///       MAC gate (`0` `z` opened) and attributes `ThresholdDisputeEvidence::InvalidShare`;
-///   (c) Poisoned Module-MP12 `PQ-vetKD` encrypted share is rejected by `VetKdExtractShareAir`
-///       and slashed 50% on-chain via `ReportThresholdFraud(InvalidVetKdShareProof)` while all
+///   (c) Poisoned Module-MP12 `PQ-TKD` encrypted share is rejected by `TkdExtractShareAir`
+///       and slashed 50% on-chain via `ReportThresholdFraud(InvalidTkdShareProof)` while all
 ///       honest bonds stay 100% untouched;
 ///   (d) Track A Standalone MTC missing a 2nd independent Mirror Cosigner is deterministically
 ///       rejected by the clock-anchored 12-step `verify_mtc_certificate` verifier.
@@ -20,7 +20,7 @@ use super::*;
 ///   Dual-track (`Track A log=1` + `Track B log=0x8001`) `StorageEngine` + 128-byte
 ///   `IsolatedSignerVault` `fixed::Journal` WAL survive partial writes (`PartialWriteMode::Subset`)
 ///   and Window-A crash recovery with 100% state/MMB/`C2SP mtc-tlog` tile consistency and zero
-///   `ML-DSA-65` bundle or `PQ-vetKD` session reuse.
+///   `ML-DSA-65` bundle or `PQ-TKD` session reuse.
 #[test]
 fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mtc_wal_recovery()
 {
@@ -33,9 +33,9 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Verifier as DsaVerifier};
     use rta_core::{
         chain_kernel::{
-            compute_kernel_vetkd_scope, sign_passkey_tx_for_chain, MIN_L2_SIGNER_BOND_UQTN,
+            compute_kernel_tkd_scope, sign_passkey_tx_for_chain, MIN_L2_SIGNER_BOND_UQTN,
         },
-        committee::compute_vetkd_share_commitment,
+        committee::compute_tkd_share_commitment,
         mtc_plants::{
             build_tbs_certificate_log_entry, build_unsigned_mtc_ca_certificate_der,
             encode_mtc_serial, sign_cosigned_subtree_mldsa44,
@@ -47,10 +47,10 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             TRACK_A_MAX_SERIAL, TRACK_A_SHORTLIVED_LIFETIME_SECS, TRACK_B_INITIAL_LOG_NUMBER,
         },
         p2p_node::sign_threshold_vote,
-        pq_vetkd::{
-            client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
+        pq_tkd::{
+            client_decrypt_with_tkd_share, generate_transport_keypair, pq_tkd_encrypt,
             protocol::{Contribution, Session, ShareInput},
-            run_pq_vetkd_dkg_with_ids,
+            run_pq_tkd_dkg_with_ids,
         },
         shamir::PairwisePrfBook,
         stash::PRESIG_BUNDLE_SLOTS_V3,
@@ -64,7 +64,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         OnlineFaultInjection, ProfileP2NoncePreprocessor, SignAttemptOutcome,
         ThresholdDisputeEvidence,
     };
-    use rta_zk::{threshold::hash, vetkd_air::pair};
+    use rta_zk::{threshold::hash, tkd_air::pair};
     use rand::RngExt;
     use std::collections::BTreeSet;
     use zeroize::Zeroizing;
@@ -233,11 +233,11 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     assert_eq!(poison_culprit, 5);
 
     // =====================================================================
-    // Scenario 1B & 2C: Module-MP12 `PQ-vetKD` `3-of-5` Silent-Peer Retry
+    // Scenario 1B & 2C: Module-MP12 `PQ-TKD` `3-of-5` Silent-Peer Retry
     // (`0` False Slashing) + Poisoned Share On-Chain `ReportThresholdFraud`
     // (`50%` Culprit Slashing, `100%` Honest Bond Preservation)!
     // =====================================================================
-    let chain_id = "qtn-v3-vetkd-chaos";
+    let chain_id = "qtn-v3-tkd-chaos";
     let ts = 1_785_000_000_000u64;
     let mut books: BTreeMap<NodeId, PairwisePrfBook> = committee_ids
         .iter()
@@ -257,15 +257,15 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             books.get_mut(&b).unwrap().peer_seeds.insert(a, seed);
         }
     }
-    let (master, vetkd_reps) =
-        run_pq_vetkd_dkg_with_ids(1, 3, &committee_ids, 4, &books, &mut rng).unwrap();
+    let (master, tkd_reps) =
+        run_pq_tkd_dkg_with_ids(1, 3, &committee_ids, 4, &books, &mut rng).unwrap();
     let master_id = Id::new(master.master_key_id().unwrap());
     let mut genesis = GenesisTemplate::deterministic(chain_id, 91, ts, BTreeMap::new());
     let mut leader = genesis
         .instantiate_chain(&genesis.genesis_snapshot)
         .unwrap();
-    genesis.vetkd_mpk = Arc::new(master.clone());
-    leader.vetkd_mpk = master.clone();
+    genesis.tkd_mpk = Arc::new(master.clone());
+    leader.tkd_mpk = master.clone();
     leader.threshold_accounting = Accounting::genesis(*master_id);
 
     let mut auth = BTreeMap::new();
@@ -313,7 +313,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         secrets.insert(id, Zeroizing::new(sk.into_bytes()));
         roots.insert(
             id,
-            Id::new(compute_vetkd_share_commitment(1, id, &vetkd_reps[&id]).unwrap()),
+            Id::new(compute_tkd_share_commitment(1, id, &tkd_reps[&id]).unwrap()),
         );
         for &j in &committee_ids {
             if j < id {
@@ -332,7 +332,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     }
     leader
         .bootstrap_committee_epoch(CommitteeEpochState {
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 3,
             public_key_bytes: cbor2::to_canonical_vec(&master).unwrap().into(),
@@ -353,9 +353,9 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     let caller_id = 3u32;
     let caller = members[&caller_id];
     let caller_sk = ml_dsa_65::PrivateKey::try_from_bytes(*secrets[&caller_id]).unwrap();
-    let scope = compute_kernel_vetkd_scope("dmsg-vault");
+    let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{caller}:chaos-secret");
-    let ct = pq_vetkd_encrypt(&master, &scope, &identity, b"v3-offline-ibe-ok", &mut rng);
+    let ct = pq_tkd_encrypt(&master, &scope, &identity, b"v3-offline-ibe-ok", &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let sign_tx = |nonce, payload| {
         sign_passkey_tx_for_chain(
@@ -402,19 +402,19 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // offline/silent and deliver 0 shares -> honest live quorum `{3, 4, 5}` closes Attempt 0 via
     // `CloseThresholdAttempt` with 0 slashing on `{1, 2}`, and re-authorizes Attempt 1 on live
     // quorum `{3, 4, 5}` under fresh `retry_sid = 1 | (1 << 56)` (`A06`)!
-    let silent_vetkd: BTreeSet<u32> = BTreeSet::from([1, 2]);
+    let silent_tkd: BTreeSet<u32> = BTreeSet::from([1, 2]);
     let initial_try = vec![1u32, 2, 3];
     assert!(
-        initial_try.iter().any(|id| silent_vetkd.contains(id)),
+        initial_try.iter().any(|id| silent_tkd.contains(id)),
         "initial attempt encounters silent L2 signers"
     );
-    let live_vetkd_quorum: Vec<u32> = committee_ids
+    let live_tkd_quorum: Vec<u32> = committee_ids
         .iter()
         .copied()
-        .filter(|id| !silent_vetkd.contains(id))
+        .filter(|id| !silent_tkd.contains(id))
         .take(3)
         .collect();
-    assert_eq!(live_vetkd_quorum, vec![3, 4, 5]);
+    assert_eq!(live_tkd_quorum, vec![3, 4, 5]);
     let retry_sid = 1u64 | (1u64 << 56);
 
     let vote_for_group = |group: &[u32], purpose: &str, digest: &[u8; 32]| -> Votes {
@@ -432,7 +432,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // Block #2: Finalize Attempt 0 on `{1, 2, 3}` (`session_id = 1`, `use_index = 1`).
     let auth_attempt_0 = {
         let roster = Roster {
-            state: &leader.committee_epochs[&ThresholdKeySlot::VetKd],
+            state: &leader.committee_epochs[&ThresholdKeySlot::Tkd],
             registrations: &leader.l2_signers,
         };
         leader.pending_syscalls[0]
@@ -451,11 +451,11 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             vec![SystemOp::Threshold {
                 command: Command {
                     call_id: 1,
-                    action: Action::AuthorizeVetKdAttempt {
+                    action: Action::AuthorizeTkdAttempt {
                         signers: initial_try.clone(),
                         votes: vote_for_group(
                             &initial_try,
-                            "AuthorizeVetKdAttempt",
+                            "AuthorizeTkdAttempt",
                             &auth_attempt_0.authorization_id,
                         ),
                     },
@@ -493,7 +493,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
                     call_id: 1,
                     action: Action::CloseThresholdAttempt {
                         votes: vote_for_group(
-                            &live_vetkd_quorum,
+                            &live_tkd_quorum,
                             "CloseThresholdAttempt",
                             &close_digest,
                         ),
@@ -508,13 +508,13 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // Block #4: Re-authorize Attempt 1 on live quorum `{3, 4, 5}` -> active `retry_sid`!
     let auth_entry = {
         let roster = Roster {
-            state: &leader.committee_epochs[&ThresholdKeySlot::VetKd],
+            state: &leader.committee_epochs[&ThresholdKeySlot::Tkd],
             registrations: &leader.l2_signers,
         };
         leader.pending_syscalls[0]
             .execution()
             .unwrap()
-            .authorization(&roster, &(&live_vetkd_quorum, roster.pair_root().unwrap()))
+            .authorization(&roster, &(&live_tkd_quorum, roster.pair_root().unwrap()))
             .unwrap()
     };
     let b4 = leader
@@ -527,11 +527,11 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             vec![SystemOp::Threshold {
                 command: Command {
                     call_id: 1,
-                    action: Action::AuthorizeVetKdAttempt {
-                        signers: live_vetkd_quorum.clone(),
+                    action: Action::AuthorizeTkdAttempt {
+                        signers: live_tkd_quorum.clone(),
                         votes: vote_for_group(
-                            &live_vetkd_quorum,
-                            "AuthorizeVetKdAttempt",
+                            &live_tkd_quorum,
+                            "AuthorizeTkdAttempt",
                             &auth_entry.authorization_id,
                         ),
                     },
@@ -562,7 +562,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         sid: d.session_id,
         use_index: d.use_index,
         slot_id: d.slot_id,
-        decision: hash("VetKdDecision", &d).unwrap(),
+        decision: hash("TkdDecision", &d).unwrap(),
         request: *exec.context.request_digest,
         signers: &d.signers,
         master: &master,
@@ -572,9 +572,9 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         tpk: &tpk,
         versions: &versions,
     };
-    let (delta_z_packed, _) = rta_core::pq_vetkd::run_quorum_distributed_sample_g(
-        &vetkd_reps,
-        &live_vetkd_quorum,
+    let (delta_z_packed, _) = rta_core::pq_tkd::run_quorum_distributed_sample_g(
+        &tkd_reps,
+        &live_tkd_quorum,
         d.session_id,
         d.slot_id,
         &scope,
@@ -583,10 +583,10 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     )
     .unwrap();
     let mut contributions = Vec::with_capacity(3);
-    for &id in &live_vetkd_quorum {
+    for &id in &live_tkd_quorum {
         contributions.push(
             session
-                .contribute(&vetkd_reps[&id], &delta_z_packed, &secrets[&id])
+                .contribute(&tkd_reps[&id], &delta_z_packed, &secrets[&id])
                 .unwrap(),
         );
     }
@@ -596,13 +596,13 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         .aggregate(&contributions, &auth, &roots_ba)
         .unwrap();
     assert_eq!(
-        client_decrypt_with_vetkd_share(&master, &tsk, &ct, &agg_honest).unwrap(),
+        client_decrypt_with_tkd_share(&master, &tsk, &ct, &agg_honest).unwrap(),
         b"v3-offline-ibe-ok"
     );
 
-    // Faulty signer `#4` alters its dispute-proved `PQ-vetKD` share & signs the modified header:
+    // Faulty signer `#4` alters its dispute-proved `PQ-TKD` share & signs the modified header:
     let mut poisoned_c: Contribution = session
-        .prove_dispute_contribution(&vetkd_reps[&4], &delta_z_packed, &secrets[&4], &mut rng)
+        .prove_dispute_contribution(&tkd_reps[&4], &delta_z_packed, &secrets[&4], &mut rng)
         .unwrap();
     assert_eq!(poisoned_c.node, 4);
     poisoned_c.output.v_sum_packed.as_mut()[0] ^= 0x01;
@@ -612,15 +612,15 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         .message(session.decision, d.session_id, d.use_index)
         .unwrap();
     poisoned_c.signature =
-        sign_threshold_vote(4, "VetKdShare", &forged_msg, &secrets[&4]).unwrap();
+        sign_threshold_vote(4, "TkdShare", &forged_msg, &secrets[&4]).unwrap();
     let mut bad_batch = contributions.clone();
     bad_batch[1] = poisoned_c.clone();
     assert!(
         session.aggregate(&bad_batch, &auth, &roots_ba).is_err(),
-        "aggregator must reject altered PQ-vetKD encrypted share"
+        "aggregator must reject altered PQ-TKD encrypted share"
     );
 
-    // Submit `ReportThresholdFraud(InvalidVetKdShareProof)` on-chain -> 50% slash on `#4` ONLY!
+    // Submit `ReportThresholdFraud(InvalidTkdShareProof)` on-chain -> 50% slash on `#4` ONLY!
     let share_input = ShareInput::from_call(&leader.pending_syscalls[0], &d).unwrap();
     let anchor = *leader
         .threshold_history
@@ -628,7 +628,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         .find(|(_, e)| matches!(&e.body, EvidenceRecord::Derivation { derivation, .. } if derivation == &d))
         .unwrap()
         .0;
-    let fraud_wire = cbor2::to_canonical_vec(&FraudEvidence::InvalidVetKdShareProof {
+    let fraud_wire = cbor2::to_canonical_vec(&FraudEvidence::InvalidTkdShareProof {
         anchor,
         input: share_input,
         contribution: poisoned_c,
@@ -655,7 +655,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     assert_eq!(
         leader.accounts[&culprit_acct].locked_bond_uqtn,
         MIN_L2_SIGNER_BOND_UQTN / 2,
-        "poisoned PQ-vetKD signer #4 must be slashed by exactly 50% on-chain"
+        "poisoned PQ-TKD signer #4 must be slashed by exactly 50% on-chain"
     );
     for honest_id in [1u32, 2, 3, 5] {
         assert_eq!(
@@ -775,7 +775,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // =====================================================================
     // Scenario 3: `commonware_storage::faulty` Torn-Write & Power-Loss
     // Restart across Dual-Track `MtcTiledLogStore` + `StorageEngine` +
-    // 128 B `IsolatedSignerVault` (`ML-DSA-65` + `VetKdSession` WAL)!
+    // 128 B `IsolatedSignerVault` (`ML-DSA-65` + `TkdSession` WAL)!
     // =====================================================================
     let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x73; 32]).public_key();
     let proposer = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0);
@@ -903,7 +903,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
                 .await
                 .unwrap();
                 vault.consume_bundle(9001).await.unwrap();
-                vault.consume_vetkd_session(77_001).await.unwrap();
+                vault.consume_tkd_session(77_001).await.unwrap();
 
                 let serial_a = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
                 let serial_b = encode_mtc_serial(TRACK_B_INITIAL_LOG_NUMBER, 0)
@@ -1132,9 +1132,9 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             .await
             .unwrap();
             assert!(vault.is_bundle_consumed(9001));
-            assert!(vault.is_vetkd_session_consumed(77_001));
+            assert!(vault.is_tkd_session_consumed(77_001));
             assert!(vault.consume_bundle(9001).await.is_err());
-            assert!(vault.consume_vetkd_session(77_001).await.is_err());
+            assert!(vault.consume_tkd_session(77_001).await.is_err());
         }
     });
 }

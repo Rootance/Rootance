@@ -1,11 +1,11 @@
 //! High-level Plonky3 KoalaBear + LogUp prover and verifier entry points for:
-//! 1. **Phase 1 Dealing (`ReshareDealAir`)** — dual-modulus (`ML-DSA-65` mod `q` and `PQ-vetKD` mod `Q_C`).
+//! 1. **Phase 1 Dealing (`ReshareDealAir`)** — dual-modulus (`ML-DSA-65` mod `q` and `PQ-TKD` mod `Q_C`).
 //! 2. **Phase 3 Accumulation (`ReshareAccAir`)** — dual-modulus Lagrange accumulation verification.
 //! 3. **On-Demand Signing Dispute (`SignDisputeAir`)** — `ML-DSA-65` negacyclic share-opening proof.
 
 use crate::field_ext::{
     build_deal_weights_fq6, build_deal_weights_qc, compute_negacyclic_quotient, lagrange_weights_at,
-    Fq6, FsChallengeStream, VETKD_NUM_CHALLENGES,
+    Fq6, FsChallengeStream, TKD_NUM_CHALLENGES,
 };
 use crate::mldsa_air::{
     prove_mldsa_linear_relation_v3_johnson, prove_mldsa_linear_relation_with_id_johnson,
@@ -16,14 +16,14 @@ use crate::poseidon::{
     bytes_to_digest, compute_poseidon_commitment, compute_statement_digest,
     nonce_commitment_header, share_commitment_header, sign_blind_commitment_header,
     sign_quot_commitment_header, sign_v_commitment_header, subshare_commitment_header,
-    ShareProfile, StatementBlockMeta, MLDSA_COEFFS, MLDSA_NUM_POLYS, Q_MLDSA, Q_VETKD,
+    ShareProfile, StatementBlockMeta, MLDSA_COEFFS, MLDSA_NUM_POLYS, Q_MLDSA, Q_TKD,
 };
 use crate::stark_config::{
     ZkStarkProofV3, AIR_ID_RESHARE_ACC, AIR_ID_RESHARE_DEAL, AIR_ID_SIGN_DISPUTE,
 };
-use crate::vetkd_air::{
-    prove_vetkd_linear_relation_with_id_johnson, qc_triple_to_limbs,
-    verify_vetkd_linear_relation_with_id_johnson, VetKdBlockWitness, VetKdPublicStatement,
+use crate::tkd_air::{
+    prove_tkd_linear_relation_with_id_johnson, qc_triple_to_limbs,
+    verify_tkd_linear_relation_with_id_johnson, TkdBlockWitness, TkdPublicStatement,
 };
 use cbor2::Cbor;
 use serde_bytes::ByteArray;
@@ -222,9 +222,9 @@ fn prepare_deal_mldsa(
     Ok((metas, pub_stmt, target_ids))
 }
 
-fn prepare_deal_vetkd(
+fn prepare_deal_tkd(
     stmt: &ReshareDealStatement<'_>,
-) -> Result<(Vec<StatementBlockMeta>, VetKdPublicStatement, Vec<u32>), String> {
+) -> Result<(Vec<StatementBlockMeta>, TkdPublicStatement, Vec<u32>), String> {
     let target_ids: Vec<u32> = stmt.subshare_commitments.keys().copied().collect();
     validate_sorted_target_ids(&target_ids, stmt.target_threshold)?;
 
@@ -245,7 +245,7 @@ fn prepare_deal_vetkd(
     metas.push(StatementBlockMeta {
         header: share_commitment_header(
             stmt.key_slot_tag,
-            ShareProfile::VetKd,
+            ShareProfile::Tkd,
             stmt.old_epoch,
             stmt.dealer_id,
         )?,
@@ -256,7 +256,7 @@ fn prepare_deal_vetkd(
         metas.push(StatementBlockMeta {
             header: subshare_commitment_header(
                 stmt.key_slot_tag,
-                ShareProfile::VetKd,
+                ShareProfile::Tkd,
                 stmt.target_epoch,
                 stmt.dealer_id,
                 recv_id,
@@ -266,17 +266,17 @@ fn prepare_deal_vetkd(
         });
     }
     let stmt_digest = compute_statement_digest(&metas);
-    let pub_stmt = VetKdPublicStatement {
+    let pub_stmt = TkdPublicStatement {
         num_blocks: metas.len(),
         stmt_digest,
-        target_grand_sum: [0; VETKD_NUM_CHALLENGES],
+        target_grand_sum: [0; TKD_NUM_CHALLENGES],
         alphas,
         gammas,
     };
     Ok((metas, pub_stmt, target_ids))
 }
 
-/// Generates a zero-knowledge Plonky3 `ReshareDealAir` proof (for `ML-DSA-65` or `PQ-vetKD`).
+/// Generates a zero-knowledge Plonky3 `ReshareDealAir` proof (for `ML-DSA-65` or `PQ-TKD`).
 pub fn prove_reshare_deal(
     stmt: &ReshareDealStatement<'_>,
     witness: &ReshareDealWitness<'_>,
@@ -303,10 +303,10 @@ pub fn prove_reshare_deal(
             }
             prove_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
         }
-        ShareProfile::VetKd => {
-            let (metas, pub_stmt, target_ids) = prepare_deal_vetkd(stmt)?;
+        ShareProfile::Tkd => {
+            let (metas, pub_stmt, target_ids) = prepare_deal_tkd(stmt)?;
             let mut blocks = Vec::with_capacity(metas.len());
-            blocks.push(VetKdBlockWitness {
+            blocks.push(TkdBlockWitness {
                 meta: metas[0],
                 coeffs: witness.old_share.to_vec(),
                 salt: *witness.old_salt,
@@ -316,18 +316,18 @@ pub fn prove_reshare_deal(
                     .subshares
                     .get(&recv_id)
                     .ok_or_else(|| format!("MISSING_SUBSHARE_WITNESS: receiver {}", recv_id))?;
-                blocks.push(VetKdBlockWitness {
+                blocks.push(TkdBlockWitness {
                     meta: metas[1 + idx],
                     coeffs: coeffs.clone(),
                     salt: *salt,
                 });
             }
-            prove_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
+            prove_tkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, &blocks, &pub_stmt)
         }
     }
 }
 
-/// Verifies a serialized Plonky3 `ReshareDealAir` proof (for `ML-DSA-65` or `PQ-vetKD`).
+/// Verifies a serialized Plonky3 `ReshareDealAir` proof (for `ML-DSA-65` or `PQ-TKD`).
 pub fn verify_reshare_deal(
     stmt: &ReshareDealStatement<'_>,
     proof_bytes: &[u8],
@@ -337,9 +337,9 @@ pub fn verify_reshare_deal(
             let (_, pub_stmt, _) = prepare_deal_mldsa(stmt)?;
             verify_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
         }
-        ShareProfile::VetKd => {
-            let (_, pub_stmt, _) = prepare_deal_vetkd(stmt)?;
-            verify_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
+        ShareProfile::Tkd => {
+            let (_, pub_stmt, _) = prepare_deal_tkd(stmt)?;
+            verify_tkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_DEAL, proof_bytes, &pub_stmt)
         }
     }
 }
@@ -392,14 +392,14 @@ fn prepare_acc_mldsa(
     Ok((metas, pub_stmt, dealer_ids))
 }
 
-fn prepare_acc_vetkd(
+fn prepare_acc_tkd(
     stmt: &ReshareAccStatement<'_>,
-) -> Result<(Vec<StatementBlockMeta>, VetKdPublicStatement, Vec<u32>), String> {
+) -> Result<(Vec<StatementBlockMeta>, TkdPublicStatement, Vec<u32>), String> {
     let dealer_ids: Vec<u32> = stmt.qualified_subshare_commitments.keys().copied().collect();
     if dealer_ids.len() < 2 {
         return Err("INVALID_QUALIFIED_DEALER_SET".into());
     }
-    let lambdas = lagrange_weights_at(&dealer_ids, 0, Q_VETKD)?;
+    let lambdas = lagrange_weights_at(&dealer_ids, 0, Q_TKD)?;
     let mut fs = FsChallengeStream::from_seed(acc_fs_seed(stmt));
     let alphas = [
         fs.sample_qc_nonzero(),
@@ -417,38 +417,38 @@ fn prepare_acc_vetkd(
         metas.push(StatementBlockMeta {
             header: subshare_commitment_header(
                 stmt.key_slot_tag,
-                ShareProfile::VetKd,
+                ShareProfile::Tkd,
                 stmt.target_epoch,
                 dealer_id,
                 stmt.receiver_id,
             )?,
             commitment: bytes_to_digest(&stmt.qualified_subshare_commitments[&dealer_id])?,
-            weight: qc_triple_to_limbs([lambdas[idx]; VETKD_NUM_CHALLENGES]),
+            weight: qc_triple_to_limbs([lambdas[idx]; TKD_NUM_CHALLENGES]),
         });
     }
     metas.push(StatementBlockMeta {
         header: share_commitment_header(
             stmt.key_slot_tag,
-            ShareProfile::VetKd,
+            ShareProfile::Tkd,
             stmt.target_epoch,
             stmt.receiver_id,
         )?,
         commitment: bytes_to_digest(stmt.new_share_commitment)?,
-        weight: qc_triple_to_limbs([Q_VETKD - 1; VETKD_NUM_CHALLENGES]),
+        weight: qc_triple_to_limbs([Q_TKD - 1; TKD_NUM_CHALLENGES]),
     });
 
     let stmt_digest = compute_statement_digest(&metas);
-    let pub_stmt = VetKdPublicStatement {
+    let pub_stmt = TkdPublicStatement {
         num_blocks: metas.len(),
         stmt_digest,
-        target_grand_sum: [0; VETKD_NUM_CHALLENGES],
+        target_grand_sum: [0; TKD_NUM_CHALLENGES],
         alphas,
         gammas,
     };
     Ok((metas, pub_stmt, dealer_ids))
 }
 
-/// Generates a zero-knowledge Plonky3 `ReshareAccAir` proof (for `ML-DSA-65` or `PQ-vetKD`).
+/// Generates a zero-knowledge Plonky3 `ReshareAccAir` proof (for `ML-DSA-65` or `PQ-TKD`).
 pub fn prove_reshare_accumulate(
     stmt: &ReshareAccStatement<'_>,
     witness: &ReshareAccWitness<'_>,
@@ -475,31 +475,31 @@ pub fn prove_reshare_accumulate(
             });
             prove_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
         }
-        ShareProfile::VetKd => {
-            let (metas, pub_stmt, dealer_ids) = prepare_acc_vetkd(stmt)?;
+        ShareProfile::Tkd => {
+            let (metas, pub_stmt, dealer_ids) = prepare_acc_tkd(stmt)?;
             let mut blocks = Vec::with_capacity(metas.len());
             for (idx, &dealer_id) in dealer_ids.iter().enumerate() {
                 let (coeffs, salt) = witness
                     .qualified_subshares
                     .get(&dealer_id)
                     .ok_or_else(|| format!("MISSING_QUALIFIED_SUBSHARE: dealer {}", dealer_id))?;
-                blocks.push(VetKdBlockWitness {
+                blocks.push(TkdBlockWitness {
                     meta: metas[idx],
                     coeffs: coeffs.clone(),
                     salt: *salt,
                 });
             }
-            blocks.push(VetKdBlockWitness {
+            blocks.push(TkdBlockWitness {
                 meta: *metas.last().unwrap(),
                 coeffs: witness.new_share.to_vec(),
                 salt: *witness.new_salt,
             });
-            prove_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
+            prove_tkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, &blocks, &pub_stmt)
         }
     }
 }
 
-/// Verifies a serialized Plonky3 `ReshareAccAir` proof (for `ML-DSA-65` or `PQ-vetKD`).
+/// Verifies a serialized Plonky3 `ReshareAccAir` proof (for `ML-DSA-65` or `PQ-TKD`).
 pub fn verify_reshare_accumulate(
     stmt: &ReshareAccStatement<'_>,
     proof_bytes: &[u8],
@@ -509,9 +509,9 @@ pub fn verify_reshare_accumulate(
             let (_, pub_stmt, _) = prepare_acc_mldsa(stmt)?;
             verify_mldsa_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
         }
-        ShareProfile::VetKd => {
-            let (_, pub_stmt, _) = prepare_acc_vetkd(stmt)?;
-            verify_vetkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
+        ShareProfile::Tkd => {
+            let (_, pub_stmt, _) = prepare_acc_tkd(stmt)?;
+            verify_tkd_linear_relation_with_id_johnson(AIR_ID_RESHARE_ACC, proof_bytes, &pub_stmt)
         }
     }
 }

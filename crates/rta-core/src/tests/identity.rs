@@ -286,13 +286,13 @@ fn test_identity_registry_blocks_impersonation_and_supersedes_rotations() {
         crate::stable_codec::from_compact_slice(&bytes).unwrap();
     assert_eq!(back.identity_registry.len(), chain.identity_registry.len());
     let (mut chain2, _) = boot_headless_test_chain();
-    chain2.vetkd_mpk = chain.vetkd_mpk.clone();
+    chain2.tkd_mpk = chain.tkd_mpk.clone();
     chain2.restore_ledger_snapshot(back).unwrap();
     assert_eq!(chain2.identity_registry, chain.identity_registry);
 }
 
 #[test]
-fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_vetkd() {
+fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
     let mut rng = ChaCha20Rng::seed_from_u64(50_505);
     let (mut chain, _) = boot_test_sovereign_chain();
     let (a_pk, a_sk) = keygen_ml_dsa_65(&mut rng);
@@ -575,12 +575,12 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_vetkd() {
         .unwrap_err()
         .contains("ACCOUNT_ID_SYSTEM_RESERVED"));
 
-    // 5. Full 128-bit (22-char Base64URL) `vetKD` identity binding in `CallAppVaultDerive`
-    let scope = compute_kernel_vetkd_scope("dmsg-vault");
+    // 5. Full 128-bit (22-char Base64URL) `TKD` identity binding in `CallAppVaultDerive`
+    let scope = compute_kernel_tkd_scope("dmsg-vault");
     let full_id = format!("{}:vault-1", alice);
     assert_eq!(alice.to_base64url().len(), 22);
-    let secret = b"Full128BitAccountIdVetKdSecret!";
-    let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &full_id, secret, &mut rng);
+    let secret = b"Full128BitAccountIdTkdSecret!";
+    let ct = pq_tkd_encrypt(&chain.tkd_mpk, &scope, &full_id, secret, &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let tx_vk = sign_passkey_tx(
         alice,
@@ -600,16 +600,16 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_vetkd() {
     let blk_rec = chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
         .unwrap();
-    let ThresholdSyscallReceipt::VetKdDerived {
+    let ThresholdSyscallReceipt::TkdDerived {
         aggregated_share,
         identity,
         ..
     } = &blk_rec.delivered_receipts[0]
     else {
-        panic!("expected VetKdDerived");
+        panic!("expected TkdDerived");
     };
     assert_eq!(identity, &full_id);
     let pt =
-        client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, aggregated_share).unwrap();
+        client_decrypt_with_tkd_share(&chain.tkd_mpk, &tsk, &ct, aggregated_share).unwrap();
     assert_eq!(pt.as_slice(), secret);
 }

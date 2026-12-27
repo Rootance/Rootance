@@ -15,10 +15,10 @@ pub(super) struct LedgerUndo {
     identities: BTreeMap<String, Option<IdentityRegistration>>,
     beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
     beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
-    vetkd_masters: BTreeMap<Hash256, Option<VetKdMasterRecord>>,
-    vetkd_directory: Option<VetKdDirectorySummary>,
-    vetkd_committee_epoch: Option<(bool, Option<CommitteeEpochState>)>,
-    vetkd_epoch_capacity: Option<BTreeMap<u64, u64>>,
+    tkd_masters: BTreeMap<Hash256, Option<TkdMasterRecord>>,
+    tkd_directory: Option<TkdDirectorySummary>,
+    tkd_committee_epoch: Option<(bool, Option<CommitteeEpochState>)>,
+    tkd_epoch_capacity: Option<BTreeMap<u64, u64>>,
     active_beacon_batch_id: Option<u64>,
     latest_strong_beacon: Hash256,
     latest_strong_beacon_round: u64,
@@ -42,7 +42,7 @@ impl LedgerUndo {
         let mut identities = BTreeMap::new();
         let mut beacon_buffer = BTreeMap::new();
         let mut beacon_entries = BTreeMap::new();
-        let mut vetkd_masters = BTreeMap::new();
+        let mut tkd_masters = BTreeMap::new();
         let mut save_acct = |id: AccountId| {
             accounts
                 .entry(id)
@@ -70,12 +70,12 @@ impl LedgerUndo {
         let mut touch_mtc_a = false;
         let mut touch_mtc_b = false;
         let mut touch_mtc_lifecycle = false;
-        let mut touch_legacy_vetkd_pool = false;
+        let mut touch_legacy_tkd_pool = false;
         for op in ops {
             match op {
                 SystemOp::Threshold { .. }
                 | SystemOp::EnqueueGatewayOrder { .. }
-                | SystemOp::SubmitVetKdDisputeProof { .. } => {}
+                | SystemOp::SubmitTkdDisputeProof { .. } => {}
                 SystemOp::FaucetCredit { account, .. }
                 | SystemOp::RegisterAccount { account, .. }
                 | SystemOp::SeedSponsorAccount { account, .. }
@@ -231,68 +231,68 @@ impl LedgerUndo {
                     }
                     save_acct(c.insurance_pool_account);
                 }
-                SystemOp::RegisterVetKdMaster { master_record, .. } => {
-                    for (kid, rec) in &c.vetkd_masters {
-                        vetkd_masters.entry(*kid).or_insert_with(|| Some(rec.clone()));
+                SystemOp::RegisterTkdMaster { master_record, .. } => {
+                    for (kid, rec) in &c.tkd_masters {
+                        tkd_masters.entry(*kid).or_insert_with(|| Some(rec.clone()));
                     }
-                    vetkd_masters
+                    tkd_masters
                         .entry(*master_record.master_key_id)
                         .or_insert_with(|| {
-                            c.vetkd_masters
+                            c.tkd_masters
                                 .get(master_record.master_key_id.as_ref())
                                 .cloned()
                         });
                 }
-                SystemOp::TransitionVetKdMasterStatus {
+                SystemOp::TransitionTkdMasterStatus {
                     target_master_key_id,
                     new_status,
                     ..
                 } => {
                     let kid = **target_master_key_id;
-                    vetkd_masters
+                    tkd_masters
                         .entry(kid)
-                        .or_insert_with(|| c.vetkd_masters.get(&kid).cloned());
+                        .or_insert_with(|| c.tkd_masters.get(&kid).cloned());
                     if matches!(
                         new_status,
-                        crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                        crate::pq_tkd::lifecycle::MasterLifecycleStatus::Retired { .. }
                     ) {
                         for &(_, owner) in c
-                            .vetkd_master_reservations
+                            .tkd_master_reservations
                             .range((kid, AccountId::MIN)..=(kid, AccountId::MAX))
                         {
-                            let rk = crate::state_delta::vetkd_reservation_state_key(&kid, &owner);
+                            let rk = crate::state_delta::tkd_reservation_state_key(&kid, &owner);
                             beacon_entries
                                 .entry(rk)
                                 .or_insert_with(|| c.beacon_entries.get(&rk).cloned());
                         }
                     }
                 }
-                SystemOp::CompleteVetKdBatchHandover { .. } => {
-                    for (kid, rec) in &c.vetkd_masters {
-                        vetkd_masters.entry(*kid).or_insert_with(|| Some(rec.clone()));
+                SystemOp::CompleteTkdBatchHandover { .. } => {
+                    for (kid, rec) in &c.tkd_masters {
+                        tkd_masters.entry(*kid).or_insert_with(|| Some(rec.clone()));
                     }
                 }
-                SystemOp::ReplenishVetKdMasterPool {
+                SystemOp::ReplenishTkdMasterPool {
                     target_master_key_id,
                     ..
                 } => {
                     let kid = **target_master_key_id;
-                    vetkd_masters
+                    tkd_masters
                         .entry(kid)
-                        .or_insert_with(|| c.vetkd_masters.get(&kid).cloned());
+                        .or_insert_with(|| c.tkd_masters.get(&kid).cloned());
                 }
-                SystemOp::PlanVetKdMaster {
+                SystemOp::PlanTkdMaster {
                     purpose,
                     target_generation,
                     ..
                 } => {
-                    let k = crate::state_delta::vetkd_plan_state_key(*purpose, *target_generation);
+                    let k = crate::state_delta::tkd_plan_state_key(*purpose, *target_generation);
                     beacon_entries
                         .entry(k)
                         .or_insert_with(|| c.beacon_entries.get(&k).cloned());
                 }
-                SystemOp::ReplenishLegacyVetKdPool { .. } => {
-                    touch_legacy_vetkd_pool = true;
+                SystemOp::ReplenishLegacyTkdPool { .. } => {
+                    touch_legacy_tkd_pool = true;
                 }
                 SystemOp::RotateMtcLog { .. } | SystemOp::PruneExpiredMtcLogs { .. } => {
                     touch_mtc_lifecycle = true;
@@ -330,18 +330,18 @@ impl LedgerUndo {
             identities,
             beacon_buffer,
             beacon_entries,
-            vetkd_masters,
-            vetkd_directory: c.vetkd_directory.clone(),
-            vetkd_committee_epoch: touch_legacy_vetkd_pool.then(|| {
+            tkd_masters,
+            tkd_directory: c.tkd_directory.clone(),
+            tkd_committee_epoch: touch_legacy_tkd_pool.then(|| {
                 (
                     true,
                     c.committee_epochs
-                        .get(&ThresholdKeySlot::VetKd)
+                        .get(&ThresholdKeySlot::Tkd)
                         .cloned(),
                 )
             }),
-            vetkd_epoch_capacity: touch_legacy_vetkd_pool
-                .then(|| c.threshold_accounting.vetkd_epoch_capacity.clone()),
+            tkd_epoch_capacity: touch_legacy_tkd_pool
+                .then(|| c.threshold_accounting.tkd_epoch_capacity.clone()),
             active_beacon_batch_id: c.active_beacon_batch_id,
             latest_strong_beacon: c.latest_strong_beacon,
             latest_strong_beacon_round: c.latest_strong_beacon_round,
@@ -461,31 +461,31 @@ impl LedgerUndo {
                 Some(entry) => c.beacon_entries.insert(k, entry.clone()),
                 None => c.beacon_entries.remove(&k),
             };
-            c.sync_vetkd_limit_entry(old.as_ref(), opt.as_ref());
+            c.sync_tkd_limit_entry(old.as_ref(), opt.as_ref());
         }
-        for (k, opt) in self.vetkd_masters {
+        for (k, opt) in self.tkd_masters {
             match opt {
                 Some(rec) => {
-                    c.vetkd_masters.insert(k, rec);
+                    c.tkd_masters.insert(k, rec);
                 }
                 None => {
-                    c.vetkd_masters.remove(&k);
+                    c.tkd_masters.remove(&k);
                 }
             }
         }
-        c.vetkd_directory = self.vetkd_directory;
-        if let Some((_, prev_ep)) = self.vetkd_committee_epoch {
+        c.tkd_directory = self.tkd_directory;
+        if let Some((_, prev_ep)) = self.tkd_committee_epoch {
             match prev_ep {
                 Some(st) => {
-                    c.committee_epochs.insert(ThresholdKeySlot::VetKd, st);
+                    c.committee_epochs.insert(ThresholdKeySlot::Tkd, st);
                 }
                 None => {
-                    c.committee_epochs.remove(&ThresholdKeySlot::VetKd);
+                    c.committee_epochs.remove(&ThresholdKeySlot::Tkd);
                 }
             }
         }
-        if let Some(prev_cap) = self.vetkd_epoch_capacity {
-            c.threshold_accounting.vetkd_epoch_capacity = prev_cap;
+        if let Some(prev_cap) = self.tkd_epoch_capacity {
+            c.threshold_accounting.tkd_epoch_capacity = prev_cap;
         }
         c.active_beacon_batch_id = self.active_beacon_batch_id;
         c.latest_strong_beacon = self.latest_strong_beacon;

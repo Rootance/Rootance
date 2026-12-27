@@ -408,7 +408,7 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
 
     // Replay Phase 1 blocks from pre-rotation snapshot (re-verifies Plonky3 proofs!).
     let (mut replayer, _) = boot_headless_test_chain();
-    replayer.vetkd_mpk = chain.vetkd_mpk.clone();
+    replayer.tkd_mpk = chain.tkd_mpk.clone();
     let snap1: ChainLedgerSnapshot = from_compact_slice(&pre_rot_snap).unwrap();
     replayer.restore_ledger_snapshot(snap1).unwrap();
     for blk in &phase12_blocks {
@@ -736,7 +736,7 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
 
     // Replay Phase 3 & 4 blocks (re-verifying all Plonky3 ReshareAccAir proofs + fips204!).
     let (mut replayer2, _) = boot_headless_test_chain();
-    replayer2.vetkd_mpk = chain.vetkd_mpk.clone();
+    replayer2.tkd_mpk = chain.tkd_mpk.clone();
     let snap2: ChainLedgerSnapshot = from_compact_slice(&pre_phase34_snap).unwrap();
     replayer2.restore_ledger_snapshot(snap2).unwrap();
     for blk in &phase34_blocks {
@@ -751,7 +751,7 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
     let full_cbor = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
     let decoded: ChainLedgerSnapshot = from_compact_slice(&full_cbor).unwrap();
     let (mut restored, _) = boot_headless_test_chain();
-    restored.vetkd_mpk = chain.vetkd_mpk.clone();
+    restored.tkd_mpk = chain.tkd_mpk.clone();
     restored.restore_ledger_snapshot(decoded).unwrap();
     assert_eq!(restored.aux_root(), chain.aux_root());
     assert_eq!(restored.committee_epochs, chain.committee_epochs);

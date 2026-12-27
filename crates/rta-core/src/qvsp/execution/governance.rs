@@ -20,8 +20,8 @@ pub(crate) struct GovernanceContext<'a, 'b> {
     pub gas_target: u64,
     pub beacon_busy: bool,
     pub chain: &'a str,
-    pub directory: Option<&'a crate::state_delta::VetKdDirectorySummary>,
-    pub masters: Metered<'a, 'b, Hash256, crate::state_delta::VetKdMasterRecord>,
+    pub directory: Option<&'a crate::state_delta::TkdDirectorySummary>,
+    pub masters: Metered<'a, 'b, Hash256, crate::state_delta::TkdMasterRecord>,
     pub beacon: Metered<'a, 'b, Hash256, crate::state_delta::BeaconNamespaceEntry>,
 }
 
@@ -206,7 +206,7 @@ fn table(
         write_guard: VerifyGuard::owner(owner),
         revoke_or_delete_guard: None,
         veto_guard: None,
-        vetkd_read_guard: None,
+        tkd_read_guard: None,
         spec_locked_bond_gas: 0,
         active_record_count: 0,
         instance_id: id,
@@ -869,7 +869,7 @@ impl Execution<'_, '_> {
                         );
                         if (!allows_nonempty && t.active_record_count != 0)
                             || (!next.q2_active(self.pos.height)
-                                && policy.vetkd_read_guard.is_some())
+                                && policy.tkd_read_guard.is_some())
                         {
                             return Err("policy needs compatible target and active features".into());
                         }
@@ -878,7 +878,7 @@ impl Execution<'_, '_> {
                         t.write_guard = policy.write.clone();
                         t.revoke_or_delete_guard = policy.revoke_or_delete.clone();
                         t.veto_guard = policy.veto.clone();
-                        t.vetkd_read_guard = policy.vetkd_read_guard.clone();
+                        t.tkd_read_guard = policy.tkd_read_guard.clone();
                         t.policy_seq = add(t.policy_seq, 1)?;
                         t.check_rp_guards(next.q4_at(self.pos.height))?;
                         let price =

@@ -1,11 +1,11 @@
 use super::*;
 
-fn extract_unverified_vetkd_receipt_aggregate(
+fn extract_unverified_tkd_receipt_aggregate(
     status: &ThresholdStatusResponse,
     call_id: u64,
-) -> Result<AggregatedEncryptedVetKdShare, String> {
+) -> Result<AggregatedEncryptedTkdShare, String> {
     if status.call_id != call_id || status.kind != "receipt" {
-        return Err("expected a delivered vetKD receipt".into());
+        return Err("expected a delivered TKD receipt".into());
     }
     let key = rta_core::state_delta::receipt_state_key(call_id);
     if status.proof.state_key() != key {
@@ -28,14 +28,14 @@ fn extract_unverified_vetkd_receipt_aggregate(
         },
     };
     let rta_core::state_delta::DecodedStateEntry::CompletedReceipt(
-        rta_core::chain_kernel::ThresholdSyscallReceipt::VetKdDerived {
+        rta_core::chain_kernel::ThresholdSyscallReceipt::TkdDerived {
             call_id: rec_id,
             aggregated_share,
             ..
         },
     ) = rta_core::state_delta::decode_state_db_entry(&key, raw_bytes)?
     else {
-        return Err("expected a delivered vetKD receipt".into());
+        return Err("expected a delivered TKD receipt".into());
     };
     if rec_id != call_id {
         return Err("receipt call_id mismatch".into());
@@ -148,18 +148,18 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
         ));
     }
     let status: ThresholdStatusResponse = fmt.decode(&response.body)?;
-    if vetkd_delivery::has_pins(args)? {
+    if tkd_delivery::has_pins(args)? {
         let chain = get_opt_checked(args, "--chain-id")?.ok_or("expected --chain-id")?;
         if delivery.is_some() && status.kind != "receipt" {
             return Err("wrong chain, call or receipt type".into());
         }
-        let report = vetkd_delivery::verify_status_in_process(args, &status, id, &chain)?;
+        let report = tkd_delivery::verify_status_in_process(args, &status, id, &chain)?;
         if let Some(ref path) = delivery {
-            let _ = vetkd_delivery::verified_receipt(&status, args, id, &chain)?;
+            let _ = tkd_delivery::verified_receipt(&status, args, id, &chain)?;
             write_wire_file(args, path, &status, false)?;
         }
         if let Some(ref out) = aggregate_out {
-            let aggregated_share = extract_unverified_vetkd_receipt_aggregate(&status, id)?;
+            let aggregated_share = extract_unverified_tkd_receipt_aggregate(&status, id)?;
             write_wire_file(args, out, &aggregated_share, false)?;
         }
         println!("{}", report);
@@ -167,7 +167,7 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
         return Err("--delivery-out requires --validator-keys (or --trusted-pk / --landmarks)".into());
     } else {
         if let Some(ref out) = aggregate_out {
-            let aggregated_share = extract_unverified_vetkd_receipt_aggregate(&status, id)?;
+            let aggregated_share = extract_unverified_tkd_receipt_aggregate(&status, id)?;
             write_wire_file(args, out, &aggregated_share, false)?;
         }
         println!(
@@ -182,16 +182,16 @@ pub(super) fn run(args: &[String], base_url: &str) -> Result<(), String> {
 }
 
 #[test]
-fn vetkd_receipt_export_is_bound_to_call_and_aggregate_shape() {
+fn tkd_receipt_export_is_bound_to_call_and_aggregate_shape() {
     use rta_core::light_client::{QmdbStateProof, SimplexProofAuthCbor};
-    use rta_core::pq_vetkd::{VETKD_SHARE_U_PACKED_BYTES, VETKD_SHARE_V_PACKED_BYTES};
+    use rta_core::pq_tkd::{TKD_SHARE_U_PACKED_BYTES, TKD_SHARE_V_PACKED_BYTES};
     use rta_core::stable_codec::StableCodec;
-    let aggregate = AggregatedEncryptedVetKdShare {
-        u_sum_packed: vec![0; VETKD_SHARE_U_PACKED_BYTES].into(),
-        v_sum_packed: vec![0; VETKD_SHARE_V_PACKED_BYTES].into(),
+    let aggregate = AggregatedEncryptedTkdShare {
+        u_sum_packed: vec![0; TKD_SHARE_U_PACKED_BYTES].into(),
+        v_sum_packed: vec![0; TKD_SHARE_V_PACKED_BYTES].into(),
         share_count: 2,
     };
-    let receipt = rta_core::chain_kernel::ThresholdSyscallReceipt::VetKdDerived {
+    let receipt = rta_core::chain_kernel::ThresholdSyscallReceipt::TkdDerived {
         call_id: 7,
         completed_height: 9,
         enforced_scope: "x".into(),
@@ -219,15 +219,15 @@ fn vetkd_receipt_export_is_bound_to_call_and_aggregate_shape() {
     };
     let valid = wrap(&raw);
     assert_eq!(
-        extract_unverified_vetkd_receipt_aggregate(&valid, 7).unwrap(),
+        extract_unverified_tkd_receipt_aggregate(&valid, 7).unwrap(),
         aggregate
     );
-    assert!(extract_unverified_vetkd_receipt_aggregate(&valid, 8).is_err());
+    assert!(extract_unverified_tkd_receipt_aggregate(&valid, 8).is_err());
 
     // Simulate a well-formed CBOR receipt with an incomplete packed share.
     let mut repr = receipt.to_repr().unwrap();
     repr.aggregated_share.as_mut().unwrap().u_sum_packed = Vec::new().into();
     let mut malformed = vec![raw[0]];
     cbor2::to_canonical_vec_into(&repr, &mut malformed).unwrap();
-    assert!(extract_unverified_vetkd_receipt_aggregate(&wrap(&malformed), 7).is_err());
+    assert!(extract_unverified_tkd_receipt_aggregate(&wrap(&malformed), 7).is_err());
 }

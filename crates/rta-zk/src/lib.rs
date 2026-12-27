@@ -11,9 +11,9 @@
 //! - [`poseidon`]: Canonical `KoalaBear` width-16 Rate-8 Poseidon2 share/sub-share/nonce commitments
 //!   (`C_i^(e)`, `D_{i,j}`, `Y_i^(b,s)`) and statement transcript digests.
 //! - [`field_ext`]: `F_{q^6} = Z_q[u]/(u^6 - 7)` (`ML-DSA-65`, `~138`-bit Schwartz-Zippel) and
-//!   `Z_{Q_C}` (`PQ-vetKD` bridge) algebra.
-//! - [`mldsa_air`] (`MlDsaKoalaAir`, `130` cols x `168` rows/block, degree 4) & [`vetkd_air`]
-//!   (including Module-MP12 [`VetKdExtractShareAir`], `112` cols x `4,096` rows).
+//!   `Z_{Q_C}` (`PQ-TKD` bridge) algebra.
+//! - [`mldsa_air`] (`MlDsaKoalaAir`, `130` cols x `168` rows/block, degree 4) & [`tkd_air`]
+//!   (including Module-MP12 [`TkdExtractShareAir`], `112` cols x `4,096` rows).
 //! - [`kem_delivery`] & [`delivery`]: FIPS 203 `ML-KEM-768` encrypted sub-share delivery & complaint replay.
 //! - [`reshare`], [`threshold`], & [`finality_air`].
 
@@ -29,8 +29,8 @@ pub mod reshare;
 pub(crate) mod secret_trace;
 pub mod stark_config;
 pub mod threshold;
-pub mod vetkd_air;
-pub mod vetkd_anchor_air;
+pub mod tkd_air;
+pub mod tkd_anchor_air;
 
 pub use beacon_air::{
     compute_beacon_shortness_commitment, prove_beacon_shortness_chunk,
@@ -61,9 +61,9 @@ pub use poseidon::{
     compute_mp12_ternary_pad_commitment, compute_mp12_trapdoor_blind_commitment,
     compute_nonce_commitment, compute_share_commitment, compute_sign_blind_commitment,
     compute_sign_v_commitment, compute_subshare_commitment, ShareProfile, MLDSA_COEFFS,
-    MLDSA_NUM_POLYS, Q_MLDSA, Q_MP12, Q_VETKD, VETKD_COEFFS, VETKD_MP12_BLIND_POLYS,
-    VETKD_MP12_LWE_TRIT_POLYS, VETKD_MP12_PAD_POLYS, VETKD_MP12_PERTURB_POLYS,
-    VETKD_MP12_QUOT_POLYS, VETKD_MP12_TRAPDOOR_POLYS, VETKD_MP12_Y0_LIMB_POLYS, VETKD_NUM_POLYS,
+    MLDSA_NUM_POLYS, Q_MLDSA, Q_MP12, Q_TKD, TKD_COEFFS, TKD_MP12_BLIND_POLYS,
+    TKD_MP12_LWE_TRIT_POLYS, TKD_MP12_PAD_POLYS, TKD_MP12_PERTURB_POLYS,
+    TKD_MP12_QUOT_POLYS, TKD_MP12_TRAPDOOR_POLYS, TKD_MP12_Y0_LIMB_POLYS, TKD_NUM_POLYS,
 };
 pub use reshare::{
     prove_reshare_accumulate, prove_reshare_deal, prove_sign_dispute, prove_zk_sign_dispute_v4,
@@ -73,22 +73,22 @@ pub use reshare::{
     ZkSignDisputeStatementV4, ZkSignDisputeWitnessV4,
 };
 pub use stark_config::ZkStarkProofV3;
-pub use vetkd_air::share::{
-    add_mp12, classify_vetkd_extract_share_mismatch, compute_mp12_fq5_combined_quotient_ntt512,
+pub use tkd_air::share::{
+    add_mp12, classify_tkd_extract_share_mismatch, compute_mp12_fq5_combined_quotient_ntt512,
     inv_mp12, mp12_ntt512_forward, mp12_ntt512_inverse, mp12_poly_mul_with_quotient, mul_mp12,
     pack_lwe_trit_polys_canonical, pack_pad_trit_polys_canonical, pow_mp12,
-    prove_vetkd_extract_share, split_y0_limb_polys, sub_mp12, verify_vetkd_extract_share, Fq5Mp12,
-    VetKdExtractShareAir, VetKdExtractStatementV3, VetKdExtractWitnessV3, VETKD_BIND_ROWS_MP12,
-    VETKD_EXTRACT_NUM_PUBLIC_VALUES, VETKD_EXTRACT_P2_ROWS, VETKD_EXTRACT_ROWS,
-    VETKD_EXTRACT_TRACE_WIDTH, VETKD_K_MP12, VETKD_K_TPK, VETKD_M0_MP12, VETKD_M1_MP12,
-    VETKD_SK_POLYS_MP12, VETKD_TPK_COLS, VETKD_TPK_DELTA,
+    prove_tkd_extract_share, split_y0_limb_polys, sub_mp12, verify_tkd_extract_share, Fq5Mp12,
+    TkdExtractShareAir, TkdExtractStatementV3, TkdExtractWitnessV3, TKD_BIND_ROWS_MP12,
+    TKD_EXTRACT_NUM_PUBLIC_VALUES, TKD_EXTRACT_P2_ROWS, TKD_EXTRACT_ROWS,
+    TKD_EXTRACT_TRACE_WIDTH, TKD_K_MP12, TKD_K_TPK, TKD_M0_MP12, TKD_M1_MP12,
+    TKD_SK_POLYS_MP12, TKD_TPK_COLS, TKD_TPK_DELTA,
 };
-pub use vetkd_anchor_air::{
+pub use tkd_anchor_air::{
     anchor_batch_active_rows, anchor_batch_p2_trace_height, anchor_batch_trace_height,
-    compute_mp12_anchor_mask_commitment, prove_vetkd_anchor_batch, verify_vetkd_anchor_batch,
-    VetKdAnchorBatchAir, VetKdAnchorBatchStatement, VetKdAnchorBatchWitness, ANCHOR_MASK_POLYS,
+    compute_mp12_anchor_mask_commitment, prove_tkd_anchor_batch, verify_tkd_anchor_batch,
+    TkdAnchorBatchAir, TkdAnchorBatchStatement, TkdAnchorBatchWitness, ANCHOR_MASK_POLYS,
     ANCHOR_T0_POLYS, ANCHOR_T1_POLYS, ANCHOR_Z_CHALLENGES, MAX_ANCHOR_BATCH_SLOTS,
-    VETKD_ANCHOR_NUM_PUBLIC_VALUES, VETKD_ANCHOR_TRACE_WIDTH,
+    TKD_ANCHOR_NUM_PUBLIC_VALUES, TKD_ANCHOR_TRACE_WIDTH,
 };
 
 #[cfg(test)]
@@ -131,10 +131,10 @@ mod tests {
     }
 
     #[test]
-    fn reshare_deal_and_acc_end_to_end_mldsa_and_vetkd_with_adversarial_rejections() {
+    fn reshare_deal_and_acc_end_to_end_mldsa_and_tkd_with_adversarial_rejections() {
         for (slot, profile, modulus) in [
             (2u8, ShareProfile::MlDsa65, Q_MLDSA),
-            (3u8, ShareProfile::VetKd, Q_VETKD),
+            (3u8, ShareProfile::Tkd, Q_TKD),
         ] {
             let m = profile.num_coeffs();
             let mut fs = FsChallengeStream::from_seed([slot.wrapping_mul(37); 32]);
@@ -281,7 +281,7 @@ mod tests {
                 let (u, _) = &all_subshares[&d_id][&recv_id];
                 let lam = lambdas[idx];
                 for k in 0..m {
-                    new_share[k] = if profile == ShareProfile::VetKd {
+                    new_share[k] = if profile == ShareProfile::Tkd {
                         add_qc(new_share[k], mul_qc(lam, u[k]))
                     } else {
                         ((new_share[k] as u128 + (lam as u128) * (u[k] as u128))

@@ -7,7 +7,7 @@ use crate::{
     mtc_plants::MapRead,
     p2p_node::verify_threshold_vote,
     signing_batch::{DirectedCiphertext, ShareDefense, SignedHeader, SlotLeaf},
-    threshold::{Id, SigningAttempt, VetKdDecision},
+    threshold::{Id, SigningAttempt, TkdDecision},
 };
 use cbor2::Cbor;
 use rta_zk::{
@@ -23,21 +23,21 @@ use std::collections::BTreeMap;
 pub struct History {
     records: rpds::RedBlackTreeMapSync<Id, Record>,
     expiry: rpds::RedBlackTreeMapSync<(u64, Id), ()>,
-    open_vetkd_challenges: rpds::RedBlackTreeMapSync<Id, ()>,
+    open_tkd_challenges: rpds::RedBlackTreeMapSync<Id, ()>,
 }
 impl Default for History {
     fn default() -> Self {
         Self {
             records: rpds::RedBlackTreeMapSync::new_sync(),
             expiry: rpds::RedBlackTreeMapSync::new_sync(),
-            open_vetkd_challenges: rpds::RedBlackTreeMapSync::new_sync(),
+            open_tkd_challenges: rpds::RedBlackTreeMapSync::new_sync(),
         }
     }
 }
-fn is_open_vetkd_challenge_record(r: &Record) -> bool {
+fn is_open_tkd_challenge_record(r: &Record) -> bool {
     matches!(
         &r.body,
-        EvidenceRecord::VetKdDelivery {
+        EvidenceRecord::TkdDelivery {
             resolved: false,
             response_deadline_height,
             ..
@@ -59,8 +59,8 @@ impl History {
     pub fn iter(&self) -> impl Iterator<Item = (&Id, &Record)> {
         self.records.iter()
     }
-    pub fn open_vetkd_challenge_ids(&self) -> impl Iterator<Item = &Id> {
-        self.open_vetkd_challenges.keys()
+    pub fn open_tkd_challenge_ids(&self) -> impl Iterator<Item = &Id> {
+        self.open_tkd_challenges.keys()
     }
     pub fn contains_key(&self, id: &Id) -> bool {
         self.records.contains_key(id)
@@ -69,10 +69,10 @@ impl History {
         if let Some(old) = self.records.get(&r.id) {
             self.expiry.remove_mut(&(old.until, r.id));
         }
-        if is_open_vetkd_challenge_record(&r) {
-            self.open_vetkd_challenges.insert_mut(r.id, ());
+        if is_open_tkd_challenge_record(&r) {
+            self.open_tkd_challenges.insert_mut(r.id, ());
         } else {
-            self.open_vetkd_challenges.remove_mut(&r.id);
+            self.open_tkd_challenges.remove_mut(&r.id);
         }
         self.expiry.insert_mut((r.until, r.id), ());
         self.records.insert_mut(r.id, r);
@@ -81,7 +81,7 @@ impl History {
         if let Some(old) = self.records.get(id) {
             let until = old.until;
             self.expiry.remove_mut(&(until, *id));
-            self.open_vetkd_challenges.remove_mut(id);
+            self.open_tkd_challenges.remove_mut(id);
             self.records.remove_mut(id);
         }
     }
@@ -99,7 +99,7 @@ impl History {
                 break;
             }
             self.expiry.remove_mut(&(until, id));
-            self.open_vetkd_challenges.remove_mut(&id);
+            self.open_tkd_challenges.remove_mut(&id);
             self.records.remove_mut(&id);
             dirty.insert(id);
         }
@@ -164,12 +164,12 @@ pub struct Record {
     pub body: EvidenceRecord,
 }
 
-/// Challenge window after optimistic `DeliverVetKdReceipt` during which the original requester may
+/// Challenge window after optimistic `DeliverTkdReceipt` during which the original requester may
 /// open a post-delivery dispute without exposing private `tsk` (`V05`: `1,800` blocks = ~1 h).
-pub const VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS: u64 = 1_800;
+pub const TKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS: u64 = 1_800;
 /// Bounded response window during which every selected signer must answer an open post-delivery
-/// challenge with its deterministic `VetKdExtractShareAir` STARK proof (`V05`: `300` blocks = ~10 m).
-pub const VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS: u64 = 300;
+/// challenge with its deterministic `TkdExtractShareAir` STARK proof (`V05`: `300` blocks = ~10 m).
+pub const TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum EvidenceRecord {
@@ -189,7 +189,7 @@ pub enum EvidenceRecord {
     },
     Derivation {
         #[cbor(key = 5)]
-        derivation: VetKdDecision,
+        derivation: TkdDecision,
         #[cbor(key = 8)]
         input_digest: Id,
         #[cbor(key = 4)]
@@ -199,9 +199,9 @@ pub enum EvidenceRecord {
         #[cbor(key = 6)]
         event: Id,
     },
-    /// Post-delivery optimistic `PQ-vetKD` receipt evidence & challenge state (`V05`).
-    /// Keyed immutably by `vetkd_delivery_anchor_id(derivation_anchor, contributions_root)`.
-    VetKdDelivery {
+    /// Post-delivery optimistic `PQ-TKD` receipt evidence & challenge state (`V05`).
+    /// Keyed immutably by `tkd_delivery_anchor_id(derivation_anchor, contributions_root)`.
+    TkdDelivery {
         #[cbor(key = 9)]
         derivation_anchor: Id,
         #[cbor(key = 10)]
@@ -243,13 +243,13 @@ pub enum EvidenceRecord {
     },
 }
 
-/// Deterministic anchor ID for a delivered optimistic `PQ-vetKD` receipt (`V05`).
-pub fn vetkd_delivery_anchor_id(
+/// Deterministic anchor ID for a delivered optimistic `PQ-TKD` receipt (`V05`).
+pub fn tkd_delivery_anchor_id(
     derivation_anchor: Id,
     contributions_root: Id,
 ) -> Result<Id, String> {
     Ok(Id::new(hash(
-        "VetKdDeliveryAnchor",
+        "TkdDeliveryAnchor",
         &(derivation_anchor, contributions_root),
     )?))
 }
@@ -258,11 +258,11 @@ impl Record {
     pub fn new(height: u64, body: EvidenceRecord) -> Result<Self, String> {
         let id = match &body {
             EvidenceRecord::Slash { event } => *event,
-            EvidenceRecord::VetKdDelivery {
+            EvidenceRecord::TkdDelivery {
                 derivation_anchor,
                 contributions_root,
                 ..
-            } => vetkd_delivery_anchor_id(*derivation_anchor, *contributions_root)?,
+            } => tkd_delivery_anchor_id(*derivation_anchor, *contributions_root)?,
             _ => Id::new(hash("History", &body)?),
         };
         Ok(Self {
@@ -276,11 +276,11 @@ impl Record {
     pub fn validate(&self) -> Result<(), String> {
         let expected = match &self.body {
             EvidenceRecord::Slash { event } => *event,
-            EvidenceRecord::VetKdDelivery {
+            EvidenceRecord::TkdDelivery {
                 derivation_anchor,
                 contributions_root,
                 ..
-            } => vetkd_delivery_anchor_id(*derivation_anchor, *contributions_root)?,
+            } => tkd_delivery_anchor_id(*derivation_anchor, *contributions_root)?,
             _ => Id::new(hash("History", &self.body)?),
         };
         if self.id != expected {
@@ -558,7 +558,7 @@ impl HeaderEvidence {
     }
 }
 
-use crate::pq_vetkd::protocol::{Contribution, MaskClaim, ShareInput};
+use crate::pq_tkd::protocol::{Contribution, MaskClaim, ShareInput};
 
 /// Public, receiver-independent commitment to an actual online broadcast.
 /// Directed packets are never eligible and no MPC payload is disclosed.
@@ -672,7 +672,7 @@ pub enum FraudEvidence {
         #[cbor(key = 10)]
         paths: Vec<Vec<Id>>,
     },
-    InvalidVetKdShareProof {
+    InvalidTkdShareProof {
         #[cbor(key = 2)]
         anchor: Id,
         #[cbor(key = 11)]
@@ -680,7 +680,7 @@ pub enum FraudEvidence {
         #[cbor(key = 12)]
         contribution: Contribution,
     },
-    VetKdShareEquivocation {
+    TkdShareEquivocation {
         #[cbor(key = 2)]
         anchor: Id,
         #[cbor(key = 3)]
@@ -746,12 +746,12 @@ impl FraudEvidence {
                 paths,
                 Some(defense),
             ),
-            Self::InvalidVetKdShareProof {
+            Self::InvalidTkdShareProof {
                 anchor,
                 input,
                 contribution,
             } => verify_invalid_derivation(chain, height, history, anchor, &input, &contribution),
-            Self::VetKdShareEquivocation {
+            Self::TkdShareEquivocation {
                 anchor,
                 left,
                 right,
@@ -761,7 +761,7 @@ impl FraudEvidence {
                     return Err("wrong share position".into());
                 }
                 let member = regs.get(&left.node).ok_or("unknown issuer")?;
-                let decision = hash("VetKdDecision", d)?;
+                let decision = hash("TkdDecision", d)?;
                 let verify = |claim: &MaskClaim| -> Result<_, String> {
                     if claim.commitments.len() != 3
                         || claim.commitments.first() != state.share_commitments.get(&claim.node)
@@ -811,14 +811,14 @@ impl FraudEvidence {
 fn share_verdict(
     chain: &str,
     history: &History,
-    d: &VetKdDecision,
+    d: &TkdDecision,
     node: u32,
     culprit: crate::account_id::AccountId,
 ) -> Result<Verdict, String> {
     let c = &d.attempt.order;
     let action = Id::new(hash(
-        "VetKdShareAction",
-        &(Id::new(hash("VetKdDecision", d)?), node),
+        "TkdShareAction",
+        &(Id::new(hash("TkdDecision", d)?), node),
     )?);
     let id = Id::new(hash(
         "SlashEvent",
@@ -827,7 +827,7 @@ fn share_verdict(
             c.key_slot.tag_byte(),
             c.key_id,
             d.attempt.exec_epoch,
-            "VetKdShare",
+            "TkdShare",
             action,
             culprit,
         ),
@@ -847,7 +847,7 @@ fn derivation_anchor<'a>(
     height: u64,
     history: &'a History,
     anchor: Id,
-) -> Result<(&'a VetKdDecision, &'a State, &'a BTreeMap<u32, Reg>, Id), String> {
+) -> Result<(&'a TkdDecision, &'a State, &'a BTreeMap<u32, Reg>, Id), String> {
     let get = |id: &Id| {
         history
             .get(id)
@@ -873,7 +873,7 @@ fn derivation_anchor<'a>(
     let c = &d.attempt.order;
     if c.chain_id != chain
         || c.version != VERSION
-        || c.key_slot != crate::committee::ThresholdKeySlot::VetKd
+        || c.key_slot != crate::committee::ThresholdKeySlot::Tkd
         || state.epoch != d.attempt.exec_epoch
         || state.key_slot != c.key_slot
         || d.signers.len() != state.threshold
@@ -897,14 +897,14 @@ fn verify_invalid_derivation(
         return Err("unbound derivation evidence".into());
     }
     let member = registration.get(&c.node).ok_or("unknown signer")?;
-    let decision = hash("VetKdDecision", d)?;
+    let decision = hash("TkdDecision", d)?;
     let claim = c.claim()?;
     if !claim.is_dispute_proof {
         return Err("optimistic share cannot be submitted as invalid STARK proof".into());
     }
     verify_threshold_vote(
         c.node,
-        "VetKdShare",
+        "TkdShare",
         &claim.message(decision, d.session_id, d.use_index)?,
         &c.signature,
         &member.auth_pk,
@@ -918,8 +918,8 @@ fn verify_invalid_derivation(
 /// Evaluates a signer's post-delivery dispute STARK submission (`V05`):
 /// returns `Ok(None)` if the STARK proof is valid AND matches the witness-certified
 /// `expected_output_digest` (exonerating `c.node`), or `Ok(Some(Verdict))` if the signed proof
-/// equivocates against `expected_output_digest` or fails `VetKdExtractShareAir` verification.
-pub fn evaluate_vetkd_challenge_proof(
+/// equivocates against `expected_output_digest` or fails `TkdExtractShareAir` verification.
+pub fn evaluate_tkd_challenge_proof(
     chain: &str,
     height: u64,
     history: &History,
@@ -934,14 +934,14 @@ pub fn evaluate_vetkd_challenge_proof(
         return Err("unbound derivation evidence".into());
     }
     let member = registration.get(&c.node).ok_or("unknown signer")?;
-    let decision = hash("VetKdDecision", d)?;
+    let decision = hash("TkdDecision", d)?;
     let claim = c.claim()?;
     if !claim.is_dispute_proof {
         return Err("post-delivery challenge requires full dispute STARK proof".into());
     }
     verify_threshold_vote(
         c.node,
-        "VetKdShare",
+        "TkdShare",
         &claim.message(decision, d.session_id, d.use_index)?,
         &c.signature,
         &member.auth_pk,
@@ -964,42 +964,42 @@ pub fn evaluate_vetkd_challenge_proof(
 /// `input` matches `derivation_anchor_id`, `delivered_aggregate` hashes to `expected_aggregate_digest`,
 /// `tsk_cbor` is the unique valid ternary Ring-LWE secret key for `input.tpk`, and key recovery
 /// under `(master, tsk)` genuinely fails (`is_err()`), preventing false refund claims on valid deliveries.
-pub fn verify_vetkd_invalid_delivery_refund_proof(
+pub fn verify_tkd_invalid_delivery_refund_proof(
     chain: &str,
     height: u64,
     history: &History,
     derivation_anchor_id: Id,
     expected_aggregate_digest: Id,
-    base_mpk: &crate::pq_vetkd::VetKdIbeMasterPublicKeyV3,
+    base_mpk: &crate::pq_tkd::TkdIbeMasterPublicKeyV3,
     input: &ShareInput,
-    delivered_aggregate: &crate::pq_vetkd::AggregatedEncryptedVetKdShare,
+    delivered_aggregate: &crate::pq_tkd::AggregatedEncryptedTkdShare,
     tsk_cbor: &[u8],
 ) -> Result<(), String> {
     let (d, state, _registration, digest) =
         derivation_anchor(chain, height, history, derivation_anchor_id)?;
     if input.digest()? != digest {
-        return Err("VETKD_REFUND_PROOF_INPUT_MISMATCH".into());
+        return Err("TKD_REFUND_PROOF_INPUT_MISMATCH".into());
     }
-    let agg_digest = Id::new(hash("VetKdAggregate", delivered_aggregate)?);
+    let agg_digest = Id::new(hash("TkdAggregate", delivered_aggregate)?);
     if agg_digest != expected_aggregate_digest {
-        return Err("VETKD_REFUND_PROOF_AGGREGATE_MISMATCH".into());
+        return Err("TKD_REFUND_PROOF_AGGREGATE_MISMATCH".into());
     }
-    let tsk = crate::pq_vetkd::PqTransportSecretKey::from_cbor_bytes(tsk_cbor)?;
-    crate::pq_vetkd::verify_transport_keypair(&input.tpk, &tsk)?;
+    let tsk = crate::pq_tkd::PqTransportSecretKey::from_cbor_bytes(tsk_cbor)?;
+    crate::pq_tkd::verify_transport_keypair(&input.tpk, &tsk)?;
     let historical;
     let base_mpk = if base_mpk.master_key_id()? == *d.attempt.order.key_id {
         base_mpk
     } else {
         historical =
-            cbor2::from_slice::<crate::pq_vetkd::PqVetKdMasterPublicKey>(&state.public_key_bytes)
+            cbor2::from_slice::<crate::pq_tkd::PqTkdMasterPublicKey>(&state.public_key_bytes)
                 .map_err(|e| e.to_string())?;
         if historical.master_key_id()? != *d.attempt.order.key_id {
-            return Err("VETKD_REFUND_MASTER_MISMATCH".into());
+            return Err("TKD_REFUND_MASTER_MISMATCH".into());
         }
         &historical
     };
     let master = base_mpk.for_epoch(state)?;
-    if crate::pq_vetkd::client_recover_and_verify_identity_key(
+    if crate::pq_tkd::client_recover_and_verify_identity_key(
         &master,
         &tsk,
         &input.scope,
@@ -1008,7 +1008,7 @@ pub fn verify_vetkd_invalid_delivery_refund_proof(
     )
     .is_ok()
     {
-        return Err("VETKD_DELIVERED_AGGREGATE_IS_VALID".into());
+        return Err("TKD_DELIVERED_AGGREGATE_IS_VALID".into());
     }
     Ok(())
 }

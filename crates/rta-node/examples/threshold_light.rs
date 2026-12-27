@@ -12,7 +12,7 @@ use fips204::{
 use rta_core::{
     committee::{compute_mldsa_share_commitment, ThresholdKeySlot as Slot},
     p2p_node::{sign_threshold_vote, verify_threshold_vote},
-    pq_vetkd::*,
+    pq_tkd::*,
     ring::os_seeded_rng,
     shamir::setup_pairwise_prf_network,
     signer::ThresholdSignError,
@@ -36,7 +36,7 @@ use rta_node::{
 use rta_zk::{
     field_ext::Fq6,
     threshold::{decode, hash},
-    vetkd_air::pair::{derive, PairStatement},
+    tkd_air::pair::{derive, PairStatement},
 };
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -163,25 +163,25 @@ fn directed_delivery() -> Check {
     Ok(())
 }
 
-// The reference vetKD fixture does not invoke the large per-holder binding
+// The reference TKD fixture does not invoke the large per-holder binding
 // prover. Keep the ordinary ciphertext proof and client checks intact.
 fn derive_key() -> Check {
     let mut rng = ChaCha20Rng::seed_from_u64(0x7E7D_4E54);
     let books = setup_pairwise_prf_network(3, &mut rng);
     // This fixture consumes slots 0 and 1. Do not retain two full operator
     // inventories alongside the three-party active SampleG multiplication tape.
-    let (old, mut holders) = run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &books, &mut rng)?;
+    let (old, mut holders) = run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &books, &mut rng)?;
     let wallet = MlDsa65PrivateKey::from_seed_bytes(os_seeded_rng().random());
-    let scope = &rta_core::chain_kernel::compute_kernel_vetkd_scope("dmsg-vault");
+    let scope = &rta_core::chain_kernel::compute_kernel_tkd_scope("dmsg-vault");
     let identity = &format!("{}:light", ledger::account(&wallet));
     let message = b"qtn-light-21";
-    let ct = pq_vetkd_encrypt(&old, scope, identity, message, &mut rng);
+    let ct = pq_tkd_encrypt(&old, scope, identity, message, &mut rng);
     ct.validate_structure(scope, identity)?;
     assert!(ct.validate_structure(scope, "unrelated").is_err());
-    assert!(reshare_pq_vetkd_committee(&old, &holders, &[1], 3, 4, &mut rng).is_err());
+    assert!(reshare_pq_tkd_committee(&old, &holders, &[1], 3, 4, &mut rng).is_err());
     holders.remove(&2);
     let next_books = setup_pairwise_prf_network(4, &mut rng);
-    let (new, rotated) = reshare_pq_vetkd_committee_with_ids(
+    let (new, rotated) = reshare_pq_tkd_committee_with_ids(
         &holders,
         2,
         3,
@@ -197,10 +197,10 @@ fn derive_key() -> Check {
     // domain. Keep the reference aggregate and threshold unchanged.
     let set = [1, 2, 4];
     let anchor1 = rotated[&1].public_anchor.anchor_commitment(2, 1)?;
-    let (delta_0, _) = rta_core::pq_vetkd::run_quorum_distributed_sample_g(
+    let (delta_0, _) = rta_core::pq_tkd::run_quorum_distributed_sample_g(
         &rotated, &set, 42, 0, scope, identity, &mut rng,
     )?;
-    let sh1 = rta_core::pq_vetkd::replica_prove_standalone_vetkd_share_with_delta(
+    let sh1 = rta_core::pq_tkd::replica_prove_standalone_tkd_share_with_delta(
         &rotated[&1],
         &set,
         42,
@@ -212,17 +212,17 @@ fn derive_key() -> Check {
         &delta_0,
         &mut rng,
     )?;
-    rta_core::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
+    rta_core::pq_tkd::verify_replica_tkd_share_proof_with_delta(
         &new, 2, &anchor1, &set, 42, 0, scope, identity, &tpk, &delta_0, &sh1,
     )?;
     assert!(
-        rta_core::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
+        rta_core::pq_tkd::verify_replica_tkd_share_proof_with_delta(
             &new, 2, &anchor1, &set, 42, 1, scope, identity, &tpk, &delta_0, &sh1,
         )
         .is_err()
     );
-    println!("Protocol 21 vetKD dispute STARK share proof and wrong slot refusal passed");
-    let (contributions, _) = rta_core::pq_vetkd::derive_quorum_encrypted_vetkd_shares(
+    println!("Protocol 21 TKD dispute STARK share proof and wrong slot refusal passed");
+    let (contributions, _) = rta_core::pq_tkd::derive_quorum_encrypted_tkd_shares(
         &rotated,
         &set,
         43,
@@ -234,13 +234,13 @@ fn derive_key() -> Check {
         &mut rng,
     )?;
     drop(rotated);
-    assert!(aggregate_encrypted_vetkd_shares(&contributions[..2], 3).is_err());
-    let aggregate = aggregate_encrypted_vetkd_shares(&contributions, 3)?;
+    assert!(aggregate_encrypted_tkd_shares(&contributions[..2], 3).is_err());
+    let aggregate = aggregate_encrypted_tkd_shares(&contributions, 3)?;
     assert_eq!(
-        client_decrypt_with_vetkd_share(&new, &tsk, &ct, &aggregate)?,
+        client_decrypt_with_tkd_share(&new, &tsk, &ct, &aggregate)?,
         message
     );
-    println!("vetKD reference 2/3 to 3/4, optimistic 0-STARK derive, stable master, quorum checks and client decryption passed");
+    println!("TKD reference 2/3 to 3/4, optimistic 0-STARK derive, stable master, quorum checks and client decryption passed");
     // Reuse the public ciphertext in a separate ledger-expiry scenario.
     ledger::order(&wallet, old, ct, tpk)
 }
@@ -287,12 +287,12 @@ fn recovery() -> Check {
     // Install exactly the two slots needed on either side of the restart.
     let mut rng = os_seeded_rng();
     let books = setup_pairwise_prf_network(3, &mut rng);
-    let (master, mut shares) = run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &books, &mut rng)?;
+    let (master, mut shares) = run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &books, &mut rng)?;
     let share = shares.remove(&1).ok_or("missing recovery share")?;
     let anchor = share.public_anchor.anchor_commitment(1, 1)?;
     let frame = ConsumedNonceFrame {
-        kind: Kind::VetKdSession,
-        key_slot: Slot::VetKd,
+        kind: Kind::TkdSession,
+        key_slot: Slot::Tkd,
         epoch: 1,
         primary_id: 25,
         sub_slot: 1,
@@ -307,7 +307,7 @@ fn recovery() -> Check {
     runner().start(|ctx| async move {
         let local = SignerVaultData::generate_fresh(
             1,
-            Slot::VetKd,
+            Slot::Tkd,
             1,
             vec![],
             vec![],
@@ -320,14 +320,14 @@ fn recovery() -> Check {
             "UNKNOWN_MASTER_OR_SLOT"
         );
         vault
-            .import_vetkd_master(&frame.key_id, &master.rho_a, &anchor, &share)
+            .import_tkd_master(&frame.key_id, &master.rho_a, &anchor, &share)
             .await?;
         vault.record_authorized(frame).await?;
         Ok::<_, String>(())
     })?;
     runner().start(|ctx| async move {
         let mut vault = IsolatedSignerVault::open(ctx.child("holder"), "light", &*pass).await?;
-        assert_eq!(vault.consumed_vetkd_count(), 1);
+        assert_eq!(vault.consumed_tkd_count(), 1);
         let fresh = ConsumedNonceFrame {
             primary_id: 26, // session
             sub_slot: 2,    // per-master use index
@@ -356,7 +356,7 @@ fn recovery() -> Check {
             );
         }
         vault.record_authorized(fresh).await?;
-        assert_eq!(vault.consumed_vetkd_count(), 2);
+        assert_eq!(vault.consumed_tkd_count(), 2);
         Ok::<_, String>(())
     })?;
     println!(
@@ -605,7 +605,7 @@ fn main() -> Check {
         .ok_or("use python3 -B scripts/accept_threshold_light.py")?;
     match case.as_str() {
         "sign" => sign(),
-        "vetkd" => derive_key(),
+        "tkd" => derive_key(),
         "pair" => pair(),
         "recovery" => recovery(),
         "network" => network(),

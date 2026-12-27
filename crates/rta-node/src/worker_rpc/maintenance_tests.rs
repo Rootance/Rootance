@@ -18,10 +18,10 @@ use commonware_runtime::{deterministic, Supervisor as _};
 use commonware_utils::iter::NonEmpty;
 use rta_core::{
     chain_kernel::{PasskeyCredential, Chain},
-    pq_vetkd::{
+    pq_tkd::{
         lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose},
         protocol::epoch_pair_commitment,
-        ReplicaVetKdShare,
+        ReplicaTkdShare,
     },
     system_ops::SystemOp,
 };
@@ -41,9 +41,9 @@ pub(crate) fn template() -> GenesisTemplate {
 }
 
 pub(crate) fn record(
-    shares: &BTreeMap<u32, ReplicaVetKdShare>,
+    shares: &BTreeMap<u32, ReplicaTkdShare>,
     generation: u64,
-) -> VetKdMasterRecord {
+) -> TkdMasterRecord {
     let share = &shares[&1];
     let id = Id::new(share.mpk.master_key_id().unwrap());
     let purpose = Purpose::UtcLong {
@@ -66,7 +66,7 @@ pub(crate) fn record(
             pairs.insert((i, j), Id::new(root));
         }
     }
-    VetKdMasterRecord {
+    TkdMasterRecord {
         master_key_id: id,
         generation,
         purpose,
@@ -139,7 +139,7 @@ pub(crate) async fn certified_worker(
     ctx: deterministic::Context,
     mut genesis: GenesisTemplate,
     next: &SignerVaultData,
-    records: Vec<VetKdMasterRecord>,
+    records: Vec<TkdMasterRecord>,
     dir: &Path,
 ) -> CertifiedWorker {
     let sk = MlDsa65PrivateKey::from_seed_bytes([121; 32]);
@@ -186,10 +186,10 @@ pub(crate) async fn certified_worker(
         members.insert(node, account);
     }
     let state = CommitteeEpochState {
-        key_slot: Slot::VetKd,
+        key_slot: Slot::Tkd,
         epoch: next.epoch,
         threshold: records[0].mpk.threshold,
-        public_key_bytes: cbor2::to_canonical_vec(genesis.vetkd_mpk.as_ref())
+        public_key_bytes: cbor2::to_canonical_vec(genesis.tkd_mpk.as_ref())
             .unwrap()
             .into(),
         members,
@@ -204,19 +204,19 @@ pub(crate) async fn certified_worker(
             .collect(),
         active_signing_disputes: BTreeMap::new(),
     };
-    chain.committee_epochs.insert(Slot::VetKd, state.clone());
+    chain.committee_epochs.insert(Slot::Tkd, state.clone());
     chain.threshold_accounting.signed_genesis = true;
     chain.threshold_accounting.ceremonies.insert(
-        Slot::VetKd,
+        Slot::Tkd,
         rta_core::threshold::CeremonyState {
             active_epoch: next.epoch,
             sequence: next.epoch,
             passed_rotation: None,
         },
     );
-    let mut directory = VetKdDirectorySummary {
+    let mut directory = TkdDirectorySummary {
         version: 1,
-        rho_a: genesis.vetkd_mpk.rho_a,
+        rho_a: genesis.tkd_mpk.rho_a,
         ..Default::default()
     };
     let mut pool_outputs = BTreeMap::new();
@@ -224,7 +224,7 @@ pub(crate) async fn certified_worker(
         let committee = rec.order_committee(&state).unwrap();
         let output = pool::pool_output(&committee, &committee.share_commitments).unwrap();
         pool_outputs.insert(*rec.master_key_id, *output);
-        directory.entries.push(VetKdDirectoryEntry {
+        directory.entries.push(TkdDirectoryEntry {
             master_key_id: rec.master_key_id,
             generation: rec.generation,
             purpose: rec.purpose,
@@ -232,9 +232,9 @@ pub(crate) async fn certified_worker(
             mpk_digest: rec.mpk.mpk_digest,
             activated_epoch: rec.activated_epoch,
         });
-        chain.vetkd_masters.insert(*rec.master_key_id, rec);
+        chain.tkd_masters.insert(*rec.master_key_id, rec);
     }
-    chain.vetkd_directory = Some(directory);
+    chain.tkd_directory = Some(directory);
     genesis.set_genesis_state_from_chain(&mut chain);
     let parent = digest_bytes(&genesis.genesis_digest());
     genesis.trust = Some(Arc::new(crate::genesis::Trust {
@@ -328,7 +328,7 @@ pub(crate) async fn certified_worker(
         )
         .unwrap();
     store.commit_entry(&mut entry, &delta).await.unwrap();
-    let (height, proofs) = store.threshold_proofs(Slot::VetKd, 0, None).await.unwrap();
+    let (height, proofs) = store.threshold_proofs(Slot::Tkd, 0, None).await.unwrap();
     let bundle = cbor2::to_canonical_vec(&ProofBundle {
         height,
         packet: packet.into(),
@@ -368,7 +368,7 @@ pub(crate) async fn certified_worker(
                     "application/cbor",
                     &cbor2::to_canonical_vec(&report).unwrap(),
                 );
-            } else if req.path == format!("/rpc/threshold/proofs/{}/0", Slot::VetKd.tag_byte()) {
+            } else if req.path == format!("/rpc/threshold/proofs/{}/0", Slot::Tkd.tag_byte()) {
                 write_http_response(s, 200, "OK", "application/cbor", &bundle);
             } else {
                 write_http_response(s, 404, "Not Found", "text/plain", b"");
@@ -381,7 +381,7 @@ pub(crate) async fn certified_worker(
         http,
         genesis,
         scheme: MlDsa65SimplexScheme::verifier(default_simplex_namespace(), pins),
-        dev_vetkd: None,
+        dev_tkd: None,
         validators: vec![(pk, address)],
         peers: BTreeMap::new(),
         successor_peers: BTreeMap::new(),

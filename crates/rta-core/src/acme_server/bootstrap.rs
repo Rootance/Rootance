@@ -18,7 +18,7 @@ pub fn start_networked_qtn_acme_cluster(
 
 /// Ensures a cross-process read-only genesis template directory exists under `temp_dir()` so
 /// isolated `cargo nextest` test processes reuse the same verified `11-of-16` Root + `9-of-13`
-/// ICA/vetKD `0o600` vaults and genesis certificates without repeating DKG and Root MPC ceremonies.
+/// ICA/TKD `0o600` vaults and genesis certificates without repeating DKG and Root MPC ceremonies.
 fn ensure_cached_test_genesis_template_dir() -> Result<PathBuf, String> {
     struct LockGuard(PathBuf);
     impl Drop for LockGuard {
@@ -63,7 +63,7 @@ fn ensure_cached_test_genesis_template_dir() -> Result<PathBuf, String> {
                     default_http01_port: 19999,
                     data_dir: Some(staging.clone()),
                     initial_presig_bundles: 0,
-                    vetkd_pool_slots: 16,
+                    tkd_pool_slots: 16,
                     eager_initial_crls: false,
                     ..GatewayConfig::devnet_local()
                 };
@@ -108,7 +108,7 @@ fn ensure_cached_test_genesis_template_dir() -> Result<PathBuf, String> {
 }
 
 /// Fast test launcher backed by a cross-process read-only genesis template (`11-of-16` Root &
-/// `9-of-13` ICA/vetKD live TCP daemons, ephemeral in-memory WAL/state per test process).
+/// `9-of-13` ICA/TKD live TCP daemons, ephemeral in-memory WAL/state per test process).
 #[doc(hidden)]
 pub fn start_cached_test_qtn_acme_cluster(
     bind_addr: &str,
@@ -253,11 +253,11 @@ struct PersistedCommitteeDirectoryCbor {
     #[cbor(key = 3)]
     ica_transcript: PersistedCommitteeTranscriptCbor,
     #[cbor(key = 4)]
-    vetkd_mpk: VetKdIbeMasterPublicKeyV3,
+    tkd_mpk: TkdIbeMasterPublicKeyV3,
     #[cbor(key = 5)]
-    vetkd_epoch: u64,
+    tkd_epoch: u64,
     #[cbor(key = 6)]
-    vetkd_anchor_comms: BTreeMap<NodeId, ByteArray<32>>,
+    tkd_anchor_comms: BTreeMap<NodeId, ByteArray<32>>,
 }
 
 /// Per-replica isolated `0o600` vault file (`<data_dir>/replicas/{root,ica}-replica-{id}.cbor`,
@@ -287,9 +287,9 @@ struct PersistedLocalReplicaVaultCbor {
     #[cbor(key = 11)]
     mldsa_pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
     #[cbor(key = 12)]
-    vetkd_mp12_payload: Option<ByteBuf>,
+    tkd_mp12_payload: Option<ByteBuf>,
     #[cbor(key = 13)]
-    vetkd_pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
+    tkd_pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
 }
 
 impl Drop for PersistedLocalReplicaVaultCbor {
@@ -301,10 +301,10 @@ impl Drop for PersistedLocalReplicaVaultCbor {
         for s in self.mldsa_pairwise_seeds.values_mut() {
             (**s).zeroize();
         }
-        if let Some(ref mut raw) = self.vetkd_mp12_payload {
+        if let Some(ref mut raw) = self.tkd_mp12_payload {
             raw.as_mut().zeroize();
         }
-        for s in self.vetkd_pairwise_seeds.values_mut() {
+        for s in self.tkd_pairwise_seeds.values_mut() {
             (**s).zeroize();
         }
     }
@@ -316,11 +316,11 @@ impl PersistedLocalReplicaVaultCbor {
         generation: u64,
         rep: &ReplicaState,
         identity: &ReplicaTransportIdentity,
-        vetkd: Option<&crate::pq_vetkd::ReplicaVetKdShare>,
+        tkd: Option<&crate::pq_tkd::ReplicaTkdShare>,
     ) -> Self {
-        let (vetkd_mp12_payload, vetkd_pairwise_seeds) = match vetkd {
+        let (tkd_mp12_payload, tkd_pairwise_seeds) = match tkd {
             Some(vs) => {
-                let mut raw = vetkd_share_to_vault_bytes(vs);
+                let mut raw = tkd_share_to_vault_bytes(vs);
                 let payload = ByteBuf::from(std::mem::take(&mut *raw));
                 let seeds = vs
                     .prf_book
@@ -349,8 +349,8 @@ impl PersistedLocalReplicaVaultCbor {
                 .iter()
                 .map(|(&peer, &s)| (peer, ByteArray::new(s)))
                 .collect(),
-            vetkd_mp12_payload,
-            vetkd_pairwise_seeds,
+            tkd_mp12_payload,
+            tkd_pairwise_seeds,
         }
     }
 
@@ -359,12 +359,12 @@ impl PersistedLocalReplicaVaultCbor {
         expected_node_id: NodeId,
         expected_slot: ThresholdKeySlot,
         transcript: &PqKeyTranscript,
-        vetkd_opt: Option<(&VetKdIbeMasterPublicKeyV3, u64, &[u8; 32])>,
+        tkd_opt: Option<(&TkdIbeMasterPublicKeyV3, u64, &[u8; 32])>,
     ) -> Result<
         (
             ReplicaState,
             ReplicaTransportIdentity,
-            Option<crate::pq_vetkd::ReplicaVetKdShare>,
+            Option<crate::pq_tkd::ReplicaTkdShare>,
         ),
         String,
     > {
@@ -435,20 +435,20 @@ impl PersistedLocalReplicaVaultCbor {
             kem_ek_bytes,
             kem_dk_bytes,
         };
-        let vetkd_share = match vetkd_opt {
+        let tkd_share = match tkd_opt {
             Some((mpk, vet_epoch, expected_anchor)) => {
                 let raw = self
-                    .vetkd_mp12_payload
+                    .tkd_mp12_payload
                     .as_ref()
-                    .ok_or_else(|| "REPLICA_VAULT_MISSING_VETKD_PAYLOAD".to_string())?;
+                    .ok_or_else(|| "REPLICA_VAULT_MISSING_TKD_PAYLOAD".to_string())?;
                 let prf = PairwisePrfBook {
                     peer_seeds: self
-                        .vetkd_pairwise_seeds
+                        .tkd_pairwise_seeds
                         .iter()
                         .map(|(&peer, s)| (peer, **s))
                         .collect(),
                 };
-                let vs = vetkd_share_from_vault_bytes(
+                let vs = tkd_share_from_vault_bytes(
                     expected_node_id,
                     vet_epoch,
                     mpk,
@@ -460,7 +460,7 @@ impl PersistedLocalReplicaVaultCbor {
                     .anchor_commitment(vet_epoch, expected_node_id)?;
                 if !ct_eq_bytes(&anchor_com, expected_anchor) {
                     return Err(format!(
-                        "REPLICA_VAULT_VETKD_ANCHOR_MISMATCH for replica #{}",
+                        "REPLICA_VAULT_TKD_ANCHOR_MISMATCH for replica #{}",
                         expected_node_id
                     ));
                 }
@@ -468,7 +468,7 @@ impl PersistedLocalReplicaVaultCbor {
             }
             None => None,
         };
-        Ok((rep, identity, vetkd_share))
+        Ok((rep, identity, tkd_share))
     }
 }
 
@@ -656,14 +656,14 @@ pub fn start_gateway_with_config(
 ) -> Result<(SocketAddr, Arc<Mutex<AcmeGatewayState>>, GatewayShutdownHandle), String> {
     if !config.dev_simulation_acknowledged {
         return Err(
-            "SECURITY_BOUNDARY: single-host rta-core simulator derives Root/ICA ML-DSA-65 and PQ-vetKD \
+            "SECURITY_BOUNDARY: single-host rta-core simulator derives Root/ICA ML-DSA-65 and PQ-TKD \
              trapdoor keys from genesis_seed; pass --dev (or GatewayConfig::devnet_local) to acknowledge \
              isolated development simulation"
                 .into(),
         );
     }
     eprintln!(
-        "[rta-core] [DEV-SIMULATION-ONLY] Single-host simulator active: Root/ICA ML-DSA-65 & PQ-vetKD \
+        "[rta-core] [DEV-SIMULATION-ONLY] Single-host simulator active: Root/ICA ML-DSA-65 & PQ-TKD \
          trapdoor shares in this process derive from genesis_seed. Use multi-host rta-validator + \
          rta-signer + rta-gateway for non-simulation deployments."
     );
@@ -754,9 +754,9 @@ pub fn start_gateway_with_config(
     let (
         root_transcript,
         ica_transcript,
-        vetkd_mpk,
-        vetkd_epoch,
-        vetkd_anchor_comms,
+        tkd_mpk,
+        tkd_epoch,
+        tkd_anchor_comms,
         root_p2p_cluster,
         p2p_cluster,
         min_next_root_bundle_id,
@@ -764,10 +764,10 @@ pub fn start_gateway_with_config(
     ) = if let (Some(dir), Some(dir_meta)) = (vault_source_dir, loaded_dir_opt) {
         let root_tr = dir_meta.root_transcript.try_into_native()?;
         let ica_tr = dir_meta.ica_transcript.try_into_native()?;
-        let v_mpk = dir_meta.vetkd_mpk;
-        let v_epoch = dir_meta.vetkd_epoch;
+        let v_mpk = dir_meta.tkd_mpk;
+        let v_epoch = dir_meta.tkd_epoch;
         let v_anchors: BTreeMap<NodeId, [u8; 32]> = dir_meta
-            .vetkd_anchor_comms
+            .tkd_anchor_comms
             .into_iter()
             .map(|(id, com)| (id, *com))
             .collect();
@@ -807,14 +807,14 @@ pub fn start_gateway_with_config(
         let mut node_addrs = BTreeMap::new();
         let mut node_auth_pks = BTreeMap::new();
         let mut min_ica_bid = 1u64;
-        let mut min_next_vetkd_slot = 0u64;
+        let mut min_next_tkd_slot = 0u64;
         for id in 1..=(ica_tr.num_parties as u32) {
             let vp = replica_vault_path(dir, "ica", id);
             let vault_cbor = load_cbor_if_exists::<PersistedLocalReplicaVaultCbor>(&vp)?
                 .ok_or_else(|| format!("missing ICA replica vault {}", vp.display()))?;
             let expected_anchor = v_anchors
                 .get(&id)
-                .ok_or_else(|| format!("missing vetKD anchor commitment for replica #{id}"))?;
+                .ok_or_else(|| format!("missing TKD anchor commitment for replica #{id}"))?;
             let (rep_secret, identity, vet_secret) = vault_cbor.into_verified_native(
                 id,
                 ThresholdKeySlot::Ica,
@@ -828,7 +828,7 @@ pub fn start_gateway_with_config(
                     min_ica_bid = min_ica_bid.max(max_b.saturating_add(1));
                 }
                 for &(_ep, sl) in &slots {
-                    min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
+                    min_next_tkd_slot = min_next_tkd_slot.max(sl.saturating_add(1));
                 }
             }
             let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
@@ -854,11 +854,11 @@ pub fn start_gateway_with_config(
             node_auth_pks,
             coord_sk_bytes,
         ));
-        ica_cluster.configure_vetkd_verifier(
+        ica_cluster.configure_tkd_verifier(
             v_mpk.clone(),
             v_epoch,
             v_anchors.clone(),
-            min_next_vetkd_slot,
+            min_next_tkd_slot,
         );
         (
             root_tr,
@@ -884,26 +884,26 @@ pub fn start_gateway_with_config(
             13,
             &mut subseed_rng(&genesis_seed, "pki/ica-apac-g1"),
         );
-        let vetkd_prf =
-            setup_pairwise_prf_network(13, &mut subseed_rng(&genesis_seed, "vetkd/pairwise-prf"));
-        let vetkd_ids: Vec<NodeId> = (1..=13).collect();
-        let (v_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg_with_ids(
+        let tkd_prf =
+            setup_pairwise_prf_network(13, &mut subseed_rng(&genesis_seed, "tkd/pairwise-prf"));
+        let tkd_ids: Vec<NodeId> = (1..=13).collect();
+        let (v_mpk, mut tkd_rep_shares) = run_pq_tkd_dkg_with_ids(
             1,
             9,
-            &vetkd_ids,
-            config.vetkd_pool_slots.max(1),
-            &vetkd_prf,
-            &mut subseed_rng(&genesis_seed, "vetkd/dkg-9-of-13"),
+            &tkd_ids,
+            config.tkd_pool_slots.max(1),
+            &tkd_prf,
+            &mut subseed_rng(&genesis_seed, "tkd/dkg-9-of-13"),
         )?;
 
         let mut v_anchors = BTreeMap::new();
         let mut v_epoch = 1u64;
-        for (&id, vs) in &vetkd_rep_shares {
+        for (&id, vs) in &tkd_rep_shares {
             v_epoch = vs.epoch;
             let com = vs
                 .public_anchor
                 .anchor_commitment(vs.epoch, id)
-                .map_err(|e| format!("compute vetKD anchor commitment for replica #{id}: {e}"))?;
+                .map_err(|e| format!("compute TKD anchor commitment for replica #{id}: {e}"))?;
             v_anchors.insert(id, com);
         }
 
@@ -946,10 +946,10 @@ pub fn start_gateway_with_config(
         let mut node_addrs = BTreeMap::new();
         let mut node_auth_pks = BTreeMap::new();
         let mut min_ica_bid = 1u64;
-        let mut min_next_vetkd_slot = 0u64;
+        let mut min_next_tkd_slot = 0u64;
         for id in 1..=(ica_tr.num_parties as u32) {
             let rep_secret = ica_replicas.remove(&id).unwrap();
-            let vet_secret = vetkd_rep_shares.remove(&id);
+            let vet_secret = tkd_rep_shares.remove(&id);
             let identity = ReplicaTransportIdentity::generate()?;
             if let Some(ref dir) = config.data_dir {
                 let vault_cbor = PersistedLocalReplicaVaultCbor::from_native(
@@ -968,7 +968,7 @@ pub fn start_gateway_with_config(
                     min_ica_bid = min_ica_bid.max(max_b.saturating_add(1));
                 }
                 for &(_ep, sl) in &slots {
-                    min_next_vetkd_slot = min_next_vetkd_slot.max(sl.saturating_add(1));
+                    min_next_tkd_slot = min_next_tkd_slot.max(sl.saturating_add(1));
                 }
             }
             let (sock, auth_pk) = try_spawn_replica_tcp_daemon_with_identity_on(
@@ -985,8 +985,8 @@ pub fn start_gateway_with_config(
         }
 
         assert!(
-            root_replicas.is_empty() && ica_replicas.is_empty() && vetkd_rep_shares.is_empty(),
-            "Gateway MUST hold zero Root CA, zero ICA, and zero PQ-vetKD secret shares"
+            root_replicas.is_empty() && ica_replicas.is_empty() && tkd_rep_shares.is_empty(),
+            "Gateway MUST hold zero Root CA, zero ICA, and zero PQ-TKD secret shares"
         );
 
         if let Some(ref dir) = config.data_dir {
@@ -994,9 +994,9 @@ pub fn start_gateway_with_config(
                 schema_version: STORAGE_SCHEMA_VERSION,
                 root_transcript: PersistedCommitteeTranscriptCbor::from_native(&root_tr),
                 ica_transcript: PersistedCommitteeTranscriptCbor::from_native(&ica_tr),
-                vetkd_mpk: v_mpk.clone(),
-                vetkd_epoch: v_epoch,
-                vetkd_anchor_comms: v_anchors
+                tkd_mpk: v_mpk.clone(),
+                tkd_epoch: v_epoch,
+                tkd_anchor_comms: v_anchors
                     .iter()
                     .map(|(&id, &com)| (id, ByteArray::new(com)))
                     .collect(),
@@ -1014,11 +1014,11 @@ pub fn start_gateway_with_config(
             node_auth_pks,
             coord_sk_bytes,
         ));
-        ica_cluster.configure_vetkd_verifier(
+        ica_cluster.configure_tkd_verifier(
             v_mpk.clone(),
             v_epoch,
             v_anchors.clone(),
-            min_next_vetkd_slot,
+            min_next_tkd_slot,
         );
         (
             root_tr,
@@ -1032,7 +1032,7 @@ pub fn start_gateway_with_config(
             min_ica_bid,
         )
     };
-    let _ = (vetkd_epoch, vetkd_anchor_comms);
+    let _ = (tkd_epoch, tkd_anchor_comms);
 
     let root_pk_bytes = root_transcript.pk_bytes;
     let root_ski = compute_ski_20(&root_pk_bytes);
@@ -1096,7 +1096,7 @@ pub fn start_gateway_with_config(
         ica_ski,
         genesis_certs.root_cert_der,
         genesis_certs.ica_cert_der,
-        vetkd_mpk,
+        tkd_mpk,
         VecDeque::new(),
     );
     chain.next_bundle_id = chain.next_bundle_id.max(min_next_ica_bundle_id);
@@ -1417,10 +1417,10 @@ pub fn start_gateway_with_config(
         root_crl_this_update_unix: 0,
         last_crl_number: 0,
         block_consensus_sigs: BTreeMap::new(),
-        next_vetkd_session: 1,
-        inflight_vetkd_gas: BTreeMap::new(),
+        next_tkd_session: 1,
+        inflight_tkd_gas: BTreeMap::new(),
         inflight_public_timelocks: BTreeSet::new(),
-        vetkd_http_jobs: VetKdHttpJobTable::default(),
+        tkd_http_jobs: TkdHttpJobTable::default(),
         cached_v8_proof_index: Mutex::new(None),
         sponsor_accounts,
         blocks: genesis_blocks,
@@ -1437,7 +1437,7 @@ pub fn start_gateway_with_config(
         metrics_http_requests: 0,
         metrics_certs_issued: 0,
         metrics_certs_revoked: 0,
-        metrics_vetkd_derived: 0,
+        metrics_tkd_derived: 0,
         rng: os_rng,
         wal_tracker: Mutex::new(GatewayWalTracker::default()),
         shutdown_handle: None,
@@ -1448,11 +1448,11 @@ pub fn start_gateway_with_config(
         state.last_crl_number = snap.last_crl_number;
         state.crl_this_update_unix = snap.crl_this_update_unix;
         state.mtc_window_id = snap.mtc_window_id;
-        state.next_vetkd_session = snap.next_vetkd_session;
+        state.next_tkd_session = snap.next_tkd_session;
         state
             .chain
             .p2p_cluster
-            .advance_min_vetkd_perturb_slot(snap.next_vetkd_session.saturating_sub(1));
+            .advance_min_tkd_perturb_slot(snap.next_tkd_session.saturating_sub(1));
         state.blocks = snap.blocks;
         state.accounts = snap
             .accounts

@@ -36,7 +36,7 @@
 					class="mt-5 flex list-none flex-wrap items-center gap-x-[26px] gap-y-3.5 p-0 max-[48rem]:mt-3 max-[48rem]:gap-x-5 max-[48rem]:gap-y-2"
 				>
 					<li>
-						<a href={docUrl('pq-vetkd', locale)} class={linkCls}>
+						<a href={docUrl('pq-tkd', locale)} class={linkCls}>
 							<span>{m.arch.keys}</span>
 							<ArrowUpRight class="text-slate" />
 						</a>

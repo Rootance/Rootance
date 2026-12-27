@@ -5,7 +5,7 @@ use rta_core::acme_server::{
     start_gateway_with_config, start_networked_qtn_acme_cluster, GatewayConfig,
 };
 use rta_core::chain_kernel::{
-    compute_kernel_vetkd_scope, derive_account_id, sign_passkey_tx, verify_finalized_block,
+    compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx, verify_finalized_block,
     CosePasskeyAlg, PasskeyCredential, SystemPrimitivePayload, ThresholdSyscallReceipt,
     ACCOUNT_STAKE_BOND_UQTN, MICRO_QTN,
 };
@@ -18,8 +18,8 @@ use rta_core::mtc_plants::{
     TRACK_A_MAX_SERIAL,
 };
 use rta_core::pki_chain::{DAcmeReplicaAttestation, PkiBlockchain};
-use rta_core::pq_vetkd::{
-    client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
+use rta_core::pq_tkd::{
+    client_decrypt_with_tkd_share, generate_transport_keypair, pq_tkd_encrypt,
 };
 use rta_core::ring::os_seeded_rng;
 use rta_core::system_ops::SystemOp;
@@ -329,7 +329,7 @@ fn run_v4_simulation() {
     println!("==========================================================================================");
     println!(" Rootance (rta-core v0.5.0 — Devnet Prototype, NOT for production)");
     println!(" Domain: rootance.org · GitHub: github.com/Rootance/rootance");
-    println!(" Features: PoS-BFT · CBOR/COSE (RFC 8949/9052/9964) · >=128b PQ · ZK-vetKD · Dynamic UTC");
+    println!(" Features: PoS-BFT · CBOR/COSE (RFC 8949/9052/9964) · >=128b PQ · ZK-TKD · Dynamic UTC");
     println!("==========================================================================================\n");
 
     export_webpki_and_mtc_artifacts();
@@ -416,9 +416,9 @@ fn run_v4_simulation() {
         })
         .unwrap();
 
-    let sealed_ct = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
-        &compute_kernel_vetkd_scope("timelock-seal"),
+    let sealed_ct = pq_tkd_encrypt(
+        &chain.tkd_mpk,
+        &compute_kernel_tkd_scope("timelock-seal"),
         "unlock_height:5",
         b"WinningSealedBid:88800_QTN_for_rootance.org",
         &mut rng,
@@ -591,7 +591,7 @@ fn run_v4_simulation() {
         );
     }
 
-    let ThresholdSyscallReceipt::VetKdDerived {
+    let ThresholdSyscallReceipt::TkdDerived {
         enforced_scope,
         aggregated_share,
         ..
@@ -600,7 +600,7 @@ fn run_v4_simulation() {
         panic!("expected timelock receipt in Block #6");
     };
     let decrypted_bid =
-        client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &alice_tsk, &sealed_ct, aggregated_share)
+        client_decrypt_with_tkd_share(&chain.tkd_mpk, &alice_tsk, &sealed_ct, aggregated_share)
             .unwrap();
 
     println!("\n------------------------------------------------------------------------------------------");
@@ -652,7 +652,7 @@ fn run_v4_simulation() {
         chain.gas_rate.reserve_rate_uqtn as f64 / 1e6,
         chain.gas_rate.target_gas_per_window,
     );
-    println!("  ZK-vetKD Ciphertext (packed)  : {} B | AggShare (packed): {} B", sealed_ct.compact_wire_bytes(), aggregated_share.compact_wire_bytes());
+    println!("  ZK-TKD Ciphertext (packed)  : {} B | AggShare (packed): {} B", sealed_ct.compact_wire_bytes(), aggregated_share.compact_wire_bytes());
     println!("  Min PoS Bond Reference        : {:.0} QTN (14-day cooldown; earns R_base, zero free Gas)", ACCOUNT_STAKE_BOND_UQTN as f64 / 1e6);
     println!("==========================================================================================");
 }
@@ -679,7 +679,7 @@ SERVE OPTIONS (secure defaults: public-DNS HTTP-01 + SSRF guard, no faucet, no g
   --target-gas-per-window <GAS> Initial 1-hour window Gas target on fresh genesis (default: 10000)
   --sponsor-eab <KID:SECRET>    Register an RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
 
-LOCAL DEVELOPMENT ONLY (never on a network-reachable node; all single-host Root/ICA & vetKD keys derive from genesis_seed):
+LOCAL DEVELOPMENT ONLY (never on a network-reachable node; all single-host Root/ICA & TKD keys derive from genesis_seed):
   --dev-single-host-direct-sign  Explicitly enable the isolated single-host development signer (requires --dev)
   --dev                         Acknowledge single-host dev simulation + enable --loopback-http01 --enable-faucet --auto-fund --devnet-sponsor
   --loopback-http01             Validate HTTP-01 against 127.0.0.1:<http01-port> for ANY domain
@@ -689,7 +689,7 @@ LOCAL DEVELOPMENT ONLY (never on a network-reachable node; all single-host Root/
   --devnet-sponsor              Register the publicly known `devnet-sponsor-1` EAB secret
   (legacy no-ops kept for compatibility: --public-http01, --strict-billing, --no-faucet)
 
-TIP: Use `rta-cli --help` to manage Passkey keys, stake, submit CBOR/COSE txs, verify MTC & run vetKD."#
+TIP: Use `rta-cli --help` to manage Passkey keys, stake, submit CBOR/COSE txs, verify MTC & run TKD."#
     );
 }
 
@@ -825,7 +825,7 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
     if !direct_sign || !dev_mode {
         return Err(
             "the single-host simulator requires BOTH --dev-single-host-direct-sign AND --dev \
-             (all single-host Root/ICA ML-DSA-65 and PQ-vetKD keys derive from genesis_seed)"
+             (all single-host Root/ICA ML-DSA-65 and PQ-TKD keys derive from genesis_seed)"
                 .into(),
         );
     }

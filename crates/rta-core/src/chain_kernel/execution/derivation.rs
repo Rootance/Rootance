@@ -36,11 +36,11 @@ impl Chain {
                 ciphertext,
                 tpk,
             } => {
-                validate_vetkd_identity_suffix(identity_suffix)?;
-                let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
+                validate_tkd_identity_suffix(identity_suffix)?;
+                let enforced_scope = compute_kernel_tkd_scope("dmsg-vault");
                 let bound_id = format!("{}:{}", tx.sender, identity_suffix);
-                validate_vetkd_request(
-                    &self.vetkd_mpk,
+                validate_tkd_request(
+                    &self.tkd_mpk,
                     &enforced_scope,
                     &bound_id,
                     ciphertext,
@@ -58,17 +58,17 @@ impl Chain {
                         new_height, unlock_height
                     ));
                 }
-                let enforced_scope = compute_kernel_vetkd_scope("timelock-seal");
+                let enforced_scope = compute_kernel_tkd_scope("timelock-seal");
                 let bound_id = format!("unlock_height:{}", unlock_height);
-                validate_vetkd_request(
-                    &self.vetkd_mpk,
+                validate_tkd_request(
+                    &self.tkd_mpk,
                     &enforced_scope,
                     &bound_id,
                     ciphertext,
                     tpk,
                 )?;
             }
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            SystemPrimitivePayload::DeriveTkdIdentityKey {
                 app_read_deps,
                 scope,
                 sub_identity,
@@ -76,13 +76,13 @@ impl Chain {
                 dacme_attestations,
             } => {
                 scope.validate_app_deps(app_read_deps)?;
-                let norm_sub = crate::pq_vetkd::normalize_vetkd_sub_identity(scope, sub_identity);
-                validate_vetkd_identity_suffix(norm_sub)?;
-                let _ = self.vetkd_mpk.master_key_id()?;
+                let norm_sub = crate::pq_tkd::normalize_tkd_sub_identity(scope, sub_identity);
+                validate_tkd_identity_suffix(norm_sub)?;
+                let _ = self.tkd_mpk.master_key_id()?;
                 tpk.validate()
                     .map_err(|e| format!("INVALID_TRANSPORT_PUBLIC_KEY: {e}"))?;
                 match scope {
-                    VetKdIdentityScope::AppStateGuarded { .. } => {
+                    TkdIdentityScope::AppStateGuarded { .. } => {
                         if !simplex || !dacme_attestations.is_empty() {
                             return Err(
                                 "application extraction requires a Simplex order without dACME"
@@ -103,7 +103,7 @@ impl Chain {
                             staged.qvsp,
                             new_height,
                             master,
-                            staged.accounting.vetkd_active(),
+                            staged.accounting.tkd_active(),
                         )?;
                         app.check_overlay(
                             staged.qvsp,
@@ -115,21 +115,21 @@ impl Chain {
                             &staged.maps.smt.records,
                         )?;
                     }
-                    VetKdIdentityScope::AccountPrivate { owner } => {
+                    TkdIdentityScope::AccountPrivate { owner } => {
                         if owner.is_system_reserved() || *owner != tx.sender {
                             return Err(format!(
-                                "VETKD_UNAUTHORIZED_ACCOUNT_SCOPE: sender {} != AccountPrivate owner {}",
+                                "TKD_UNAUTHORIZED_ACCOUNT_SCOPE: sender {} != AccountPrivate owner {}",
                                 tx.sender, owner
                             ));
                         }
                         if !dacme_attestations.is_empty() {
                             return Err(
-                                "VETKD_UNEXPECTED_DACME_EVIDENCE: AccountPrivate scope does not accept dACME attestations"
+                                "TKD_UNEXPECTED_DACME_EVIDENCE: AccountPrivate scope does not accept dACME attestations"
                                     .into(),
                             );
                         }
                     }
-                    VetKdIdentityScope::VerifiedDomain { identity_uri } => {
+                    TkdIdentityScope::VerifiedDomain { identity_uri } => {
                         if dacme_attestations.len() > MAX_DACME_ATTESTATIONS_PER_TX {
                             return Err(format!(
                                 "DACME_REJECTED: at most {} attestations per transaction",
@@ -156,7 +156,7 @@ impl Chain {
                             })
                             .cloned()
                             .collect();
-                        authorize_vetkd_verified_domain_extraction_at_time(
+                        authorize_tkd_verified_domain_extraction_at_time(
                             &staged.maps.identities,
                             &staged.maps.smt.records,
                             identity_uri,
@@ -194,10 +194,10 @@ impl Chain {
                             tx_dirty.dacme_attestations.insert(d);
                         }
                     }
-                    VetKdIdentityScope::TimeLock { unlock_height } => {
+                    TkdIdentityScope::TimeLock { unlock_height } => {
                         if !dacme_attestations.is_empty() {
                             return Err(
-                                "VETKD_UNEXPECTED_DACME_EVIDENCE: TimeLock scope does not accept dACME attestations"
+                                "TKD_UNEXPECTED_DACME_EVIDENCE: TimeLock scope does not accept dACME attestations"
                                     .into(),
                             );
                         }
@@ -208,10 +208,10 @@ impl Chain {
                             ));
                         }
                     }
-                    VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
+                    TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
                         if !dacme_attestations.is_empty() {
                             return Err(
-                                "VETKD_UNEXPECTED_DACME_EVIDENCE: TimeLockUnixSec scope does not accept dACME attestations"
+                                "TKD_UNEXPECTED_DACME_EVIDENCE: TimeLockUnixSec scope does not accept dACME attestations"
                                     .into(),
                             );
                         }
@@ -226,10 +226,10 @@ impl Chain {
                         // on-chain so an attacker cannot repeatedly extract the same public
                         // key or drain the epoch perturbation pool.
                         if norm_sub.is_empty()
-                            || norm_sub == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
+                            || norm_sub == crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
                         {
                             let enforced_scope = scope.canonical_scope_for_chain(&self.chain_id);
-                            let (pub_tpk, _) = crate::pq_vetkd::derive_public_transport_keypair(
+                            let (pub_tpk, _) = crate::pq_tkd::derive_public_transport_keypair(
                                 &self.chain_id,
                                 &enforced_scope,
                                 norm_sub,
@@ -271,7 +271,7 @@ impl Chain {
                                         q_key == registered_key
                                             && matches!(
                                                 q,
-                                                QueuedThresholdSyscall::VetKdDerive {
+                                                QueuedThresholdSyscall::TkdDerive {
                                                     enforced_scope: q_scope,
                                                     identity: q_id,
                                                     tpk: q_tpk,
@@ -290,9 +290,9 @@ impl Chain {
                             }
                         }
                     }
-                    VetKdIdentityScope::BeaconRound { .. } => {
+                    TkdIdentityScope::BeaconRound { .. } => {
                         return Err(
-                            "VETKD_RESERVED_BEACON_SCOPE: BeaconRound keys are extracted exclusively by L1 StrongBeacon consensus"
+                            "TKD_RESERVED_BEACON_SCOPE: BeaconRound keys are extracted exclusively by L1 StrongBeacon consensus"
                                 .into(),
                         );
                     }
@@ -322,9 +322,9 @@ impl Chain {
             } => {
                 let call_id = allocate_call_id(&mut staged.next_call_id)?;
                 tx_dirty.syscalls.insert(call_id);
-                let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
+                let enforced_scope = compute_kernel_tkd_scope("dmsg-vault");
                 let bound_id = format!("{}:{}", tx.sender, identity_suffix);
-                staged.queued.push(QueuedThresholdSyscall::VetKdDerive {
+                staged.queued.push(QueuedThresholdSyscall::TkdDerive {
                     app_guard_deps: Vec::new(),
                     call_id,
                     enqueued_height: new_height,
@@ -344,9 +344,9 @@ impl Chain {
             } => {
                 let call_id = allocate_call_id(&mut staged.next_call_id)?;
                 tx_dirty.syscalls.insert(call_id);
-                let enforced_scope = compute_kernel_vetkd_scope("timelock-seal");
+                let enforced_scope = compute_kernel_tkd_scope("timelock-seal");
                 let bound_id = format!("unlock_height:{}", unlock_height);
-                staged.queued.push(QueuedThresholdSyscall::VetKdDerive {
+                staged.queued.push(QueuedThresholdSyscall::TkdDerive {
                     app_guard_deps: Vec::new(),
                     call_id,
                     enqueued_height: new_height,
@@ -359,7 +359,7 @@ impl Chain {
                     execution: None,
                 });
             }
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            SystemPrimitivePayload::DeriveTkdIdentityKey {
                 app_read_deps,
                 scope,
                 sub_identity,
@@ -370,9 +370,9 @@ impl Chain {
                 tx_dirty.syscalls.insert(call_id);
                 let enforced_scope = scope.canonical_scope_for_chain(&self.chain_id);
                 let normalized_identity =
-                    crate::pq_vetkd::normalize_vetkd_sub_identity(&scope, &sub_identity)
+                    crate::pq_tkd::normalize_tkd_sub_identity(&scope, &sub_identity)
                         .to_string();
-                staged.queued.push(QueuedThresholdSyscall::VetKdDerive {
+                staged.queued.push(QueuedThresholdSyscall::TkdDerive {
                     app_guard_deps: app_read_deps,
                     call_id,
                     enqueued_height: new_height,

@@ -110,7 +110,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         history: Option<[u8; 32]>,
         masters: &[[u8; 32]],
     ) -> Result<(u64, BTreeMap<[u8; 32], VerifiableStateProof>), String> {
-        if masters.len() > 17 || (!masters.is_empty() && (slot != ThresholdKeySlot::VetKd || id != 0 || history.is_some())) {
+        if masters.len() > 17 || (!masters.is_empty() && (slot != ThresholdKeySlot::Tkd || id != 0 || history.is_some())) {
             return Err("invalid requested master proof set".into());
         }
         let anchor = self.commit_anchor.as_ref().ok_or("missing proof anchor")?;
@@ -121,21 +121,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let mut keys = vec![global_state_key(), comm_state_key(slot)];
         // Only rotation and self-test authorization depend on the mandate.
         let mut rotation_proof = id == 0 && history.is_none() && state.pending_reshare.is_some();
-        if slot == ThresholdKeySlot::VetKd && id == 0 {
-            keys.push(rta_core::state_delta::vetkd_directory_state_key());
-            keys.extend(masters.iter().map(rta_core::state_delta::vetkd_master_state_key));
+        if slot == ThresholdKeySlot::Tkd && id == 0 {
+            keys.push(rta_core::state_delta::tkd_directory_state_key());
+            keys.extend(masters.iter().map(rta_core::state_delta::tkd_master_state_key));
             if let Some(g) = self.get_global_economics().await? {
                 if let Some(batch) = Self::threshold_proof_beacon_batch_id(&g) {
                     keys.push(rta_core::state_delta::beacon_batch_state_key(batch));
                 }
             }
-            let dir_key = rta_core::state_delta::vetkd_directory_state_key();
+            let dir_key = rta_core::state_delta::tkd_directory_state_key();
             if let Some(raw_dir) = self.get_raw_state(&dir_key).await? {
-                if let Ok(DecodedStateEntry::VetKdDirectory(dir)) =
+                if let Ok(DecodedStateEntry::TkdDirectory(dir)) =
                     decode_state_db_entry(&dir_key, &raw_dir)
                 {
                     for entry in &dir.entries {
-                        keys.push(rta_core::state_delta::vetkd_master_state_key(
+                        keys.push(rta_core::state_delta::tkd_master_state_key(
                             &entry.master_key_id,
                         ));
                     }
@@ -147,7 +147,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             accounts.extend(r.target_members.values().copied());
         }
         // A completely disjoint rotation needs proofs for both rosters.
-        let max_accounts = if slot == ThresholdKeySlot::VetKd { 2 * 31 } else { 32 };
+        let max_accounts = if slot == ThresholdKeySlot::Tkd { 2 * 31 } else { 32 };
         if accounts.len() > max_accounts {
             return Err("invalid proof roster".into());
         }
@@ -169,9 +169,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 EvidenceRecord::Batch {
                     signing, roster, ..
                 } if signing.batch.attempt.order.key_slot == slot => roster,
-                EvidenceRecord::VetKdDelivery {
+                EvidenceRecord::TkdDelivery {
                     derivation_anchor, ..
-                } if slot == ThresholdKeySlot::VetKd => {
+                } if slot == ThresholdKeySlot::Tkd => {
                     let deriv_key = history_state_key(&derivation_anchor);
                     let raw = self
                         .get_raw_state(&deriv_key)
@@ -204,7 +204,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             keys.push(key);
             if e.registered_hold.is_some() {
-                keys.push(rta_core::state_delta::vetkd_master_state_key(
+                keys.push(rta_core::state_delta::tkd_master_state_key(
                     &e.context.key_id,
                 ));
             }
@@ -271,7 +271,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             else {
                 return Err("wrong app descriptor".into());
             };
-            if let Some(policy) = row.spec.vetkd_read_guard {
+            if let Some(policy) = row.spec.tkd_read_guard {
                 for node in policy.nodes {
                     match node {
                         GuardNode::DepRecordActive {

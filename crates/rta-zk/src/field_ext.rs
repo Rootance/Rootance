@@ -1,23 +1,23 @@
 //! Finite-field and polynomial-evaluation algebra for dual-modulus accountable resharing
 //! and online signing dispute proofs over 31-bit `KoalaBear`:
 //! - `Fq6 = Z_q[u] / (u^6 - 7)` for FIPS 204 `ML-DSA-65` (`q = 8,380,417`; `q^6 ≈ 2^138.0`).
-//! - `ZqC` (`Q_C = 2^52 - 4,095`) with 3 independent challenges for legacy `PQ-vetKD` bridges.
+//! - `ZqC` (`Q_C = 2^52 - 4,095`) with 3 independent challenges for legacy `PQ-TKD` bridges.
 
-use crate::poseidon::{MLDSA_NUM_POLYS, Q_MLDSA, Q_VETKD, VETKD_NUM_POLYS};
+use crate::poseidon::{MLDSA_NUM_POLYS, Q_MLDSA, Q_TKD, TKD_NUM_POLYS};
 use p3_koala_bear::KoalaBear;
 use sha3::{Digest, Sha3_256};
 
 /// Sextic non-residue `w = 7` mod `q = 8,380,417` (`u^6 - 7` is irreducible over `F_q`).
 pub const FQ6_NONRESIDUE: u64 = 7;
 
-/// Number of independent scalar challenges over `Z_{Q_C}` for `PQ-vetKD` (`(275 / Q_C)^3 < 2^-131.6`).
-pub const VETKD_NUM_CHALLENGES: usize = 3;
+/// Number of independent scalar challenges over `Z_{Q_C}` for `PQ-TKD` (`(275 / Q_C)^3 < 2^-131.6`).
+pub const TKD_NUM_CHALLENGES: usize = 3;
 
 /// Base-26 split constant (`B = 2^26`) for 2-limb mod-`Q_C` arithmetic (`B^2 = 2^52 ≡ 4095 mod Q_C`).
-pub const VETKD_LIMB_BITS: u32 = 26;
-pub const VETKD_LIMB_BASE: u64 = 1u64 << VETKD_LIMB_BITS;
-pub const VETKD_LIMB_MASK: u64 = VETKD_LIMB_BASE - 1;
-pub const VETKD_MOD_OFFSET: u64 = 4_095;
+pub const TKD_LIMB_BITS: u32 = 26;
+pub const TKD_LIMB_BASE: u64 = 1u64 << TKD_LIMB_BITS;
+pub const TKD_LIMB_MASK: u64 = TKD_LIMB_BASE - 1;
+pub const TKD_MOD_OFFSET: u64 = 4_095;
 
 /// Modular exponentiation `base^exp mod m` using pure `u128` integer arithmetic.
 pub fn pow_mod(mut base: u64, mut exp: u64, m: u64) -> u64 {
@@ -238,33 +238,33 @@ pub fn compute_negacyclic_quotient(
 
 /// Splits a canonical `[0, Q_C)` value into two 26-bit limbs `(lo, hi)`.
 pub const fn split_qc_26(v: u64) -> (u64, u64) {
-    (v & VETKD_LIMB_MASK, v >> VETKD_LIMB_BITS)
+    (v & TKD_LIMB_MASK, v >> TKD_LIMB_BITS)
 }
 
 /// Recombines two 26-bit limbs `(lo, hi)` into a `u64`.
 pub const fn combine_qc_26(lo: u64, hi: u64) -> u64 {
-    lo | (hi << VETKD_LIMB_BITS)
+    lo | (hi << TKD_LIMB_BITS)
 }
 
 /// Modular addition over `Z_{Q_C}`.
 #[inline]
 pub fn add_qc(a: u64, b: u64) -> u64 {
-    ((a as u128 + b as u128) % (Q_VETKD as u128)) as u64
+    ((a as u128 + b as u128) % (Q_TKD as u128)) as u64
 }
 
 /// Modular subtraction over `Z_{Q_C}`.
 #[inline]
 pub fn sub_qc(a: u64, b: u64) -> u64 {
-    ((a as u128 + Q_VETKD as u128 - (b as u128 % Q_VETKD as u128)) % (Q_VETKD as u128)) as u64
+    ((a as u128 + Q_TKD as u128 - (b as u128 % Q_TKD as u128)) % (Q_TKD as u128)) as u64
 }
 
 /// Modular multiplication over `Z_{Q_C}`.
 #[inline]
 pub fn mul_qc(a: u64, b: u64) -> u64 {
-    ((a as u128 * b as u128) % (Q_VETKD as u128)) as u64
+    ((a as u128 * b as u128) % (Q_TKD as u128)) as u64
 }
 
-/// Evaluates a single 256-coeff `PQ-vetKD` polynomial at `alpha ∈ Z_{Q_C}` in Horner order.
+/// Evaluates a single 256-coeff `PQ-TKD` polynomial at `alpha ∈ Z_{Q_C}` in Horner order.
 pub fn eval_poly_256_qc(coeffs: &[u64], alpha: u64) -> u64 {
     debug_assert_eq!(coeffs.len(), 256);
     let mut acc = 0u64;
@@ -274,9 +274,9 @@ pub fn eval_poly_256_qc(coeffs: &[u64], alpha: u64) -> u64 {
     acc
 }
 
-/// Evaluates a 20-polynomial `PQ-vetKD` share (`5,120` coeffs) with bivariate folding `(alpha, gamma)`.
-pub fn eval_vetkd_share_qc(coeffs: &[u64], alpha: u64, gamma: u64) -> u64 {
-    debug_assert_eq!(coeffs.len(), VETKD_NUM_POLYS * 256);
+/// Evaluates a 20-polynomial `PQ-TKD` share (`5,120` coeffs) with bivariate folding `(alpha, gamma)`.
+pub fn eval_tkd_share_qc(coeffs: &[u64], alpha: u64, gamma: u64) -> u64 {
+    debug_assert_eq!(coeffs.len(), TKD_NUM_POLYS * 256);
     let mut block_acc = 0u64;
     for poly in coeffs.chunks_exact(256) {
         let poly_eval = eval_poly_256_qc(poly, alpha);
@@ -333,7 +333,7 @@ impl FsChallengeStream {
     /// Samples a uniform nonzero element of `Z_{Q_C}`.
     pub fn sample_qc_nonzero(&mut self) -> u64 {
         loop {
-            let v = self.sample_mod(Q_VETKD);
+            let v = self.sample_mod(Q_TKD);
             if v != 0 {
                 return v;
             }
@@ -373,25 +373,25 @@ pub fn build_deal_weights_fq6(
     Ok(weights)
 }
 
-/// Builds combined per-block Reed-Solomon parity-check weights for `PQ-vetKD` across 3 `Z_{Q_C}` challenges.
+/// Builds combined per-block Reed-Solomon parity-check weights for `PQ-TKD` across 3 `Z_{Q_C}` challenges.
 pub fn build_deal_weights_qc(
     target_threshold: usize,
     target_ids: &[u32],
     stream: &mut FsChallengeStream,
-) -> Result<Vec<[u64; VETKD_NUM_CHALLENGES]>, String> {
+) -> Result<Vec<[u64; TKD_NUM_CHALLENGES]>, String> {
     if target_threshold < 2 || target_threshold > target_ids.len() {
         return Err("INVALID_DEAL_THRESHOLD".into());
     }
     let n_prime = target_ids.len();
     let basis = &target_ids[..target_threshold];
-    let l0 = lagrange_weights_at(basis, 0, Q_VETKD)?;
+    let l0 = lagrange_weights_at(basis, 0, Q_TKD)?;
     let mut l_extra = Vec::with_capacity(n_prime - target_threshold);
     for &id in &target_ids[target_threshold..] {
-        l_extra.push(lagrange_weights_at(basis, id, Q_VETKD)?);
+        l_extra.push(lagrange_weights_at(basis, id, Q_TKD)?);
     }
 
-    let mut weights = vec![[0u64; VETKD_NUM_CHALLENGES]; n_prime + 1];
-    for ch in 0..VETKD_NUM_CHALLENGES {
+    let mut weights = vec![[0u64; TKD_NUM_CHALLENGES]; n_prime + 1];
+    for ch in 0..TKD_NUM_CHALLENGES {
         let mu_0 = stream.sample_qc_nonzero();
         weights[0][ch] = mu_0;
         for r in 0..target_threshold {

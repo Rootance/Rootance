@@ -4,7 +4,7 @@ Stage 1 runs on an unsigned devnet genesis (verifying admission, proofs, validat
 restart, expiry and single consume-only refund). Stage 2 runs a signed 4-validator
 genesis with isolated `rta-signer --worker` processes, exercising committee self-test,
 128 B WAL single-use session consumption across worker restart, worker exit +
-reselection (`{1..=8, 10}`), streamed witness aggregation, and verified `VetKdDerived`
+reselection (`{1..=8, 10}`), streamed witness aggregation, and verified `TkdDerived`
 receipt decryption (`A05`, `V12`).
 """
 import json
@@ -299,7 +299,7 @@ def run(directory):
     assert l2_out["strong_beacon_contributors"] >= 1 and l2_out["strong_beacon_slashed"] == 1
     assert l2_out["beacon_buffer_remaining"] == 0
     assert l2_out["plaintext"] == "live-l2-e2e-ok"
-    print(f"Stage 2: Signed-genesis active L2 workers finalized VetKdDerived + StrongBeacon_1 "
+    print(f"Stage 2: Signed-genesis active L2 workers finalized TkdDerived + StrongBeacon_1 "
           f"(contributors={l2_out['strong_beacon_contributors']}, slashed={l2_out['strong_beacon_slashed']}, "
           f"WAL consumed={l2_out['wal_consumed_worker_1_final']}, reselected={l2_out['reselected_signers']}).")
 

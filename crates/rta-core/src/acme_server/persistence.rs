@@ -108,7 +108,7 @@ impl AcmeGatewayState {
             GatewayWalDeltaMetaCbor {
                 latest_crl_der,
             mtc_window_id: self.mtc_window_id,
-            next_vetkd_session: self.next_vetkd_session,
+            next_tkd_session: self.next_tkd_session,
             sponsor_accounts: self
                 .sponsor_accounts
                 .iter()
@@ -211,7 +211,7 @@ impl AcmeGatewayState {
             ica_cert_der: ByteBuf::from(self.chain.ica_cert_der.clone()),
             latest_crl_der: ByteBuf::from(self.latest_crl_der.clone()),
             mtc_window_id: self.mtc_window_id,
-            next_vetkd_session: self.next_vetkd_session,
+            next_tkd_session: self.next_tkd_session,
             sponsor_accounts: self
                 .sponsor_accounts
                 .iter()
@@ -647,7 +647,7 @@ struct GatewayWalEphemeralMetaCbor {
     #[cbor(key = 2)]
     mtc_window_id: u64,
     #[cbor(key = 3)]
-    next_vetkd_session: u64,
+    next_tkd_session: u64,
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sponsor_accounts: Vec<(String, AccountId)>,
@@ -703,7 +703,7 @@ struct GatewayWalDeltaMetaCbor {
     #[cbor(key = 2)]
     mtc_window_id: u64,
     #[cbor(key = 3)]
-    next_vetkd_session: u64,
+    next_tkd_session: u64,
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sponsor_accounts: Vec<(String, AccountId)>,
@@ -1073,7 +1073,7 @@ pub(super) fn replay_gateway_wal_if_exists(
             }
             snap.latest_crl_der = meta.latest_crl_der;
             snap.mtc_window_id = meta.mtc_window_id;
-            snap.next_vetkd_session = meta.next_vetkd_session;
+            snap.next_tkd_session = meta.next_tkd_session;
             snap.sponsor_accounts = meta.sponsor_accounts;
             snap.blocks = meta.blocks;
             snap.last_crl_number = meta.last_crl_number;
@@ -1138,7 +1138,7 @@ pub(super) fn replay_gateway_wal_if_exists(
                 snap.latest_crl_der = crl;
             }
             snap.mtc_window_id = meta.mtc_window_id;
-            snap.next_vetkd_session = meta.next_vetkd_session;
+            snap.next_tkd_session = meta.next_tkd_session;
             snap.sponsor_accounts = meta.sponsor_accounts;
             for hdr in meta.new_pki_headers {
                 if snap.blocks.last().map_or(true, |last| hdr.height > last.height) {
@@ -1216,7 +1216,7 @@ fn one_wal_sync_covers_earlier_frames_and_a_failed_one_forces_a_snapshot() {
         bind_addr: "127.0.0.1:0".into(),
         data_dir: Some(dir.clone()),
         initial_presig_bundles: 0,
-        vetkd_pool_slots: 16,
+        tkd_pool_slots: 16,
         eager_initial_crls: false,
         mtc_landmark_interval_secs: 0,
         ..GatewayConfig::devnet_local()

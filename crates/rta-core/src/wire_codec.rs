@@ -625,9 +625,9 @@ pub struct ChainAccountView {
     pub delegations: Vec<(crate::account_id::AccountId, u64)>,
 }
 
-/// Isomorphic `202 Accepted` async job response for `POST /pki/vetkd/derive` & `GET /pki/vetkd/derive/{id}`.
+/// Isomorphic `202 Accepted` async job response for `POST /pki/tkd/derive` & `GET /pki/tkd/derive/{id}`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdAsyncPendingResponse {
+pub struct TkdAsyncPendingResponse {
     #[cbor(key = 1)]
     pub status: String,
     #[cbor(key = 2)]

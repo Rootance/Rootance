@@ -14,7 +14,7 @@ impl WorkerNetwork {
         g: &rta_core::state_delta::GlobalEconomicsState,
         batch: Option<&rta_core::beacon_pke::BeaconPkBatchRecord>,
     ) -> Result<bool, String> {
-        if slot != Slot::VetKd {
+        if slot != Slot::Tkd {
             return Ok(false);
         }
         let Some((batch_id, round)) = g
@@ -38,7 +38,7 @@ impl WorkerNetwork {
         node_id: u32,
         g: &rta_core::state_delta::GlobalEconomicsState,
     ) -> Result<bool, String> {
-        if slot != Slot::VetKd {
+        if slot != Slot::Tkd {
             return Ok(false);
         }
         let Some((batch_id, _)) = g
@@ -69,7 +69,7 @@ impl WorkerNetwork {
             return Ok(scoped);
         }
         if v.data.offline.is_none()
-            && v.data.vetkd_mp12_payload.is_none()
+            && v.data.tkd_mp12_payload.is_none()
             && v.data.kem_dk.is_empty()
             && v.data.share_coeffs.is_empty()
             && v.data.blind_coeffs.is_empty()
@@ -153,7 +153,7 @@ impl WorkerNetwork {
             return Err("invalid retirement proof".into());
         }
         g.threshold_accounting
-            .validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+            .validate(self.genesis.tkd_mpk.master_key_id()?)?;
         g.threshold_accounting.require_active(Some(&state), slot)?;
         if Self::outgoing_beacon_round_in_flight(
             &head,
@@ -180,15 +180,15 @@ impl WorkerNetwork {
             // The directory deliberately omits retired keys. Local headers
             // determine which public keys the finality bundle must also prove.
             for id in v.installed_master_ids()? {
-                if id == self.genesis.vetkd_mpk.master_key_id()? {
+                if id == self.genesis.tkd_mpk.master_key_id()? {
                     continue;
                 }
                 if let Some(mpk) = past.remove(&id) {
                     owned.insert(id, mpk);
                     continue;
                 }
-                let DecodedStateEntry::VetKdMaster(rec) =
-                    head.lookup(&proofs, vetkd_master_state_key(&id))?
+                let DecodedStateEntry::TkdMaster(rec) =
+                    head.lookup(&proofs, tkd_master_state_key(&id))?
                 else {
                     return Err("missing imported master proof".into());
                 };
@@ -196,13 +196,13 @@ impl WorkerNetwork {
             }
             let mut mpks: BTreeMap<_, _> = owned.iter().map(|(&id, mpk)| (id, mpk)).collect();
             mpks.insert(
-                self.genesis.vetkd_mpk.master_key_id()?,
-                self.genesis.vetkd_mpk.as_ref(),
+                self.genesis.tkd_mpk.master_key_id()?,
+                self.genesis.tkd_mpk.as_ref(),
             );
             v.preserve_dispute_proofs(&mpks).await?
-        } else if v.data.key_slot == Slot::VetKd && v.data.vetkd_mp12_payload.is_some() {
-            let k0 = self.genesis.vetkd_mpk.master_key_id()?;
-            let mpks = BTreeMap::from([(k0, self.genesis.vetkd_mpk.as_ref())]);
+        } else if v.data.key_slot == Slot::Tkd && v.data.tkd_mp12_payload.is_some() {
+            let k0 = self.genesis.tkd_mpk.master_key_id()?;
+            let mpks = BTreeMap::from([(k0, self.genesis.tkd_mpk.as_ref())]);
             v.preserve_dispute_proofs(&mpks).await?
         } else {
             Vec::new()
@@ -262,7 +262,7 @@ impl WorkerNetwork {
         };
         let usage = &g.threshold_accounting;
         let local = next.offline.as_ref().ok_or("missing DKG context")?;
-        usage.validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+        usage.validate(self.genesis.tkd_mpk.master_key_id()?)?;
         usage.require_active(Some(&state), slot)?;
         let (height, digest) = head.checkpoint();
         if !usage.signed_genesis || local.chain != head.chain_id() || g.height != height {
@@ -334,9 +334,9 @@ impl WorkerNetwork {
             });
         }
         let preserved =
-            if activate && v.data.key_slot == Slot::VetKd && v.data.vetkd_mp12_payload.is_some() {
-                let k0 = self.genesis.vetkd_mpk.master_key_id()?;
-                let mpks = BTreeMap::from([(k0, self.genesis.vetkd_mpk.as_ref())]);
+            if activate && v.data.key_slot == Slot::Tkd && v.data.tkd_mp12_payload.is_some() {
+                let k0 = self.genesis.tkd_mpk.master_key_id()?;
+                let mpks = BTreeMap::from([(k0, self.genesis.tkd_mpk.as_ref())]);
                 v.preserve_dispute_proofs(&mpks).await?
             } else {
                 Vec::new()
@@ -363,7 +363,7 @@ impl WorkerNetwork {
         v: &mut IsolatedSignerVault<E>,
         rotation: Id,
         shares: Vec<u64>,
-        vetkd_payload: Option<ByteBuf>,
+        tkd_payload: Option<ByteBuf>,
         salt: Hash,
         seeds: BTreeMap<u32, Hash>,
         ek: [u8; fips203::ml_kem_768::EK_LEN],
@@ -371,7 +371,7 @@ impl WorkerNetwork {
         passphrase: &[u8],
     ) -> Result<(), String> {
         let mut shares = Zeroizing::new(shares);
-        let mut vetkd_payload = vetkd_payload;
+        let mut tkd_payload = tkd_payload;
         let mut salt = Zeroizing::new(salt);
         let secrets = Zeroizing::new(seeds.into_iter().collect::<Vec<_>>());
         if v.pending_rotation()?.is_some() {
@@ -397,11 +397,11 @@ impl WorkerNetwork {
             }
         }
         let preserved = if immediate_cutover
-            && v.data.key_slot == Slot::VetKd
-            && v.data.vetkd_mp12_payload.is_some()
+            && v.data.key_slot == Slot::Tkd
+            && v.data.tkd_mp12_payload.is_some()
         {
-            let k0 = self.genesis.vetkd_mpk.master_key_id()?;
-            let mpks = BTreeMap::from([(k0, self.genesis.vetkd_mpk.as_ref())]);
+            let k0 = self.genesis.tkd_mpk.master_key_id()?;
+            let mpks = BTreeMap::from([(k0, self.genesis.tkd_mpk.as_ref())]);
             v.preserve_dispute_proofs(&mpks).await?
         } else {
             Vec::new()
@@ -411,7 +411,7 @@ impl WorkerNetwork {
                 epoch,
                 std::mem::take(&mut *shares),
                 vec![],
-                vetkd_payload.take(),
+                tkd_payload.take(),
                 std::mem::take(&mut *salt),
                 secrets.iter().copied().collect(),
                 ek,
@@ -421,7 +421,7 @@ impl WorkerNetwork {
                 &preserved,
             )
             .await;
-        if let Some(mut buf) = vetkd_payload {
+        if let Some(mut buf) = tkd_payload {
             buf.as_mut().zeroize();
         }
         res?;

@@ -75,12 +75,12 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
     }
     if sealed {
         let mut committee = c.committee_epochs[&Slot::Ica].clone();
-        committee.key_slot = Slot::VetKd;
+        committee.key_slot = Slot::Tkd;
         committee.threshold = 3;
         committee.members.insert(4, u[3].0);
         committee.share_commitments.insert(4, [4; 32].into());
-        committee.public_key_bytes = cbor2::to_canonical_vec(&c.vetkd_mpk).unwrap().into();
-        c.committee_epochs.insert(Slot::VetKd, committee);
+        committee.public_key_bytes = cbor2::to_canonical_vec(&c.tkd_mpk).unwrap().into();
+        c.committee_epochs.insert(Slot::Tkd, committee);
     }
     let mut s = c.export_ledger_snapshot();
     s.schedule_qvsp(1).unwrap();
@@ -102,7 +102,7 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
     if sealed {
         assert!(s.schedule_qvsp_g3(1, [u[8].0; 3]).is_err());
         s.schedule_qvsp_g3(1, [u[8].0, u[9].0, u[10].0]).unwrap();
-        super::g3::register(&mut s, *c.vetkd_mpk.rho_a);
+        super::g3::register(&mut s, *c.tkd_mpk.rho_a);
     }
     c.restore_ledger_snapshot(s).unwrap();
     let mut map = mapped(&c);
@@ -825,7 +825,7 @@ fn qvsp_g2_decrypt_grant_binds_named_master_subject_path_and_live_status() {
             write: VerifyGuard::owner(a.0),
             revoke_or_delete: None,
             veto: None,
-            vetkd_read_guard: Some(read_guard),
+            tkd_read_guard: Some(read_guard),
         },
     };
     let update = a.sign(
@@ -1073,7 +1073,7 @@ fn qvsp_g2_allowlisted_table_and_pool_spending_use_separate_authority() {
                 write: VerifyGuard::owner(publisher.0),
                 revoke_or_delete: Some(VerifyGuard::owner(publisher.0)),
                 veto: None,
-                vetkd_read_guard: None,
+                tkd_read_guard: None,
             }),
         },
     );

@@ -313,7 +313,7 @@ impl QvspRequest {
                     t.policy(owner)?
                 } else {
                     CollectionPolicy {
-                        vetkd_read_guard: None,
+                        tkd_read_guard: None,
                         write: VerifyGuard::owner(sender),
                         revoke_or_delete: (*mutation_mode == MutationMode::RevocableClaim)
                             .then(|| VerifyGuard::owner(sender)),
@@ -437,7 +437,7 @@ impl QvspRequest {
                         s.write_guard = policy.write.clone();
                         s.revoke_or_delete_guard = policy.revoke_or_delete.clone();
                         s.veto_guard = policy.veto.clone();
-                        s.vetkd_read_guard = policy.vetkd_read_guard.clone();
+                        s.tkd_read_guard = policy.tkd_read_guard.clone();
                         1
                     }
                     _ => exec.record(action, &mut s, &mut writes, false)?,
@@ -514,7 +514,7 @@ impl Execution<'_, '_> {
                 write_guard: policy.write,
                 revoke_or_delete_guard: policy.revoke_or_delete,
                 veto_guard: policy.veto,
-                vetkd_read_guard: policy.vetkd_read_guard,
+                tkd_read_guard: policy.tkd_read_guard,
                 spec_locked_bond_gas: 0,
                 active_record_count: 0,
                 instance_id: add(first, i as u64)?,
@@ -557,7 +557,7 @@ impl Execution<'_, '_> {
         proposed: Option<&RecordInput>,
     ) -> Result<bool, String> {
         let guard = match role {
-            GuardRole::VetKdRead => return Err("read guard cannot authorize mutation".into()),
+            GuardRole::TkdRead => return Err("read guard cannot authorize mutation".into()),
             GuardRole::Write => Some(&s.write_guard),
             GuardRole::RevokeOrDelete => s.revoke_or_delete_guard.as_ref(),
             GuardRole::Veto => s.veto_guard.as_ref(),

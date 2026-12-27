@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn mesh_timeouts_rotate_only_the_missing_holder() {
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     let ids: Vec<_> = (1..=9).collect();
     let errors = ids
         .iter()
@@ -52,7 +52,7 @@ fn rotation_defers_assigned_workers_and_isolates_missing_master() {
     let mut order = serde_json::json!({"active_signers": [1], "key_id": hex::encode([8; 32])});
     assert!(rotation.order_waits(&order, 1, Some(&roster)));
     let path = std::env::temp_dir().join(format!("qtn-wait-{}.cbor", std::process::id()));
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     assert!(pending_command(
         &mut workers,
         &mut health,
@@ -153,7 +153,7 @@ fn multi_peer_reports_count_each_selected_reporter_once() {
             },
         )
     };
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     let mut replies: Vec<_> = (1..=4)
         .map(|id| refused(id, "mpc peer [5, 8, 8, 42]: inbound connection timeout"))
         .collect();
@@ -171,7 +171,7 @@ fn multi_peer_reports_count_each_selected_reporter_once() {
         vec![5, 8]
     );
 
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     let replies: Vec<_> = (1..=7)
         .map(|id| refused(id, "mpc peer [8, 9]: inbound connection timeout"))
         // Neither target has a local failure. Only the independent lists
@@ -189,7 +189,7 @@ fn multi_peer_reports_count_each_selected_reporter_once() {
 
     // Missing replies and local failures are actionable even when many
     // peers were affected, without cooling down the reporting holders.
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     let replies: Vec<_> = (1..=4)
         .map(|id| refused(id, "mpc peer [5, 8]: inbound connection timeout"))
         .chain([6, 7, 9].map(|id| refused(id, "mpc peer 5: connection timeout")))
@@ -263,7 +263,7 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
             },
         );
     }
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     health.precompute(&mut workers, 3, None);
     assert!(health.latest_prepared().is_none());
     mode.store(1, Ordering::SeqCst);
@@ -359,8 +359,8 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
 }
 
 #[test]
-fn vetkd_cooldown_avoids_failed_middle_holder() {
-    let mut h = VetKdHealth::default();
+fn tkd_cooldown_avoids_failed_middle_holder() {
+    let mut h = TkdHealth::default();
     assert_eq!(
         &h.candidates(1..=13, 9, 1)[..9],
         &[5, 6, 7, 8, 9, 10, 11, 12, 13]
@@ -427,8 +427,8 @@ fn driver_reselects_before_authorization_on_exit_and_empty_inventory() {
             },
         );
     }
-    let Action::AuthorizeVetKdAttempt { signers, votes } =
-        approve_derivation(&mut workers, &mut VetKdHealth::default(), 8, 3, 0, None, |_| true)
+    let Action::AuthorizeTkdAttempt { signers, votes } =
+        approve_derivation(&mut workers, &mut TkdHealth::default(), 8, 3, 0, None, |_| true)
             .unwrap()
     else {
         panic!("missing proposal")
@@ -456,7 +456,7 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
                 if node == 2 && call_id < 12 {
                     probes.fetch_add(1, Ordering::SeqCst);
                     return Ok(Reply::Refused {
-                        reason: "VETKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id=64"
+                        reason: "TKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id=64"
                             .into(),
                     });
                 }
@@ -469,10 +469,10 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
         );
     }
 
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     // 1. Node 2 reports missing slot 64 on K_1. The driver selects [1, 3, 4]
     //    and records just that slot without globally cooling down node 2.
-    let Action::AuthorizeVetKdAttempt { signers, .. } =
+    let Action::AuthorizeTkdAttempt { signers, .. } =
         approve_derivation(&mut workers, &mut health, 10, 3, 0, Some((Some(k1), 64)), |_| true)
             .unwrap()
     else {
@@ -484,7 +484,7 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
     assert_eq!(node2_k1_probes.load(Ordering::SeqCst), 1);
 
     // 2. Another authorization for the same slot skips node 2 on the first probe.
-    let Action::AuthorizeVetKdAttempt { signers: signers2, .. } =
+    let Action::AuthorizeTkdAttempt { signers: signers2, .. } =
         approve_derivation(&mut workers, &mut health, 11, 3, 0, Some((Some(k1), 64)), |_| true)
             .unwrap()
     else {
@@ -494,7 +494,7 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
     assert_eq!(node2_k1_probes.load(Ordering::SeqCst), 1);
 
     // 3. An order on K_2 can still use node 2 even at the same slot ID.
-    let Action::AuthorizeVetKdAttempt { signers: signers_k2, .. } =
+    let Action::AuthorizeTkdAttempt { signers: signers_k2, .. } =
         approve_derivation(&mut workers, &mut health, 20, 3, 1, Some((Some(k2), 64)), |_| true)
             .unwrap()
     else {
@@ -504,7 +504,7 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
 
     // 4. Once the cursor advances, node 2 may serve the already-refilled slot 65.
     //    Capacity need not change between these orders.
-    let Action::AuthorizeVetKdAttempt { signers: next_signers, .. } =
+    let Action::AuthorizeTkdAttempt { signers: next_signers, .. } =
         approve_derivation(&mut workers, &mut health, 12, 3, 0, Some((Some(k1), 65)), |_| true)
             .unwrap()
     else {
@@ -525,7 +525,7 @@ fn outbox_replays_exact_bytes_without_new_worker_calls() {
     let path = dir.join("call-42-a1.cbor");
     let cmd = ThresholdCommand {
         call_id: 42,
-        action: Action::AuthorizeVetKdAttempt {
+        action: Action::AuthorizeTkdAttempt {
             signers: vec![1, 2, 3],
             votes: BTreeMap::new(),
         },
@@ -545,7 +545,7 @@ fn outbox_replays_exact_bytes_without_new_worker_calls() {
         assert_eq!(
             pending_command(
                 &mut workers,
-                &mut VetKdHealth::default(),
+                &mut TkdHealth::default(),
                 &path,
                 42,
                 3,
@@ -562,7 +562,7 @@ fn outbox_replays_exact_bytes_without_new_worker_calls() {
     save_driver_command(&path, &[]).unwrap();
     assert!(pending_command(
         &mut workers,
-        &mut VetKdHealth::default(),
+        &mut TkdHealth::default(),
         &path,
         42,
         3,
@@ -689,7 +689,7 @@ fn take_preparation_skips_non_matching_front_slot_and_queues_orphan_cleanup() {
         .map(|id| (id, workers[&id].child.id()))
         .collect();
 
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     // Front ready slot covers `[1, 2, 3]` only; trailing in-flight batch (`seq = 2, batch = 2`) covers `[1, 2, 3, 4]`.
     health.warm.push_back(WarmSampleGSlot {
         group: grp_123,
@@ -764,7 +764,7 @@ fn warm_sample_g_enforces_roster_threshold_pruning_and_per_worker_cap() {
 
     // 1. `prune_stale_workers` must use `threshold` (4), NOT hardcoded `3`:
     //    when 2 of 5 members restart (`alive = 3 < 4`), the slot must be pruned and orphaned.
-    let mut health = VetKdHealth::default();
+    let mut health = TkdHealth::default();
     let grp_stale: Vec<_> = (1..=5u32)
         .map(|id| {
             let pid = if id <= 3 { workers[&id].child.id() } else { 0 };
@@ -898,7 +898,7 @@ fn checked_out_rotation_worker_preserves_inflight_and_delivers_deferred_orphan_c
     assert!(!workers.contains_key(&4));
     assert!(rotation.pending.contains_key(&4));
 
-    let mut health = VetKdHealth {
+    let mut health = TkdHealth {
         upstream: Some("127.0.0.1:9".into()),
         ..Default::default()
     };

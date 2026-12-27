@@ -1,6 +1,6 @@
 //! `rta-signer --driver` ephemeral `StrongBeacon` scheduler (`Phase 4A`).
 //!
-//! Keeps one committee-signed `BeaconPkBatchRecord` ahead of the chain: every local vetKD worker
+//! Keeps one committee-signed `BeaconPkBatchRecord` ahead of the chain: every local TKD worker
 //! deals with its own randomness (`Job::BeaconDeal`), the driver only relays the sealed shares
 //! (`Job::BeaconAccept`), sums the public contributions into the round keys, and collects
 //! available member signatures up to the manifest threshold (`Job::BeaconSign`). Once the validator reports the next round
@@ -75,7 +75,7 @@ fn should_attempt_frozen_round_settle(
     let id = active["batch_id"].as_u64()?;
     let start = active["start_round"].as_u64()?;
     let end = active["end_round"].as_u64()?;
-    // `P2-1`: Do NOT gate frozen-round settlement on `vetkd_epoch == active["epoch"]`. If an epoch
+    // `P2-1`: Do NOT gate frozen-round settlement on `tkd_epoch == active["epoch"]`. If an epoch
     // rotation lands while `next_round` has buffered seeds, L1 forbids switching batches until the
     // frozen round settles, and surviving/outgoing holders still at `batch.manifest.epoch` can
     // reveal and settle `next_round` cleanly without waiting for weak-beacon timeout.
@@ -83,7 +83,7 @@ fn should_attempt_frozen_round_settle(
 }
 
 /// `P1-3`: Returns `Some(batch_id)` whenever the active ephemeral beacon batch belongs to an
-/// outgoing epoch (`active["epoch"] != vetkd_epoch`), covers `next_round`, AND L1 already has
+/// outgoing epoch (`active["epoch"] != tkd_epoch`), covers `next_round`, AND L1 already has
 /// `>= 1` buffered seed (`next_round_seeds > 0`) — whether `next_round` is open OR frozen.
 /// From the first buffered seed onward, L1 forbids switching batches mid-round, so outgoing epoch
 /// shares MUST be retained until `next_round` settles or expires on L1.
@@ -91,11 +91,11 @@ fn outgoing_seeded_batch(
     active: &Value,
     next_round: u64,
     next_round_seeds: u64,
-    vetkd_epoch: Option<u64>,
+    tkd_epoch: Option<u64>,
 ) -> Option<u64> {
     let id = active["batch_id"].as_u64()?;
     let active_ep = active["epoch"].as_u64()?;
-    let cur_ep = vetkd_epoch?;
+    let cur_ep = tkd_epoch?;
     let start = active["start_round"].as_u64()?;
     let end = active["end_round"].as_u64()?;
     (active_ep != cur_ep && next_round_seeds > 0 && (start..end).contains(&next_round))
@@ -300,11 +300,11 @@ fn pending_sign_eligible(
     pending: &PendingSignBatch,
     active_id: Option<u64>,
     next_round: u64,
-    vetkd_epoch: Option<u64>,
+    tkd_epoch: Option<u64>,
 ) -> bool {
     active_id.is_none_or(|id| pending.manifest.batch_id > id)
         && pending.manifest.end_round > next_round.saturating_add(1)
-        && vetkd_epoch.is_none_or(|ep| pending.manifest.epoch == ep)
+        && tkd_epoch.is_none_or(|ep| pending.manifest.epoch == ep)
 }
 
 fn refusal_ref(id: u32, reply: &Reply) -> String {
@@ -330,7 +330,7 @@ pub(super) fn relay_master_ops(
     if !inbox.is_dir() {
         return Ok(());
     }
-    let masters = status["vetkd_masters"]
+    let masters = status["tkd_masters"]
         .as_array()
         .ok_or("missing master state")?;
     let mut entries: Vec<_> = std::fs::read_dir(inbox)
@@ -366,16 +366,16 @@ pub(super) fn relay_master_ops(
             masters.iter().find(|m| m["key_id"] == key)
         };
         let done = match &op {
-            SystemOp::RegisterVetKdMaster { master_record, .. } => {
+            SystemOp::RegisterTkdMaster { master_record, .. } => {
                 known(&master_record.master_key_id).is_some()
             }
-            SystemOp::TransitionVetKdMasterStatus {
+            SystemOp::TransitionTkdMasterStatus {
                 target_master_key_id,
                 new_status,
                 ..
             } => known(target_master_key_id)
                 .is_some_and(|m| m["retired"] == true || m["status"] == format!("{new_status:?}")),
-            SystemOp::CompleteVetKdBatchHandover {
+            SystemOp::CompleteTkdBatchHandover {
                 target_epoch,
                 master_anchors,
                 ..
@@ -474,12 +474,12 @@ fn pending_record_eligible(
     record: Option<&BeaconPkBatchRecord>,
     active_id: Option<u64>,
     next_round: u64,
-    vetkd_epoch: Option<u64>,
+    tkd_epoch: Option<u64>,
 ) -> bool {
     record.is_some_and(|r| {
         active_id.is_none_or(|id| r.manifest.batch_id > id)
             && r.manifest.end_round > next_round.saturating_add(1)
-            && vetkd_epoch.is_none_or(|ep| r.manifest.epoch == ep)
+            && tkd_epoch.is_none_or(|ep| r.manifest.epoch == ep)
     })
 }
 
@@ -620,7 +620,7 @@ impl Scheduler {
     /// `P1-3` / `P1-4`: Evaluates whether an outgoing-epoch StrongBeacon round must retain
     /// outgoing epoch worker shares BEFORE `Job::ReconcileRotation` runs (never starts new keygen).
     ///
-    /// - If `active_batch.epoch != vetkd_epoch` and `next_round_seeds > 0`:
+    /// - If `active_batch.epoch != tkd_epoch` and `next_round_seeds > 0`:
     ///   - Open (not yet frozen): defer rotation (`true`) without calling `BeaconReveal` yet.
     ///   - Frozen: attempt/resume durable settlement (`SettleOutcome`) and consistently defer
     ///     rotation (`true`) across both `WaitingShares` (failure OR cooldown) and
@@ -642,8 +642,8 @@ impl Scheduler {
         let active = &v["active_batch"];
         let seeds = v["next_round_seeds"].as_u64().unwrap_or(0);
         let frozen = v["next_round_frozen"] == true;
-        let vetkd_epoch = v["vetkd_epoch"].as_u64();
-        let Some(batch_id) = outgoing_seeded_batch(active, next_round, seeds, vetkd_epoch) else {
+        let tkd_epoch = v["tkd_epoch"].as_u64();
+        let Some(batch_id) = outgoing_seeded_batch(active, next_round, seeds, tkd_epoch) else {
             // `P1-2`: Prune ONLY rounds strictly `<= latest_round` finalized on L1, so a lagging
             // validator or zero-seed snapshot can never wipe an unfinalized pending settlement!
             prune_obsolete_pending_settles(dir, v);
@@ -725,8 +725,8 @@ impl Scheduler {
         reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
     ) -> Result<(), String> {
         let next_round = v["next_round"].as_u64().ok_or("malformed beacon status")?;
-        let vetkd_epoch = v["vetkd_epoch"].as_u64();
-        self.pin_auth_epoch(vetkd_epoch);
+        let tkd_epoch = v["tkd_epoch"].as_u64();
+        self.pin_auth_epoch(tkd_epoch);
         self.eligible_signers = v["eligible_signers"].as_array().map(|ids| {
             ids.iter()
                 .filter_map(|x| u32::try_from(x.as_u64()?).ok())
@@ -767,7 +767,7 @@ impl Scheduler {
         } else {
             prune_obsolete_pending_settles(dir, v);
         }
-        self.pin_auth_epoch(vetkd_epoch);
+        self.pin_auth_epoch(tkd_epoch);
         let mut active_pending_sign = load_latest_pending_sign(dir);
         if let Some(ref staged) = active_pending_sign {
             // `P1-1` / `P2-4`: Persist observed batch-ID floor BEFORE removing any expired or
@@ -788,14 +788,14 @@ impl Scheduler {
                         .map(u64::from)
                         .eq(current)
                 });
-            if obsolete || !pending_sign_eligible(staged, active_id, next_round, vetkd_epoch) {
+            if obsolete || !pending_sign_eligible(staged, active_id, next_round, tkd_epoch) {
                 record_allocated_batch_id(dir, staged.manifest.batch_id)?;
                 remove_pending_sign(dir, staged.manifest.batch_id);
                 active_pending_sign = None;
             }
         }
         let pending =
-            pending_record_eligible(self.record.as_ref(), active_id, next_round, vetkd_epoch)
+            pending_record_eligible(self.record.as_ref(), active_id, next_round, tkd_epoch)
             && self.record.as_ref().is_some_and(|record| {
                 rta_core::beacon_pke::verify_beacon_member_checks(&record.manifest).is_ok()
                     && self.eligible_signers.as_ref().is_none_or(|set|
@@ -865,7 +865,7 @@ impl Scheduler {
             && (active["end_round"].as_u64().unwrap_or(0)
                 <= next_round.saturating_add(LOW_WATER_ROUNDS)
                 || active["start_round"].as_u64().is_some_and(|start| start > next_round)
-                || vetkd_epoch.is_some_and(|ep| {
+                || tkd_epoch.is_some_and(|ep| {
                     active["epoch"]
                         .as_u64()
                         .is_some_and(|active_ep| active_ep != ep)
@@ -930,12 +930,12 @@ impl Scheduler {
         reconnect: &mut dyn FnMut(&mut Workers, u32) -> bool,
     ) -> Result<(), String> {
         let active_id = v["active_batch"]["batch_id"].as_u64();
-        let epoch = v["vetkd_epoch"]
+        let epoch = v["tkd_epoch"]
             .as_u64()
-            .ok_or("no active vetKD committee")?;
-        let committee_threshold = v["vetkd_threshold"]
+            .ok_or("no active TKD committee")?;
+        let committee_threshold = v["tkd_threshold"]
             .as_u64()
-            .ok_or("no active vetKD committee")?;
+            .ok_or("no active TKD committee")?;
         let committee: BTreeSet<u64> = v["committee"]
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_u64).collect())
@@ -1487,7 +1487,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = pending_sign_path(&dir, 6);
         save_driver_command(&path, &cbor2::to_canonical_vec(&pending).unwrap()).unwrap();
-        let status = serde_json::json!({"vetkd_epoch":1,"committee":[1,2,3],"next_round":20});
+        let status = serde_json::json!({"tkd_epoch":1,"committee":[1,2,3],"next_round":20});
         for attempt in 1..=4 {
             sched.keygen_after = None;
             assert!(sched.step(&mut workers, "127.0.0.1:9", "/rpc/beacon/op", &dir,
@@ -1722,7 +1722,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("qtn-next-batch-{}", std::process::id()));
         for seeds in [1, 0, 1] {
             let status =
-                serde_json::json!({"next_round":19, "next_round_seeds":seeds, "vetkd_epoch":1});
+                serde_json::json!({"next_round":19, "next_round_seeds":seeds, "tkd_epoch":1});
             sched
                 .step(
                     &mut Workers::new(),
@@ -1766,7 +1766,7 @@ mod tests {
         assert!(!pending_record_eligible(Some(&rec), Some(1), 49, Some(2)));
 
         // `P2-1`: A frozen round with buffered seeds in active epoch-1 batch MUST still attempt
-        // settlement even after the chain's vetKD committee rotates to epoch 2!
+        // settlement even after the chain's TKD committee rotates to epoch 2!
         let active_json = serde_json::json!({
             "batch_id": 1,
             "epoch": 1,
@@ -2139,8 +2139,8 @@ mod tests {
             "next_round": 21,
             "next_round_frozen": false,
             "next_round_seeds": 0,
-            "vetkd_epoch": 1,
-            "vetkd_threshold": 2,
+            "tkd_epoch": 1,
+            "tkd_threshold": 2,
             "committee": [1, 2, 3],
             "active_batch": {
                 "batch_id": 5,
@@ -2221,8 +2221,8 @@ mod tests {
             "next_round": 25,
             "next_round_frozen": false,
             "next_round_seeds": 0,
-            "vetkd_epoch": 2,
-            "vetkd_threshold": 2,
+            "tkd_epoch": 2,
+            "tkd_threshold": 2,
             "committee": [1, 2, 3],
             "active_batch": {
                 "batch_id": 5,
@@ -2272,8 +2272,8 @@ mod tests {
             "next_round": 25,
             "next_round_frozen": false,
             "next_round_seeds": 1,
-            "vetkd_epoch": 2,
-            "vetkd_threshold": 2,
+            "tkd_epoch": 2,
+            "tkd_threshold": 2,
             "committee": [1, 2, 3],
             "active_batch": {
                 "batch_id": 5,
@@ -2313,8 +2313,8 @@ mod tests {
             "next_round_frozen": true,
             "next_round_seeds": 2,
             "frozen_seed_root": hex::encode([0x44u8; 32]),
-            "vetkd_epoch": 2,
-            "vetkd_threshold": 2,
+            "tkd_epoch": 2,
+            "tkd_threshold": 2,
             "committee": [1, 2, 3],
             "active_batch": {
                 "batch_id": 5,
@@ -2363,7 +2363,7 @@ mod tests {
         );
 
         // 5. `P1-2` (same-epoch restart retention!): Driver restart calls
-        //    `poll_outgoing_before_rotation` when `active_batch.epoch == vetkd_epoch == 1` while
+        //    `poll_outgoing_before_rotation` when `active_batch.epoch == tkd_epoch == 1` while
         //    round 25 is STILL frozen with `next_round_seeds == 2` -> MUST return `false` AND
         //    MUST PRESERVE `beacon-pending-settle-5-25.cbor`!
         let pending_op = PendingSettleOp {
@@ -2389,8 +2389,8 @@ mod tests {
             "next_round_frozen": true,
             "next_round_seeds": 2,
             "frozen_seed_root": hex::encode([0x44u8; 32]),
-            "vetkd_epoch": 1,
-            "vetkd_threshold": 2,
+            "tkd_epoch": 1,
+            "tkd_threshold": 2,
             "committee": [1, 2, 3],
             "active_batch": {
                 "batch_id": 5,
@@ -2419,8 +2419,8 @@ mod tests {
             "next_round": 26,
             "next_round_frozen": false,
             "next_round_seeds": 0,
-            "vetkd_epoch": 2,
-            "vetkd_threshold": 2,
+            "tkd_epoch": 2,
+            "tkd_threshold": 2,
             "committee": [1, 2, 3],
             "active_batch": {
                 "batch_id": 5,
@@ -2527,7 +2527,7 @@ mod tests {
             "next_round": 24,
             "next_round_frozen": false,
             "next_round_seeds": 0,
-            "vetkd_epoch": 1,
+            "tkd_epoch": 1,
             "active_batch": { "batch_id": 5, "epoch": 1, "start_round": 1, "end_round": 30 }
         });
         assert!(!sched.poll_outgoing_before_rotation(
@@ -2549,7 +2549,7 @@ mod tests {
             "next_round": 25,
             "next_round_frozen": false,
             "next_round_seeds": 0,
-            "vetkd_epoch": 1,
+            "tkd_epoch": 1,
             "active_batch": { "batch_id": 5, "epoch": 1, "start_round": 1, "end_round": 30 }
         });
         assert!(!sched.poll_outgoing_before_rotation(

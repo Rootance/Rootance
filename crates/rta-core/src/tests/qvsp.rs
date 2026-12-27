@@ -793,7 +793,7 @@ fn draft(slug: &str, owner: AccountId, mode: MutationMode, gas: u64) -> Collecti
         initial_vault_gas: gas,
         max_record_bytes: 4096,
         policy: CollectionPolicy {
-            vetkd_read_guard: None,
+            tkd_read_guard: None,
             write: VerifyGuard::owner(owner),
             revoke_or_delete: Some(VerifyGuard::owner(owner)),
             veto: None,
@@ -1182,7 +1182,7 @@ fn qvsp_q1_expired_candidate_uses_sweep_and_policy_updates_invalidate_old_refs()
         1,
         QvspAction::UpdateAppPolicy {
             policy: CollectionPolicy {
-                vetkd_read_guard: None,
+                tkd_read_guard: None,
                 write: VerifyGuard::owner(b.0),
                 revoke_or_delete: None,
                 veto: Some(VerifyGuard::owner(a.0)),
@@ -1237,8 +1237,8 @@ fn qvsp_q1_expired_candidate_uses_sweep_and_policy_updates_invalidate_old_refs()
 fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
     use crate::{
         chain_kernel::QueuedThresholdSyscall,
-        pq_vetkd::{generate_transport_keypair, VetKdIdentityScope as Scope},
-        threshold::VetKdPolicy,
+        pq_tkd::{generate_transport_keypair, TkdIdentityScope as Scope},
+        threshold::TkdPolicy,
     };
     use GuardNode::*;
 
@@ -1252,13 +1252,13 @@ fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
     snap.schedule_qvsp_q1(1).unwrap();
     snap.schedule_qvsp_q2(2, true).unwrap();
     assert!(snap.schedule_qvsp_q2(2, false).is_err());
-    snap.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
+    snap.threshold_accounting.tkd_policy = Some(TkdPolicy::at_height(1).unwrap());
     c.restore_ledger_snapshot(snap).unwrap();
     let owner = User::fund(&mut c, 221);
     let reader = User::fund(&mut c, 222);
     c.pending_system_ops.clear();
     let mut target = draft("docs", owner.0, MutationMode::MonotonicSeq, 30);
-    let prefix = VetKdSubIdPrefixAttr {
+    let prefix = TkdSubIdPrefixAttr {
         dep_idx: 0,
         attr_slot: 1,
         delimiter: b'/',
@@ -1279,10 +1279,10 @@ fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
         }],
     ] {
         assert!(VerifyGuard::new(bad)
-            .validate(GuardRole::VetKdRead)
+            .validate(GuardRole::TkdRead)
             .is_err());
     }
-    target.policy.vetkd_read_guard = Some(VerifyGuard::new(vec![
+    target.policy.tkd_read_guard = Some(VerifyGuard::new(vec![
         dependency(0, 0),
         CallerMatches {
             subject: SubjectRef::RecordAttrAccount {
@@ -1354,7 +1354,7 @@ fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
             u.0,
             "k",
             n,
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            SystemPrimitivePayload::DeriveTkdIdentityKey {
                 scope,
                 app_read_deps,
                 sub_identity: sub.into(),
@@ -1496,7 +1496,7 @@ fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
         .is_err());
     let expiry = call.execution().unwrap().context.expires_at_height;
     let mut bad = snap.clone();
-    let QueuedThresholdSyscall::VetKdDerive { app_guard_deps, .. } = &mut bad.pending_syscalls[0]
+    let QueuedThresholdSyscall::TkdDerive { app_guard_deps, .. } = &mut bad.pending_syscalls[0]
     else {
         panic!()
     };
@@ -1513,7 +1513,7 @@ fn qvsp_q2_guarded_k0_revocation_cold_restore_and_refund() {
 
 #[test]
 fn qvsp_q2_application_and_legacy_signing_vectors() {
-    use crate::pq_vetkd::{PqTransportPublicKey, TransportKeyRef, VetKdIdentityScope as Scope};
+    use crate::pq_tkd::{PqTransportPublicKey, TransportKeyRef, TkdIdentityScope as Scope};
     let sender = AccountId::from_u128(1 << 64);
     let app = Scope::AppStateGuarded {
         ns_owner: NamespaceOwner::Account {
@@ -1568,7 +1568,7 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
         };
         let sub_identity = "team/doc".to_string();
         let payload = if named {
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps,
                 scope,
                 sub_identity,
@@ -1576,7 +1576,7 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
                 transport: TransportKeyRef::Inline { tpk: tpk.clone() },
             }
         } else {
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            SystemPrimitivePayload::DeriveTkdIdentityKey {
                 app_read_deps,
                 scope,
                 sub_identity,
@@ -1609,7 +1609,7 @@ fn qvsp_q2_application_and_legacy_signing_vectors() {
 
 mod org;
 
-mod pqii;
+mod pq_auth;
 
 mod g0;
 mod g1;
@@ -1886,7 +1886,7 @@ fn qvsp_phase1_multi_schema_any_of_guard_and_nonempty_policy_evolution() {
                 write: multi_guard,
                 revoke_or_delete: None,
                 veto: None,
-                vetkd_read_guard: None,
+                tkd_read_guard: None,
             },
         }],
         initial_records: vec![],
@@ -1961,7 +1961,7 @@ fn qvsp_phase1_multi_schema_any_of_guard_and_nonempty_policy_evolution() {
                     write: VerifyGuard::owner(owner.0),
                     revoke_or_delete: Some(VerifyGuard::owner(owner.0)),
                     veto: None,
-                    vetkd_read_guard: None,
+                    tkd_read_guard: None,
                 },
             },
         ),

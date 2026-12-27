@@ -58,7 +58,7 @@ impl ActiveCommitteeMandate {
             || m.source_epoch != epoch
             || m.expires_ms <= now
             || m.consumed
-            || (slot != Slot::VetKd && !m.endorsed)
+            || (slot != Slot::Tkd && !m.endorsed)
             || m.target_digest != governance_digest(&(members, threshold))?
             || *m.rotation != rotation.map_or([0; 32], |v| *v)
         {

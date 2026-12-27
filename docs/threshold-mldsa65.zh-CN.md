@@ -1,6 +1,6 @@
 # 门限签名 `ML-DSA-65` 技术指南（通俗读本）
 
-> **语言**: [English](threshold-mldsa65.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [PQ-vetKD 指南](pq-vetkd.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [Simplex 门限协议](threshold-protocol-21.zh-CN.md) · [RFC-001](multi-node-architecture-rfc.zh-CN.md)
+> **语言**: [English](threshold-mldsa65.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [PQ-TKD 指南](pq-tkd.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [Simplex 门限协议](threshold-protocol-21.zh-CN.md) · [RFC-001](multi-node-architecture-rfc.zh-CN.md)
 
 本文面向普通开发者与技术读者，用直观的工程视角讲清楚 Rootance 如何把美国国家标准与技术研究院（NIST）抗量子签名标准 **`FIPS 204 ML-DSA-65`** 改造为**无单点私钥、零秘密泄露、百分之百兼容标准验签器**的去中心化门限证书签发机构（CA）。阅读本文无需预先掌握格密码学术细节。
 

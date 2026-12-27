@@ -381,7 +381,7 @@ impl Chain {
         res
     }
 
-    /// Settles a unified gateway service call (`ACME`, `PQ-ICCSA`, `PQ-vetKD`) under the E-RoT
+    /// Settles a unified gateway service call (`ACME`, `PQ-ICCSA`, `PQ-TKD`) under the E-RoT
     /// pure-BME `Gas` model, then seals a finalized PoS-BFT block with a `43-of-64` PQ consensus signature.
     ///
     /// - When `sponsor` is `Some((sponsor_id_acct, label))`, deducts `gas_cost` from the sponsor's

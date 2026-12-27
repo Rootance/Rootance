@@ -15,22 +15,22 @@ impl WorkerNetwork {
                 seq,
                 batch,
             } => return self.prepare_sample_g(v, live, signers, seq, batch),
-            Job::VetKdSampleGStep {
+            Job::TkdSampleGStep {
                 call_id,
                 decision,
                 incoming,
             } => {
                 let key = (call_id, decision);
-                let Some((last, deadline, mpk_digest, st)) = live.vetkd_sample_g.get_mut(&key)
+                let Some((last, deadline, mpk_digest, st)) = live.tkd_sample_g.get_mut(&key)
                 else {
-                    return Err("no active VetKdSampleGBegin session for order".into());
+                    return Err("no active TkdSampleGBegin session for order".into());
                 };
                 if v.data.epoch != st.epoch
-                    || v.data.key_slot != Slot::VetKd
+                    || v.data.key_slot != Slot::Tkd
                     || v.verified_checkpoint()?
                         .is_none_or(|(h, _, _, _)| h > *deadline)
                 {
-                    live.cancel_vetkd(key);
+                    live.cancel_tkd(key);
                     return Err("expired SampleG session".into());
                 }
                 // `reap` drops idle sessions only; an advancing relay stays live.
@@ -38,7 +38,7 @@ impl WorkerNetwork {
                 let session_id = st.session_id;
                 let slot_id = st.slot_id;
                 return match st.step(incoming) {
-                    Ok(ObliviousSampleGStepOut::NextRound(msg)) => Ok(Reply::VetKdSampleGRound {
+                    Ok(ObliviousSampleGStepOut::NextRound(msg)) => Ok(Reply::TkdSampleGRound {
                         node,
                         mpk_digest: *mpk_digest,
                         epoch: v.data.epoch,
@@ -51,15 +51,15 @@ impl WorkerNetwork {
                         delta_z_digest,
                         final_transcript_digest,
                     }) => {
-                        live.vetkd_sample_g.remove(&key);
-                        if live.vetkd_ready_slots.len() >= 16 {
-                            if let Some(oldest) = live.vetkd_ready_slots.keys().next().copied() {
-                                live.vetkd_ready_slots.remove(&oldest);
+                        live.tkd_sample_g.remove(&key);
+                        if live.tkd_ready_slots.len() >= 16 {
+                            if let Some(oldest) = live.tkd_ready_slots.keys().next().copied() {
+                                live.tkd_ready_slots.remove(&oldest);
                             }
                         }
-                        live.vetkd_ready_slots
+                        live.tkd_ready_slots
                             .insert(key, (delta_z_digest, final_transcript_digest));
-                        Ok(Reply::VetKdSampleGDone {
+                        Ok(Reply::TkdSampleGDone {
                             node,
                             delta_z_packed: ByteBuf::from(delta_z_packed),
                             delta_z_digest: Id::new(delta_z_digest),
@@ -67,18 +67,18 @@ impl WorkerNetwork {
                         })
                     }
                     Err(e) => {
-                        live.vetkd_sample_g.remove(&key);
+                        live.tkd_sample_g.remove(&key);
                         Err(e)
                     }
                 };
             }
-            Job::CancelVetKd { call_id, decision } => {
-                live.cancel_vetkd((call_id, decision));
+            Job::CancelTkd { call_id, decision } => {
+                live.cancel_tkd((call_id, decision));
                 return Ok(Reply::Discarded);
             }
-            Job::CloseVetKd { call_id, decision } if v.data.key_slot == Slot::VetKd => {
+            Job::CloseTkd { call_id, decision } if v.data.key_slot == Slot::Tkd => {
                 let reply = self.close_vote(v, live, call_id, decision).await?;
-                live.cancel_vetkd((call_id, decision));
+                live.cancel_tkd((call_id, decision));
                 return Ok(reply);
             }
             Job::Prepare {
@@ -108,7 +108,7 @@ impl WorkerNetwork {
                     v.flush_pending_dispute_unlinks().await?;
                     let previous = v.verified_checkpoint()?.map(|c| c.3);
                     let erased_vault = v.data.offline.is_none()
-                        && v.data.vetkd_mp12_payload.is_none()
+                        && v.data.tkd_mp12_payload.is_none()
                         && v.data.kem_dk.is_empty();
                     let bound_previous = previous
                         .filter(|s| *s != IsolatedSignerVault::<E>::UNBOUND_VAULT_SCOPE);
@@ -153,7 +153,7 @@ impl WorkerNetwork {
                             return Err("missing accounting".into());
                         };
                         g.threshold_accounting
-                            .validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+                            .validate(self.genesis.tkd_mpk.master_key_id()?)?;
                         if !g.threshold_accounting.signed_genesis || g.height != height {
                             return Err("invalid sweep checkpoint".into());
                         }
@@ -167,7 +167,7 @@ impl WorkerNetwork {
                             binding
                         } else if scoped_sweep {
                             let DecodedStateEntry::CommitteeEpoch(state) =
-                                head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+                                head.lookup(&proofs, comm_state_key(Slot::Tkd))?
                             else {
                                 return Err("missing sweep committee".into());
                             };
@@ -184,8 +184,8 @@ impl WorkerNetwork {
                                 if Id::new(binding) == g.threshold_accounting.master.master_key_id {
                                     state
                                 } else {
-                                    let DecodedStateEntry::VetKdMaster(master_rec) =
-                                        head.lookup(&proofs, vetkd_master_state_key(&binding))?
+                                    let DecodedStateEntry::TkdMaster(master_rec) =
+                                        head.lookup(&proofs, tkd_master_state_key(&binding))?
                                     else {
                                         return Err("missing authenticated imported master".into());
                                     };
@@ -214,7 +214,7 @@ impl WorkerNetwork {
                             if let Some(ek) = state.transport_keys.get(&node) {
                                 m.kem_ek = ek.clone();
                             }
-                            let key = if slot == Slot::VetKd {
+                            let key = if slot == Slot::Tkd {
                                 g.threshold_accounting.master.master_key_id
                             } else {
                                 Id::new(hash("IssuerKey", &state.public_key_bytes)?)
@@ -232,21 +232,21 @@ impl WorkerNetwork {
                         v.checkpoint_accounting(height, digest, &g.threshold_accounting, scope)
                             .await?;
                         if scoped_sweep {
-                            let dir_key = vetkd_directory_state_key();
+                            let dir_key = tkd_directory_state_key();
                             if proofs.contains_key(&dir_key) {
                                 if let Some(entry) = head.lookup_optional(&proofs, dir_key)? {
-                                    let DecodedStateEntry::VetKdDirectory(dir) = entry else {
-                                        return Err("invalid vetKD directory proof".into());
+                                    let DecodedStateEntry::TkdDirectory(dir) = entry else {
+                                        return Err("invalid TKD directory proof".into());
                                     };
                                     for entry in &dir.entries {
                                         if !matches!(
                                             entry.status,
-                                            rta_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                                            rta_core::pq_tkd::lifecycle::MasterLifecycleStatus::Retired { .. }
                                         ) && v.has_imported_master(&entry.master_key_id)?
                                         {
-                                            let DecodedStateEntry::VetKdMaster(rec) = head.lookup(
+                                            let DecodedStateEntry::TkdMaster(rec) = head.lookup(
                                                 &proofs,
-                                                vetkd_master_state_key(&entry.master_key_id),
+                                                tkd_master_state_key(&entry.master_key_id),
                                             )?
                                             else {
                                                 return Err("missing imported master proof".into());
@@ -293,16 +293,16 @@ impl WorkerNetwork {
                 return Ok(Reply::Status {
                     node,
                     height: v.verified_checkpoint()?.map_or(0, |c| c.0),
-                    consumed: v.consumed_vetkd_count() as u64,
+                    consumed: v.consumed_tkd_count() as u64,
                 });
             }
             Job::ApproveTest { .. } | Job::ApproveDerivation { .. } => {
                 return self.approve(v, &job).await
             }
-            Job::VetKdSampleGBegin { call_id, decision }
-            | Job::RunVetKdSampleG {
+            Job::TkdSampleGBegin { call_id, decision }
+            | Job::RunTkdSampleG {
                 call_id, decision, ..
-            } => (*call_id, *decision, "VetKdSampleGBegin"),
+            } => (*call_id, *decision, "TkdSampleGBegin"),
             Job::Derive {
                 call_id, decision, ..
             } => (*call_id, *decision, "DeriveAndWitness"),
@@ -313,17 +313,17 @@ impl WorkerNetwork {
                 call_id,
                 decision,
                 shares,
-            } if (2..=rta_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&shares.len()) => {
+            } if (2..=rta_core::pq_tkd::MAX_TKD_THRESHOLD).contains(&shares.len()) => {
                 (*call_id, *decision, "DeriveAndWitness")
             }
             _ => return Err("invalid job".into()),
         };
-        if v.data.key_slot != Slot::VetKd || call_id == 0 {
+        if v.data.key_slot != Slot::Tkd || call_id == 0 {
             return Err("wrong holder or order".into());
         }
         let cached = if matches!(job, Job::Witness { .. }) {
             let checkpoint = v.verified_checkpoint()?;
-            live.vetkd_witness
+            live.tkd_witness
                 .take()
                 .filter(|(id, digest, auth)| {
                     (*id, *digest) == (call_id, decision)
@@ -351,21 +351,21 @@ impl WorkerNetwork {
                     *decision,
                     false,
                     None,
-                    crate::authorization::VetKdAuthStage::PostWalSettlementWitness,
+                    crate::authorization::TkdAuthStage::PostWalSettlementWitness,
                 )?
             }
-            None => self.authorize_vetkd(v, call_id, decision, action)?,
+            None => self.authorize_tkd(v, call_id, decision, action)?,
         };
         let base_mpk = auth
             .registered_mpk
             .as_ref()
-            .unwrap_or(&self.genesis.vetkd_mpk)
+            .unwrap_or(&self.genesis.tkd_mpk)
             .clone();
         let master = base_mpk.for_epoch(&auth.state)?;
         match job {
-            Job::RunVetKdSampleG { prepared, .. } => {
-                if live.vetkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
-                    return Err("WORKER_VETKD_BUSY".into());
+            Job::RunTkdSampleG { prepared, .. } => {
+                if live.tkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
+                    return Err("WORKER_TKD_BUSY".into());
                 }
                 let prepared = match prepared {
                     Some(digest) => Some(sample_g::Preparation::take_matching(
@@ -377,7 +377,7 @@ impl WorkerNetwork {
                 };
                 let (mut mesh, session) = self.sample_g_mesh(v, &auth, decision)?;
                 let (state, _, _, msg) = v
-                    .vetkd_sample_g_begin(&auth, &master, true, prepared)
+                    .tkd_sample_g_begin(&auth, &master, true, prepared)
                     .await?;
                 let (delta, binding) = sample_g::run(&mut mesh, session, state, msg)?;
                 let action = action_digest("DeriveAndWitness", node, &decision)?;
@@ -394,38 +394,38 @@ impl WorkerNetwork {
                 let fresh = if can_reuse_auth {
                     auth.rebind_action(action)?
                 } else {
-                    self.authorize_vetkd(v, call_id, decision, action)?
+                    self.authorize_tkd(v, call_id, decision, action)?
                 };
                 let fresh_master = fresh
                     .registered_mpk
                     .as_ref()
-                    .unwrap_or(&self.genesis.vetkd_mpk)
+                    .unwrap_or(&self.genesis.tkd_mpk)
                     .for_epoch(&fresh.state)?;
                 let contribution = v
                     .derive_once(&fresh, &fresh_master, &delta, Some(binding))
                     .await?;
-                live.vetkd_witness = Some((call_id, decision, fresh));
+                live.tkd_witness = Some((call_id, decision, fresh));
                 Ok(Reply::Share { contribution })
             }
-            Job::VetKdSampleGBegin { .. } => {
+            Job::TkdSampleGBegin { .. } => {
                 // `V10`: Enforce bounded concurrent SampleG session limit BEFORE writing the WAL tombstone!
                 let key = (call_id, decision);
-                if live.vetkd_sample_g.contains_key(&key) {
-                    return Err("VETKD_SAMPLEG_SESSION_ALREADY_ACTIVE".into());
+                if live.tkd_sample_g.contains_key(&key) {
+                    return Err("TKD_SAMPLEG_SESSION_ALREADY_ACTIVE".into());
                 }
-                if live.vetkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
+                if live.tkd_sample_g.len() >= MAX_CONCURRENT_SAMPLE_G_SESSIONS {
                     return Err(
-                        "WORKER_VETKD_BUSY: concurrent SampleG session limit reached".into(),
+                        "WORKER_TKD_BUSY: concurrent SampleG session limit reached".into(),
                     );
                 }
                 let (state, session_id, slot_id, msg) =
-                    v.vetkd_sample_g_begin(&auth, &master, false, None).await?;
+                    v.tkd_sample_g_begin(&auth, &master, false, None).await?;
                 let e = auth.call()?.execution().ok_or("missing execution")?;
                 let deadline = e
                     .attempt_deadline
                     .min(e.context.expires_at_height)
                     .min(e.valid_through);
-                live.vetkd_sample_g.insert(
+                live.tkd_sample_g.insert(
                     key,
                     (
                         std::time::Instant::now(),
@@ -434,8 +434,8 @@ impl WorkerNetwork {
                         state,
                     ),
                 );
-                live.vetkd_ready_slots.remove(&key);
-                Ok(Reply::VetKdSampleGRound {
+                live.tkd_ready_slots.remove(&key);
+                Ok(Reply::TkdSampleGRound {
                     node,
                     mpk_digest: master.mpk_digest,
                     epoch: v.data.epoch,
@@ -445,11 +445,11 @@ impl WorkerNetwork {
                 })
             }
             Job::Derive { delta_z_packed, .. } => {
-                let ready_binding = live.vetkd_ready_slots.remove(&(call_id, decision));
+                let ready_binding = live.tkd_ready_slots.remove(&(call_id, decision));
                 let contribution = v
                     .derive_once(&auth, &master, &delta_z_packed, ready_binding)
                     .await?;
-                live.vetkd_witness = Some((call_id, decision, auth));
+                live.tkd_witness = Some((call_id, decision, auth));
                 Ok(Reply::Share { contribution })
             }
             Job::ProveDisputedDerivation { delta_z_packed, .. } => {

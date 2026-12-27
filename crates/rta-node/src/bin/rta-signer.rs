@@ -1,4 +1,4 @@
-//! `rta-signer` — Isolated L2 Threshold CA & `PQ-vetKD` Signer Binary
+//! `rta-signer` — Isolated L2 Threshold CA & `PQ-TKD` Signer Binary
 //! (`RFC-001` §4.2 & `RFC-002` §6).
 //!
 //! Security & process isolation boundary:
@@ -30,10 +30,10 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
-rta-signer — Rootance Isolated L2 Threshold & PQ-vetKD Signer
+rta-signer — Rootance Isolated L2 Threshold & PQ-TKD Signer
 
 USAGE:
-  rta-signer --init-vault --vault-dir <DIR> --node-id <U32> [--slot root|ica|vetkd] [--epoch <U64>]
+  rta-signer --init-vault --vault-dir <DIR> --node-id <U32> [--slot root|ica|tkd] [--epoch <U64>]
   rta-signer --inspect-vault --vault-dir <DIR>
   rta-signer --mpc-self-test
   rta-signer --ceremony <PLAN.cbor> --vault-dir <DIR>
@@ -51,16 +51,16 @@ OPTIONS:
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
   --mpc-self-test              Run the 3-of-5 self-test (requires --features simulation)
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
-  --slot <root|ica|vetkd>      Threshold key slot for --init-vault (default: ica)
+  --slot <root|ica|tkd>      Threshold key slot for --init-vault (default: ica)
   --epoch <U64>                Initial committee epoch for --init-vault (default: 1)
   --endorse-genesis <FILE>     Verify this holder's DKG and output its GenesisMember vote
   --expect-digest <HEX>        Independently pinned 32-byte PublicGenesis digest
   --ceremony <PLAN.cbor>       Run one locally pinned DKG or nonce ceremony, output public CBOR
   --successor-peers <FILE>     Locally pinned candidate peer roster for the worker
   --worker                     Serve bounded CBOR jobs on a private stdin/stdout pipe
-  --driver                     Drive vetKD and StrongBeacon orders by default
+  --driver                     Drive TKD and StrongBeacon orders by default
   --issuer-jobs <DIR>          Drive leaf and CRL orders for --slot ica|root using local IssuerJob inputs
-  --replenish-vetkd <CAPACITY> Run with --worker and --mpc-peers on every holder, output CBOR tx payload
+  --replenish-tkd <CAPACITY> Run with --worker and --mpc-peers on every holder, output CBOR tx payload
   --worker-specs <JSON>        JSON array of {node_id, vault_dir, passphrase_file, genesis, chain_id, validators, dev?} for --driver
   --gateway <HOST:PORT>        Target gateway/validator RPC for submitting /chain/threshold commands (default: --validator-rpc)
   --poll-ms <U64>              Polling interval in ms for --driver (default: 1000)
@@ -184,9 +184,9 @@ fn parse_slot(raw: &str) -> Result<ThresholdKeySlot, String> {
     match raw.to_ascii_lowercase().as_str() {
         "root" => Ok(ThresholdKeySlot::Root),
         "ica" => Ok(ThresholdKeySlot::Ica),
-        "vetkd" => Ok(ThresholdKeySlot::VetKd),
+        "tkd" => Ok(ThresholdKeySlot::Tkd),
         other => Err(format!(
-            "invalid --slot '{other}'; expected one of: root, ica, vetkd"
+            "invalid --slot '{other}'; expected one of: root, ica, tkd"
         )),
     }
 }
@@ -250,12 +250,12 @@ fn main() {
                 }
                 idx += 2;
             }
-            "--replenish-vetkd" => {
+            "--replenish-tkd" => {
                 replenish = Some(
                     args.get(idx + 1)
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or_else(|| {
-                            eprintln!("--replenish-vetkd requires a new total capacity");
+                            eprintln!("--replenish-tkd requires a new total capacity");
                             std::process::exit(2);
                         }),
                 );
@@ -389,7 +389,7 @@ fn main() {
             "--slot" => {
                 idx += 1;
                 let v = args.get(idx).unwrap_or_else(|| {
-                    eprintln!("error: --slot requires root|ica|vetkd");
+                    eprintln!("error: --slot requires root|ica|tkd");
                     std::process::exit(2);
                 });
                 key_slot = parse_slot(v).unwrap_or_else(|e| {
@@ -437,7 +437,7 @@ fn main() {
         }
     }
 
-    if issuer_jobs.is_some() && (!driver || key_slot == ThresholdKeySlot::VetKd)
+    if issuer_jobs.is_some() && (!driver || key_slot == ThresholdKeySlot::Tkd)
         || (replenish.is_some() && !worker)
         || endorse.is_some() != expected.is_some()
         || [
@@ -612,12 +612,12 @@ fn main() {
                     "wal_frame_bytes": 128,
                     "wal_frames_total": vault.wal_frame_count(),
                     "wal_consumed_bundles": vault.consumed_bundle_count(),
-                    "wal_consumed_vetkd_sessions": vault.consumed_vetkd_count(),
+                    "wal_consumed_tkd_sessions": vault.consumed_tkd_count(),
                     "blind_signing_allowed": false,
                     "protocol_version": 21, "signing_ready": vault.data.has_active_share(), "mpc_profile": "profile-p2-v3",
                     "dealerless_nonce_mpc": true,
                     "private_rejection_mpc": true,
-                    "vetkd_extract_share_air": "plonky3-koalabear-mp12-112x4096",
+                    "tkd_extract_share_air": "plonky3-koalabear-mp12-112x4096",
                 }))
                 .unwrap()
             );
@@ -707,8 +707,8 @@ fn main() {
             )
             .await?;
             if let Err(e) = config.reconcile_rotation(&mut vault, &passphrase).await {
-                if vault.is_poisoned() || replenish.is_some() || vault.data.key_slot != ThresholdKeySlot::VetKd
-                    || vault.data.offline.is_some() || vault.data.vetkd_mp12_payload.is_some() {
+                if vault.is_poisoned() || replenish.is_some() || vault.data.key_slot != ThresholdKeySlot::Tkd
+                    || vault.data.offline.is_some() || vault.data.tkd_mp12_payload.is_some() {
                     return Err(e);
                 }
                 // A scoped worker can still serve installed keys and respond to
@@ -718,9 +718,9 @@ fn main() {
             if let Err(e) = config.reconcile_pool(&mut vault, &passphrase).await {
                 if vault.is_poisoned()
                     || replenish.is_some()
-                    || vault.data.key_slot != ThresholdKeySlot::VetKd
+                    || vault.data.key_slot != ThresholdKeySlot::Tkd
                     || vault.data.offline.is_some()
-                    || vault.data.vetkd_mp12_payload.is_some()
+                    || vault.data.tkd_mp12_payload.is_some()
                 {
                     return Err(e);
                 }
@@ -772,7 +772,7 @@ fn main() {
         let node_id = vault.data.node_id;
         let epoch = vault.data.epoch;
         let consumed_bundles = vault.consumed_bundle_count();
-        let consumed_vetkd = vault.consumed_vetkd_count();
+        let consumed_tkd = vault.consumed_tkd_count();
         let wal_frames = vault.wal_frame_count();
         let has_active_share = vault.data.has_active_share();
 
@@ -820,12 +820,12 @@ fn main() {
                     "protocol_version": 21, "signing_ready": has_active_share, "mpc_profile": "profile-p2-v3",
                     "dealerless_nonce_mpc": true,
                     "private_rejection_mpc": true,
-                    "vetkd_extract_share_air": "plonky3-koalabear-mp12-112x4096",
+                    "tkd_extract_share_air": "plonky3-koalabear-mp12-112x4096",
                     "wal_backend": "commonware::journal::contiguous::fixed::Journal<ConsumedNonceFrame>",
                     "wal_frame_bytes": 128,
                     "wal_frames_total": wal_frames,
                     "wal_consumed_bundles": consumed_bundles,
-                    "wal_consumed_vetkd_sessions": consumed_vetkd,
+                    "wal_consumed_tkd_sessions": consumed_tkd,
                     "validator_height": validator_height,
                 }))
                 .unwrap_or_else(|_| b"{}".to_vec());
@@ -860,7 +860,7 @@ fn strip_http_prefix(raw: &str) -> String {
         .to_string()
 }
 
-use rta_core::threshold::{Action, Command as ThresholdCommand, Id, VetKdAggregatedReceipt};
+use rta_core::threshold::{Action, Command as ThresholdCommand, Id, TkdAggregatedReceipt};
 use rta_node::worker_rpc::{self, Job, Reply};
 use std::{
     process::{Child, Command, Stdio},
@@ -1052,10 +1052,10 @@ fn exchange_with_bundle(
     let mesh = matches!(
         job,
         Job::Prepare { .. }
-            | Job::CloseVetKd { .. }
+            | Job::CloseTkd { .. }
             | Job::PrepareSampleG { .. }
             | Job::Refill { .. }
-            | Job::RunVetKdSampleG { .. }
+            | Job::RunTkdSampleG { .. }
             | Job::ApproveDerivation { .. }
             | Job::WitnessBegin { .. }
             | Job::WitnessPart { .. }
@@ -1093,7 +1093,7 @@ fn exchange_with_bundle(
         let until = Instant::now()
             + Duration::from_secs(match job {
                 Job::Status | Job::Discard => 3,
-                Job::RunVetKdSampleG { .. } => 75,
+                Job::RunTkdSampleG { .. } => 75,
                 Job::Signing {
                     step: worker_rpc::SigningStep::Close,
                     ..
@@ -1120,8 +1120,8 @@ fn exchange_with_bundle(
                 job,
                 Job::ApproveDerivation { .. }
                     | Job::PrepareSampleG { .. }
-                    | Job::RunVetKdSampleG { .. }
-                    | Job::CloseVetKd { .. }
+                    | Job::RunTkdSampleG { .. }
+                    | Job::CloseTkd { .. }
                     | Job::Signing {
                         step: worker_rpc::SigningStep::Evaluate,
                         ..
@@ -1250,7 +1250,7 @@ struct WarmSampleGSlot {
 }
 
 #[derive(Default)]
-struct VetKdHealth {
+struct TkdHealth {
     upstream: Option<String>,
     excluded: BTreeMap<u32, Instant>,
     /// Per-master `(master_key_id, node_id) -> slot_id` record for holders that missed an
@@ -1267,10 +1267,10 @@ struct VetKdHealth {
     next_prepare: Option<Instant>,
 }
 
-impl VetKdHealth {
+impl TkdHealth {
     fn fetch_proof_bundle(&self, call_id: u64) -> Option<Vec<u8>> {
         let upstream = self.upstream.as_deref()?;
-        let path = format!("/rpc/threshold/proofs/{}/{call_id}", ThresholdKeySlot::VetKd.tag_byte());
+        let path = format!("/rpc/threshold/proofs/{}/{call_id}", ThresholdKeySlot::Tkd.tag_byte());
         let (code, ty, _, body) = forward_http_once(
             upstream,
             "GET",
@@ -1826,7 +1826,7 @@ impl VetKdHealth {
 
 fn approve_derivation(
     workers: &mut Workers,
-    health: &mut VetKdHealth,
+    health: &mut TkdHealth,
     call_id: u64,
     threshold: usize,
     offset: usize,
@@ -1881,7 +1881,7 @@ fn approve_derivation(
                         && workers[&id].auth.as_ref().is_none_or(|pk| {
                             rta_core::p2p_node::verify_threshold_vote(
                                 id,
-                                "AuthorizeVetKdAttempt",
+                                "AuthorizeTkdAttempt",
                                 &digest,
                                 &signature,
                                 pk,
@@ -1893,7 +1893,7 @@ fn approve_derivation(
                     }
                 }
                 Reply::Refused { reason }
-                    if reason.contains("VETKD_PERTURBATION_POOL_EXHAUSTED") =>
+                    if reason.contains("TKD_PERTURBATION_POOL_EXHAUSTED") =>
                 {
                     missing_slot_holders.insert(id);
                 }
@@ -1916,7 +1916,7 @@ fn approve_derivation(
             }
         }
         if votes.len() == threshold {
-            return Ok(Action::AuthorizeVetKdAttempt { signers, votes });
+            return Ok(Action::AuthorizeTkdAttempt { signers, votes });
         }
         // No session has been consumed yet. Replace unavailable holders
         // and ask everyone to approve the new, exact signer set.
@@ -1927,7 +1927,7 @@ fn approve_derivation(
 
 fn derive_receipt(
     workers: &mut Workers,
-    health: &mut VetKdHealth,
+    health: &mut TkdHealth,
     signers: &[u32],
     call_id: u64,
     decision: Id,
@@ -1940,7 +1940,7 @@ fn derive_receipt(
         let replies = exchange_with_bundle(
             workers,
             signers,
-            &Job::RunVetKdSampleG {
+            &Job::RunTkdSampleG {
                 call_id,
                 decision,
                 prepared,
@@ -1962,14 +1962,14 @@ fn derive_receipt(
     } else {
         health.cancel_preparation(workers);
         // Standalone pipe fixtures do not have a pinned mesh roster.
-        worker_rpc::drive_vetkd_rounds(call_id, decision, |job| {
+        worker_rpc::drive_tkd_rounds(call_id, decision, |job| {
             let replies = exchange(workers, signers, job)?;
             health.observe(signers, &replies);
             Ok(replies)
         })?
         .0
     };
-    let mut combined: Option<VetKdAggregatedReceipt> = None;
+    let mut combined: Option<TkdAggregatedReceipt> = None;
     for (id, reply) in worker_rpc::stream_witness(call_id, decision, &shares, |job| {
         let b = matches!(job, Job::WitnessFinish { .. })
             .then_some(hint.as_deref())
@@ -2001,7 +2001,7 @@ fn derive_receipt(
         signers.len(),
         start.elapsed().as_millis()
     );
-    Ok(Action::DeliverVetKdReceipt {
+    Ok(Action::DeliverTkdReceipt {
         derivation: combined.ok_or("no witnesses")?,
     })
 }
@@ -2013,7 +2013,7 @@ fn close_attempt(
     threshold: usize,
 ) -> Result<Action, String> {
     let ids: Vec<_> = workers.keys().copied().collect();
-    let replies = exchange(workers, &ids, &Job::CloseVetKd { call_id, decision })?;
+    let replies = exchange(workers, &ids, &Job::CloseTkd { call_id, decision })?;
     let votes = issuer::close_quorum(replies, threshold, |node, digest, sig| {
         workers.get(&node).is_some_and(|w| {
             w.auth.as_ref().is_none_or(|key| {
@@ -2055,7 +2055,7 @@ fn save_driver_command(path: &std::path::Path, bytes: &[u8]) -> Result<(), Strin
 #[allow(clippy::too_many_arguments)]
 fn pending_command(
     workers: &mut Workers,
-    health: &mut VetKdHealth,
+    health: &mut TkdHealth,
     path: &std::path::Path,
     call_id: u64,
     threshold: usize,
@@ -2139,9 +2139,9 @@ mod issuer;
 #[path = "signer/beacon.rs"]
 mod beacon;
 
-/// Submit quorum-signed [`rta_core::system_ops::SystemOp::ReplenishLegacyVetKdPool`] (legacy `K_0`)
-/// or [`rta_core::system_ops::SystemOp::ReplenishVetKdMasterPool`] (registered multi-master
-/// `NS_VETKD_KEY`) directly to `/rpc/beacon/op`, supporting fault-tolerant `m-of-n`
+/// Submit quorum-signed [`rta_core::system_ops::SystemOp::ReplenishLegacyTkdPool`] (legacy `K_0`)
+/// or [`rta_core::system_ops::SystemOp::ReplenishTkdMasterPool`] (registered multi-master
+/// `NS_TKD_KEY`) directly to `/rpc/beacon/op`, supporting fault-tolerant `m-of-n`
 /// (`threshold <= m <= n`) holder subsets. No account key or tx nonce is held by workers.
 #[derive(Default)]
 struct PoolScheduler {
@@ -2160,22 +2160,22 @@ fn encode_dispute_beacon_op(raw: &[u8]) -> Result<Vec<u8>, String> {
     ) {
         if matches!(
             op,
-            rta_core::system_ops::SystemOp::SubmitVetKdDisputeProof { .. }
+            rta_core::system_ops::SystemOp::SubmitTkdDisputeProof { .. }
         ) {
             return Ok(raw.to_vec());
         }
     }
     let payload: rta_core::chain_kernel::SystemPrimitivePayload =
         rta_zk::threshold::decode(raw, worker_rpc::MAX_JOB)?;
-    let rta_core::chain_kernel::SystemPrimitivePayload::SubmitVetKdDisputeProof {
+    let rta_core::chain_kernel::SystemPrimitivePayload::SubmitTkdDisputeProof {
         delivery_anchor,
         share_input,
         contribution,
     } = payload
     else {
-        return Err("expected SubmitVetKdDisputeProof payload".into());
+        return Err("expected SubmitTkdDisputeProof payload".into());
     };
-    let op = rta_core::system_ops::SystemOp::SubmitVetKdDisputeProof {
+    let op = rta_core::system_ops::SystemOp::SubmitTkdDisputeProof {
         delivery_anchor,
         share_input,
         contribution,
@@ -2300,21 +2300,21 @@ impl PoolScheduler {
     fn poll(
         &mut self,
         workers: &mut Workers,
-        _health: &mut VetKdHealth,
+        _health: &mut TkdHealth,
         roster: &BTreeSet<u32>,
         threshold: usize,
         dir: &std::path::Path,
         epoch: u64,
         k0_capacity: u64,
         k0_remaining: u64,
-        vetkd_masters: Option<&Vec<serde_json::Value>>,
+        tkd_masters: Option<&Vec<serde_json::Value>>,
         submit: &str,
         beacon_submit_path: &str,
     ) {
         let now = Instant::now();
         let mut candidates: Vec<(Option<Id>, u64, u64)> = Vec::new();
         let mut live_master_caps: BTreeMap<String, u64> = BTreeMap::new();
-        if let Some(masters) = vetkd_masters {
+        if let Some(masters) = tkd_masters {
             for m in masters {
                 if m["retired"].as_bool().unwrap_or(false)
                     || m["activated_epoch"].as_u64() != Some(epoch)
@@ -2333,7 +2333,7 @@ impl PoolScheduler {
                     continue;
                 }
                 live_master_caps.insert(hex_str[..16].to_string(), cap);
-                if rem <= worker_rpc::VETKD_LOW_WATER && cap < rta_core::threshold::MASTER_LIMIT {
+                if rem <= worker_rpc::TKD_LOW_WATER && cap < rta_core::threshold::MASTER_LIMIT {
                     candidates.push((Some(Id::new(kid)), cap, rem));
                 }
             }
@@ -2378,7 +2378,7 @@ impl PoolScheduler {
                 }
             }
         }
-        if k0_remaining <= worker_rpc::VETKD_LOW_WATER
+        if k0_remaining <= worker_rpc::TKD_LOW_WATER
             && k0_capacity < rta_core::threshold::MASTER_LIMIT
         {
             candidates.push((None, k0_capacity, k0_remaining));
@@ -2394,7 +2394,7 @@ impl PoolScheduler {
                     candidates.iter().find(|&&(k, _, _)| k == active_key)
                 {
                     let expected_target = cap
-                        .saturating_add(worker_rpc::VETKD_LOW_WATER)
+                        .saturating_add(worker_rpc::TKD_LOW_WATER)
                         .min(rta_core::threshold::MASTER_LIMIT);
                     if expected_target == active_target {
                         Some((active_key, cap, rem, active_target, Some(active_ids)))
@@ -2419,7 +2419,7 @@ impl PoolScheduler {
                     return None;
                 }
                 let target = cap
-                    .saturating_add(worker_rpc::VETKD_LOW_WATER)
+                    .saturating_add(worker_rpc::TKD_LOW_WATER)
                     .min(rta_core::threshold::MASTER_LIMIT);
                 Some((key, cap, rem, target, None))
             })
@@ -2439,8 +2439,8 @@ impl PoolScheduler {
                 .is_ok_and(|op| {
                     matches!(
                         op,
-                        rta_core::system_ops::SystemOp::ReplenishVetKdMasterPool { .. }
-                            | rta_core::system_ops::SystemOp::ReplenishLegacyVetKdPool { .. }
+                        rta_core::system_ops::SystemOp::ReplenishTkdMasterPool { .. }
+                            | rta_core::system_ops::SystemOp::ReplenishLegacyTkdPool { .. }
                     )
                 });
                 if is_sys_op {
@@ -2455,7 +2455,7 @@ impl PoolScheduler {
                     .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
                     if !ok {
                         eprintln!(
-                            "[driver] vetKD pool replenishment submission unconfirmed: {}",
+                            "[driver] TKD pool replenishment submission unconfirmed: {}",
                             path.display()
                         );
                     }
@@ -2486,7 +2486,7 @@ impl PoolScheduler {
                 (fails, Instant::now() + Duration::from_secs(delay)),
             );
             eprintln!(
-                "[driver] vetKD pool refill failed ({remaining} slots remaining, live={}/{min_holders}), retry in {delay}s: missing holder",
+                "[driver] TKD pool refill failed ({remaining} slots remaining, live={}/{min_holders}), retry in {delay}s: missing holder",
                 ids.len()
             );
             return;
@@ -2546,13 +2546,13 @@ impl PoolScheduler {
             let (raw, is_beacon_system_op) = proposal.ok_or("no pool votes")?;
             if let Some(kid) = master_key_id {
                 if !is_beacon_system_op {
-                    return Err("expected SystemOp::ReplenishVetKdMasterPool from worker".into());
+                    return Err("expected SystemOp::ReplenishTkdMasterPool from worker".into());
                 }
                 let op: rta_core::system_ops::SystemOp =
                     rta_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
                 if !matches!(
                     op,
-                    rta_core::system_ops::SystemOp::ReplenishVetKdMasterPool {
+                    rta_core::system_ops::SystemOp::ReplenishTkdMasterPool {
                         target_master_key_id,
                         target_epoch: e,
                         new_pool_slots: c,
@@ -2577,13 +2577,13 @@ impl PoolScheduler {
                 .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
                 if submitted {
                     eprintln!(
-                        "[driver] master vetKD pool replenishment submitted (`target={target}`, `m={}`): {}",
+                        "[driver] master TKD pool replenishment submitted (`target={target}`, `m={}`): {}",
                         ids.len(),
                         path.display()
                     );
                 } else {
                     eprintln!(
-                        "[driver] master vetKD pool replenishment staged for retry: {}",
+                        "[driver] master TKD pool replenishment staged for retry: {}",
                         path.display()
                     );
                 }
@@ -2592,7 +2592,7 @@ impl PoolScheduler {
                     rta_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
                 if !matches!(
                     op,
-                    rta_core::system_ops::SystemOp::ReplenishLegacyVetKdPool {
+                    rta_core::system_ops::SystemOp::ReplenishLegacyTkdPool {
                         target_epoch: e,
                         new_pool_slots: c,
                         ref readiness_signatures,
@@ -2613,27 +2613,27 @@ impl PoolScheduler {
                 .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
                 if submitted {
                     eprintln!(
-                        "[driver] legacy vetKD pool replenishment submitted (`target={target}`, `m={}`): {}",
+                        "[driver] legacy TKD pool replenishment submitted (`target={target}`, `m={}`): {}",
                         ids.len(),
                         path.display()
                     );
                 } else {
                     eprintln!(
-                        "[driver] legacy vetKD pool replenishment staged for retry: {}",
+                        "[driver] legacy TKD pool replenishment staged for retry: {}",
                         path.display()
                     );
                 }
             } else {
                 let payload: rta_core::chain_kernel::SystemPrimitivePayload =
                     rta_zk::threshold::decode(&raw, worker_rpc::MAX_JOB)?;
-                if !matches!(payload,rta_core::chain_kernel::SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+                if !matches!(payload,rta_core::chain_kernel::SystemPrimitivePayload::ReplenishTkdPerturbationPool {
                     epoch:e,new_capacity:c,ref votes,..} if epoch==e && target==c && votes.keys().eq(ids.iter()))
                 {
                     return Err("wrong epoch, capacity or incomplete pool votes".into());
                 }
                 save_driver_command(&path, &raw)?;
                 eprintln!(
-                    "[driver] vetKD pool ready for operator signing: {}",
+                    "[driver] TKD pool ready for operator signing: {}",
                     path.display()
                 );
             }
@@ -2661,7 +2661,7 @@ impl PoolScheduler {
                 let delay = 5 << fails;
                 self.backoff
                     .insert(master_key_id, (fails, Instant::now() + Duration::from_secs(delay)));
-                eprintln!("[driver] vetKD pool refill failed ({remaining} slots remaining), retry in {delay}s: {e}");
+                eprintln!("[driver] TKD pool refill failed ({remaining} slots remaining), retry in {delay}s: {e}");
             }
         }
     }
@@ -2902,11 +2902,11 @@ fn run_autonomous_order_driver(
             input.display()
         );
     } else {
-        eprintln!("[driver] vetKD and StrongBeacon enabled. Use a separate --issuer-jobs driver for each issuer.");
+        eprintln!("[driver] TKD and StrongBeacon enabled. Use a separate --issuer-jobs driver for each issuer.");
     }
     let mut issuer = issuer::Scheduler::default();
     let mut beacon = beacon::Scheduler::default();
-    let mut health = VetKdHealth {
+    let mut health = TkdHealth {
         upstream: Some(upstream.clone()),
         ..Default::default()
     };
@@ -2935,14 +2935,14 @@ fn run_autonomous_order_driver(
             Duration::from_secs(5),
         ) {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
-                let threshold = v["vetkd_threshold"].as_u64().unwrap_or(0) as usize;
+                let threshold = v["tkd_threshold"].as_u64().unwrap_or(0) as usize;
                 if let (Some(orders), Some(height), Some(remaining)) = (
                     v["pending_orders"].as_array(),
                     v["height"].as_u64(),
-                    v["vetkd_epoch_remaining_slots"].as_u64(),
+                    v["tkd_epoch_remaining_slots"].as_u64(),
                 ) {
                     if v["chain_id"].as_str() != Some(chain.as_str())
-                        || !(2..=rta_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&threshold)
+                        || !(2..=rta_core::pq_tkd::MAX_TKD_THRESHOLD).contains(&threshold)
                     {
                         return Err("unexpected chain or invalid threshold".into());
                     }
@@ -2981,7 +2981,7 @@ fn run_autonomous_order_driver(
                             eprintln!("[driver] master lifecycle deferred: {e}");
                         }
                     }
-                    let master_caps: Vec<(String, Option<u64>, Option<u64>)> = v["vetkd_masters"]
+                    let master_caps: Vec<(String, Option<u64>, Option<u64>)> = v["tkd_masters"]
                         .as_array()
                         .map(|arr| {
                             arr.iter()
@@ -2997,9 +2997,9 @@ fn run_autonomous_order_driver(
                         })
                         .unwrap_or_default();
                     let current = (
-                        v["vetkd_epoch"].as_u64(),
-                        v["vetkd_capacity"].as_u64(),
-                        v["vetkd_master_retired"].as_bool(),
+                        v["tkd_epoch"].as_u64(),
+                        v["tkd_capacity"].as_u64(),
+                        v["tkd_master_retired"].as_bool(),
                         master_caps,
                     );
                     // `P2-6`: Fetch `/rpc/beacon/status` at most once per driver tick and reuse it
@@ -3015,7 +3015,7 @@ fn run_autonomous_order_driver(
                         last_capacity = Some(current.clone());
                         refill = PoolScheduler::default();
                     }
-                    let roster: BTreeSet<u32> = v["vetkd_members"]
+                    let roster: BTreeSet<u32> = v["tkd_members"]
                         .as_array()
                         .map(|members| {
                             members
@@ -3064,7 +3064,7 @@ fn run_autonomous_order_driver(
                     if !defer_rotation && confirmed >= threshold {
                         if let Some(st) = beacon_status
                             .as_ref()
-                            .filter(|st| st["vetkd_epoch"] == v["vetkd_epoch"])
+                            .filter(|st| st["tkd_epoch"] == v["tkd_epoch"])
                         {
                             beacon.poll_with_status(
                                 all_reconciled,
@@ -3080,7 +3080,7 @@ fn run_autonomous_order_driver(
                     }
                     let mut active = std::collections::BTreeSet::new();
                     for ord in orders {
-                        if ord["kind"] != "vetkd_derive" {
+                        if ord["kind"] != "tkd_derive" {
                             continue;
                         }
                         let Some(call_id) = ord["call_id"].as_u64() else {
@@ -3163,7 +3163,7 @@ fn run_autonomous_order_driver(
                             Err(e) => eprintln!("[driver] call={call_id} {e}"),
                         }
                     }
-                    if let Some(challenges) = v["open_vetkd_challenges"].as_array() {
+                    if let Some(challenges) = v["open_tkd_challenges"].as_array() {
                         let configured_nodes: std::collections::BTreeSet<u32> =
                             specs.iter().map(|s| s.node_id).collect();
                         let dispute_work = collect_active_challenge_disputes(
@@ -3228,12 +3228,12 @@ fn run_autonomous_order_driver(
                                             .is_ok_and(|(code, _, _, _)| (200..300).contains(&code));
                                             if submitted {
                                                 eprintln!(
-                                                    "[driver] vetKD dispute proof submitted (`node={node_id}`): {}",
+                                                    "[driver] TKD dispute proof submitted (`node={node_id}`): {}",
                                                     path.display()
                                                 );
                                             } else {
                                                 eprintln!(
-                                                    "[driver] vetKD dispute proof staged for retry (`node={node_id}`): {}",
+                                                    "[driver] TKD dispute proof staged for retry (`node={node_id}`): {}",
                                                     path.display()
                                                 );
                                             }
@@ -3272,7 +3272,7 @@ fn run_autonomous_order_driver(
                                 .copied()
                                 .filter(|id| rotation.confirmed.contains_key(id))
                                 .collect();
-                            let available: Option<Vec<_>> = v["vetkd_masters"].as_array().map(|ms| {
+                            let available: Option<Vec<_>> = v["tkd_masters"].as_array().map(|ms| {
                                 ms.iter().filter(|m| {
                                     let mut id = [0; 32];
                                     m["key_id"].as_str().is_some_and(|s| hex::decode_to_slice(s, &mut id).is_ok())

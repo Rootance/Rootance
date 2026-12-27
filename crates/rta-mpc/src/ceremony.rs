@@ -8,7 +8,7 @@ use rta_core::{
     bitsliced_mpc::{MaliciousBitslicedMpcEngine, PackedShareBits},
     committee::ThresholdKeySlot as Slot,
     dkg::PqKeyTranscript,
-    pq_vetkd::PqVetKdMasterPublicKey,
+    pq_tkd::PqTkdMasterPublicKey,
     ring::{
         compute_tr, expand_a, mat_vec_mul, mod_q, pk_encode, power2round_vec, w1_encode, Poly, K,
         L, W1_BYTES,
@@ -39,7 +39,7 @@ pub struct Plan {
     pub roster_root: Id,
     #[cbor(key = 7)]
     pub participants: Vec<u32>,
-    /// Zero denotes DKG. A vetKD width of one selects an online SampleG quorum.
+    /// Zero denotes DKG. A TKD width of one selects an online SampleG quorum.
     /// For issuer keys this is the signing batch width.
     #[cbor(key = 8)]
     pub width: u8,
@@ -50,7 +50,7 @@ pub struct Plan {
 impl Plan {
     pub fn session(&self) -> Result<Hash, String> {
         let m = self.participants.len();
-        let min_m = if self.slot == Slot::VetKd && self.width != 0 {
+        let min_m = if self.slot == Slot::Tkd && self.width != 0 {
             2
         } else {
             3
@@ -58,27 +58,27 @@ impl Plan {
         if m < min_m || m > rta_core::committee::MAX_COMMITTEE_MEMBERS {
             return Err("invalid ceremony plan".into());
         }
-        let max_f = if self.slot == Slot::VetKd {
-            (rta_core::pq_vetkd::MAX_VETKD_THRESHOLD - 1) / 2
+        let max_f = if self.slot == Slot::Tkd {
+            (rta_core::pq_tkd::MAX_TKD_THRESHOLD - 1) / 2
         } else {
             rta_core::bitsliced_mpc::MAX_SIGNING_MPC_DEGREE
         };
-        if self.width == 0 && self.slot == Slot::VetKd {
+        if self.width == 0 && self.slot == Slot::Tkd {
             if m < 4 {
                 return Err("DKG plan requires at least 4 BFT committee members".into());
             }
             let t = rta_core::committee::bft_quorum(m);
-            crate::active::check_vetkd_roster(&self.participants, t)?;
-        } else if self.width == 2 && self.slot == Slot::VetKd {
+            crate::active::check_tkd_roster(&self.participants, t)?;
+        } else if self.width == 2 && self.slot == Slot::Tkd {
             if !(3..=rta_core::committee::MAX_COMMITTEE_MEMBERS).contains(&m)
                 || self.participants[0] == 0
                 || self.participants.windows(2).any(|w| w[0] >= w[1])
             {
-                return Err("invalid vetKD refill quorum plan".into());
+                return Err("invalid TKD refill quorum plan".into());
             }
-        } else if self.width != 0 && self.slot == Slot::VetKd {
+        } else if self.width != 0 && self.slot == Slot::Tkd {
             if self.width != 1
-                || !(2..=rta_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&m)
+                || !(2..=rta_core::pq_tkd::MAX_TKD_THRESHOLD).contains(&m)
                 || self.participants[0] == 0
                 || self.participants.windows(2).any(|w| w[0] >= w[1])
             {
@@ -118,11 +118,11 @@ impl Plan {
         {
             return Err("invalid ceremony plan".into());
         }
-        if self.slot == Slot::VetKd && self.width != 0 {
-            let valid_vetkd_width = (self.width == 1
-                && m <= rta_core::pq_vetkd::MAX_VETKD_THRESHOLD)
+        if self.slot == Slot::Tkd && self.width != 0 {
+            let valid_tkd_width = (self.width == 1
+                && m <= rta_core::pq_tkd::MAX_TKD_THRESHOLD)
                 || (self.width == 2 && (3..=rta_core::committee::MAX_COMMITTEE_MEMBERS).contains(&m));
-            if !valid_vetkd_width {
+            if !valid_tkd_width {
                 return Err("invalid SampleG quorum plan".into());
             }
         } else if self.width != 0 {
@@ -147,15 +147,15 @@ impl Plan {
 /// transcript remains committee-internal, including t0.
 pub enum KeyOutput {
     Signing(Box<PqKeyTranscript>),
-    VetKd(PqVetKdMasterPublicKey),
+    Tkd(PqTkdMasterPublicKey),
 }
 pub struct LocalKey {
     pub public: KeyOutput,
     pub commitment_root: Id,
     pub commitments: BTreeMap<u32, Id>,
     pub share: Opening,
-    /// Compact Module-MP12 `PQ-vetKD` vault bytes (empty for `ML-DSA-65`).
-    pub vetkd_vault_bytes: Zeroizing<Vec<u8>>,
+    /// Compact Module-MP12 `PQ-TKD` vault bytes (empty for `ML-DSA-65`).
+    pub tkd_vault_bytes: Zeroizing<Vec<u8>>,
     pub pair_roots: BTreeMap<(u32, u32), Id>,
     pub book: rta_core::shamir::PairwisePrfBook,
     pub votes: Votes,
@@ -190,9 +190,9 @@ impl Prime for Fq6 {
     }
 }
 impl Prime for Qc3 {
-    const P: u64 = Q_VETKD;
+    const P: u64 = Q_TKD;
     fn base(x: u64) -> Self {
-        Self([x % Q_VETKD, 0, 0])
+        Self([x % Q_TKD, 0, 0])
     }
     fn limb(self) -> u64 {
         self.0[0]
@@ -211,7 +211,7 @@ fn sqrt(x: u64, p: u64) -> Result<u64, String> {
     let q = (p - 1) >> s;
     let z = match p {
         Q_MLDSA => 5,
-        Q_VETKD => 19,
+        Q_TKD => 19,
         _ => return Err("unsupported square-root field".into()),
     };
     let mut c = pow_mod(z, q, p);
@@ -560,9 +560,9 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
     }
 
     fn start_plan(&mut self, plan: &Plan) -> Result<(), String> {
-        let expected_dkg_f = if plan.slot == Slot::VetKd && plan.width == 0 {
+        let expected_dkg_f = if plan.slot == Slot::Tkd && plan.width == 0 {
             let t = rta_core::committee::bft_quorum(self.ids.len());
-            crate::active::check_vetkd_roster(&plan.participants, t)?
+            crate::active::check_tkd_roster(&plan.participants, t)?
         } else {
             check_roster(&plan.participants, self.f)?;
             (rta_core::committee::bft_quorum(self.ids.len()) - 1) / 2
@@ -909,13 +909,13 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         };
         let mut pair_roots = BTreeMap::new();
 
-        if plan.slot == Slot::VetKd {
+        if plan.slot == Slot::Tkd {
             let threshold = rta_core::committee::bft_quorum(self.ids.len());
-            let dkg_out = crate::vetkd_trapdoor_dkg::run_participant_mp12_trapdoor_dkg(
+            let dkg_out = crate::tkd_trapdoor_dkg::run_participant_mp12_trapdoor_dkg(
                 &mut self,
                 plan.epoch,
                 threshold,
-                rta_core::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS,
+                rta_core::pq_tkd::DEFAULT_PERTURBATION_POOL_SLOTS,
                 book.clone(),
             )?;
             let key_id = Id::new(dkg_out.mpk.master_key_id()?);
@@ -966,7 +966,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                     "PairRoot",
                     &(21u8, &plan.chain, 3u8, key_id, plan.epoch, a, b, 1u64),
                 )?;
-                roots.extend(rta_zk::vetkd_air::pair::derive(&domain, &seed));
+                roots.extend(rta_zk::tkd_air::pair::derive(&domain, &seed));
                 book.peer_seeds.insert(j, *seed);
             }
             for (i, bytes) in self.gather(&roots)? {
@@ -998,7 +998,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 .map(|(i, c)| (i, Id::new(c)))
                 .collect();
             let commitment_root = Id::new(hash(
-                "VetKdTrapdoorBind",
+                "TkdTrapdoorBind",
                 &(
                     plan,
                     key_id,
@@ -1014,18 +1014,18 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
                 &(plan, key_id, commitment_root, &commitments, &pair_roots),
             )?;
             let votes = self.approvals("CommitteeOutput", &completed)?;
-            let vetkd_vault_bytes =
-                rta_core::committee::vetkd_share_to_vault_bytes(&dkg_out.replica_share);
+            let tkd_vault_bytes =
+                rta_core::committee::tkd_share_to_vault_bytes(&dkg_out.replica_share);
             let share = Opening {
                 coeffs: Vec::new(),
                 salt: dkg_out.replica_share.salt_pad,
             };
             return Ok(LocalKey {
-                public: KeyOutput::VetKd(dkg_out.mpk),
+                public: KeyOutput::Tkd(dkg_out.mpk),
                 commitment_root,
                 commitments,
                 share,
-                vetkd_vault_bytes,
+                tkd_vault_bytes,
                 pair_roots,
                 book,
                 votes,
@@ -1040,7 +1040,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             .await?;
         let key_id = match &public {
             KeyOutput::Signing(tr) => Id::new(hash("IssuerKey", &Bytes::new(&tr.pk_bytes))?),
-            KeyOutput::VetKd(_) => unreachable!("VetKd handled above"),
+            KeyOutput::Tkd(_) => unreachable!("Tkd handled above"),
         };
         let commitments: BTreeMap<_, _> = bound
             .commitments
@@ -1060,7 +1060,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             public,
             commitment_root: bound.transcript,
             share: bound.openings.pop().ok_or("missing key")?,
-            vetkd_vault_bytes: Zeroizing::new(Vec::new()),
+            tkd_vault_bytes: Zeroizing::new(Vec::new()),
             commitments,
             book,
             pair_roots,
@@ -1229,7 +1229,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         journal: impl FnOnce(Hash) -> Fut,
     ) -> Result<LocalBundle, String> {
         if plan.width == 0
-            || plan.slot == Slot::VetKd
+            || plan.slot == Slot::Tkd
             || tr.threshold < 2 * self.f + 1
             || tr.threshold > tr.num_parties
             || self.ids.len() < tr.threshold
@@ -1342,7 +1342,7 @@ mod tests {
     fn signed_plan_bounds_prover_concurrency() {
         let mut plan = Plan {
             chain: "local".into(),
-            slot: Slot::VetKd,
+            slot: Slot::Tkd,
             key: Id::new([7; 32]),
             epoch: 1,
             number: 1,
@@ -1363,7 +1363,7 @@ mod tests {
     #[test]
     fn random_square_and_lift_folds_cover_both_fields() {
         let mut rng = ChaCha20Rng::seed_from_u64(21);
-        for p in [Q_MLDSA, Q_VETKD] {
+        for p in [Q_MLDSA, Q_TKD] {
             assert!(sqrt(0, p).is_err());
             for _ in 0..100 {
                 let x = rng.random_range(1..p);
@@ -1391,13 +1391,13 @@ mod tests {
     }
 
     #[test]
-    fn vetkd_rosters_align_between_l1_ceremony_and_active_mpc() {
+    fn tkd_rosters_align_between_l1_ceremony_and_active_mpc() {
         let mut accepted = 0usize;
         for n in 4..=31usize {
             let participants: Vec<u32> = (1..=n as u32).collect();
             let dkg_plan = Plan {
                 chain: "local".into(),
-                slot: Slot::VetKd,
+                slot: Slot::Tkd,
                 key: Id::new([7; 32]),
                 epoch: 1,
                 number: 1,
@@ -1408,11 +1408,11 @@ mod tests {
             };
             assert!(
                 dkg_plan.session().is_ok(),
-                "VetKd DKG Plan::session() must accept n={n}"
+                "Tkd DKG Plan::session() must accept n={n}"
             );
             for t in 2..n {
                 let l1 = rta_core::committee::mp12_offline_privacy(n, t);
-                let mpc = crate::active::check_vetkd_roster(&participants, t);
+                let mpc = crate::active::check_tkd_roster(&participants, t);
                 assert_eq!(
                     l1.is_ok(),
                     mpc.is_ok(),
@@ -1427,7 +1427,7 @@ mod tests {
                     accepted += 1;
                     let sample_g = Plan {
                         chain: "local".into(),
-                        slot: Slot::VetKd,
+                        slot: Slot::Tkd,
                         key: Id::new([7; 32]),
                         epoch: 1,
                         number: 1,
@@ -1438,11 +1438,11 @@ mod tests {
                     };
                     assert!(
                         sample_g.session().is_ok(),
-                        "VetKd SampleG Plan::session() must accept (n={n}, t={t})"
+                        "Tkd SampleG Plan::session() must accept (n={n}, t={t})"
                     );
                 }
             }
         }
-        assert_eq!(accepted, 55, "expected exact L1 VetKd roster matrix (t >= 2f + 1), got {accepted}");
+        assert_eq!(accepted, 55, "expected exact L1 Tkd roster matrix (t >= 2f + 1), got {accepted}");
     }
 }

@@ -490,10 +490,10 @@ fn micro_batch_rejects_unbound_or_malformed_seed_announcements() {
     let origin = parts.get(0).unwrap();
     let other = parts.get(1).unwrap();
     let account = template.validator_accounts[origin];
-    let scope = rta_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: 7 }
+    let scope = rta_core::pq_tkd::TkdIdentityScope::BeaconRound { round: 7 }
         .canonical_scope_for_chain(&template.chain_id);
-    let ciphertext = rta_core::pq_vetkd::pq_vetkd_encrypt(
-        &template.vetkd_mpk,
+    let ciphertext = rta_core::pq_tkd::pq_tkd_encrypt(
+        &template.tkd_mpk,
         &scope,
         "seed",
         &[1; 32],
@@ -586,7 +586,7 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
             parent: (View::new(0), template.genesis_digest()),
         };
         let mut st = ConsensusState::new(template, schemes[0].clone());
-        let scope = rta_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: 1 }
+        let scope = rta_core::pq_tkd::TkdIdentityScope::BeaconRound { round: 1 }
             .canonical_scope_for_chain(&st.template.chain_id);
         let op = SystemOp::SubmitBeaconSeed {
             round: 1,
@@ -597,7 +597,7 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
                 .unwrap()
                 .encrypt(
                     &scope,
-                    rta_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
+                    rta_core::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY,
                     &[7; 32],
                     &mut ChaCha20Rng::seed_from_u64(9),
                 )

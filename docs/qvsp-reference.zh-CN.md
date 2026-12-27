@@ -7,13 +7,13 @@
 | 任务 | 参考章节 |
 |---|---|
 | 定义记录 | [集合与蓝图](#集合与蓝图) · [授权规则](#有界策略) · [签名](#签名与重放) · [费用](#记录生命周期费用与押金) · [存储](#存储与对账) |
-| 接入服务 | [条件密钥派生](#条件密钥派生) · [组织认证](#组织认证与证书签发) · [登录与恢复](#pq-ii-设备登录与恢复) |
+| 接入服务 | [条件密钥派生](#条件密钥派生) · [组织认证](#组织认证与证书签发) · [登录与恢复](#pq-auth-设备登录与恢复) |
 | 配置表决 | [分源质押](#分源质押) · [团队投票](#团队透明投票) · [协议治理](#协议治理) · [密封投票](#密封投票) |
 | 部署与测试 | [启用与兼容](#启用与兼容) · [互操作向量](#互操作向量) · [本地测量](#本地测量) · [验证命令](#限制资源占用的验证方式) |
 
 ## 集合与蓝图
 
-账户控制自己的 `self:<AccountId>` 命名空间，轮换凭证不改变该空间。系统前缀 `sys:` 保留给协议，组织名录使用两张 `sys:ra` 表，身份门户使用 `sys:ii-portal/releases`，协议治理使用固定实例 `sys:gov`。创建时实例号与策略序号均填零。账本分配单调递增的非零实例号，初始策略序号为 1。后续交易必须同时匹配两者。同名集合重建后，旧引用失效。
+账户控制自己的 `self:<AccountId>` 命名空间，轮换凭证不改变该空间。系统前缀 `sys:` 保留给协议，组织名录使用两张 `sys:ra` 表，身份门户使用 `sys:auth-portal/releases`，协议治理使用固定实例 `sys:gov`。创建时实例号与策略序号均填零。账本分配单调递增的非零实例号，初始策略序号为 1。后续交易必须同时匹配两者。同名集合重建后，旧引用失效。
 
 `ApplyAppBlueprint` 一次创建 1–8 个集合及最多 16 条初始记录。目标指定第一张表。签名覆盖有序清单。草稿中的依赖节点用实例号零和缺省的显式所有者表示局部引用，此时策略序号字段存放从零开始的集合索引，签名中的集合名必须与该索引一致。内核在持久化前解析出真实实例号和策略版本。重名、初始键重复、引用错误、守卫未通过或押金不足都会回滚整笔交易。初始记录沿用普通写入或暂存规则，显式读取的依赖来自本笔交易前的状态。
 
@@ -38,7 +38,7 @@
 
 ### 签名与重放
 
-发送者使用已有 Passkey 交易签署完整请求。声明中包含读取键、至多八个协签账户和至多八个裸钥主体，两组签名主体分别严格升序。辅助签名使用 ML-DSA-65。启用 PQ-II 后，账户凭证还支持绑定 RP 的 ES256 和混合断言。同块前序交易换钥后，后续交易按最新凭证检查。`QvspRequest::access_set` 描述从请求可直接确定的键。策略还可解析身份与证书键，押金结算会从被改动的记录中查出应退款的账户。
+发送者使用已有 Passkey 交易签署完整请求。声明中包含读取键、至多八个协签账户和至多八个裸钥主体，两组签名主体分别严格升序。辅助签名使用 ML-DSA-65。启用 PQ-Auth 后，账户凭证还支持绑定 RP 的 ES256 和混合断言。同块前序交易换钥后，后续交易按最新凭证检查。`QvspRequest::access_set` 描述从请求可直接确定的键。策略还可解析身份与证书键，押金结算会从被改动的记录中查出应退款的账户。
 
 规范交易承诺正文、签名主体声明、扣款上限、版本条件等全部状态输入。临时签名材料和验签用裸公钥进入[分离见证](merkle-tree-blocks.zh-CN.md)。经终局认证的裁剪重放可以跳过这些验签操作，仍须重新执行守卫、账务和状态转移。
 
@@ -89,21 +89,21 @@
 
 ## 条件密钥派生
 
-应用可以把加密文档保存在链下，用公开记录授予访问权。例如，成员记录的属性 0 是账户，属性 1 是团队名 `team`。读取守卫用 `AllOf` 组合三项检查。`DepRecordActive` 要求记录仍然有效，`CallerMatches` 将申请人与属性 0 比对，`VetKdSubIdPrefixAttr` 将子身份首段与属性 1 比对。以 `/` 分隔时，该成员可申请 `team/report`，`teams/report` 和 `team` 都不匹配。撤销成员资格可以阻止后续依赖这项授权的释放。**已取得身份密钥的人仍能解开该身份下的密文。** 如需改变后续数据的访问范围，应更换身份并重新加密。
+应用可以把加密文档保存在链下，用公开记录授予访问权。例如，成员记录的属性 0 是账户，属性 1 是团队名 `team`。读取守卫用 `AllOf` 组合三项检查。`DepRecordActive` 要求记录仍然有效，`CallerMatches` 将申请人与属性 0 比对，`TkdSubIdPrefixAttr` 将子身份首段与属性 1 比对。以 `/` 分隔时，该成员可申请 `team/report`，`teams/report` 和 `team` 都不匹配。撤销成员资格可以阻止后续依赖这项授权的释放。**已取得身份密钥的人仍能解开该身份下的密文。** 如需改变后续数据的访问范围，应更换身份并重新加密。
 
 ### 固定应用引用和主钥
 
-1. 在蓝图中设置 `vetkd_read_guard`，或修改由所有者出资的空集合策略。未设置读取守卫时拒绝派生。`AppStateGuarded` 固定完整引用，规范串为 `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`。实例号和策略序号均为无前导零的十进制正整数。重建集合或修改策略会改变作用域，操作前须安排数据迁移。
-2. 新加密须在同一终局状态根下核验 `Purpose::Identity` 注册主钥及指定它为活跃主钥的目录，并设置最低可接受高度。保存完整 `VetKdEnvelope`，包括格式、套件、链、主钥标识、作用域和子身份。轮换后仍按原主钥提取。`ExtractOnly` 只在截止高度之前接受提取，`Retired` 不接受新订单。应在截止前完成重封装并验证可恢复性。
-3. 签署 `DeriveVetKdByKey`，携带原主钥、个人传输密钥对的 `Inline` 公钥和按槽位顺序排列的至多四个不同的正式 APPR 状态键。传输私钥留在本地。使用 Simplex 签名交易入口。该作用域不支持单机网关同步 JWS 提取、已注册传输键引用和公开传输模式。目录缺失时不会自动选择创世主钥。
+1. 在蓝图中设置 `tkd_read_guard`，或修改由所有者出资的空集合策略。未设置读取守卫时拒绝派生。`AppStateGuarded` 固定完整引用，规范串为 `chain:<chain_id>|app:self:<AccountId>:<slug>:<instance>:<policy>`。实例号和策略序号均为无前导零的十进制正整数。重建集合或修改策略会改变作用域，操作前须安排数据迁移。
+2. 新加密须在同一终局状态根下核验 `Purpose::Identity` 注册主钥及指定它为活跃主钥的目录，并设置最低可接受高度。保存完整 `TkdEnvelope`，包括格式、套件、链、主钥标识、作用域和子身份。轮换后仍按原主钥提取。`ExtractOnly` 只在截止高度之前接受提取，`Retired` 不接受新订单。应在截止前完成重封装并验证可恢复性。
+3. 签署 `DeriveTkdByKey`，携带原主钥、个人传输密钥对的 `Inline` 公钥和按槽位顺序排列的至多四个不同的正式 APPR 状态键。传输私钥留在本地。使用 Simplex 签名交易入口。该作用域不支持单机网关同步 JWS 提取、已注册传输键引用和公开传输模式。目录缺失时不会自动选择创世主钥。
 
-[Rust 客户端](../sdks/rust/README.md) 提供 `seal_app` 和 `app_order`。[线格式](api-reference.md#qvsp) 列出签名输入。使用 CLI 时，先用 `vetkd verify-key --app-use encrypt` 核验主钥，同时保存 `--out` 和 `--record-out` 两份文件，再交给 `vetkd encrypt --envelope --scope-app self:<AccountId>:<slug>:<instance>:<policy>`。提取时用 `--app-use extract` 核验原主钥，向 `vetkd request-key` 提供 `--app-envelope`，按需附加 `--app-read-deps`。
+[Rust 客户端](../sdks/rust/README.md) 提供 `seal_app` 和 `app_order`。[线格式](api-reference.md#qvsp) 列出签名输入。使用 CLI 时，先用 `tkd verify-key --app-use encrypt` 核验主钥，同时保存 `--out` 和 `--record-out` 两份文件，再交给 `tkd encrypt --envelope --scope-app self:<AccountId>:<slug>:<instance>:<policy>`。提取时用 `--app-use extract` 核验原主钥，向 `tkd request-key` 提供 `--app-envelope`，按需附加 `--app-read-deps`。
 
 ### 读取守卫如何求值
 
 共用求值器（`rta_core::qvsp::derivation`）读取原申请人、子身份、BFT 时间和经过验证的状态。每个读取守卫最多 32 个节点、两次身份查询。每个已声明槽位须固定集合、实例和策略。每条读取属性或键片段的成功分支都须确认对应正式记录活跃。读取守卫禁用账户签名、裸密钥签名、签名门限、写入目标、TTL 和写入模式约束。`CallerMatches` 比对申请人和指定主体。`OwnsVerifiedIdentity` 还会检查对应的身份登记和证书。
 
-`VetKdSubIdPrefixKey` 比较子身份首段与可打印 ASCII 记录键的首段。属性版本与完整的 `ShortAscii` 值比较。分隔符从 `._:/@+-` 中选取一个字节，分隔后的两部分均须非空。固定键的排除证明可以证实记录不存在，缺少证明则拒绝。
+`TkdSubIdPrefixKey` 比较子身份首段与可打印 ASCII 记录键的首段。属性版本与完整的 `ShortAscii` 值比较。分隔符从 `._:/@+-` 中选取一个字节，分隔后的两部分均须非空。固定键的排除证明可以证实记录不存在，缺少证明则拒绝。
 
 ### 付费订单如何完成
 
@@ -113,7 +113,7 @@
 | 收据 | 签名节点返回份额前先持久化会话绑定和私有争议输入。`Witness` 核对当前订单以及本机持久化的决定、纪元、会话、槽位、输出和开启路径，重启后重新加载绑定。删表不能推翻已绑定的输出。结算仍需达到门限并取得终局收据。 |
 | 争议 | `ProveRetainedDelivery` 和 `ProveRetainedDeliveryAuto` 使用 `NS_THRESHOLD_HISTORY` 的交付与派生锚点、原始输入、成员表和保留证据，无需恢复已删除的应用表。待处理订单的 `ProveDisputedDerivation` 不能替代历史锚点。 |
 
-私有订单预付 50 Gas，成功时全额结算。到期未完成时，取入队底费（通常为 5 Gas）和每次已授权尝试 10 Gas 的累计费用中较大者，余款退给实际付款人。单个节点写入 WAL 不会触发全额结算。重试使用新会话。挑战退款另按裁决规则处理。节点须保留证据至最后合法响应期结束，覆盖 1,800 块挑战期及 300 块响应期。底层交付机制见[门限协议](threshold-protocol-21.zh-CN.md)和 [PQ-vetKD](pq-vetkd.zh-CN.md)。
+私有订单预付 50 Gas，成功时全额结算。到期未完成时，取入队底费（通常为 5 Gas）和每次已授权尝试 10 Gas 的累计费用中较大者，余款退给实际付款人。单个节点写入 WAL 不会触发全额结算。重试使用新会话。挑战退款另按裁决规则处理。节点须保留证据至最后合法响应期结束，覆盖 1,800 块挑战期及 300 块响应期。底层交付机制见[门限协议](threshold-protocol-21.zh-CN.md)和 [PQ-TKD](pq-tkd.zh-CN.md)。
 
 ## 组织认证与证书签发
 
@@ -153,9 +153,9 @@ RA 在自己的命名空间用 `CreateAppCollection` 选择 `OrgTemplate`，建�
 
 **ACME 兼容性。** 申请组织证书请使用上述 Simplex 签名流程。ACME Profiles 适配尚未开放。在发布七个配置名前，适配层须将已认证账户绑定到确切的声明版本，逐域名验证，接收 CSR，签发前复核资质，提供订单与证书状态，并对同一付款人结算或退款。[ACME 回归](../scripts/e2e_acme_client.py) 检查所有配置名和 `orgClaim` 均被明确拒绝，不会降级创建普通 TLS 订单。
 
-## PQ-II 设备登录与恢复
+## PQ-Auth 设备登录与恢复
 
-PQ-II 只在显式启用的测试链上运行。它依赖条件密钥派生，组织名录可选。高度零的创世状态封存前，完成所需的前置配置，再调用 `snapshot.schedule_qvsp_q4(first, sponsor, publishers, "https://id.example.test")?`。配置五个不同的 PQ 锁定账户。出资人从已有 Gas 中锁定集合描述符押金和 128 Gas 的发布池。客户端须从门户以外的可信渠道获取创世配置与足够新的共识信任锚。
+PQ-Auth 只在显式启用的测试链上运行。它依赖条件密钥派生，组织名录可选。高度零的创世状态封存前，完成所需的前置配置，再调用 `snapshot.schedule_qvsp_q4(first, sponsor, publishers, "https://id.example.test")?`。配置五个不同的 PQ 锁定账户。出资人从已有 Gas 中锁定集合描述符押金和 128 Gas 的发布池。客户端须从门户以外的可信渠道获取创世配置与足够新的共识信任锚。
 
 ### 验证设备
 
@@ -169,7 +169,7 @@ PQ-II 只在显式启用的测试链上运行。它依赖条件密钥派生，�
 
 | 签名交易 | Gas | 生效规则 |
 | --- | ---: | --- |
-| `SetGuardianRecovery` | 1 | 选择另一已登记账户、固定一项策略，或清空两者。启用 PQ-II 后，重新配置会清除候选和冻结期并递增密钥纪元。 |
+| `SetGuardianRecovery` | 1 | 选择另一已登记账户、固定一项策略，或清空两者。启用 PQ-Auth 后，重新配置会清除候选和冻结期并递增密钥纪元。 |
 | `StageAccountRecovery` | 2 | 守护人或策略签名人提交 1–4 把完整替换凭证和持有证明。同时只能有一个申请，从区块时间起公示 48 小时。 |
 | `VetoAccountRecovery` | 0 | 生效前号主可否决指定申请。新申请冻结七天，号主可重新配置解除冻结。 |
 | `ExecuteAccountRecovery` | 1 | 到期后任一有足够 Gas 的账户可结算指定申请。复核目标纪元、守护人、策略及 PQ 锁后，整体替换凭证并递增纪元。 |
@@ -178,11 +178,11 @@ PQ-II 只在显式启用的测试链上运行。它依赖条件密钥派生，�
 
 ### 建库、报价和首次同步
 
-使用 `MonotonicSeq`、`RecordCreatorPayer` 和号主守卫创建 `self:<owner>/pq-ii-vault`，按已终局证明固定实例号。[Rust SDK](../sdks/rust/src/pqii/vault.rs) 将主种子、盲化盐、主体秘密各 32 字节组成 96 字节根载荷。Level 2 为每站独立生成随机的 32 字节种子，锚点键为 `site:g<generation>:<blind-tag-hex>`。根载荷不含站点列表，须另存站点配置、persona 和站点纪元。
+使用 `MonotonicSeq`、`RecordCreatorPayer` 和号主守卫创建 `self:<owner>/pq-auth-vault`，按已终局证明固定实例号。[Rust SDK](../sdks/rust/src/pq_auth/vault.rs) 将主种子、盲化盐、主体秘密各 32 字节组成 96 字节根载荷。Level 2 为每站独立生成随机的 32 字节种子，锚点键为 `site:g<generation>:<blind-tag-hex>`。根载荷不含站点列表，须另存站点配置、persona 和站点纪元。
 
-1. 从经认证目录选择 Active 身份主钥，以 `AccountPrivate { owner }` 封装。根载荷使用 `pq-ii/vault-v1/g<generation>`，独立站点使用 `pq-ii/site/g<generation>/<blind-tag-hex>`。保留原始头部和完整规范信封的 SHA3-256。
+1. 从经认证目录选择 Active 身份主钥，以 `AccountPrivate { owner }` 封装。根载荷使用 `pq-auth/vault-v1/g<generation>`，独立站点使用 `pq-auth/site/g<generation>/<blind-tag-hex>`。保留原始头部和完整规范信封的 SHA3-256。
 2. 模式 0 将信封保存在链下，可给出最多两条各 128 个 UTF-8 字节的提示。另备独立副本。模式 1 只用于根密文，先写 16 条各 2,291 字节的分片，再发布 `manifest`。每个分片键固定代号、完整摘要和从零开始的序号，刷新时保留旧分片。读取要求每片记录序号为 1、实例一致、终局区块相同。
-3. 新设备验证正式记录与完整摘要后，用原主钥和新生成的内联传输公钥签署 `DeriveVetKdByKey`。遵守 ExtractOnly 截止与退役状态。本地解封后用设备 PRF 重新封装。每个独立站点需另行提取。迁移主钥时先用新的 Active 主钥重封并验证副本，再切换锚点。旧 K0 密文须显式使用旧格式读取和迁移，禁止从摘要猜测主钥。
+3. 新设备验证正式记录与完整摘要后，用原主钥和新生成的内联传输公钥签署 `DeriveTkdByKey`。遵守 ExtractOnly 截止与退役状态。本地解封后用设备 PRF 重新封装。每个独立站点需另行提取。迁移主钥时先用新的 Active 主钥重封并验证副本，再切换锚点。旧 K0 密文须显式使用旧格式读取和迁移，禁止从摘要猜测主钥。
 4. 调用 `Vault { chain, owner, instance, generation }.quote(records, height, now, liquid, register, extractions)`（自定义存储单价时使用 `quote_at_rate(..., bytes_per_gas)`）。清单计费投影不超过 1 KiB 时需 `8 + D(APPC) + D(APPR)`。估价复用执行逻辑。整数编码长度变化可能影响报价，签署前应核对扣款上限。注册另需 1 Gas，成功普通提取每次 50 Gas。可燃烧 QTN 或接受他人明确转账。默认无欢迎赠送。
 
 跨端派生统一使用 UTF-8 文本、大端定宽整数、原始 16 字节账户 ID 和小写十六进制盲化标签。HKDF 参数依次为输入材料、盐、上下文和输出长度。以相应的 32 字节结果作为 ML-DSA-65 确定性密钥生成的输入。
@@ -190,23 +190,23 @@ PQ-II 只在显式启用的测试链上运行。它依赖条件密钥派生，�
 ```text
 P = origin || "|" || u32be(persona)
 S = P || "|" || u64be(site_epoch)
-blind = HMAC-SHA256(blind_salt, "QTN-PQII-BLIND-V1|" || S)
-sub = base64url_no_pad(HMAC-SHA256(subject_secret, "QTN-PQII-SUB-V2|" || P))
-salt1 = "QTN-PQII-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
-seed1 = HKDF-SHA512(master_seed, salt1, "QTN-PQII-SITE-L1-V1|" || S, 32)
-salt2 = "QTN-PQII-L2-SALT-V1|" || chain
-seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQII-SITE-L2-V1|" || origin, 32)
+blind = HMAC-SHA256(blind_salt, "QTN-PQAUTH-BLIND-V1|" || S)
+sub = base64url_no_pad(HMAC-SHA256(subject_secret, "QTN-PQAUTH-SUB-V2|" || P))
+salt1 = "QTN-PQAUTH-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
+seed1 = HKDF-SHA512(master_seed, salt1, "QTN-PQAUTH-SITE-L1-V1|" || S, 32)
+salt2 = "QTN-PQAUTH-L2-SALT-V1|" || chain
+seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQAUTH-SITE-L2-V1|" || origin, 32)
 ```
 
 ### 验证门户和站点
 
-使用[双槽证明](qvsp.zh-CN.md#独立验证)读取 `sys:ii-portal/releases/current`。单独启用时固定实例 1，与组织名录共存时为实例 3，策略序号均为 1。三人联署按路径排序的资产清单。24 小时内任一发布人可以否决。到期后须另行激活。`Q4Schedule::verify_release` 核对已固定信任锚的正式 Active 记录、最低高度与发行序号、全部路径及各资源 SHA-256。候选不会自行覆盖正式版本。首装与验证器更新仍依赖可信分发渠道。
+使用[双槽证明](qvsp.zh-CN.md#独立验证)读取 `sys:auth-portal/releases/current`。单独启用时固定实例 1，与组织名录共存时为实例 3，策略序号均为 1。三人联署按路径排序的资产清单。24 小时内任一发布人可以否决。到期后须另行激活。`Q4Schedule::verify_release` 核对已固定信任锚的正式 Active 记录、最低高度与发行序号、全部路径及各资源 SHA-256。候选不会自行覆盖正式版本。首装与验证器更新仍依赖可信分发渠道。
 
-[站点验证器](../sdks/rust/src/pqii/delegation.rs) 核验签名中的来源、链、主体、代号、独立会话公钥和五分钟内一次性挑战。委托最长八小时。保留主体秘密可跨代保持 `sub`。换绑要求旧钥签发的关联声明或预先登记的独立复核。重置主体秘密会改变主体。清单证明无法单独证明站点归属。若站点另行实施账户关联恢复，须核实原有绑定、明确同意和新授权。披露 AccountId 可能让站点相互关联。既有令牌由站点负责处理。
+[站点验证器](../sdks/rust/src/pq_auth/delegation.rs) 核验签名中的来源、链、主体、代号、独立会话公钥和五分钟内一次性挑战。委托最长八小时。保留主体秘密可跨代保持 `sub`。换绑要求旧钥签发的关联声明或预先登记的独立复核。重置主体秘密会改变主体。清单证明无法单独证明站点归属。若站点另行实施账户关联恢复，须核实原有绑定、明确同意和新授权。披露 AccountId 可能让站点相互关联。既有令牌由站点负责处理。
 
 [浏览器登录](../sdks/ts/README.md) 默认采用整页[授权码流程](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest)和 [S256 PKCE](https://www.rfc-editor.org/rfc/rfc7636)。业务站点后端保管 state、nonce 和 verifier，精确匹配完整回调，交换一次性授权码并检查已验签令牌的发行方与受众。弹窗可选。[COOP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cross-Origin-Opener-Policy#opening_with_window.open) 可能切断 opener。只有来源、窗口和 state 均匹配时才接收消息。无法通信时回到整页流程，保留现有隔离头。
 
-运行 `rta-cli pq-ii vectors` 对照[公开向量](../sdks/pqii-vectors.json)。Rust、UniFFI 和浏览器 Worker 核对两种 ML-DSA 公钥摘要。[Swift](../sdks/swift/README.md) 独立核对盲化标签、主体和两种 HKDF 输出。JS 只能尽力清理缓冲区。实际部署 Worker 和 OIDC 组件仍须依托可信应用代码和独立的用户认证。
+运行 `rta-cli pq-auth vectors` 对照[公开向量](../sdks/pq-auth-vectors.json)。Rust、UniFFI 和浏览器 Worker 核对两种 ML-DSA 公钥摘要。[Swift](../sdks/swift/README.md) 独立核对盲化标签、主体和两种 HKDF 输出。JS 只能尽力清理缓冲区。实际部署 Worker 和 OIDC 组件仍须依托可信应用代码和独立的用户认证。
 
 ## 分源质押
 
@@ -305,7 +305,7 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQII-SITE-L2-V1|" || orig
 
 ## 协议治理
 
-协议治理是需显式开启的测试配置。在未封存的创世状态配置集合策略和团队投票，按需预先安排条件密钥派生、组织名录和 PQ-II，最后调用 `snapshot.schedule_qvsp_g2(height, sponsor, reviewer, council, ballot_vault)?`。发起协议提案前完成[质押迁移](#分源质押)。出资账户、五名不同的安全委员和独立于安全委的审查人都必须已开启 PQ 锁。出资人可以兼任委员。出资账户承担描述符、初始配置、安全委名单、RA 运营者索引、投票托管池和三个辅助托管池各 96 Gas 的可用余额。资金不足时整体失败。
+协议治理是需显式开启的测试配置。在未封存的创世状态配置集合策略和团队投票，按需预先安排条件密钥派生、组织名录和 PQ-Auth，最后调用 `snapshot.schedule_qvsp_g2(height, sponsor, reviewer, council, ballot_vault)?`。发起协议提案前完成[质押迁移](#分源质押)。出资账户、五名不同的安全委员和独立于安全委的审查人都必须已开启 PQ 锁。出资人可以兼任委员。出资账户承担描述符、初始配置、安全委名单、RA 运营者索引、投票托管池和三个辅助托管池各 96 Gas 的可用余额。资金不足时整体失败。
 
 协议实例 `sys:gov/core` 占用六个连续集合号。通过[应用证明接口](api-reference.md#g2-protocol-governance)读取 `config/active`、`proposals/<id_be64>`、`ballots/<key>`、`committee-mandates/<slot>`、`upgrade-plan/active` 和 `security-council/active`。前三个集合沿用团队投票的核算和透明票。协议提案对精确配置实例提交 `GovernanceAction::System`，团队权限位不能授予协议权限。提案人另付提案记录的存储押金。出资人可补充投票托管池。治理不能任意覆盖计数器、出资人或完整描述符。
 
@@ -321,10 +321,10 @@ L1 使用成熟质押和团队投票相同的代理票上限。弃权只计入�
 **控制与交割**
 
 - 每次执行调整 Gas 窗口目标的范围为 `[50%, 200%]`（单次最多减半或翻倍），未封存创世快照也可通过 `set_target_gas_per_window` 设定初始目标。新建集合固定当时的存储单价，每 Gas 对应 32 至 1,024 字节。旧集合及其后续记录、候选、撤销标记继续按原价计费，初始单价为 128。用 `quote_owner_inserts_at_rate` 或 Rust 托管池报价器 `quote_at_rate` 估算，并签署扣费上限。调整信标窗口或 L1 名录需要轮次空闲。国库和保险池拨款要求余额充足、收款人为已登记的非系统账户，并绑定报告摘要。
-- Root、ICA 和 RA 准入必须在解锁前获得一次明确背书，审查决定不可覆写。新增 RA 准入时先为 RA 托管池充值，再提交精确的集合引用、全新的运营者和名称、有效属性、规范正文及未来到期时间。每名运营者都有永久索引。系统集合管理白名单只允许管理空的 `sys:gov/bulletins` 表。该表通过签名写入发布，写入和删除须分别满足设置的守卫。六张控制表继续受保护。PQ-II 门户继续按原有发布规则运行。
+- Root、ICA 和 RA 准入必须在解锁前获得一次明确背书，审查决定不可覆写。新增 RA 准入时先为 RA 托管池充值，再提交精确的集合引用、全新的运营者和名称、有效属性、规范正文及未来到期时间。每名运营者都有永久索引。系统集合管理白名单只允许管理空的 `sys:gov/bulletins` 表。该表通过签名写入发布，写入和删除须分别满足设置的守卫。六张控制表继续受保护。PQ-Auth 门户继续按原有发布规则运行。
 - 换届授权有效期为一至十四天，绑定提案号、配置实例、密钥槽、原纪元、目标成员及门限。启动重分片仍需旧委员会和加入者同意，并绑定唯一换届标识。签名节点在换届和自测期间核验同一终局根下的描述符与正式记录。激活时复核授权和自测证据，更换纪元并原子核销授权。普通证书签发无需换届授权证明。
 - dACME 提案只写入规范公钥表的摘要。执行后须在批准的一至七天内交割完整公钥表。每个域名分别满足新名录的法定人数，例如 13 人中的 9 人。即便处在 32 块区间内，也从交割高度启用新抽样。历史挑战沿用原抽样结果，仍须满足现行公钥和法定人数。旧预验证缓存立即失效，完整名录进入永久交易和全局状态承诺。
-- 团队在安装时可选权限位 16，要求已启用 PQ-II 且时间锁至少 72 小时。先批准一至四把新凭证的摘要，再于一至七天内交割完整列表。每把新钥对签名交易及自身序号证明持有，裁剪见证后保留凭证。交割复核凭证纪元、PQ 锁和子公钥。两种交割均在同块下一笔生效，失败保留原状态。过期后用 `ExecuteGovernanceProposal` 显式结案。
+- 团队在安装时可选权限位 16，要求已启用 PQ-Auth 且时间锁至少 72 小时。先批准一至四把新凭证的摘要，再于一至七天内交割完整列表。每把新钥对签名交易及自身序号证明持有，裁剪见证后保留凭证。交割复核凭证纪元、PQ 锁和子公钥。两种交割均在同块下一笔生效，失败保留原状态。过期后用 `ExecuteGovernanceProposal` 显式结案。
 - `SignalingOrDecryptGrant` 需要团队否决人和条件密钥派生。团队另一集合的派生读取必须指明正式提案表和提案模式、已激活的具名主钥、获准账户及 `prefix/item` 形式的后缀。签名节点释放前重新核验提案仍处于已执行状态。零 Gas 取消可阻止后续释放，已交付的密钥无法收回。授权从执行起持续有效，直到显式取消。提案保存提交时的否决守卫。更换配置后，取消交易须引用当前配置和原提案摘要，并满足原否决条件。取消后清理剩余选票，无票时提交空清理批次，一次性退还记录押金，之后才可卸载。
 
 **升级和应急**
@@ -347,7 +347,7 @@ L1 使用成熟质押和团队投票相同的代理票上限。弃权只计入�
 
 1. 预约时指定目录中活跃的 UTC 主钥 K、精确截止秒、票数上限和 24 至 48 小时的揭晓期。选择名义截止时刻或之前最后一个获准脉冲，同时满足 600 秒网格和该主钥的分层规则。对齐后仍须符合投票时长限制，原生质押投票不能被延长到七天以上。选择升级锚点时还须计入归档等待和揭晓期。
 2. 提案人除常规押金外另锁 **50 Gas**，供首次公共提取使用。提案固定链、命名空间、实例、策略、动作、主钥标识和 MPK 摘要、截止点、出资人、镜像名单、容量和最长保管期。保管期限覆盖完整的归档等待、揭晓期、时间锁和七天执行窗。
-3. 在 `[start, end)` 内使用具名 `VetKdEnvelope` 将规范编码的揭晓内容加密至 `TimeLockUnixSec(end/1000)` 的 `public` 身份。每票生成独立的 32 字节随机盐。承诺绑定完整票键，含投票人、院别、角色和快照验证者。精确编码见[接口契约](api-reference.md#g3-sealed-voting)。
+3. 在 `[start, end)` 内使用具名 `TkdEnvelope` 将规范编码的揭晓内容加密至 `TimeLockUnixSec(end/1000)` 的 `public` 身份。每票生成独立的 32 字节随机盐。承诺绑定完整票键，含投票人、院别、角色和快照验证者。精确编码见[接口契约](api-reference.md#g3-sealed-voting)。
 4. 除投票人外，须有两家不同的登记镜像共同签署同一笔交易。每家先在 `<镜像账户>/<小写 SHA3-256>.cbor` 存放完整信封并回读校验。票据绑定密文摘要、字节长度、镜像账户和保管期限。分离回执使用 QVSP 账户签名上下文。裁剪见证后仍保留票据和后续揭晓内容，密文留在链外。各主机定期执行[镜像巡检](user-guide.zh-CN.md#g3-密封投票)。回执不能保证未来仍可取回或解出合法选票。
 
 ### 提取、揭晓与结案
@@ -383,7 +383,7 @@ snapshot.schedule_qvsp_q1(first)?;
 snapshot.schedule_qvsp_q2(first, false)?;
 ```
 
-[发布摘要示例](../sdks/rust/examples/release_digest.rs)只需第一项调用。第二项启用策略、蓝图、过户和生命周期管理。第三项启用条件密钥派生。各项激活高度不得早于其前置功能，可以省略末尾不需要的调用。第三项的第二个参数为 `false` 时，应用订单只接受注册主钥。显式设置 `true` 且创世主钥的 `VetKdPolicy` 已激活时才允许 K0 兼容订单。创世后不能修改激活计划。未开启协议治理时，Track A 签发、质押、分红和委员会选择仍独立于应用表。
+[发布摘要示例](../sdks/rust/examples/release_digest.rs)只需第一项调用。第二项启用策略、蓝图、过户和生命周期管理。第三项启用条件密钥派生。各项激活高度不得早于其前置功能，可以省略末尾不需要的调用。第三项的第二个参数为 `false` 时，应用订单只接受注册主钥。显式设置 `true` 且创世主钥的 `TkdPolicy` 已激活时才允许 K0 兼容订单。创世后不能修改激活计划。未开启协议治理时，Track A 签发、质押、分红和委员会选择仍独立于应用表。
 
 旧账本快照缺少扩展时，存储锁定量为零，原有 Gas 全部流通，应用表为空。零账户锁定量、缺省计划、空行列表和缺省辅助签名均省略编码。既有交易判别字与零锁定账户摘要不变。开发网关对外层文件严格检查存储版本，验证新格式时应使用全新的独立数据目录。保留原目录配套的密钥、WAL 与快照。旧授权缺少原否决守卫，旧容量历史仅覆盖 32 天。这些不兼容的原型状态须在隔离链上重新建立。经签名的质押迁移只适用于匹配的磁盘格式。批准摘要按顺序拼接 `QTN-G0-APPROVAL-V1|`、创世摘要和计划承诺后计算 SHA3-256，签名用途为 `G0Cutover`。三种摘要定义见[接口契约](api-reference.md#g0-stake-accounting)。
 
@@ -429,9 +429,9 @@ snapshot.schedule_qvsp_q2(first, false)?;
 
 设备记录完整值为 3,757 B，吊销后墓碑为 297 B。用户名注册、过户、设备登记、吊销各提交一次成功样本，耗时依次为 165.2、169.3、185.4、175.1 毫秒。11 块裁剪重放用时 5.93 ms，从已导出的状态键值重建用时 7.21 ms；两者都包含测试配置下为核对增量状态根而做的全量重算。重建计时不含数据库打开与磁盘读取。
 
-### PQ-II 样例
+### PQ-Auth 样例
 
-[SDK 测试](../sdks/rust/tests/pqii.rs) 不预设补贴。模式 0 使用两条各一字节的提示、实例 2、代号 7 和链 `qtn-test`。APPC 与清单 APPR 各占 169 和 357 字节。计费投影分别为 175 和 355 字节，锁定 3 和 8 Gas，加上执行费 8 Gas，已有账户合计需要 **19 Gas**。
+[SDK 测试](../sdks/rust/tests/pq_auth.rs) 不预设补贴。模式 0 使用两条各一字节的提示、实例 2、代号 7 和链 `qtn-test`。APPC 与清单 APPR 各占 169 和 357 字节。计费投影分别为 175 和 355 字节，锁定 3 和 8 Gas，加上执行费 8 Gas，已有账户合计需要 **19 Gas**。
 
 模式 1 使用两条各 128 字节的提示，执行需 88 Gas，锁定 687 Gas。开户并提取一次后合计 826 Gas。增加 100 个独立站点锚点，计入 101 次提取、不计开户时共需 7,525 Gas。最大带标签记录为 2,530 字节。以上仅为样例，每次发布前应重新报价。
 
@@ -448,7 +448,7 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-core --
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-cli qvsp
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-node --lib -E 'test(qvsp) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --test dmsg --success-output=immediate
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --features mobile --lib --test pq_auth --test-threads=1 -E 'test(qvsp_q4)'
 QTN_Q3_CERT_DIR="$(mktemp -d)"
 export QTN_Q3_CERT_DIR
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-core --lib qvsp_q3_signed_orders

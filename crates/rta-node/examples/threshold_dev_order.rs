@@ -6,10 +6,10 @@ use fips204::{
 };
 use rta_core::{
     chain_kernel::{
-        compute_kernel_vetkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
+        compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
         SystemPrimitivePayload as Tx,
     },
-    pq_vetkd::{generate_transport_keypair, pq_vetkd_encrypt},
+    pq_tkd::{generate_transport_keypair, pq_tkd_encrypt},
     ring::os_seeded_rng,
     threshold::GatewayOrder,
 };
@@ -62,9 +62,9 @@ fn main() {
         },
     );
     let mut rng = os_seeded_rng();
-    let ciphertext = pq_vetkd_encrypt(
-        &genesis.vetkd_mpk,
-        &compute_kernel_vetkd_scope("dmsg-vault"),
+    let ciphertext = pq_tkd_encrypt(
+        &genesis.tkd_mpk,
+        &compute_kernel_tkd_scope("dmsg-vault"),
         &format!("{account}:e2e"),
         b"test",
         &mut rng,
@@ -172,12 +172,12 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             MIN_L2_SIGNER_BOND_UQTN,
         },
         committee::{
-            compute_vetkd_share_commitment, vetkd_share_to_vault_bytes, CommitteeEpochState,
+            compute_tkd_share_commitment, tkd_share_to_vault_bytes, CommitteeEpochState,
             L2SignerRegistration, ThresholdKeySlot as Slot,
         },
         p2p_node::sign_threshold_vote,
-        pq_vetkd::{
-            client_decrypt_with_vetkd_share, run_pq_vetkd_dkg, VetKdIdentityScope,
+        pq_tkd::{
+            client_decrypt_with_tkd_share, run_pq_tkd_dkg, TkdIdentityScope,
             DEFAULT_STRONG_BEACON_IDENTITY,
         },
         shamir::setup_pairwise_prf_network,
@@ -287,9 +287,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     }
 
     let books = setup_pairwise_prf_network(13, &mut rng);
-    let (master, replicas) = run_pq_vetkd_dkg(9, 13, &books, &mut rng);
+    let (master, replicas) = run_pq_tkd_dkg(9, 13, &books, &mut rng);
     let master_id = Id::new(master.master_key_id().unwrap());
-    chain.vetkd_mpk = master.clone();
+    chain.tkd_mpk = master.clone();
     chain.ica_ski = rta_core::x509::compute_ski_20(&chain.ica_transcript.pk_bytes);
     chain.threshold_accounting = Accounting::genesis(*master_id);
     chain.threshold_accounting.signed_genesis = true;
@@ -297,18 +297,18 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
 
     let mut transcripts = BTreeMap::new();
     let mut identities = BTreeMap::new();
-    for slot in [Slot::Root, Slot::Ica, Slot::VetKd] {
+    for slot in [Slot::Root, Slot::Ica, Slot::Tkd] {
         let n = if slot == Slot::Root { 16 } else { 13 };
         let mut members = BTreeMap::new();
         let mut shares = BTreeMap::new();
         let mut pairs = BTreeMap::new();
         for i in 1..=n {
-            let data = if slot == Slot::VetKd {
+            let data = if slot == Slot::Tkd {
                 let rep = &replicas[&i];
-                SignerVaultData::generate_fresh_vetkd(
+                SignerVaultData::generate_fresh_tkd(
                     i,
                     1,
-                    vetkd_share_to_vault_bytes(rep),
+                    tkd_share_to_vault_bytes(rep),
                     books[&i].peer_seeds.clone(),
                 )
             } else {
@@ -330,11 +330,11 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 },
             );
             members.insert(i, a);
-            if slot == Slot::VetKd {
+            if slot == Slot::Tkd {
                 let rep = &replicas[&i];
                 shares.insert(
                     i,
-                    Id::new(compute_vetkd_share_commitment(1, i, rep).unwrap()),
+                    Id::new(compute_tkd_share_commitment(1, i, rep).unwrap()),
                 );
                 for j in 1..i {
                     let p = hash(
@@ -344,7 +344,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                     .unwrap();
                     pairs.insert(
                         (j, i),
-                        Id::new(rta_zk::vetkd_air::pair::derive(
+                        Id::new(rta_zk::tkd_air::pair::derive(
                             &p,
                             books[&i].peer_seed(j).unwrap(),
                         )),
@@ -382,7 +382,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         let pk = match slot {
             Slot::Ica => chain.ica_transcript.pk_bytes.to_vec(),
             Slot::Root => mk_key(&mut rng).raw_pk_bytes().to_vec(),
-            Slot::VetKd => cbor2::to_canonical_vec(&master).unwrap(),
+            Slot::Tkd => cbor2::to_canonical_vec(&master).unwrap(),
         };
         transcripts.insert(slot, Id::new(hash("DkgTr", &slot.tag_byte()).unwrap()));
         chain
@@ -405,12 +405,12 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let target = TestTarget::next(
         LIVE_CHAIN,
         &chain.threshold_accounting,
-        &chain.committee_epochs[&Slot::VetKd],
+        &chain.committee_epochs[&Slot::Tkd],
         &chain.l2_signers,
         1,
     )
     .unwrap();
-    let self_test_ct = pq_vetkd_encrypt(
+    let self_test_ct = pq_tkd_encrypt(
         &master,
         SELF_TEST_SCOPE,
         &target.identity(),
@@ -756,9 +756,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                              quorum: &[u32],
                              call_id: u64,
                              decision: Id,
-                             shares: &[rta_core::pq_vetkd::protocol::Contribution]|
-     -> rta_core::threshold::VetKdAggregatedReceipt {
-        let mut combined: Option<rta_core::threshold::VetKdAggregatedReceipt> = None;
+                             shares: &[rta_core::pq_tkd::protocol::Contribution]|
+     -> rta_core::threshold::TkdAggregatedReceipt {
+        let mut combined: Option<rta_core::threshold::TkdAggregatedReceipt> = None;
         let replies: Vec<(u32, Reply)> = thread::scope(|s| {
             let mut handles = Vec::with_capacity(quorum.len());
             for (&id, w) in workers.iter_mut() {
@@ -801,8 +801,8 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     .unwrap()["locked_bond_uqtn"]
         .as_u64()
         .unwrap();
-    let r1_scope = VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(LIVE_CHAIN);
-    let honest_val0_ct = pq_vetkd_encrypt(
+    let r1_scope = TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(LIVE_CHAIN);
+    let honest_val0_ct = pq_tkd_encrypt(
         &master,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
@@ -889,7 +889,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         ))
         .unwrap(),
     );
-    let mut garbage_ct = pq_vetkd_encrypt(
+    let mut garbage_ct = pq_tkd_encrypt(
         &master,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
@@ -969,7 +969,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: 1,
-            action: Action::AuthorizeVetKdAttempt {
+            action: Action::AuthorizeTkdAttempt {
                 signers: initial_quorum.clone(),
                 votes: permits_1,
             },
@@ -996,9 +996,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                     all_ready = false;
                     break;
                 };
-                let dig = Id::new(hash("VetKdDecision", att).unwrap());
+                let dig = Id::new(hash("TkdDecision", att).unwrap());
                 assert_eq!(*d.get_or_insert(dig), dig);
-                let si = rta_core::pq_vetkd::protocol::ShareInput::from_call(&c, att)
+                let si = rta_core::pq_tkd::protocol::ShareInput::from_call(&c, att)
                     .expect("ShareInput::from_call");
                 meta = Some((si.scope, si.identity));
             }
@@ -1009,7 +1009,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             }
             thread::sleep(Duration::from_millis(150));
         }
-        panic!("timeout awaiting VetKdDecision for call #{call_id}");
+        panic!("timeout awaiting TkdDecision for call #{call_id}");
     };
 
     let (dec1, scope1, ident1) = wait_decision(1);
@@ -1025,7 +1025,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 )
             })
             .collect();
-        rta_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+        rta_node::worker_rpc::drive_distributed_tkd_derive_on_pipes(
             &mut pipes, 1, dec1, &scope1, &ident1,
         )
         .expect("distributed SampleG + optimistic Derive(1)")
@@ -1043,7 +1043,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     ));
     let Reply::Refused { reason } = worker_req(
         workers.get_mut(&1).unwrap(),
-        &Job::VetKdSampleGBegin {
+        &Job::TkdSampleGBegin {
             call_id: 1,
             decision: dec1,
         },
@@ -1073,7 +1073,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: 1,
-            action: Action::DeliverVetKdReceipt {
+            action: Action::DeliverTkdReceipt {
                 derivation: receipt1,
             },
         })
@@ -1100,9 +1100,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         .as_u64()
         .unwrap();
 
-    let user_ct = pq_vetkd_encrypt(
+    let user_ct = pq_tkd_encrypt(
         &master,
-        &compute_kernel_vetkd_scope("dmsg-vault"),
+        &compute_kernel_tkd_scope("dmsg-vault"),
         &format!("{caller}:live-e2e"),
         b"live-l2-e2e-ok",
         &mut rng,
@@ -1159,7 +1159,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: user_cid,
-            action: Action::AuthorizeVetKdAttempt {
+            action: Action::AuthorizeTkdAttempt {
                 signers: reselected.clone(),
                 votes: permits_2,
             },
@@ -1180,7 +1180,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 )
             })
             .collect();
-        rta_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+        rta_node::worker_rpc::drive_distributed_tkd_derive_on_pipes(
             &mut pipes, user_cid, dec2, &scope2, &ident2,
         )
         .expect("distributed SampleG + optimistic Derive(user)")
@@ -1190,7 +1190,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: user_cid,
-            action: Action::DeliverVetKdReceipt {
+            action: Action::DeliverTkdReceipt {
                 derivation: receipt2,
             },
         })
@@ -1203,7 +1203,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 matches!(
                     read_current(a, user_cid),
                     Some(DecodedStateEntry::CompletedReceipt(
-                        Receipt::VetKdDerived { .. }
+                        Receipt::TkdDerived { .. }
                     ))
                 )
             })
@@ -1232,16 +1232,16 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         .verify(user_cid, LIVE_CHAIN, &trust)
         .unwrap();
     assert!(pinned);
-    let DecodedStateEntry::CompletedReceipt(Receipt::VetKdDerived {
+    let DecodedStateEntry::CompletedReceipt(Receipt::TkdDerived {
         call_id: proven_cid,
         aggregated_share,
         ..
     }) = proven_entry
     else {
-        panic!("expected proven VetKdDerived receipt");
+        panic!("expected proven TkdDerived receipt");
     };
     assert_eq!(proven_cid, user_cid);
-    let pt = client_decrypt_with_vetkd_share(&master, &tsk, &user_ct, &aggregated_share).unwrap();
+    let pt = client_decrypt_with_tkd_share(&master, &tsk, &user_ct, &aggregated_share).unwrap();
     assert_eq!(pt, b"live-l2-e2e-ok");
 
     let Reply::Status {
@@ -1287,7 +1287,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: sb_cid,
-            action: Action::AuthorizeVetKdAttempt {
+            action: Action::AuthorizeTkdAttempt {
                 signers: reselected.clone(),
                 votes: permits_3,
             },
@@ -1310,7 +1310,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 )
             })
             .collect();
-        rta_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+        rta_node::worker_rpc::drive_distributed_tkd_derive_on_pipes(
             &mut pipes, sb_cid, dec3, &scope3, &ident3,
         )
         .expect("distributed SampleG + optimistic Derive(sb) for StrongBeacon_1")
@@ -1320,7 +1320,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "/chain/threshold",
         &cbor2::to_canonical_vec(&ThreshCmd {
             call_id: sb_cid,
-            action: Action::DeliverVetKdReceipt {
+            action: Action::DeliverTkdReceipt {
                 derivation: receipt3,
             },
         })

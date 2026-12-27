@@ -121,41 +121,41 @@ pub fn verify_v8_state_proof_json(
 }
 
 /// Verify the standalone or Simplex `K0` directory in JSON or CBOR against [`SimplexVerifierTrust`].
-pub fn verify_vetkd_legacy_key_status_wire(
+pub fn verify_tkd_legacy_key_status_wire(
     format: WireFormat,
     raw: &[u8],
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
-) -> Result<(u64, bool, crate::pq_vetkd::ValidatedVetKdMpk), String> {
-    let resp: VetKdKeysResponse =
-        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<(u64, bool, crate::pq_tkd::ValidatedTkdMpk), String> {
+    let resp: TkdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_legacy_key_status(chain, minimum_height, trust, expected_key)
 }
 
 /// Verify the standalone or Simplex `K0` directory JSON response against [`SimplexVerifierTrust`].
-pub fn verify_vetkd_legacy_key_status_json_with_trust(
+pub fn verify_tkd_legacy_key_status_json_with_trust(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
-) -> Result<(u64, bool, crate::pq_vetkd::ValidatedVetKdMpk), String> {
-    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
-        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<(u64, bool, crate::pq_tkd::ValidatedTkdMpk), String> {
+    let resp: TkdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_legacy_key_status(chain, minimum_height, trust, expected_key)
 }
 
 /// Verify the standalone or Simplex `K0` directory against a full [`SimplexVerifierTrust`] context.
-pub fn verify_vetkd_legacy_key_json_with_trust(
+pub fn verify_tkd_legacy_key_json_with_trust(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
-) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
-    let (height, _retired, mpk) = verify_vetkd_legacy_key_status_json_with_trust(
+) -> Result<(u64, crate::pq_tkd::ValidatedTkdMpk), String> {
+    let (height, _retired, mpk) = verify_tkd_legacy_key_status_json_with_trust(
         bundle,
         chain,
         minimum_height,
@@ -166,60 +166,60 @@ pub fn verify_vetkd_legacy_key_json_with_trust(
 }
 
 /// Verify the standalone or Simplex `K0` directory against a pinned consensus key / validator-set digest.
-pub fn verify_vetkd_legacy_key_json(
+pub fn verify_tkd_legacy_key_json(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     pinned_consensus_pk_digest: &Hash256,
     expected_key: &Hash256,
-) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+) -> Result<(u64, crate::pq_tkd::ValidatedTkdMpk), String> {
     let trust = SimplexVerifierTrust {
         pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
         ..Default::default()
     };
-    verify_vetkd_legacy_key_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
+    verify_tkd_legacy_key_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
 }
 
-/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-vetKD`
-/// directory (`GET /pki/vetkd/keys`) in JSON or CBOR against `trust`.
-pub fn verify_vetkd_directory_wire(
+/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-TKD`
+/// directory (`GET /pki/tkd/keys`) in JSON or CBOR against `trust`.
+pub fn verify_tkd_directory_wire(
     format: WireFormat,
     raw: &[u8],
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
-) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
-    let resp: VetKdKeysResponse =
-        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<(u64, crate::state_delta::TkdDirectorySummary), String> {
+    let resp: TkdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_directory(chain, minimum_height, trust)
 }
 
-/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-vetKD`
-/// directory (`GET /pki/vetkd/keys`) against `trust`.
-pub fn verify_vetkd_directory_json_with_trust(
+/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-TKD`
+/// directory (`GET /pki/tkd/keys`) against `trust`.
+pub fn verify_tkd_directory_json_with_trust(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
-) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
-    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
-        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<(u64, crate::state_delta::TkdDirectorySummary), String> {
+    let resp: TkdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_directory(chain, minimum_height, trust)
 }
 
-/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-vetKD`
-/// directory (`GET /pki/vetkd/keys`) against a pinned validator-set / consensus key digest.
-pub fn verify_vetkd_directory_json(
+/// Verifies a finalized state proof for the bounded on-chain multi-master `PQ-TKD`
+/// directory (`GET /pki/tkd/keys`) against a pinned validator-set / consensus key digest.
+pub fn verify_tkd_directory_json(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     pinned_consensus_pk_digest: &Hash256,
-) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
+) -> Result<(u64, crate::state_delta::TkdDirectorySummary), String> {
     let trust = SimplexVerifierTrust {
         pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
         ..Default::default()
     };
-    verify_vetkd_directory_json_with_trust(bundle, chain, minimum_height, &trust)
+    verify_tkd_directory_json_with_trust(bundle, chain, minimum_height, &trust)
 }
 
 /// A proven identity key may remain usable for existing envelopes after rotation.
@@ -229,10 +229,10 @@ pub enum AppMasterUse {
     Extract,
 }
 
-pub type VerifiedVetKdMaster = (
+pub type VerifiedTkdMaster = (
     u64,
-    crate::state_delta::VetKdMasterRecord,
-    crate::pq_vetkd::ValidatedVetKdMpk,
+    crate::state_delta::TkdMasterRecord,
+    crate::pq_tkd::ValidatedTkdMpk,
 );
 
 /// Require pinned finality and the identity directory at the very same state root (JSON or CBOR).
@@ -244,9 +244,9 @@ pub fn verify_app_master_wire(
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
     usage: AppMasterUse,
-) -> Result<VerifiedVetKdMaster, String> {
-    let resp: VetKdKeysResponse =
-        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<VerifiedTkdMaster, String> {
+    let resp: TkdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_app_master(chain, minimum_height, trust, expected_key, usage)
 }
 
@@ -258,55 +258,55 @@ pub fn verify_app_master_json_with_trust(
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
     usage: AppMasterUse,
-) -> Result<VerifiedVetKdMaster, String> {
-    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
-        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<VerifiedTkdMaster, String> {
+    let resp: TkdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_app_master(chain, minimum_height, trust, expected_key, usage)
 }
 
-/// Verifies a finalized state proof for a specific registered `PQ-vetKD` master key record
-/// (`GET /pki/vetkd/keys/{keyId}`) in JSON or CBOR against `trust`.
-pub fn verify_vetkd_master_wire(
+/// Verifies a finalized state proof for a specific registered `PQ-TKD` master key record
+/// (`GET /pki/tkd/keys/{keyId}`) in JSON or CBOR against `trust`.
+pub fn verify_tkd_master_wire(
     format: WireFormat,
     raw: &[u8],
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
-) -> Result<VerifiedVetKdMaster, String> {
-    let resp: VetKdKeysResponse =
-        wire_codec::decode(format, raw).map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<VerifiedTkdMaster, String> {
+    let resp: TkdKeysResponse =
+        wire_codec::decode(format, raw).map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_master(chain, minimum_height, trust, expected_key)
 }
 
-/// Verifies a finalized state proof for a specific registered `PQ-vetKD` master key record
-/// (`GET /pki/vetkd/keys/{keyId}`) against `trust`.
-pub fn verify_vetkd_master_json_with_trust(
+/// Verifies a finalized state proof for a specific registered `PQ-TKD` master key record
+/// (`GET /pki/tkd/keys/{keyId}`) against `trust`.
+pub fn verify_tkd_master_json_with_trust(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     trust: &SimplexVerifierTrust<'_>,
     expected_key: &Hash256,
-) -> Result<VerifiedVetKdMaster, String> {
-    let resp: VetKdKeysResponse = wire_codec::from_json_value(bundle.clone())
-        .map_err(|e| format!("VETKD_KEYS_DECODE_FAILED: {e}"))?;
+) -> Result<VerifiedTkdMaster, String> {
+    let resp: TkdKeysResponse = wire_codec::from_json_value(bundle.clone())
+        .map_err(|e| format!("TKD_KEYS_DECODE_FAILED: {e}"))?;
     resp.verify_master(chain, minimum_height, trust, expected_key)
 }
 
-/// Verifies a finalized state proof for a specific registered `PQ-vetKD` master key record
-/// (`GET /pki/vetkd/keys/{keyId}`) against a pinned validator-set / consensus key digest.
-pub fn verify_vetkd_master_json(
+/// Verifies a finalized state proof for a specific registered `PQ-TKD` master key record
+/// (`GET /pki/tkd/keys/{keyId}`) against a pinned validator-set / consensus key digest.
+pub fn verify_tkd_master_json(
     bundle: &Value,
     chain: &str,
     minimum_height: u64,
     pinned_consensus_pk_digest: &Hash256,
     expected_key: &Hash256,
-) -> Result<VerifiedVetKdMaster, String> {
+) -> Result<VerifiedTkdMaster, String> {
     let trust = SimplexVerifierTrust {
         pinned_validator_set_digest: Some(pinned_consensus_pk_digest),
         ..Default::default()
     };
-    verify_vetkd_master_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
+    verify_tkd_master_json_with_trust(bundle, chain, minimum_height, &trust, expected_key)
 }
 
 /// Wire-compatible pure-Rust mirror of `rta_node::consensus_node::SimplexBlock` allowing
@@ -2282,9 +2282,9 @@ impl TimestampTokenEnvelope {
     }
 }
 
-/// Isomorphic `GET /pki/vetkd/keys` & `GET /pki/vetkd/keys/{keyId}` directory and master proof response.
+/// Isomorphic `GET /pki/tkd/keys` & `GET /pki/tkd/keys/{keyId}` directory and master proof response.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdKeysResponse {
+pub struct TkdKeysResponse {
     #[cbor(key = 1)]
     pub legacy_master_key_id: ByteArray<32>,
     #[cbor(key = 2)]
@@ -2292,10 +2292,10 @@ pub struct VetKdKeysResponse {
     pub master_key_id: Option<ByteArray<32>>,
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mpk: Option<crate::pq_vetkd::VetKdIbeMasterPublicKeyV3>,
+    pub mpk: Option<crate::pq_tkd::TkdIbeMasterPublicKeyV3>,
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub directory: Option<crate::state_delta::VetKdDirectorySummary>,
+    pub directory: Option<crate::state_delta::TkdDirectorySummary>,
     #[cbor(key = 5)]
     pub primary_proof: StateProofEnvelope,
     #[cbor(key = 6)]
@@ -2306,13 +2306,13 @@ pub struct VetKdKeysResponse {
     pub budget_proof: Option<SubStateProof>,
 }
 
-impl VetKdKeysResponse {
+impl TkdKeysResponse {
     pub fn verify_directory(
         &self,
         chain: &str,
         minimum_height: u64,
         trust: &SimplexVerifierTrust<'_>,
-    ) -> Result<(u64, crate::state_delta::VetKdDirectorySummary), String> {
+    ) -> Result<(u64, crate::state_delta::TkdDirectorySummary), String> {
         let is_simplex = self.primary_proof.is_simplex();
         let (chain_id, height, _, state_root, _, _, _, opt_raw) = self
             .primary_proof
@@ -2326,28 +2326,28 @@ impl VetKdKeysResponse {
             return Err("MISSING_GLOBAL_STATE".into());
         };
         if chain_id != chain || height < minimum_height || height != g.height {
-            return Err("VETKD_DIRECTORY_HEIGHT_MISMATCH".into());
+            return Err("TKD_DIRECTORY_HEIGHT_MISMATCH".into());
         }
         let dir_sub = self
             .directory_proof
             .as_ref()
-            .ok_or("MISSING_VETKD_DIRECTORY")?;
+            .ok_or("MISSING_TKD_DIRECTORY")?;
         let entry = dir_sub.verify_at_root(
-            &crate::state_delta::vetkd_directory_state_key(),
+            &crate::state_delta::tkd_directory_state_key(),
             &state_root,
             is_simplex,
         )?;
         let summary = match entry {
-            Some(DecodedStateEntry::VetKdDirectory(summary)) => summary,
-            None => crate::state_delta::VetKdDirectorySummary::default(),
-            Some(_) => return Err("MISSING_VETKD_DIRECTORY".into()),
+            Some(DecodedStateEntry::TkdDirectory(summary)) => summary,
+            None => crate::state_delta::TkdDirectorySummary::default(),
+            Some(_) => return Err("MISSING_TKD_DIRECTORY".into()),
         };
-        if summary.entries.len() > crate::state_delta::MAX_ACTIVE_VETKD_MASTERS {
-            return Err("VETKD_DIRECTORY_MISMATCH".into());
+        if summary.entries.len() > crate::state_delta::MAX_ACTIVE_TKD_MASTERS {
+            return Err("TKD_DIRECTORY_MISMATCH".into());
         }
         if let Some(reported) = &self.directory {
             if reported != &summary {
-                return Err("VETKD_DIRECTORY_MISMATCH".into());
+                return Err("TKD_DIRECTORY_MISMATCH".into());
             }
         }
         Ok((height, summary))
@@ -2359,17 +2359,17 @@ impl VetKdKeysResponse {
         minimum_height: u64,
         trust: &SimplexVerifierTrust<'_>,
         expected_key: &Hash256,
-    ) -> Result<(u64, bool, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+    ) -> Result<(u64, bool, crate::pq_tkd::ValidatedTkdMpk), String> {
         let (chain_id, height, ts_ms, _, _, _, _, opt_raw) = self
             .primary_proof
             .verify_raw(Some(&crate::state_delta::global_state_key()), trust)?;
         let Some(raw) = opt_raw else {
-            return Err("MISSING_VETKD_DIRECTORY".into());
+            return Err("MISSING_TKD_DIRECTORY".into());
         };
         let DecodedStateEntry::Global(g) =
             decode_state_db_entry(&crate::state_delta::global_state_key(), &raw)?
         else {
-            return Err("MISSING_VETKD_DIRECTORY".into());
+            return Err("MISSING_TKD_DIRECTORY".into());
         };
         if chain_id != chain
             || height < minimum_height
@@ -2378,13 +2378,13 @@ impl VetKdKeysResponse {
             || *self.legacy_master_key_id != *expected_key
             || *g.threshold_accounting.master.master_key_id != *expected_key
         {
-            return Err("VETKD_DIRECTORY_MISMATCH".into());
+            return Err("TKD_DIRECTORY_MISMATCH".into());
         }
-        let raw_mpk = self.mpk.clone().ok_or("MISSING_VETKD_MPK")?;
+        let raw_mpk = self.mpk.clone().ok_or("MISSING_TKD_MPK")?;
         if raw_mpk.master_key_id()? != *expected_key {
             return Err("UNKNOWN_MASTER".into());
         }
-        let mpk = crate::pq_vetkd::ValidatedVetKdMpk::try_new(raw_mpk)?;
+        let mpk = crate::pq_tkd::ValidatedTkdMpk::try_new(raw_mpk)?;
         Ok((height, g.threshold_accounting.master.retired, mpk))
     }
 
@@ -2394,7 +2394,7 @@ impl VetKdKeysResponse {
         minimum_height: u64,
         trust: &SimplexVerifierTrust<'_>,
         expected_key: &Hash256,
-    ) -> Result<(u64, crate::pq_vetkd::ValidatedVetKdMpk), String> {
+    ) -> Result<(u64, crate::pq_tkd::ValidatedTkdMpk), String> {
         let (h, _, mpk) =
             self.verify_legacy_key_status(chain, minimum_height, trust, expected_key)?;
         Ok((h, mpk))
@@ -2406,7 +2406,7 @@ impl VetKdKeysResponse {
         minimum_height: u64,
         trust: &SimplexVerifierTrust<'_>,
         expected_key: &Hash256,
-    ) -> Result<VerifiedVetKdMaster, String> {
+    ) -> Result<VerifiedTkdMaster, String> {
         self.verify_master_internal(chain, minimum_height, trust, expected_key, None)
     }
 
@@ -2417,7 +2417,7 @@ impl VetKdKeysResponse {
         trust: &SimplexVerifierTrust<'_>,
         expected_key: &Hash256,
         usage: AppMasterUse,
-    ) -> Result<VerifiedVetKdMaster, String> {
+    ) -> Result<VerifiedTkdMaster, String> {
         if trust.allow_unpinned {
             return Err("application master requires pinned finality".into());
         }
@@ -2431,56 +2431,56 @@ impl VetKdKeysResponse {
         trust: &SimplexVerifierTrust<'_>,
         expected_key: &Hash256,
         usage: Option<AppMasterUse>,
-    ) -> Result<VerifiedVetKdMaster, String> {
+    ) -> Result<VerifiedTkdMaster, String> {
         let is_simplex = self.primary_proof.is_simplex();
-        let master_state_key = crate::state_delta::vetkd_master_state_key(expected_key);
+        let master_state_key = crate::state_delta::tkd_master_state_key(expected_key);
         let (chain_id, height, _, state_root, _, _, _, opt_raw) = self
             .primary_proof
             .verify_raw(Some(&master_state_key), trust)?;
         let Some(raw) = opt_raw else {
-            return Err("MISSING_VETKD_MASTER_RECORD".into());
+            return Err("MISSING_TKD_MASTER_RECORD".into());
         };
-        let DecodedStateEntry::VetKdMaster(rec) = decode_state_db_entry(&master_state_key, &raw)?
+        let DecodedStateEntry::TkdMaster(rec) = decode_state_db_entry(&master_state_key, &raw)?
         else {
-            return Err("MISSING_VETKD_MASTER_RECORD".into());
+            return Err("MISSING_TKD_MASTER_RECORD".into());
         };
         if chain_id != chain || height < minimum_height || *rec.master_key_id != *expected_key {
-            return Err("VETKD_MASTER_MISMATCH".into());
+            return Err("TKD_MASTER_MISMATCH".into());
         }
         if let Some(reported_id) = &self.master_key_id {
             if **reported_id != *expected_key {
-                return Err("VETKD_MASTER_MISMATCH".into());
+                return Err("TKD_MASTER_MISMATCH".into());
             }
         }
         if let Some(budget_sub) = &self.budget_proof {
             let b_entry = budget_sub
                 .verify_at_root(
-                    &crate::state_delta::vetkd_budget_state_key(expected_key),
+                    &crate::state_delta::tkd_budget_state_key(expected_key),
                     &state_root,
                     is_simplex,
                 )
-                .map_err(|_| "VETKD_MASTER_BUDGET_PROOF_MISMATCH")?;
-            let Some(DecodedStateEntry::VetKdBudget(b)) = b_entry else {
-                return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
+                .map_err(|_| "TKD_MASTER_BUDGET_PROOF_MISMATCH")?;
+            let Some(DecodedStateEntry::TkdBudget(b)) = b_entry else {
+                return Err("TKD_MASTER_BUDGET_PROOF_MISMATCH".into());
             };
             if b != rec.budget {
-                return Err("VETKD_MASTER_BUDGET_PROOF_MISMATCH".into());
+                return Err("TKD_MASTER_BUDGET_PROOF_MISMATCH".into());
             }
         }
         if let Some(usage) = usage {
-            use crate::pq_vetkd::lifecycle::{MasterLifecycleStatus, Purpose};
+            use crate::pq_tkd::lifecycle::{MasterLifecycleStatus, Purpose};
             let dir_sub = self
                 .directory_proof
                 .as_ref()
                 .ok_or("missing application directory proof")?;
             let dir_entry = dir_sub
                 .verify_at_root(
-                    &crate::state_delta::vetkd_directory_state_key(),
+                    &crate::state_delta::tkd_directory_state_key(),
                     &state_root,
                     is_simplex,
                 )
                 .map_err(|_| "application master directory mismatch")?;
-            let Some(DecodedStateEntry::VetKdDirectory(directory)) = dir_entry else {
+            let Some(DecodedStateEntry::TkdDirectory(directory)) = dir_entry else {
                 return Err("missing application directory".into());
             };
             if rec.activated_height > height
@@ -2518,7 +2518,7 @@ impl VetKdKeysResponse {
         } else {
             rec.mpk.clone()
         };
-        let validated = crate::pq_vetkd::ValidatedVetKdMpk::try_new(mpk)?;
+        let validated = crate::pq_tkd::ValidatedTkdMpk::try_new(mpk)?;
         Ok((height, rec, validated))
     }
 }
@@ -2544,7 +2544,7 @@ pub struct PublicTimelockKeyResponse {
     #[cbor(key = 8)]
     pub identity: String,
     #[cbor(key = 9)]
-    pub packed_sk: crate::pq_vetkd::PackedVetKdIdentityKeyV3,
+    pub packed_sk: crate::pq_tkd::PackedTkdIdentityKeyV3,
     #[cbor(key = 10)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<StateProofEnvelope>,
@@ -2912,13 +2912,13 @@ fn light_client_unpinned_cbor_is_not_a_trust_anchor() {
 
 #[cfg(all(test, feature = "dev-single-host"))]
 #[test]
-fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
-    use crate::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
-    use crate::pq_vetkd::run_pq_vetkd_dkg_with_rho;
+fn tkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
+    use crate::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use crate::pq_tkd::run_pq_tkd_dkg_with_rho;
     use crate::shamir::setup_pairwise_prf_network;
     use crate::state_delta::{
-        encode_vetkd_budget_value, encode_vetkd_master_value, vetkd_budget_state_key,
-        vetkd_master_state_key, VetKdMasterRecord,
+        encode_tkd_budget_value, encode_tkd_master_value, tkd_budget_state_key,
+        tkd_master_state_key, TkdMasterRecord,
     };
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
@@ -2926,9 +2926,9 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
     let mut rng = ChaCha20Rng::from_seed([0x41; 32]);
     let books = setup_pairwise_prf_network(3, &mut rng);
     let (mpk, _) =
-        run_pq_vetkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &books, [0x42; 32], &mut rng).unwrap();
+        run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &books, [0x42; 32], &mut rng).unwrap();
     let key_id = mpk.master_key_id().unwrap();
-    let rec = VetKdMasterRecord {
+    let rec = TkdMasterRecord {
         master_key_id: key_id.into(),
         generation: 1,
         purpose: Purpose::Identity,
@@ -2946,8 +2946,8 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
         retired_effective_height: None,
         authority: None,
     };
-    let master_key = vetkd_master_state_key(&key_id);
-    let master_val = encode_vetkd_master_value(&rec).unwrap();
+    let master_key = tkd_master_state_key(&key_id);
+    let master_val = encode_tkd_master_value(&rec).unwrap();
     let (master_root, master_proof) =
         test_single_leaf_qmdb_inclusion_proof(&master_key, &master_val);
 
@@ -2967,7 +2967,7 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
         ..Default::default()
     };
 
-    let base_resp = VetKdKeysResponse {
+    let base_resp = TkdKeysResponse {
         legacy_master_key_id: [0x11; 32].into(),
         master_key_id: Some(key_id.into()),
         mpk: Some(rec.mpk.clone()),
@@ -2984,13 +2984,13 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
     for fmt in [WireFormat::Json, WireFormat::Cbor] {
         let encoded = wire_codec::encode(fmt, &base_resp).unwrap();
         let (h, verified_rec, _) =
-            verify_vetkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id).unwrap();
+            verify_tkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id).unwrap();
         assert_eq!(h, 1);
         assert_eq!(verified_rec, rec);
     }
 
     // 1. An `Exclusion` `budget_proof` must be rejected (`P2-4`).
-    let budget_key = vetkd_budget_state_key(&key_id);
+    let budget_key = tkd_budget_state_key(&key_id);
     let (_, excl_proof) = test_single_leaf_qmdb_exclusion_proof(&budget_key);
     let mut with_exclusion = base_resp.clone();
     with_exclusion.budget_proof = Some(SubStateProof::Simplex {
@@ -3000,15 +3000,15 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
     for fmt in [WireFormat::Json, WireFormat::Cbor] {
         let encoded = wire_codec::encode(fmt, &with_exclusion).unwrap();
         assert_eq!(
-            verify_vetkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id)
+            verify_tkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id)
                 .unwrap_err(),
-            "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
+            "TKD_MASTER_BUDGET_PROOF_MISMATCH"
         );
     }
 
     // 2. An `Inclusion` `budget_proof` with matching budget value, but from a different
     // `state_root`, must also be rejected (`P2-4`).
-    let budget_val = encode_vetkd_budget_value(&rec.budget).unwrap();
+    let budget_val = encode_tkd_budget_value(&rec.budget).unwrap();
     let (b_root, b_proof) = test_single_leaf_qmdb_inclusion_proof(&budget_key, &budget_val);
     assert_ne!(b_root, master_root);
     let mut with_diff_root = base_resp;
@@ -3019,9 +3019,9 @@ fn vetkd_master_proof_rejects_exclusion_or_mismatched_budget_subproof() {
     for fmt in [WireFormat::Json, WireFormat::Cbor] {
         let encoded = wire_codec::encode(fmt, &with_diff_root).unwrap();
         assert_eq!(
-            verify_vetkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id)
+            verify_tkd_master_wire(fmt, &encoded, &header.chain_id, 1, &trust, &key_id)
                 .unwrap_err(),
-            "VETKD_MASTER_BUDGET_PROOF_MISMATCH"
+            "TKD_MASTER_BUDGET_PROOF_MISMATCH"
         );
     }
 }

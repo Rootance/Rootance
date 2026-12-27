@@ -43,12 +43,12 @@ pub mod offline;
 pub mod online;
 #[cfg(any(test, feature = "simulation"))]
 pub mod shamir_mpc;
-pub mod vetkd_trapdoor_dkg;
+pub mod tkd_trapdoor_dkg;
 pub mod wire;
 
 #[cfg(any(test, feature = "simulation"))]
 pub use dkg::{run_profile_p2_dkg, run_profile_p2_dkg_for_ids, ProfileP2DkgOutput};
-pub use vetkd_trapdoor_dkg::{
+pub use tkd_trapdoor_dkg::{
     run_distributed_mp12_trapdoor_dkg_aead, run_distributed_mp12_trapdoor_reshare_aead,
     run_participant_mp12_trapdoor_dkg, DistributedMp12EpochMemberOut,
     EncryptedTrapdoorReshareEnvelope, ScopedAeadChannelEndpoint, TrapdoorMpcChannel,
@@ -816,7 +816,7 @@ mod tests {
         use rta_core::fast_plane::FastConsensusPlane;
         use rta_core::mtc_plants::CertRegistryLedger;
         use rta_core::p2p_node::NetworkedP2pCluster;
-        use rta_core::pq_vetkd::run_pq_vetkd_dkg_with_ids;
+        use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
         use rta_core::shamir::compute_pairwise_seed_commitment;
         use rta_core::x509::DistinguishedName;
         use rand::RngExt;
@@ -834,7 +834,7 @@ mod tests {
 
         let prf_vet = rta_core::shamir::setup_pairwise_prf_network_for_ids(&ids_5, &mut rng);
         let (vet_mpk, _) =
-            run_pq_vetkd_dkg_with_ids(1, 3, &ids_5, 1, &prf_vet, &mut rng).unwrap();
+            run_pq_tkd_dkg_with_ids(1, 3, &ids_5, 1, &prf_vet, &mut rng).unwrap();
         let dummy_cluster = Arc::new(NetworkedP2pCluster::new(
             BTreeMap::new(),
             BTreeMap::new(),

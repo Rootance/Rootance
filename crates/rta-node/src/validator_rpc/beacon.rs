@@ -9,7 +9,7 @@ use rta_core::{
         SimplexStateProof, SimplexTsaProofCbor, StateProofEnvelope, TimestampTokenEnvelope,
     },
     mtc_plants::mtc_node_hash,
-    pq_vetkd::{PackedVetKdIdentityKeyV3, VetKdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY},
+    pq_tkd::{PackedTkdIdentityKeyV3, TkdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY},
     state_delta::{timelock_utc_key_scoped_state_key, TimestampAnchorRecord, TimestampSource},
     system_ops::SystemOp,
 };
@@ -36,7 +36,7 @@ impl TipBeaconBundleCache {
             height: chain.height,
             header_hash: chain.last_block_header_hash,
             legacy_key: *chain.threshold_accounting.master.master_key_id,
-            known_masters: chain.vetkd_masters.keys().copied().collect(),
+            known_masters: chain.tkd_masters.keys().copied().collect(),
             replies: Default::default(),
             building: Default::default(),
         }
@@ -306,10 +306,10 @@ impl ProofCache {
                             && h.simplex_digest() == *anchored.anchor.simplex_digest
                     })
                     .ok_or(Error::Unavailable)?;
-                    let packed_sk: PackedVetKdIdentityKeyV3 =
+                    let packed_sk: PackedTkdIdentityKeyV3 =
                         cbor2::from_slice(&tl.packed_sk_cbor).map_err(|_| Error::Unavailable)?;
                     let enforced_scope =
-                        VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs: t }
+                        TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs: t }
                             .canonical_scope_for_chain(&hdr.chain_id);
                     let resp = PublicTimelockKeyResponse {
                         status: "unlocked".to_string(),

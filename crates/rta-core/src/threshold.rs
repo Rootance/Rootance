@@ -4,8 +4,8 @@ use crate::{
     account_id::AccountId,
     chain_kernel::{QueuedThresholdSyscall as Call, ThresholdSyscallReceipt as Receipt},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
-    p2p_node::{verify_threshold_vote, VETKD_BASE_SESSION_LIMIT},
-    pq_vetkd::AggregatedEncryptedVetKdShare,
+    p2p_node::{verify_threshold_vote, TKD_BASE_SESSION_LIMIT},
+    pq_tkd::AggregatedEncryptedTkdShare,
     ring::{PK_BYTES, SIG_BYTES},
     x509::assemble_x509_certificate_der,
 };
@@ -24,7 +24,7 @@ pub use ceremony::*;
 #[path = "threshold_budget.rs"]
 mod budget;
 pub(crate) use budget::verify_registered_queue;
-pub use budget::{RegisteredHold, VetKdPolicy};
+pub use budget::{RegisteredHold, TkdPolicy};
 pub type Id = ByteArray<32>;
 pub const TTL: u64 = 150;
 pub const ATTEMPT_TTL: u64 = 30;
@@ -41,7 +41,7 @@ mod slot_wire {
         match u8::deserialize(d)? {
             1 => Ok(Slot::Root),
             2 => Ok(Slot::Ica),
-            3 => Ok(Slot::VetKd),
+            3 => Ok(Slot::Tkd),
             _ => Err(serde::de::Error::custom("unknown key slot")),
         }
     }
@@ -68,7 +68,7 @@ mod slot_map {
                     match k {
                         1 => Slot::Root,
                         2 => Slot::Ica,
-                        3 => Slot::VetKd,
+                        3 => Slot::Tkd,
                         _ => return Err(serde::de::Error::custom("unknown slot")),
                     },
                     v,
@@ -113,17 +113,17 @@ pub struct Accounting {
     pub ceremonies: BTreeMap<Slot, CeremonyState>,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vetkd_epoch_used: BTreeMap<u64, u64>,
-    /// Per-epoch authorized `PQ-vetKD` perturbation slot capacity (`R2-VK-03`, `V04`).
+    pub tkd_epoch_used: BTreeMap<u64, u64>,
+    /// Per-epoch authorized `PQ-TKD` perturbation slot capacity (`R2-VK-03`, `V04`).
     /// Defaults to `DEFAULT_PERTURBATION_POOL_SLOTS` (`64`) when absent; raised on-chain by
-    /// quorum-signed `ReplenishVetKdPerturbationPool` ceremonies.
+    /// quorum-signed `ReplenishTkdPerturbationPool` ceremonies.
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub vetkd_epoch_capacity: BTreeMap<u64, u64>,
+    pub tkd_epoch_capacity: BTreeMap<u64, u64>,
     /// Opt-in consensus policy, fixed in the signed genesis snapshot.
     #[cbor(key = 10)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vetkd_policy: Option<VetKdPolicy>,
+    pub tkd_policy: Option<TkdPolicy>,
 }
 
 const MAX_SPENT_RANGES: usize = 4096;
@@ -139,7 +139,7 @@ impl Accounting {
     pub fn can_allocate(&self, c: &OrderContext, epoch: u64, id: u64) -> bool {
         if !(1..BUNDLE_END).contains(&id)
             || epoch == 0
-            || c.key_slot == Slot::VetKd
+            || c.key_slot == Slot::Tkd
             || self.bundle_spent(c, epoch, id)
         {
             return false;
@@ -175,7 +175,7 @@ impl Accounting {
     }
     pub fn replace_retired_master(&mut self, new: Id) -> Result<(), String> {
         let old = &self.master;
-        if self.vetkd_policy.is_some()
+        if self.tkd_policy.is_some()
             || !old.retired
             || new == old.master_key_id
             || *new == [0; 32]
@@ -184,8 +184,8 @@ impl Accounting {
             return Err("master is active or replacement was already used".into());
         }
         self.retired_masters.insert(old.master_key_id, old.clone());
-        self.vetkd_epoch_used.clear();
-        self.vetkd_epoch_capacity.clear();
+        self.tkd_epoch_used.clear();
+        self.tkd_epoch_capacity.clear();
         self.master = MasterUsage {
             master_key_id: new,
             used: 0,
@@ -209,25 +209,25 @@ impl Accounting {
             crls: BTreeMap::new(),
             ceremonies: BTreeMap::new(),
             rotation_seq: BTreeMap::new(),
-            vetkd_epoch_used: BTreeMap::new(),
-            vetkd_epoch_capacity: BTreeMap::new(),
-            vetkd_policy: None,
+            tkd_epoch_used: BTreeMap::new(),
+            tkd_epoch_capacity: BTreeMap::new(),
+            tkd_policy: None,
         }
     }
     /// Returns the total authorized single-use perturbation slot capacity for `epoch` (`R2-VK-03`, `V04`).
-    pub fn vetkd_epoch_pool_capacity(&self, epoch: u64) -> u64 {
-        self.vetkd_epoch_capacity
+    pub fn tkd_epoch_pool_capacity(&self, epoch: u64) -> u64 {
+        self.tkd_epoch_capacity
             .get(&epoch)
             .copied()
-            .unwrap_or(crate::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64)
+            .unwrap_or(crate::pq_tkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64)
     }
     /// Returns the remaining unallocated perturbation slots for `epoch` (`R2-VK-03`, `V04`).
-    pub fn vetkd_epoch_remaining_slots(&self, epoch: u64) -> u64 {
-        let used = self.vetkd_epoch_used.get(&epoch).copied().unwrap_or(0);
-        self.vetkd_epoch_pool_capacity(epoch).saturating_sub(used)
+    pub fn tkd_epoch_remaining_slots(&self, epoch: u64) -> u64 {
+        let used = self.tkd_epoch_used.get(&epoch).copied().unwrap_or(0);
+        self.tkd_epoch_pool_capacity(epoch).saturating_sub(used)
     }
     pub fn validate(&self, master: Hash) -> Result<(), String> {
-        self.vetkd_budget()?;
+        self.tkd_budget()?;
         if *self.master.master_key_id != master
             || self.master.limit != MASTER_LIMIT
             || self.master.used > MASTER_LIMIT
@@ -253,18 +253,18 @@ impl Accounting {
                             bad
                         })
                 })
-            || self.crls.contains_key(&Slot::VetKd)
+            || self.crls.contains_key(&Slot::Tkd)
             || self
-                .vetkd_epoch_used
+                .tkd_epoch_used
                 .iter()
-                .any(|(&ep, &cnt)| ep == 0 || cnt == 0 || cnt > self.vetkd_epoch_pool_capacity(ep))
-            || self.vetkd_epoch_capacity.iter().any(|(&ep, &cap)| {
+                .any(|(&ep, &cnt)| ep == 0 || cnt == 0 || cnt > self.tkd_epoch_pool_capacity(ep))
+            || self.tkd_epoch_capacity.iter().any(|(&ep, &cap)| {
                 ep == 0
-                    || cap < crate::pq_vetkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64
+                    || cap < crate::pq_tkd::DEFAULT_PERTURBATION_POOL_SLOTS as u64
                     || cap > MASTER_LIMIT
             })
             || self
-                .vetkd_epoch_used
+                .tkd_epoch_used
                 .values()
                 .try_fold(0u64, |acc, &v| acc.checked_add(v))
                 .is_none_or(|sum| sum > self.master.used)
@@ -363,7 +363,7 @@ pub struct SigningDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdDecision {
+pub struct TkdDecision {
     #[cbor(key = 1)]
     pub attempt: AttemptContext,
     #[cbor(key = 2)]
@@ -434,7 +434,7 @@ pub struct PendingSyscallEntry {
     #[cbor(key = 7)]
     pub signing: Option<SigningAttempt>,
     #[cbor(key = 8)]
-    pub derivation: Option<VetKdDecision>,
+    pub derivation: Option<TkdDecision>,
     #[cbor(key = 9)]
     pub valid_through: u64,
     #[cbor(key = 10)]
@@ -455,7 +455,7 @@ pub struct PendingSyscallEntry {
     pub beacon_seed_set_root: Option<Id>,
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vetkd_base_fee: Option<u64>,
+    pub tkd_base_fee: Option<u64>,
     #[cbor(key = 17)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_hold: Option<RegisteredHold>,
@@ -476,11 +476,11 @@ pub struct SigningReceipt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdAggregatedReceipt {
+pub struct TkdAggregatedReceipt {
     #[cbor(key = 1)]
     pub contributions_root: Id,
     #[cbor(key = 2)]
-    pub aggregate: AggregatedEncryptedVetKdShare,
+    pub aggregate: AggregatedEncryptedTkdShare,
     #[cbor(key = 3)]
     pub witnesses: Votes,
     /// Per-signer signed `MaskClaim.output_digest` certified by the witnesses (`V05`), preventing a
@@ -516,7 +516,7 @@ pub enum Action {
         #[cbor(key = 2)]
         votes: Votes,
     },
-    AuthorizeVetKdAttempt {
+    AuthorizeTkdAttempt {
         #[cbor(key = 6)]
         signers: Vec<u32>,
         #[cbor(key = 2)]
@@ -530,9 +530,9 @@ pub enum Action {
         #[cbor(key = 7)]
         signing: SigningReceipt,
     },
-    DeliverVetKdReceipt {
+    DeliverTkdReceipt {
         #[cbor(key = 8)]
-        derivation: VetKdAggregatedReceipt,
+        derivation: TkdAggregatedReceipt,
     },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -577,7 +577,7 @@ pub fn compute_test_passed_proof(
                 ),
             )?))
         }
-        Action::DeliverVetKdReceipt { derivation: x } => {
+        Action::DeliverTkdReceipt { derivation: x } => {
             let witness_ids: Vec<u32> = x.witnesses.keys().copied().collect();
             Ok(Id::new(hash(
                 "TestPassed",
@@ -624,7 +624,7 @@ pub struct CanonicalTestGrant {
     #[cbor(key = 1)]
     pub target: TestTarget,
     #[cbor(key = 2)]
-    pub ciphertext: Option<crate::pq_vetkd::PqVetKdCiphertext>,
+    pub ciphertext: Option<crate::pq_tkd::PqTkdCiphertext>,
     #[cbor(key = 3)]
     pub voter_ids: Vec<u32>,
 }
@@ -645,14 +645,14 @@ pub struct CanonicalSigningReceipt {
     pub release_ack_ids: Vec<u32>,
 }
 
-/// Signature-stripped `VetKdAggregatedReceipt` keeping `aggregate` and `output_digests` while
+/// Signature-stripped `TkdAggregatedReceipt` keeping `aggregate` and `output_digests` while
 /// moving transient `witnesses` vote signatures into [`ThresholdActionWitness`].
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct CanonicalVetKdReceipt {
+pub struct CanonicalTkdReceipt {
     #[cbor(key = 1)]
     pub contributions_root: Id,
     #[cbor(key = 2)]
-    pub aggregate: AggregatedEncryptedVetKdShare,
+    pub aggregate: AggregatedEncryptedTkdShare,
     #[cbor(key = 3)]
     pub witness_ids: Vec<u32>,
     #[cbor(key = 4)]
@@ -687,7 +687,7 @@ pub enum CanonicalThresholdAction {
         #[cbor(key = 2)]
         voter_ids: Vec<u32>,
     },
-    AuthorizeVetKdAttempt {
+    AuthorizeTkdAttempt {
         #[cbor(key = 6)]
         signers: Vec<u32>,
         #[cbor(key = 2)]
@@ -701,9 +701,9 @@ pub enum CanonicalThresholdAction {
         #[cbor(key = 7)]
         signing: CanonicalSigningReceipt,
     },
-    DeliverVetKdReceipt {
+    DeliverTkdReceipt {
         #[cbor(key = 8)]
-        derivation: CanonicalVetKdReceipt,
+        derivation: CanonicalTkdReceipt,
     },
 }
 
@@ -787,8 +787,8 @@ impl Command {
                     vote_sigs: votes.values().cloned().collect(),
                 },
             ),
-            Action::AuthorizeVetKdAttempt { signers, votes } => (
-                CanonicalThresholdAction::AuthorizeVetKdAttempt {
+            Action::AuthorizeTkdAttempt { signers, votes } => (
+                CanonicalThresholdAction::AuthorizeTkdAttempt {
                     signers: signers.clone(),
                     voter_ids: votes_to_sorted_ids(votes),
                 },
@@ -819,9 +819,9 @@ impl Command {
                     release_ack_sigs: signing.release_ack.values().cloned().collect(),
                 },
             ),
-            Action::DeliverVetKdReceipt { derivation } => (
-                CanonicalThresholdAction::DeliverVetKdReceipt {
-                    derivation: CanonicalVetKdReceipt {
+            Action::DeliverTkdReceipt { derivation } => (
+                CanonicalThresholdAction::DeliverTkdReceipt {
+                    derivation: CanonicalTkdReceipt {
                         contributions_root: derivation.contributions_root,
                         aggregate: derivation.aggregate.clone(),
                         witness_ids: votes_to_sorted_ids(&derivation.witnesses),
@@ -910,9 +910,9 @@ impl CanonicalThresholdCommand {
                 votes: reattach_votes(voter_ids, vote_sigs)?,
             },
             (
-                CanonicalThresholdAction::AuthorizeVetKdAttempt { signers, voter_ids },
+                CanonicalThresholdAction::AuthorizeTkdAttempt { signers, voter_ids },
                 ThresholdActionWitness::VotesOnly { vote_sigs },
-            ) => Action::AuthorizeVetKdAttempt {
+            ) => Action::AuthorizeTkdAttempt {
                 signers: signers.clone(),
                 votes: reattach_votes(voter_ids, vote_sigs)?,
             },
@@ -938,10 +938,10 @@ impl CanonicalThresholdCommand {
                 },
             },
             (
-                CanonicalThresholdAction::DeliverVetKdReceipt { derivation },
+                CanonicalThresholdAction::DeliverTkdReceipt { derivation },
                 ThresholdActionWitness::VotesOnly { vote_sigs },
-            ) => Action::DeliverVetKdReceipt {
-                derivation: VetKdAggregatedReceipt {
+            ) => Action::DeliverTkdReceipt {
+                derivation: TkdAggregatedReceipt {
                     contributions_root: derivation.contributions_root,
                     aggregate: derivation.aggregate.clone(),
                     witnesses: reattach_votes(&derivation.witness_ids, vote_sigs)?,
@@ -1001,8 +1001,8 @@ impl CanonicalThresholdCommand {
                 checks_root: *checks_root,
                 votes: empty_votes_for_ids(voter_ids),
             },
-            CanonicalThresholdAction::AuthorizeVetKdAttempt { signers, voter_ids } => {
-                Action::AuthorizeVetKdAttempt {
+            CanonicalThresholdAction::AuthorizeTkdAttempt { signers, voter_ids } => {
+                Action::AuthorizeTkdAttempt {
                     signers: signers.clone(),
                     votes: empty_votes_for_ids(voter_ids),
                 }
@@ -1023,9 +1023,9 @@ impl CanonicalThresholdCommand {
                     },
                 }
             }
-            CanonicalThresholdAction::DeliverVetKdReceipt { derivation } => {
-                Action::DeliverVetKdReceipt {
-                    derivation: VetKdAggregatedReceipt {
+            CanonicalThresholdAction::DeliverTkdReceipt { derivation } => {
+                Action::DeliverTkdReceipt {
+                    derivation: TkdAggregatedReceipt {
                         contributions_root: derivation.contributions_root,
                         aggregate: derivation.aggregate.clone(),
                         witnesses: empty_votes_for_ids(&derivation.witness_ids),
@@ -1064,14 +1064,14 @@ impl Roster<'_> {
         {
             return Err("invalid committee shape".into());
         }
-        if s.key_slot == Slot::VetKd
-            && (t > crate::pq_vetkd::MAX_VETKD_THRESHOLD
+        if s.key_slot == Slot::Tkd
+            && (t > crate::pq_tkd::MAX_TKD_THRESHOLD
                 || member_ids.len() > 31
-                || crate::pq_vetkd::lagrange_mp12_at_zero(&member_ids).is_err())
+                || crate::pq_tkd::lagrange_mp12_at_zero(&member_ids).is_err())
         {
             return Err("invalid committee shape".into());
         }
-        if s.key_slot != Slot::VetKd
+        if s.key_slot != Slot::Tkd
             && (t > crate::bitsliced_mpc::MAX_SIGNING_THRESHOLD || member_ids.len() > 22)
         {
             return Err("invalid committee shape".into());
@@ -1158,7 +1158,7 @@ impl Roster<'_> {
 pub(crate) fn pair_version_root(s: &CommitteeEpochState) -> Result<Id, String> {
     let n = s.members.len();
     let expected_pairs = n.saturating_mul(n.saturating_sub(1)) / 2;
-    if s.key_slot != Slot::VetKd
+    if s.key_slot != Slot::Tkd
         || n < 2
         || !s
             .pair_versions
@@ -1182,16 +1182,16 @@ pub(crate) fn pair_version_root(s: &CommitteeEpochState) -> Result<Id, String> {
 }
 
 impl Call {
-    /// Paid vetKD calls retain the larger of the enqueue floor and the
+    /// Paid TKD calls retain the larger of the enqueue floor and the
     /// per-attempt charge. Successful delivery never uses this refund path.
     pub fn refundable_gas(&self) -> Result<u64, String> {
         let spent = match self {
-            Self::VetKdDerive {
+            Self::TkdDerive {
                 execution: Some(e), ..
             } if e.self_test.is_none() && e.beacon_round.is_none() => u64::from(e.next_attempt)
-                .checked_mul(crate::chain_kernel::GAS_COST_PQ_VETKD / 5)
-                .ok_or("vetKD charge overflow")?
-                .max(e.vetkd_base_fee.unwrap_or(0)),
+                .checked_mul(crate::chain_kernel::GAS_COST_PQ_TKD / 5)
+                .ok_or("TKD charge overflow")?
+                .max(e.tkd_base_fee.unwrap_or(0)),
             _ => 0,
         };
         self.paid_gas()
@@ -1200,14 +1200,14 @@ impl Call {
     }
     pub fn execution(&self) -> Option<&PendingSyscallEntry> {
         match self {
-            Self::VetKdDerive { execution, .. } | Self::ThresholdX509Sign { execution, .. } => {
+            Self::TkdDerive { execution, .. } | Self::ThresholdX509Sign { execution, .. } => {
                 execution.as_ref()
             }
         }
     }
     pub(crate) fn execution_mut(&mut self) -> &mut Option<PendingSyscallEntry> {
         match self {
-            Self::VetKdDerive { execution, .. } | Self::ThresholdX509Sign { execution, .. } => {
+            Self::TkdDerive { execution, .. } | Self::ThresholdX509Sign { execution, .. } => {
                 execution
             }
         }
@@ -1248,11 +1248,11 @@ impl Call {
         fee: (AccountId, Id),
     ) -> Result<(), String> {
         let (key_slot, key_id) = match self {
-            Self::VetKdDerive { .. } => {
+            Self::TkdDerive { .. } => {
                 if usage.master.retired || usage.master.used >= usage.master.limit {
                     return Err("MASTER_EXHAUSTED".into());
                 }
-                (Slot::VetKd, usage.master.master_key_id)
+                (Slot::Tkd, usage.master.master_key_id)
             }
             Self::ThresholdX509Sign { .. } => (
                 Slot::Ica,
@@ -1292,8 +1292,8 @@ impl Call {
             beacon_round: None,
             beacon_seed_set_root: None,
             registered_hold: None,
-            vetkd_base_fee: if key_slot == Slot::VetKd {
-                usage.vetkd_base_fee(self.enqueued_height())
+            tkd_base_fee: if key_slot == Slot::Tkd {
+                usage.tkd_base_fee(self.enqueued_height())
             } else {
                 None
             },
@@ -1315,17 +1315,17 @@ impl Call {
             return Err("MASTER_EXHAUSTED".into());
         }
         let payer = AccountId::GATEWAY_PROPOSER;
-        let enforced_scope = crate::pq_vetkd::VetKdIdentityScope::BeaconRound { round }
+        let enforced_scope = crate::pq_tkd::TkdIdentityScope::BeaconRound { round }
             .canonical_scope_for_chain(chain);
-        let identity = crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY.to_string();
+        let identity = crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY.to_string();
         let (tpk, _tsk) =
-            crate::pq_vetkd::derive_public_transport_keypair(chain, &enforced_scope, &identity);
+            crate::pq_tkd::derive_public_transport_keypair(chain, &enforced_scope, &identity);
         let key_id = usage.master.master_key_id;
         let seed_root_id = Id::new(seed_set_root);
         let context = OrderContext {
             version: VERSION,
             chain_id: chain.into(),
-            key_slot: Slot::VetKd,
+            key_slot: Slot::Tkd,
             key_id,
             call_id,
             enqueued_height: h,
@@ -1352,9 +1352,9 @@ impl Call {
             beacon_round: Some(round),
             beacon_seed_set_root: Some(seed_root_id),
             registered_hold: None,
-            vetkd_base_fee: None,
+            tkd_base_fee: None,
         };
-        Ok(Self::VetKdDerive {
+        Ok(Self::TkdDerive {
             app_guard_deps: vec![],
             call_id,
             enqueued_height: h,
@@ -1407,7 +1407,7 @@ impl Call {
             beacon_round: None,
             beacon_seed_set_root: None,
             registered_hold: None,
-            vetkd_base_fee: None,
+            tkd_base_fee: None,
         };
         Ok(Self::ThresholdX509Sign {
             call_id,
@@ -1429,17 +1429,17 @@ impl Call {
         let e = self.execution().ok_or("missing protocol state")?;
         self.app_derivation(chain)?;
         let c = &e.context;
-        let base_fee = if matches!(self, Self::VetKdDerive { .. })
+        let base_fee = if matches!(self, Self::TkdDerive { .. })
             && e.self_test.is_none()
             && e.beacon_round.is_none()
         {
-            usage.vetkd_base_fee(c.enqueued_height)
+            usage.tkd_base_fee(c.enqueued_height)
         } else {
             None
         };
-        if e.vetkd_base_fee != base_fee
+        if e.tkd_base_fee != base_fee
             || c.call_id == 0
-            || c.call_id >= VETKD_BASE_SESSION_LIMIT
+            || c.call_id >= TKD_BASE_SESSION_LIMIT
             || e.current().is_some() != (e.attempt_deadline != 0)
             || e.attempt_deadline > c.expires_at_height.min(e.valid_through)
             || (e.current().is_some() && e.attempt_deadline <= c.enqueued_height)
@@ -1450,8 +1450,8 @@ impl Call {
             let b = &s.batch;
             let a = &b.attempt;
             let m = &s.manifest;
-            if c.key_slot == Slot::VetKd {
-                return Err("vetKD cannot contain a signing attempt".into());
+            if c.key_slot == Slot::Tkd {
+                return Err("TKD cannot contain a signing attempt".into());
             }
             let ordered = |ids: &[u32]| {
                 ids.iter()
@@ -1515,7 +1515,7 @@ impl Call {
                 || c.call_id != self.call_id()
                 || c.enqueued_height != self.enqueued_height()
                 || c.enqueued_height.checked_add(TTL) != Some(c.expires_at_height)
-                || c.key_slot == Slot::VetKd
+                || c.key_slot == Slot::Tkd
                 || e.spec.is_some()
                 || e.derivation.is_some()
                 || !matches!(self,Self::ThresholdX509Sign{serial_be,tbs_der,paid_gas:0,..} if serial_be.is_empty()&&tbs_der.is_empty())
@@ -1542,10 +1542,10 @@ impl Call {
             return Ok(());
         }
         if let Some(round) = e.beacon_round {
-            let expected_scope = crate::pq_vetkd::VetKdIdentityScope::BeaconRound { round }
+            let expected_scope = crate::pq_tkd::TkdIdentityScope::BeaconRound { round }
                 .canonical_scope_for_chain(chain);
-            let expected_id = crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY;
-            let (expected_tpk, _tsk) = crate::pq_vetkd::derive_public_transport_keypair(
+            let expected_id = crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY;
+            let (expected_tpk, _tsk) = crate::pq_tkd::derive_public_transport_keypair(
                 chain,
                 &expected_scope,
                 expected_id,
@@ -1560,7 +1560,7 @@ impl Call {
                 || c.call_id != self.call_id()
                 || c.enqueued_height != self.enqueued_height()
                 || c.enqueued_height.checked_add(TTL) != Some(c.expires_at_height)
-                || c.key_slot != Slot::VetKd
+                || c.key_slot != Slot::Tkd
                 || c.key_id != usage.master.master_key_id
                 || e.spec.is_some()
                 || e.crl.is_some()
@@ -1569,7 +1569,7 @@ impl Call {
                 || e.next_attempt > 5
                 || !matches!(
                     self,
-                    Self::VetKdDerive {
+                    Self::TkdDerive {
                         enforced_scope,
                         identity,
                         ciphertext: None,
@@ -1612,7 +1612,7 @@ impl Call {
             || c.chain_id != chain
             || c.call_id != self.call_id()
             || c.call_id == 0
-            || c.call_id >= VETKD_BASE_SESSION_LIMIT
+            || c.call_id >= TKD_BASE_SESSION_LIMIT
             || c.enqueued_height != self.enqueued_height()
             || c.enqueued_height.checked_add(TTL) != Some(c.expires_at_height)
             || e.debited_account.is_system_reserved()
@@ -1630,15 +1630,15 @@ impl Call {
             return Err("invalid order context".into());
         }
         match self {
-            Self::VetKdDerive { .. } => {
-                if c.key_slot != Slot::VetKd
-                    || self.paid_gas() != crate::chain_kernel::GAS_COST_PQ_VETKD
+            Self::TkdDerive { .. } => {
+                if c.key_slot != Slot::Tkd
+                    || self.paid_gas() != crate::chain_kernel::GAS_COST_PQ_TKD
                     || c.key_id != usage.master.master_key_id
                     || e.next_attempt > 5
                     || e.signing.is_some()
                     || e.spec.is_some()
                 {
-                    return Err("invalid vetKD order".into());
+                    return Err("invalid TKD order".into());
                 }
                 if let Some(d) = &e.derivation {
                     if d.use_index == 0
@@ -1732,7 +1732,7 @@ impl Command {
         r: &Roster<'_>,
         usage: &Accounting,
         crl_tbs: Option<&[u8]>,
-        master: &crate::pq_vetkd::PqVetKdMasterPublicKey,
+        master: &crate::pq_tkd::PqTkdMasterPublicKey,
     ) -> Result<(), String> {
         if self.call_id != call.call_id() {
             return Err("wrong order".into());
@@ -1740,7 +1740,7 @@ impl Command {
         let mut pending = call.execution().ok_or("inactive order")?.clone();
         let mut staged = usage.clone();
         if let Some(rcpt) = pending.advance(h, call, r, &mut staged, &self.action, crl_tbs)? {
-            let current_master = if r.state.key_slot == Slot::VetKd {
+            let current_master = if r.state.key_slot == Slot::Tkd {
                 master.for_epoch(r.state)?
             } else {
                 std::borrow::Cow::Borrowed(master)
@@ -1749,24 +1749,24 @@ impl Command {
             if let Some(t) = &pending.self_test {
                 call.finish_test(t, &mut staged, master, h, &self.action)?;
             } else if let (
-                Call::VetKdDerive {
+                Call::TkdDerive {
                     enforced_scope,
                     identity,
                     tpk,
                     ..
                 },
-                Receipt::VetKdDerived {
+                Receipt::TkdDerived {
                     aggregated_share, ..
                 },
             ) = (call, &rcpt)
             {
-                let (pub_tpk, pub_tsk) = crate::pq_vetkd::derive_public_transport_keypair(
+                let (pub_tpk, pub_tsk) = crate::pq_tkd::derive_public_transport_keypair(
                     &pending.context.chain_id,
                     enforced_scope,
                     identity,
                 );
                 if tpk == &pub_tpk {
-                    crate::pq_vetkd::client_recover_and_verify_identity_key(
+                    crate::pq_tkd::client_recover_and_verify_identity_key(
                         master,
                         &pub_tsk,
                         enforced_scope,
@@ -1788,7 +1788,7 @@ impl Command {
     }
     pub fn priority(&self) -> u8 {
         match self.action {
-            Action::DeliverSigningReceipt { .. } | Action::DeliverVetKdReceipt { .. } => 3,
+            Action::DeliverSigningReceipt { .. } | Action::DeliverTkdReceipt { .. } => 3,
             Action::RecordBatchRejection { .. } | Action::LockSigningBatch { .. } => 2,
             Action::CloseThresholdAttempt { .. } => 1,
             _ => 0,
@@ -1894,8 +1894,8 @@ impl PendingSyscallEntry {
             Action::AuthorizeCommitteeSelfTest { .. } => {
                 return Err("self-test grant must allocate a new order".into())
             }
-            Action::AuthorizeVetKdAttempt { signers, votes } => {
-                if c.key_slot != Slot::VetKd
+            Action::AuthorizeTkdAttempt { signers, votes } => {
+                if c.key_slot != Slot::Tkd
                     || self.current().is_some()
                     || self.next_attempt >= 5
                     || h >= c.expires_at_height.min(self.valid_through)
@@ -1903,13 +1903,13 @@ impl PendingSyscallEntry {
                     || usage.master.master_key_id != c.key_id
                     || usage.master.used >= usage.master.limit
                 {
-                    return Err("vetKD authorization refused".into());
+                    return Err("TKD authorization refused".into());
                 }
                 let pairs = r.pair_root()?;
                 let a = self.authorization(r, &(signers, pairs))?;
                 r.group(signers, true)?;
                 r.check_with_mode(
-                    "AuthorizeVetKdAttempt",
+                    "AuthorizeTkdAttempt",
                     *a.authorization_id,
                     votes,
                     None,
@@ -1917,13 +1917,13 @@ impl PendingSyscallEntry {
                     witness_free,
                 )?;
                 let exec_epoch = a.exec_epoch;
-                let slot_id = *usage.vetkd_epoch_used.get(&exec_epoch).unwrap_or(&0);
+                let slot_id = *usage.tkd_epoch_used.get(&exec_epoch).unwrap_or(&0);
                 // `V04` / `R2-VK-03`: Reject authorization BEFORE mutating `master.used` or
-                // `vetkd_epoch_used` if the epoch's offline perturbation slot capacity is exhausted!
-                let capacity = usage.vetkd_epoch_pool_capacity(exec_epoch);
+                // `tkd_epoch_used` if the epoch's offline perturbation slot capacity is exhausted!
+                let capacity = usage.tkd_epoch_pool_capacity(exec_epoch);
                 if slot_id >= capacity {
                     return Err(format!(
-                        "VETKD_PERTURBATION_POOL_EXHAUSTED: epoch={exec_epoch} slot_id={slot_id} >= capacity={capacity}; replenish pool or rotate epoch"
+                        "TKD_PERTURBATION_POOL_EXHAUSTED: epoch={exec_epoch} slot_id={slot_id} >= capacity={capacity}; replenish pool or rotate epoch"
                     ));
                 }
                 let next = usage
@@ -1940,7 +1940,7 @@ impl PendingSyscallEntry {
                     .min(c.expires_at_height)
                     .min(self.valid_through);
                 usage.authorize_hold(self)?;
-                self.derivation = Some(VetKdDecision {
+                self.derivation = Some(TkdDecision {
                     session_id: c.call_id | ((self.next_attempt as u64) << 56),
                     attempt: a,
                     signers: signers.clone(),
@@ -1949,12 +1949,12 @@ impl PendingSyscallEntry {
                     slot_id,
                 });
                 usage.master.used = next;
-                usage.vetkd_epoch_used.insert(exec_epoch, next_epoch_used);
+                usage.tkd_epoch_used.insert(exec_epoch, next_epoch_used);
                 self.next_attempt += 1;
                 self.attempt_deadline = deadline;
             }
             Action::BeginSigningAttempt { manifest: m, votes } => {
-                if c.key_slot == Slot::VetKd
+                if c.key_slot == Slot::Tkd
                     || self.current().is_some()
                     || self.next_attempt >= 12
                     || h >= c.expires_at_height.min(self.valid_through)
@@ -2198,9 +2198,9 @@ impl PendingSyscallEntry {
                     winning_slot: x.slot as usize,
                 }));
             }
-            Action::DeliverVetKdReceipt { derivation: x } => {
-                let d = self.derivation.as_ref().ok_or("no vetKD decision")?;
-                let Call::VetKdDerive {
+            Action::DeliverTkdReceipt { derivation: x } => {
+                let d = self.derivation.as_ref().ok_or("no TKD decision")?;
+                let Call::TkdDerive {
                     enforced_scope,
                     identity,
                     ..
@@ -2215,21 +2215,21 @@ impl PendingSyscallEntry {
                 // `R2-VK-04`: Enforce exact `share_count == r.state.threshold` on settlement!
                 x.aggregate.validate_for_threshold(r.state.threshold)?;
                 if !x.output_digests.keys().copied().eq(d.signers.iter().copied()) {
-                    return Err("vetKD receipt output_digests must match authorized signers".into());
+                    return Err("TKD receipt output_digests must match authorized signers".into());
                 }
                 let result = hash(
-                    "VetKdAggregatedReceipt",
+                    "TkdAggregatedReceipt",
                     &(d, x.contributions_root, &x.output_digests, &x.aggregate),
                 )?;
                 r.check_with_mode(
-                    "VetKdAggregatedReceipt",
+                    "TkdAggregatedReceipt",
                     result,
                     &x.witnesses,
                     None,
                     false,
                     witness_free,
                 )?;
-                let delivery_epoch = crate::chain_kernel::VetKdDeliveryEpoch {
+                let delivery_epoch = crate::chain_kernel::TkdDeliveryEpoch {
                     master_key_id: c.key_id,
                     epoch: d.attempt.exec_epoch,
                     roster_root: d.attempt.roster_root,
@@ -2246,7 +2246,7 @@ impl PendingSyscallEntry {
                         .map_err(|_| "invalid roster size")?,
                 };
                 delivery_epoch.validate()?;
-                return Ok(Some(Receipt::VetKdDerived {
+                return Ok(Some(Receipt::TkdDerived {
                     delivery_epoch: Some(delivery_epoch),
                     call_id: c.call_id,
                     completed_height: h,
@@ -2299,8 +2299,8 @@ impl RotationConsent {
         {
             return Err("invalid rotation shape".into());
         }
-        if state.key_slot == Slot::VetKd
-            && (threshold > crate::pq_vetkd::MAX_VETKD_THRESHOLD || target.len() > 31)
+        if state.key_slot == Slot::Tkd
+            && (threshold > crate::pq_tkd::MAX_TKD_THRESHOLD || target.len() > 31)
         {
             return Err("invalid rotation shape".into());
         }
@@ -2325,7 +2325,7 @@ impl RotationConsent {
             crate::committee::validate_ml_kem_768_ek(key)?;
             rows.push((i, acct, &reg.auth_pk, key));
         }
-        if state.key_slot == Slot::VetKd {
+        if state.key_slot == Slot::Tkd {
             let expected_pairs = target.len().saturating_mul(target.len().saturating_sub(1)) / 2;
             if self.pairs.len() != expected_pairs
                 || !self.pair_versions.keys().eq(self.pairs.keys())

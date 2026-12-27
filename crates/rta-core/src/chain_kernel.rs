@@ -4,7 +4,7 @@
 //! 1. **Service-Staked PoS-BFT (Five-Pool Proof-of-Service)**: Block production and finality are
 //!    secured by `QTN`-staked L1 validators & L2 threshold-HSM signers performing useful PKI work.
 //!    Block emission `R_base(h) + α · EMA_30d(burn)` splits **35% L1 Validators & dACME / 40% L2
-//!    Threshold-HSM Signers & `PQ-vetKD` / 15% MTC-CT Archive & Independent Mirrors / 7% Compliance
+//!    Threshold-HSM Signers & `PQ-TKD` / 15% MTC-CT Archive & Independent Mirrors / 7% Compliance
 //!    Audit Treasury (`TREASURY_POOL`, hard cap `<= 10%`) / 3% PKI Misissuance Insurance Pool
 //!    (`INSURANCE_POOL`, capped at `5%` of total supply — overflow is auto-burned!)**, plus
 //!    on-chain validator **slashing** (50% burned, 50% `INSURANCE_POOL`).
@@ -22,7 +22,7 @@
 //!      is bounded by `[r_reserve, MAX_GAS_MINT_RATE_UQTN]`, `±12.5%` per window, and a `2×`
 //!      per-window mint cap.
 //!    - **Security-Aligned Pricing Matrix**: `1` light state, `2` short-lived (7d) MTC, `5` 90d
-//!      MTC / `PQ-ICCSA`, **`0` revocation (prepaid at issuance!)**, `50` `PQ-vetKD`, `80` 7d
+//!      MTC / `PQ-ICCSA`, **`0` revocation (prepaid at issuance!)**, `50` `PQ-TKD`, `80` 7d
 //!      threshold X.509, `120` 90d threshold X.509.
 //! 3. **Smooth Exponential Emission + Elastic Burn Recycling + Tiered Staking**:
 //!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 QTN/block`, `T_½ ≈ 2.5 years`, zero
@@ -38,7 +38,7 @@
 //!   variant (including `new_cred.alg`, `new_cred.public_key_bytes`, `subject_pk`, full `ciphertext`,
 //!   and `tpk`).
 //! - **Complete `pq_lock` quantum ratchet**: Once enabled, `COSE -7 (ES256)` is permanently barred
-//!   from **ALL** state-mutating operations (transfers, unbonding, `vetKD`, X.509 issuance, rotation).
+//!   from **ALL** state-mutating operations (transfers, unbonding, `TKD`, X.509 issuance, rotation).
 //! - **On-chain `dACME` quorum enforcement** inside `RequestThresholdX509Cert` for EVERY DNS SAN.
 //! - **Atomic transactional block execution** (rollback on any failed transaction, zero partial
 //!   mutation, checked `u64` arithmetic everywhere).
@@ -73,7 +73,7 @@ use crate::fast_plane::{
     FastConsensusPlane,
 };
 use crate::identity::{
-    authorize_identity_claim, authorize_vetkd_verified_domain_extraction_at_time,
+    authorize_identity_claim, authorize_tkd_verified_domain_extraction_at_time,
     IdentityRegistration,
 };
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
@@ -85,19 +85,19 @@ pub use crate::state_delta::{
     ident_state_key, receipt_state_key, reward_state_key,
     rvote_state_key, signer_state_key, slash_state_key, state_db_key, syscall_state_key,
     sysop_state_key, timelock_utc_key_scoped_state_key, timelock_utc_state_key,
-    tsa_digest_state_key, verify_standalone_v8_state_proof, vetkd_directory_state_key,
-    vetkd_master_state_key, BeaconNamespaceEntry, BeaconSeedCommitmentRecord, DecodedStateEntry,
+    tsa_digest_state_key, verify_standalone_v8_state_proof, tkd_directory_state_key,
+    tkd_master_state_key, BeaconNamespaceEntry, BeaconSeedCommitmentRecord, DecodedStateEntry,
     ExternalBlockCommitments, GenesisStaticAnchor, GlobalEconomicsState, PersistedCertState,
     PublicTimelockKeyRecord, StateDelta, StateTree, StrongBeaconRecord, TimestampAnchorRecord, V8StateProof,
-    VetKdDirectoryEntry, VetKdDirectorySummary, VetKdMasterRecord, MAX_ACTIVE_VETKD_MASTERS,
+    TkdDirectoryEntry, TkdDirectorySummary, TkdMasterRecord, MAX_ACTIVE_TKD_MASTERS,
     NS_BEACON, NS_BEACON_BUF,
 };
 use crate::state_tree::TrackedMap;
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 
 /// Bounded finality window (`64` blocks, `~2 min` at 2 s slots) during which a quorum-signed
-/// multi-master `TransitionVetKdMasterStatus` operation remains valid after `signed_height`.
-pub const VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS: u64 = 64;
+/// multi-master `TransitionTkdMasterStatus` operation remains valid after `signed_height`.
+pub const TKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS: u64 = 64;
 pub use crate::block::{
     build_tx_inclusion_proof, compute_receipts_subtree_root, compute_tx_subtree_root,
     tx_id_leaf_hash, verify_block_body_and_invariants, verify_block_body_and_invariants_with_clock,
@@ -119,12 +119,12 @@ use crate::mtc_plants::{
 use crate::p2p_node::{
     choose_live_signers, is_safe_acme_dns_identifier, slot_nonce_manifest_digest, slot_w1_digest,
     NetworkedP2pCluster, PrivateOnlineSignClusterOutcome, ReplicaFailure, WirePairwiseMaskOpening,
-    WirePoly, WireSigShareBundle, VETKD_BASE_SESSION_LIMIT,
+    WirePoly, WireSigShareBundle, TKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{DAcmeReplicaAttestation, RootTrack};
-use crate::pq_vetkd::{
-    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
-    PqVetKdMasterPublicKey, VetKdIdentityScope,
+use crate::pq_tkd::{
+    AggregatedEncryptedTkdShare, PqTransportPublicKey, PqTkdCiphertext,
+    PqTkdMasterPublicKey, TkdIdentityScope,
 };
 use crate::ring::{
     compute_c_tilde, compute_mu, compute_tr, expand_a, high_bits_adjacent_count, high_bits_vec,
@@ -185,8 +185,8 @@ mod transaction;
 pub use transaction::*;
 mod undo;
 use undo::LedgerUndo;
-mod vetkd;
-pub use vetkd::*;
+mod tkd;
+pub use tkd::*;
 
 pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-5";
 
@@ -309,18 +309,18 @@ struct BlockSealInputs {
     note: String,
 }
 
-/// Maximum length of a `PQ-vetKD` identity suffix (`CallAppVaultDerive`, `/pki/vetkd/derive`).
-pub const MAX_VETKD_IDENTITY_SUFFIX_BYTES: usize = 128;
-/// Maximum `PQ-vetKD` encrypted payload carried inside a queued syscall / HTTP request.
-pub const MAX_VETKD_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Maximum length of a `PQ-TKD` identity suffix (`CallAppVaultDerive`, `/pki/tkd/derive`).
+pub const MAX_TKD_IDENTITY_SUFFIX_BYTES: usize = 128;
+/// Maximum `PQ-TKD` encrypted payload carried inside a queued syscall / HTTP request.
+pub const MAX_TKD_PAYLOAD_BYTES: usize = 64 * 1024;
 
-/// Allocates the next on-chain syscall `call_id`. On-chain call IDs share the replicas' vetKD
-/// session tombstone space with gateway sessions (`GATEWAY_VETKD_SESSION_NAMESPACE`, bit 63) and
-/// leave bits `56..=62` free for retry attempts (`VETKD_RETRY_SHIFT`), so the two origins and
+/// Allocates the next on-chain syscall `call_id`. On-chain call IDs share the replicas' TKD
+/// session tombstone space with gateway sessions (`GATEWAY_TKD_SESSION_NAMESPACE`, bit 63) and
+/// leave bits `56..=62` free for retry attempts (`TKD_RETRY_SHIFT`), so the two origins and
 /// their retries can never collide.
 fn allocate_call_id(next: &mut u64) -> Result<u64, String> {
     let id = *next;
-    if id == 0 || id >= VETKD_BASE_SESSION_LIMIT {
+    if id == 0 || id >= TKD_BASE_SESSION_LIMIT {
         return Err("CALL_ID_SPACE_EXHAUSTED: on-chain syscall id outside the chain namespace".into());
     }
     *next = id + 1;
@@ -397,14 +397,14 @@ pub struct Chain {
     /// deliberately omit it, so a warm rewind needs the same input as cold boot.
     genesis_dacme: Option<crate::qvsp::DacmeMap>,
     /// Shared (`Arc`) so gateway handlers can run network-bound RPCs (challenge validation,
-    /// vetKD) WITHOUT holding the global gateway lock. All methods take `&self`.
+    /// TKD) WITHOUT holding the global gateway lock. All methods take `&self`.
     pub p2p_cluster: Arc<NetworkedP2pCluster>,
     pub ica_transcript: PqKeyTranscript,
     pub ica_dn: DistinguishedName,
     pub ica_ski: [u8; 20],
     pub root_cert_der: Vec<u8>,
     pub ica_cert_der: Vec<u8>,
-    pub vetkd_mpk: PqVetKdMasterPublicKey,
+    pub tkd_mpk: PqTkdMasterPublicKey,
     pub public_bundle_queue: VecDeque<PreSignatureBundlePublic>,
     /// Replicas holding the nonce share of each queued bundle that did not reach every replica
     /// (no entry: all replicas hold it). Runtime-only, like the queue: not persisted, not hashed.
@@ -427,7 +427,7 @@ pub struct Chain {
     pub genesis_unix_ms: u64,
     /// Per-block rolling stateless-seed `RANDAO` `FastBeacon` (`block_entropy` on RANDAO blocks).
     pub fast_beacon: Hash256,
-    /// Latest finalized zero-bias threshold `PQ-vetKD` `StrongBeacon` output.
+    /// Latest finalized zero-bias threshold `PQ-TKD` `StrongBeacon` output.
     pub latest_strong_beacon: Hash256,
     /// Round index `r` of `latest_strong_beacon` (`0` before Round 1 resolves).
     pub latest_strong_beacon_round: u64,
@@ -451,13 +451,13 @@ pub struct Chain {
     /// Derived `(owner, tpk_id)` index for O(log N + 16) per-account TPK cap checks.
     pub(crate) account_tpks: BTreeSet<(AccountId, Hash256)>,
     /// Derived sorted `(expires_at_coord, master_key_id, owner, slot_id)` index of idle reservation slots.
-    pub(crate) vetkd_slot_expiries: BTreeSet<(u64, Hash256, AccountId, u8)>,
+    pub(crate) tkd_slot_expiries: BTreeSet<(u64, Hash256, AccountId, u8)>,
     /// Derived `(master_key_id, owner)` index for immediate O(m log N) reservation cleanup when a master retires.
-    pub(crate) vetkd_master_reservations: BTreeSet<(Hash256, AccountId)>,
+    pub(crate) tkd_master_reservations: BTreeSet<(Hash256, AccountId)>,
     /// Active ephemeral threshold RLWE-PKE `StrongBeacon` batch ID (Phase 4A, zero MP12 usage).
     pub active_beacon_batch_id: Option<u64>,
-    /// Bounded on-chain multi-master `PQ-vetKD` registry (`NS_VETKD_KEY`, `<= 16` live masters; Phase 5).
-    pub vetkd_masters: BTreeMap<Hash256, VetKdMasterRecord>,
+    /// Bounded on-chain multi-master `PQ-TKD` registry (`NS_TKD_KEY`, `<= 16` live masters; Phase 5).
+    pub tkd_masters: BTreeMap<Hash256, TkdMasterRecord>,
     /// Authenticated activation schedule, allocator and total storage bonds.
     qvsp: Option<crate::qvsp::QvspEconomics>,
     app_rows: TrackedMap<Hash256, crate::qvsp::AppValue>,
@@ -465,8 +465,8 @@ pub struct Chain {
     pub(crate) stake_rows: TrackedMap<StakeKey, StakeRow>,
     /// Optional byte-bounded hot row cache when QMDB (`StateDb`) is the sole full state store (`Phase 5`).
     pub(crate) paged_cache: Option<Box<paged_cache::PagedChainCache>>,
-    /// Authenticated on-chain multi-master `PQ-vetKD` directory summary (`NS_VETKD_KEY`, `id = [0]`).
-    pub vetkd_directory: Option<VetKdDirectorySummary>,
+    /// Authenticated on-chain multi-master `PQ-TKD` directory summary (`NS_TKD_KEY`, `id = [0]`).
+    pub tkd_directory: Option<TkdDirectorySummary>,
     /// Optional local single-host proposer RANDAO master seed (zeroized on drop; runtime-only).
     local_randao_seed: zeroize::Zeroizing<[u8; 32]>,
     next_call_id: u64,
@@ -489,7 +489,7 @@ impl Chain {
         ica_ski: [u8; 20],
         root_cert_der: Vec<u8>,
         ica_cert_der: Vec<u8>,
-        vetkd_mpk: PqVetKdMasterPublicKey,
+        tkd_mpk: PqTkdMasterPublicKey,
         public_bundle_queue: VecDeque<PreSignatureBundlePublic>,
     ) -> Self {
         let validator_pool_account = AccountId::VALIDATOR_POOL;
@@ -542,7 +542,7 @@ impl Chain {
             .max()
             .unwrap_or(0);
         let threshold_accounting = crate::threshold::Accounting::genesis(
-            vetkd_mpk.master_key_id().expect("canonical genesis MPK"),
+            tkd_mpk.master_key_id().expect("canonical genesis MPK"),
         );
         let dacme_attestor_pks = p2p_cluster.node_auth_pks.clone();
         Self {
@@ -585,7 +585,7 @@ impl Chain {
             ica_ski,
             root_cert_der,
             ica_cert_der,
-            vetkd_mpk,
+            tkd_mpk,
             public_bundle_queue,
             presig_holders: BTreeMap::new(),
             next_bundle_id: max_existing_bundle.saturating_add(1).max(1),
@@ -611,16 +611,16 @@ impl Chain {
             beacon_entries: TrackedMap::default(),
             tpk_expiries: BTreeSet::new(),
             account_tpks: BTreeSet::new(),
-            vetkd_slot_expiries: BTreeSet::new(),
-            vetkd_master_reservations: BTreeSet::new(),
+            tkd_slot_expiries: BTreeSet::new(),
+            tkd_master_reservations: BTreeSet::new(),
             active_beacon_batch_id: None,
-            vetkd_masters: BTreeMap::new(),
+            tkd_masters: BTreeMap::new(),
             qvsp: None,
             g0_cutover: None,
             stake_rows: TrackedMap::default(),
             app_rows: TrackedMap::default(),
             paged_cache: None,
-            vetkd_directory: None,
+            tkd_directory: None,
             local_randao_seed: zeroize::Zeroizing::new([0u8; 32]),
             next_call_id: 1,
             rng: os_seeded_rng(),
@@ -738,9 +738,9 @@ impl Chain {
                 ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
                     .map_err(|_| "malformed ML-DSA-65 public key for committee slot")?;
             }
-            ThresholdKeySlot::VetKd => {
+            ThresholdKeySlot::Tkd => {
                 if state.public_key_bytes.is_empty() {
-                    return Err("VetKd committee slot requires non-empty public key bytes".into());
+                    return Err("Tkd committee slot requires non-empty public key bytes".into());
                 }
             }
         }
@@ -1089,7 +1089,7 @@ impl Chain {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn credit_vetkd_challenge_refund_received_gas(
+    fn credit_tkd_challenge_refund_received_gas(
         genesis_unix_ms: u64,
         new_height: u64,
         call_id: u64,
@@ -1420,8 +1420,8 @@ pub(crate) struct DirtyStateTracker {
     pub pending_sysop_indices: BTreeSet<u64>,
     pub beacon_buffer: BTreeSet<(u64, AccountId)>,
     pub beacon_entries: BTreeSet<Hash256>,
-    pub vetkd_masters: BTreeSet<Hash256>,
-    pub vetkd_directory_dirty: bool,
+    pub tkd_masters: BTreeSet<Hash256>,
+    pub tkd_directory_dirty: bool,
     pub governed_dacme_dirty: bool,
     pub ct_events: Vec<CtCertRecord>,
     pub mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
@@ -1448,8 +1448,8 @@ impl DirtyStateTracker {
         self.pending_sysop_indices.extend(other.pending_sysop_indices);
         self.beacon_buffer.extend(other.beacon_buffer);
         self.beacon_entries.extend(other.beacon_entries);
-        self.vetkd_masters.extend(other.vetkd_masters);
-        self.vetkd_directory_dirty |= other.vetkd_directory_dirty;
+        self.tkd_masters.extend(other.tkd_masters);
+        self.tkd_directory_dirty |= other.tkd_directory_dirty;
         self.governed_dacme_dirty |= other.governed_dacme_dirty;
         self.ct_events.extend(other.ct_events);
         self.mtc_entries.extend(other.mtc_entries);
@@ -1649,8 +1649,8 @@ struct Stage4OverlayUndo {
     apps_undo: crate::mtc_plants::OverlayMapDelta<Hash256, crate::qvsp::AppValue>,
     prev_dacme_roster: Option<crate::qvsp::DacmeMap>,
     prev_qvsp: Option<crate::qvsp::QvspEconomics>,
-    prev_vetkd_directory: Option<VetKdDirectorySummary>,
-    masters_undo: crate::mtc_plants::OverlayMapDelta<Hash256, VetKdMasterRecord>,
+    prev_tkd_directory: Option<TkdDirectorySummary>,
+    masters_undo: crate::mtc_plants::OverlayMapDelta<Hash256, TkdMasterRecord>,
     smt_undo: crate::mtc_plants::CertRegistryUndo,
     accounts_undo: crate::mtc_plants::OverlayMapDelta<AccountId, PasskeyAccountState>,
     delegations_undo: crate::mtc_plants::OverlayMapDelta<(AccountId, AccountId), u64>,
@@ -1682,8 +1682,8 @@ struct Stage4OverlayUndo {
     beacon_entries_undo: crate::mtc_plants::OverlayMapDelta<Hash256, BeaconNamespaceEntry>,
     tpk_expiries_undo: crate::mtc_plants::OverlaySetDelta<(u64, Hash256)>,
     account_tpks_undo: crate::mtc_plants::OverlaySetDelta<(AccountId, Hash256)>,
-    vetkd_slot_expiries_undo: crate::mtc_plants::OverlaySetDelta<(u64, Hash256, AccountId, u8)>,
-    vetkd_master_reservations_undo: crate::mtc_plants::OverlaySetDelta<(Hash256, AccountId)>,
+    tkd_slot_expiries_undo: crate::mtc_plants::OverlaySetDelta<(u64, Hash256, AccountId, u8)>,
+    tkd_master_reservations_undo: crate::mtc_plants::OverlaySetDelta<(Hash256, AccountId)>,
     prev_fast_beacon: Hash256,
     prev_latest_strong_beacon: Hash256,
     prev_latest_strong_beacon_round: u64,
@@ -1712,8 +1712,8 @@ impl Stage4OverlayUndo {
             c.dacme_attestor_pks = pks;
         }
         c.qvsp = self.prev_qvsp;
-        c.vetkd_directory = self.prev_vetkd_directory;
-        self.masters_undo.apply(&mut c.vetkd_masters);
+        c.tkd_directory = self.prev_tkd_directory;
+        self.masters_undo.apply(&mut c.tkd_masters);
         self.committee_epochs_undo.apply(&mut c.committee_epochs);
         self.processed_fraud_undo
             .apply(&mut c.processed_fraud_proofs);
@@ -1735,10 +1735,10 @@ impl Stage4OverlayUndo {
         self.beacon_entries_undo.apply(&mut c.beacon_entries);
         self.tpk_expiries_undo.apply(&mut c.tpk_expiries);
         self.account_tpks_undo.apply(&mut c.account_tpks);
-        self.vetkd_slot_expiries_undo
-            .apply(&mut c.vetkd_slot_expiries);
-        self.vetkd_master_reservations_undo
-            .apply(&mut c.vetkd_master_reservations);
+        self.tkd_slot_expiries_undo
+            .apply(&mut c.tkd_slot_expiries);
+        self.tkd_master_reservations_undo
+            .apply(&mut c.tkd_master_reservations);
         c.fast_beacon = self.prev_fast_beacon;
         c.latest_strong_beacon = self.prev_latest_strong_beacon;
         c.latest_strong_beacon_round = self.prev_latest_strong_beacon_round;
@@ -1790,7 +1790,7 @@ struct SimplexScalarUndo {
     active_beacon_round_start_height: u64,
     active_beacon_round_start_slot: u64,
     active_beacon_batch_id: Option<u64>,
-    vetkd_directory: Option<VetKdDirectorySummary>,
+    tkd_directory: Option<TkdDirectorySummary>,
 }
 
 /// Reversible `O(Δ)` undo token returned by [`Chain::apply_state_delta_reversible`] (`MT-01`, `R2-MT-01`).
@@ -1821,7 +1821,7 @@ pub struct SimplexStateUndo {
     prev_paged_cache: Option<paged_cache::PagedCacheUndo>,
     prev_dacme_roster: Option<crate::qvsp::DacmeMap>,
     prev_qvsp: Option<crate::qvsp::QvspEconomics>,
-    prev_vetkd_masters: BTreeMap<Hash256, Option<VetKdMasterRecord>>,
+    prev_tkd_masters: BTreeMap<Hash256, Option<TkdMasterRecord>>,
     pushed_summary: bool,
 }
 
@@ -1978,7 +1978,7 @@ impl SimplexStateUndo {
                 Some(entry) => c.beacon_entries.insert(k, entry.clone()),
                 None => c.beacon_entries.remove(&k),
             };
-            c.sync_vetkd_limit_entry(old.as_ref(), opt.as_ref());
+            c.sync_tkd_limit_entry(old.as_ref(), opt.as_ref());
         }
         if let Some(pks) = self.prev_dacme_roster {
             c.dacme_attestor_pks = pks;
@@ -2006,13 +2006,13 @@ impl SimplexStateUndo {
                 }
             }
         }
-        for (k, opt) in self.prev_vetkd_masters {
+        for (k, opt) in self.prev_tkd_masters {
             match opt {
                 Some(rec) => {
-                    c.vetkd_masters.insert(k, rec);
+                    c.tkd_masters.insert(k, rec);
                 }
                 None => {
-                    c.vetkd_masters.remove(&k);
+                    c.tkd_masters.remove(&k);
                 }
             }
         }
@@ -2049,7 +2049,7 @@ impl SimplexStateUndo {
         c.active_beacon_round_start_height = s.active_beacon_round_start_height;
         c.active_beacon_round_start_slot = s.active_beacon_round_start_slot;
         c.active_beacon_batch_id = s.active_beacon_batch_id;
-        c.vetkd_directory = s.vetkd_directory;
+        c.tkd_directory = s.tkd_directory;
         mtc_res
     }
 }

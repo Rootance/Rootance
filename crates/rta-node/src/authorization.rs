@@ -208,7 +208,7 @@ impl FreshnessChallenge {
 
 #[derive(Clone)]
 pub struct VerifiedOrder {
-    pub(crate) stage: VetKdAuthStage,
+    pub(crate) stage: TkdAuthStage,
     head: Hash,
     call: QueuedThresholdSyscall,
     started: Instant,
@@ -218,14 +218,14 @@ pub struct VerifiedOrder {
     pub(crate) members: BTreeMap<u32, rta_core::committee::L2SignerRegistration>,
     pub(crate) usage: u64,
     pub(crate) epoch_slots_used: u64,
-    pub(crate) registered_mpk: Option<rta_core::pq_vetkd::PqVetKdMasterPublicKey>,
+    pub(crate) registered_mpk: Option<rta_core::pq_tkd::PqTkdMasterPublicKey>,
     pub(crate) action: Hash,
     pub(crate) expected: Hash,
 }
 /// Pending orders have separate release and witness capabilities. Historical
 /// challenges use only VerifiedHead::historical_delivery and a delivery anchor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum VetKdAuthStage {
+pub(crate) enum TkdAuthStage {
     PreReleaseLiveGuard,
     PostWalSettlementWitness,
 }
@@ -323,11 +323,11 @@ impl VerifiedHead {
             DecodedStateEntry::BeaconEntry(b) => {
                 rta_core::state_delta::encode_beacon_entry_value(b)?
             }
-            DecodedStateEntry::VetKdMaster(m) => {
-                rta_core::state_delta::encode_vetkd_master_value(m)?
+            DecodedStateEntry::TkdMaster(m) => {
+                rta_core::state_delta::encode_tkd_master_value(m)?
             }
-            DecodedStateEntry::VetKdDirectory(d) => {
-                rta_core::state_delta::encode_vetkd_directory_value(d)?
+            DecodedStateEntry::TkdDirectory(d) => {
+                rta_core::state_delta::encode_tkd_directory_value(d)?
             }
             DecodedStateEntry::CommitteeEpoch(s) => encode_comm_value(s)?,
             DecodedStateEntry::L2Signer(r) => encode_signer_value(r)?,
@@ -345,18 +345,18 @@ impl VerifiedHead {
         proofs: &BTreeMap<Hash, VerifiableStateProof>,
         call: &QueuedThresholdSyscall,
         usage: &rta_core::threshold::Accounting,
-    ) -> Result<Option<rta_core::state_delta::VetKdMasterRecord>, String> {
+    ) -> Result<Option<rta_core::state_delta::TkdMasterRecord>, String> {
         let e = call.execution().ok_or("missing execution")?;
         if e.registered_hold.is_none() {
             return Ok(None);
         }
-        if e.context.key_slot != rta_core::committee::ThresholdKeySlot::VetKd
+        if e.context.key_slot != rta_core::committee::ThresholdKeySlot::Tkd
             || e.context.key_id == usage.master.master_key_id
         {
             return Err("invalid registered master order".into());
         }
-        let key = rta_core::state_delta::vetkd_master_state_key(&e.context.key_id);
-        let DecodedStateEntry::VetKdMaster(master) = self.lookup(proofs, key)? else {
+        let key = rta_core::state_delta::tkd_master_state_key(&e.context.key_id);
+        let DecodedStateEntry::TkdMaster(master) = self.lookup(proofs, key)? else {
             return Err("missing authenticated master".into());
         };
         master.check_beacon_order(e)?;
@@ -379,14 +379,14 @@ impl VerifiedHead {
             return Err("wrong global proof".into());
         };
         let mut keys = Vec::new();
-        if slot == rta_core::committee::ThresholdKeySlot::VetKd && id == 0 {
-            use rta_core::state_delta::{beacon_batch_state_key, vetkd_directory_state_key, vetkd_master_state_key};
-            if let Some(entry) = self.lookup_optional(proofs, vetkd_directory_state_key())? {
-                let DecodedStateEntry::VetKdDirectory(dir) = entry else {
+        if slot == rta_core::committee::ThresholdKeySlot::Tkd && id == 0 {
+            use rta_core::state_delta::{beacon_batch_state_key, tkd_directory_state_key, tkd_master_state_key};
+            if let Some(entry) = self.lookup_optional(proofs, tkd_directory_state_key())? {
+                let DecodedStateEntry::TkdDirectory(dir) = entry else {
                     return Err("wrong directory proof".into());
                 };
                 for item in dir.entries {
-                    keys.push(vetkd_master_state_key(&item.master_key_id));
+                    keys.push(tkd_master_state_key(&item.master_key_id));
                 }
             }
             if let Some((batch, _)) = g.seeded_beacon_round.or_else(|| g.frozen_beacon.map(|(b,r,_)| (b,r))) {
@@ -408,7 +408,7 @@ impl VerifiedHead {
                 return Err("missing order".into());
             };
             if let Some(e) = call.execution().filter(|e| e.registered_hold.is_some()) {
-                keys.push(rta_core::state_delta::vetkd_master_state_key(
+                keys.push(rta_core::state_delta::tkd_master_state_key(
                     &e.context.key_id,
                 ));
             }
@@ -420,7 +420,7 @@ impl VerifiedHead {
                     let DecodedStateEntry::App(AppValue::Collection(row)) = entry else {
                         return Err("wrong app descriptor".into());
                     };
-                    if let Some(policy) = row.spec.vetkd_read_guard {
+                    if let Some(policy) = row.spec.tkd_read_guard {
                         for node in policy.nodes {
                             match node {
                                 GuardNode::DepRecordActive {
@@ -559,10 +559,10 @@ impl VerifiedHead {
         &self,
         call: &QueuedThresholdSyscall,
         global: &GlobalEconomicsState,
-        registered: Option<&VetKdMasterRecord>,
+        registered: Option<&TkdMasterRecord>,
         proofs: &BTreeMap<Hash, VerifiableStateProof>,
     ) -> Result<(), String> {
-        if matches!(call, QueuedThresholdSyscall::VetKdDerive { .. })
+        if matches!(call, QueuedThresholdSyscall::TkdDerive { .. })
             && global
                 .qvsp
                 .is_some_and(|q| q.derivations_paused(self.height))
@@ -577,7 +577,7 @@ impl VerifiedHead {
             global.qvsp,
             self.height,
             registered,
-            global.threshold_accounting.vetkd_active(),
+            global.threshold_accounting.tkd_active(),
         )?;
         app.authorize_at(
             global.qvsp,
@@ -640,7 +640,7 @@ impl VerifiedHead {
             expected,
             require_lock,
             None,
-            VetKdAuthStage::PreReleaseLiveGuard,
+            TkdAuthStage::PreReleaseLiveGuard,
         )
     }
 
@@ -654,7 +654,7 @@ impl VerifiedHead {
         expected: Hash,
         require_lock: bool,
         proposal: Option<&rta_core::threshold::Manifest>,
-        stage: VetKdAuthStage,
+        stage: TkdAuthStage,
     ) -> Result<VerifiedOrder, String> {
         let lookup = |key| self.lookup(proofs, key);
         let DecodedStateEntry::PendingSyscall(call) = lookup(syscall_state_key(call_id))? else {
@@ -671,26 +671,26 @@ impl VerifiedHead {
         {
             return Err("wrong genesis issuer".into());
         }
-        usage.validate(self.trust.anchor.vetkd_mpk.master_key_id()?)?;
+        usage.validate(self.trust.anchor.tkd_mpk.master_key_id()?)?;
         let registered = self.registered_master(proofs, &call, usage)?;
         let scoped = registered.as_ref().map(|r| r.order_accounting(usage));
         let usage = scoped.as_ref().unwrap_or(usage);
         call.validate_pending(&self.chain, usage, issuer)?;
         let e = call.execution().ok_or("missing execution")?;
         match stage {
-            VetKdAuthStage::PreReleaseLiveGuard => {
+            TkdAuthStage::PreReleaseLiveGuard => {
                 self.check_app_release(&call, &global, registered.as_ref(), proofs)?;
             }
-            VetKdAuthStage::PostWalSettlementWitness if e.derivation.is_none() => {
+            TkdAuthStage::PostWalSettlementWitness if e.derivation.is_none() => {
                 return Err("witness requires a finalized derivation attempt".into());
             }
-            VetKdAuthStage::PostWalSettlementWitness => {}
+            TkdAuthStage::PostWalSettlementWitness => {}
         }
         if proposal.is_some() {
             if e.current().is_some()
                 || require_lock
                 || e.next_attempt >= 12
-                || e.context.key_slot == rta_core::committee::ThresholdKeySlot::VetKd
+                || e.context.key_slot == rta_core::committee::ThresholdKeySlot::Tkd
             {
                 return Err("not eligible for a signing attempt".into());
             }
@@ -899,7 +899,7 @@ impl VerifiedHead {
             {
                 return Err("retired key or pair version".into());
             }
-            hash("VetKdDecision", d)?
+            hash("TkdDecision", d)?
         };
         if actual != expected || self.started.elapsed() > self.limit {
             return Err("decision mismatch or stale head".into());
@@ -924,7 +924,7 @@ impl VerifiedHead {
             limit: self.limit,
             height: self.height,
             epoch_slots_used: usage
-                .vetkd_epoch_used
+                .tkd_epoch_used
                 .get(&state.epoch)
                 .copied()
                 .unwrap_or_default(),
@@ -1087,7 +1087,7 @@ impl VerifiedHead {
             return Err("missing committee".into());
         };
         let usage = &g.threshold_accounting;
-        usage.validate(self.trust.anchor.vetkd_mpk.master_key_id()?)?;
+        usage.validate(self.trust.anchor.tkd_mpk.master_key_id()?)?;
         usage.require_active(Some(&current), slot)?;
         if self.action != crate::signer_worker::action_digest("RotateEpoch", node, &rotation)?
             || !usage.signed_genesis
@@ -1131,7 +1131,7 @@ impl VerifiedHead {
             registrations: &regs,
         };
         roster.root()?;
-        let key = if slot == Slot::VetKd {
+        let key = if slot == Slot::Tkd {
             roster.pair_root()?;
             if usage.master.retired {
                 return Err("retired master".into());
@@ -1182,7 +1182,7 @@ impl VerifiedHead {
             ),
         )?);
         let mut pairs = BTreeMap::new();
-        if slot == Slot::VetKd {
+        if slot == Slot::Tkd {
             for &peer in target.members.keys().filter(|&&p| p != node) {
                 let k = (peer.min(node), peer.max(node));
                 pairs.insert(
@@ -1254,7 +1254,7 @@ impl VerifiedRotation {
                     version,
                 ),
             )?;
-            if rta_zk::vetkd_air::pair::derive(&ctx, &next.pairwise_seeds[&peer]) != **root {
+            if rta_zk::tkd_air::pair::derive(&ctx, &next.pairwise_seeds[&peer]) != **root {
                 return Err("wrong rotated pair seed".into());
             }
         }
@@ -1427,7 +1427,7 @@ impl VerifiedHead {
         node: u32,
     ) -> Result<
         (
-            rta_core::threshold::VetKdDecision,
+            rta_core::threshold::TkdDecision,
             rta_core::committee::CommitteeEpochState,
             Id,
             Id,
@@ -1435,7 +1435,7 @@ impl VerifiedHead {
         String,
     > {
         use rta_core::threshold_history::EvidenceRecord;
-        let EvidenceRecord::VetKdDelivery {
+        let EvidenceRecord::TkdDelivery {
             derivation_anchor,
             response_deadline_height,
             resolved,
@@ -1470,7 +1470,7 @@ impl VerifiedHead {
         };
         if derivation.attempt.order.chain_id != self.chain
             || state.epoch != derivation.attempt.exec_epoch
-            || state.key_slot != rta_core::committee::ThresholdKeySlot::VetKd
+            || state.key_slot != rta_core::committee::ThresholdKeySlot::Tkd
             || !derivation.signers.contains(&node)
         {
             return Err("wrong historical delivery".into());

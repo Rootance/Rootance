@@ -2,7 +2,7 @@
 //! 1. Simplex BFT bounded monotonic wall-clock (`wall_slot_emission_slots`, `0`-emission burst blocks)
 //!    & physical wall-clock unbonding cooldown (`unbond_unlock_unix_ms`).
 //! 2. Stateless-seed `RANDAO` (`FastBeacon`, `INVALID_RANDAO_REVEAL`, `replay_simplex_block`).
-//! 3. `PQ-vetKD` public transport keypair (`tpk_pub`), compact 20-bit `PackedVetKdIdentityKeyV3`,
+//! 3. `PQ-TKD` public transport keypair (`tpk_pub`), compact 20-bit `PackedTkdIdentityKeyV3`,
 //!    subset-invariant `StrongBeacon` resolution, garbage-ciphertext slashing (`100 bps`),
 //!    immediate `NS_BEACON_BUF` deletion + `V8StateProof` exclusion, `TimeLockUnixSec`, and PQ TSA.
 
@@ -25,16 +25,16 @@ use rta_core::light_client::{
     compute_simplex_validator_set_digest, verify_randomness_beacon_proof_json,
     verify_timestamp_token_json, BeaconProofEnvelope, StandaloneBeaconProof,
     StandaloneFinalityAnchor, StandaloneStateProof, StandaloneTsaToken, StateProofEnvelope,
-    SubStateProof, TimestampTokenEnvelope, VetKdKeysResponse,
+    SubStateProof, TimestampTokenEnvelope, TkdKeysResponse,
 };
 use rta_core::mtc_plants::CertRegistryLedger;
 use rta_core::p2p_node::NetworkedP2pCluster;
-use rta_core::pq_vetkd::{
-    aggregate_encrypted_vetkd_shares, client_recover_and_verify_identity_key,
-    derive_public_transport_keypair, derive_quorum_encrypted_vetkd_shares, pq_vetkd_encrypt,
-    run_pq_vetkd_dkg_with_ids, vetkd_ibe_decrypt, VetKdDerivedIdentityKeyV3, VetKdIdentityScope,
+use rta_core::pq_tkd::{
+    aggregate_encrypted_tkd_shares, client_recover_and_verify_identity_key,
+    derive_public_transport_keypair, derive_quorum_encrypted_tkd_shares, pq_tkd_encrypt,
+    run_pq_tkd_dkg_with_ids, tkd_ibe_decrypt, TkdDerivedIdentityKeyV3, TkdIdentityScope,
     DEFAULT_PUBLIC_TIMELOCK_IDENTITY, DEFAULT_STRONG_BEACON_IDENTITY,
-    VETKD_PACKED_SK_22BIT_BYTES,
+    TKD_PACKED_SK_22BIT_BYTES,
 };
 use rta_core::shamir::setup_pairwise_prf_network;
 use rta_core::state_delta::{
@@ -60,7 +60,7 @@ fn headless_chain_with_shares(
 ) -> (
     Box<Chain>,
     ChaCha20Rng,
-    BTreeMap<u32, rta_core::pq_vetkd::ReplicaVetKdShare>,
+    BTreeMap<u32, rta_core::pq_tkd::ReplicaTkdShare>,
 ) {
     headless_chain_with_slots(seed, 8)
 }
@@ -71,14 +71,14 @@ fn headless_chain_with_slots(
 ) -> (
     Box<Chain>,
     ChaCha20Rng,
-    BTreeMap<u32, rta_core::pq_vetkd::ReplicaVetKdShare>,
+    BTreeMap<u32, rta_core::pq_tkd::ReplicaTkdShare>,
 ) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
     let (ica_tr, _) = run_distributed_keygen("qtn-test-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(4, &mut rng);
-    let (vetkd_mpk, shares) =
-        run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3, 4], pool_slots, &prf, &mut rng).unwrap();
+    let (tkd_mpk, shares) =
+        run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3, 4], pool_slots, &prf, &mut rng).unwrap();
     let empty_cluster = Arc::new(NetworkedP2pCluster::new(
         BTreeMap::new(),
         BTreeMap::new(),
@@ -97,7 +97,7 @@ fn headless_chain_with_slots(
         [0x42; 20],
         Vec::new(),
         Vec::new(),
-        vetkd_mpk,
+        tkd_mpk,
         VecDeque::new(),
     ));
     chain.clock = ChainClock::Manual;
@@ -151,46 +151,46 @@ fn build_standalone_subproof(chain: &Chain, state_key: &[u8; 32]) -> SubStatePro
     }
 }
 
-fn build_standalone_vetkd_directory_bundle(chain: &Chain) -> Value {
-    let resp = VetKdKeysResponse {
+fn build_standalone_tkd_directory_bundle(chain: &Chain) -> Value {
+    let resp = TkdKeysResponse {
         legacy_master_key_id: chain.threshold_accounting.master.master_key_id,
         master_key_id: None,
-        mpk: Some(chain.vetkd_mpk.clone()),
-        directory: chain.vetkd_directory.clone(),
+        mpk: Some(chain.tkd_mpk.clone()),
+        directory: chain.tkd_directory.clone(),
         primary_proof: StateProofEnvelope::Standalone(build_standalone_state_proof(
             chain,
             &global_state_key(),
         )),
         directory_proof: Some(build_standalone_subproof(
             chain,
-            &rta_core::state_delta::vetkd_directory_state_key(),
+            &rta_core::state_delta::tkd_directory_state_key(),
         )),
         budget_proof: None,
     };
     rta_core::wire_codec::to_json_value(&resp).unwrap()
 }
 
-fn build_standalone_vetkd_master_bundle(
+fn build_standalone_tkd_master_bundle(
     chain: &Chain,
     key_id: &[u8; 32],
     include_dir: bool,
 ) -> Value {
-    let mpk = chain.vetkd_masters.get(key_id).map(|r| r.mpk.clone());
-    let resp = VetKdKeysResponse {
+    let mpk = chain.tkd_masters.get(key_id).map(|r| r.mpk.clone());
+    let resp = TkdKeysResponse {
         legacy_master_key_id: chain.threshold_accounting.master.master_key_id,
         master_key_id: Some(ByteArray::new(*key_id)),
         mpk,
-        directory: include_dir.then(|| chain.vetkd_directory.clone()).flatten(),
+        directory: include_dir.then(|| chain.tkd_directory.clone()).flatten(),
         primary_proof: StateProofEnvelope::Standalone(build_standalone_state_proof(
             chain,
-            &rta_core::state_delta::vetkd_master_state_key(key_id),
+            &rta_core::state_delta::tkd_master_state_key(key_id),
         )),
         directory_proof: include_dir.then(|| {
-            build_standalone_subproof(chain, &rta_core::state_delta::vetkd_directory_state_key())
+            build_standalone_subproof(chain, &rta_core::state_delta::tkd_directory_state_key())
         }),
         budget_proof: Some(build_standalone_subproof(
             chain,
-            &rta_core::state_delta::vetkd_budget_state_key(key_id),
+            &rta_core::state_delta::tkd_budget_state_key(key_id),
         )),
     };
     rta_core::wire_codec::to_json_value(&resp).unwrap()
@@ -203,7 +203,7 @@ fn setup_2_of_4_l2_committee(
     BTreeMap<u32, [u8; 32]>,
     BTreeMap<u32, [u8; ml_dsa_65::PK_LEN]>,
 ) {
-    let mpk_cbor = cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap();
+    let mpk_cbor = cbor2::to_canonical_vec(&chain.tkd_mpk).unwrap();
     let mut seeds = BTreeMap::new();
     let mut auth_pks = BTreeMap::new();
     let mut members = BTreeMap::new();
@@ -250,7 +250,7 @@ fn setup_2_of_4_l2_committee(
     }
     chain
         .bootstrap_committee_epoch(CommitteeEpochState {
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor),
@@ -270,17 +270,17 @@ fn setup_2_of_4_l2_committee(
 fn handover_key(
     chain: &str,
     challenge: &[u8; 32],
-    shares: &std::collections::BTreeMap<u32, rta_core::pq_vetkd::ReplicaVetKdShare>,
+    shares: &std::collections::BTreeMap<u32, rta_core::pq_tkd::ReplicaTkdShare>,
     rng: &mut ChaCha20Rng,
-) -> rta_core::pq_vetkd::PackedVetKdIdentityKeyV3 {
-    use rta_core::pq_vetkd::*;
+) -> rta_core::pq_tkd::PackedTkdIdentityKeyV3 {
+    use rta_core::pq_tkd::*;
     // Generate separate fixture material so no user slot is ever used for a test.
     let mut dedicated = shares.clone();
-    let slot = replenish_vetkd_perturbation_pool_dev(&mut dedicated, 1, rng).unwrap()[0];
-    let scope = format!("chain:{chain}|vetkd-handover:2");
+    let slot = replenish_tkd_perturbation_pool_dev(&mut dedicated, 1, rng).unwrap()[0];
+    let scope = format!("chain:{chain}|tkd-handover:2");
     let identity = hex::encode(challenge);
     let (tpk, tsk) = derive_public_transport_keypair(chain, &scope, &identity);
-    let (outputs, _) = derive_quorum_encrypted_vetkd_shares(
+    let (outputs, _) = derive_quorum_encrypted_tkd_shares(
         &dedicated,
         &[1, 2, 3],
         901,
@@ -292,11 +292,11 @@ fn handover_key(
         rng,
     )
     .unwrap();
-    let agg = aggregate_encrypted_vetkd_shares(&outputs, 3).unwrap();
+    let agg = aggregate_encrypted_tkd_shares(&outputs, 3).unwrap();
     let key =
         client_recover_and_verify_identity_key(&shares[&1].mpk, &tsk, &scope, &identity, &agg)
             .unwrap();
-    PackedVetKdIdentityKeyV3::from_derived_key(&key).unwrap()
+    PackedTkdIdentityKeyV3::from_derived_key(&key).unwrap()
 }
 
 

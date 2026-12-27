@@ -679,7 +679,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
 
     // Replay blocks A, B, B2, C from pre-slashing snapshot and assert identical state roots.
     let (mut replayer, _) = boot_headless_test_chain();
-    replayer.vetkd_mpk = chain.vetkd_mpk.clone();
+    replayer.tkd_mpk = chain.tkd_mpk.clone();
     let snap_pre: ChainLedgerSnapshot = from_compact_slice(&snap_before_slashes).unwrap();
     replayer.restore_ledger_snapshot(snap_pre).unwrap();
     for blk in &blocks {
@@ -1055,7 +1055,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     assert_reward_pools_solvent(&chain);
 
     let (mut replayer_t, _) = boot_headless_test_chain();
-    replayer_t.vetkd_mpk = chain.vetkd_mpk.clone();
+    replayer_t.tkd_mpk = chain.tkd_mpk.clone();
     let snap_t: ChainLedgerSnapshot = from_compact_slice(&pre_timeout_snap).unwrap();
     replayer_t.restore_ledger_snapshot(snap_t).unwrap();
     replayer_t

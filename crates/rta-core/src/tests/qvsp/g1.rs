@@ -642,7 +642,7 @@ fn qvsp_g1_scoped_records_budget_and_stale_policy_expiry() {
                     write: VerifyGuard::owner(a.0),
                     revoke_or_delete: None,
                     veto: None,
-                    vetkd_read_guard: None,
+                    tkd_read_guard: None,
                 },
             },
         ),
@@ -897,7 +897,7 @@ fn qvsp_g1_target_retention_stage_veto_revoke_and_guard_change() {
                 write: VerifyGuard::owner(b.0),
                 revoke_or_delete: None,
                 veto: None,
-                vetkd_read_guard: None,
+                tkd_read_guard: None,
             },
         },
     );

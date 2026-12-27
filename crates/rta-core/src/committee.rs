@@ -10,10 +10,10 @@
 //!   deterministic block-height deadlines, timeout aborts, and real cryptographic activation gates.
 //! - [`Plonky3ReshareProofVerifier`]: verifies real Plonky3 zero-knowledge STARK proofs
 //!   (`ReshareDealAir`, `ReshareAccAir` over Goldilocks + Poseidon2 for BOTH `ML-DSA-65` mod `q`
-//!   and `PQ-vetKD` mod `Q_C`), replays FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305`
+//!   and `PQ-TKD` mod `Q_C`), replays FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305`
 //!   delivery complaints deterministically on-chain, verifies independent `fips204` `ML-DSA-65`
 //!   self-test signatures for `Root`/`Ica`, and verifies threshold `ML-DSA-65` quorum self-test
-//!   attestations ([`VetKdSelfTestAttestation`]) for `VetKd`.
+//!   attestations ([`TkdSelfTestAttestation`]) for `Tkd`.
 //! - [`SigningFraudEvidence`] & [`verify_sign_dispute_proof`]: cryptographically verified on-chain
 //!   `COSE_Sign1` bundle-equivocation proofs and Plonky3 `SignDisputeAir` share-consistency checks.
 
@@ -23,13 +23,13 @@ use crate::p2p_node::{
     slot_nonce_manifest_digest, slot_w1_digest, WirePairwiseMaskOpening, WirePoly,
     WireSigShareBundle,
 };
-use crate::pq_vetkd::{
-    replay_mp12_subshare_complaint, replica_vetkd_share_from_vault_bytes,
-    replica_vetkd_share_from_vault_u64, replica_vetkd_share_to_vault_bytes,
-    replica_vetkd_share_to_vault_u64, verify_mp12_reshare_accumulate, verify_mp12_reshare_deal,
-    verify_vetkd_vault_bytes_and_anchor_commitment, vetkd_vault_u64_anchor_commitment,
-    ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3, MAX_VETKD_MP12_RESHARE_PROOF_BYTES,
-    MAX_VETKD_THRESHOLD,
+use crate::pq_tkd::{
+    replay_mp12_subshare_complaint, replica_tkd_share_from_vault_bytes,
+    replica_tkd_share_from_vault_u64, replica_tkd_share_to_vault_bytes,
+    replica_tkd_share_to_vault_u64, verify_mp12_reshare_accumulate, verify_mp12_reshare_deal,
+    verify_tkd_vault_bytes_and_anchor_commitment, tkd_vault_u64_anchor_commitment,
+    ReplicaTkdShare, TkdIbeMasterPublicKeyV3, MAX_TKD_MP12_RESHARE_PROOF_BYTES,
+    MAX_TKD_THRESHOLD,
 };
 use crate::ring::{
     compute_c_tilde, compute_mu, compute_tr, expand_a, high_bits_adjacent_count, high_bits_vec,
@@ -141,8 +141,8 @@ pub fn encode_commonware_varint_u64(mut v: u64, out: &mut Vec<u8>) {
 /// Domain-separated `ML-DSA-65` context string for Phase 4 resharing self-test signatures.
 pub const RESHARE_SELFTEST_SIG_CTX: &[u8] = b"qtn-reshare-selftest-v1";
 
-/// Domain-separated `ML-DSA-65` context string for `PQ-vetKD` Phase 4 quorum self-test attestations.
-pub const VETKD_SELFTEST_SIG_CTX: &[u8] = b"qtn-vetkd-selftest-v1";
+/// Domain-separated `ML-DSA-65` context string for `PQ-TKD` Phase 4 quorum self-test attestations.
+pub const TKD_SELFTEST_SIG_CTX: &[u8] = b"qtn-tkd-selftest-v1";
 
 /// Slash fraction (`25%`, basis points) for invalid ciphertext or proven false complaint.
 pub const SLASH_BPS_COMPLAINT_FAULT: u64 = 2_500;
@@ -157,8 +157,8 @@ pub enum ThresholdKeySlot {
     Root = 1,
     /// `9-of-13` Issuing CA `ML-DSA-65` key.
     Ica = 2,
-    /// `9-of-13` `PQ-vetKD` master key (`Q_C` ring).
-    VetKd = 3,
+    /// `9-of-13` `PQ-TKD` master key (`Q_C` ring).
+    Tkd = 3,
 }
 
 impl ThresholdKeySlot {
@@ -166,14 +166,14 @@ impl ThresholdKeySlot {
         match self {
             Self::Root => 1,
             Self::Ica => 2,
-            Self::VetKd => 3,
+            Self::Tkd => 3,
         }
     }
 
     pub const fn share_profile(self) -> ShareProfile {
         match self {
             Self::Root | Self::Ica => ShareProfile::MlDsa65,
-            Self::VetKd => ShareProfile::VetKd,
+            Self::Tkd => ShareProfile::Tkd,
         }
     }
 }
@@ -393,7 +393,7 @@ impl SigningDisputeSession {
     }
 }
 
-/// On-chain epoch state for one managed threshold key slot (`Root`, `Ica`, or `VetKd`).
+/// On-chain epoch state for one managed threshold key slot (`Root`, `Ica`, or `Tkd`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CommitteeEpochState {
     #[cbor(key = 10)]
@@ -405,7 +405,7 @@ pub struct CommitteeEpochState {
     #[cbor(key = 3)]
     pub threshold: usize,
     /// Public key preserved across resharing (`1,952 B` `ML-DSA-65` PK for `Root`/`Ica`, or
-    /// canonical `PqVetKdMasterPublicKey` CBOR/digest for `VetKd`).
+    /// canonical `PqTkdMasterPublicKey` CBOR/digest for `Tkd`).
     #[cbor(key = 4)]
     pub public_key_bytes: ByteBuf,
     /// Active evaluation-point assignment (`1..=n` -> registered L2 signer `AccountId`).
@@ -432,24 +432,24 @@ pub struct CommitteeEpochState {
     pub active_signing_disputes: BTreeMap<(u64, u32), SigningDisputeSession>,
 }
 
-/// Phase 4 activation attestation for `ThresholdKeySlot::VetKd`: `>= target_threshold` distinct
+/// Phase 4 activation attestation for `ThresholdKeySlot::Tkd`: `>= target_threshold` distinct
 /// incoming committee members sign the epoch activation digest using their registered persistent
 /// `ML-DSA-65` `L2SignerRegistration::auth_pk` after verifying decryption against the preserved MPK.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdSelfTestAttestation {
+pub struct TkdSelfTestAttestation {
     #[cbor(key = 1)]
     pub cosignatures: BTreeMap<NodeId, ByteArray<SIG_BYTES>>,
 }
 
-impl VetKdSelfTestAttestation {
-    /// Canonical message signed by each new `PQ-vetKD` committee member for Phase 4 activation.
+impl TkdSelfTestAttestation {
+    /// Canonical message signed by each new `PQ-TKD` committee member for Phase 4 activation.
     pub fn signing_payload(
         target_epoch: u64,
         test_message_digest: &[u8; 32],
         public_key_bytes: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-VETKD-SELFTEST-ATTEST-V1|");
+        h.update(b"QTN-TKD-SELFTEST-ATTEST-V1|");
         h.update(target_epoch.to_be_bytes());
         h.update(test_message_digest);
         h.update((public_key_bytes.len() as u64).to_be_bytes());
@@ -468,8 +468,8 @@ impl VetKdSelfTestAttestation {
             .map_err(|_| "INVALID_AUTH_SK: malformed ML-DSA-65 private key")?;
         let payload = Self::signing_payload(target_epoch, test_message_digest, public_key_bytes);
         let sig = sk
-            .try_sign(&payload, VETKD_SELFTEST_SIG_CTX)
-            .map_err(|e| format!("VETKD_SELFTEST_SIGN_FAILED: {e}"))?;
+            .try_sign(&payload, TKD_SELFTEST_SIG_CTX)
+            .map_err(|e| format!("TKD_SELFTEST_SIGN_FAILED: {e}"))?;
         Ok(ByteArray::new(sig))
     }
 }
@@ -612,48 +612,48 @@ pub fn mldsa_share_from_u64(coeffs: &[u64]) -> Result<[Poly; L], String> {
     }))
 }
 
-/// Serializes a Module-MP12 [`ReplicaVetKdShare`] into compact zeroizing CBOR bytes for
-/// `SignerVaultData::vetkd_mp12_payload` (vault format v23, `Z07`).
-pub fn vetkd_share_to_vault_bytes(rep: &ReplicaVetKdShare) -> zeroize::Zeroizing<Vec<u8>> {
-    replica_vetkd_share_to_vault_bytes(rep)
+/// Serializes a Module-MP12 [`ReplicaTkdShare`] into compact zeroizing CBOR bytes for
+/// `SignerVaultData::tkd_mp12_payload` (vault format v23, `Z07`).
+pub fn tkd_share_to_vault_bytes(rep: &ReplicaTkdShare) -> zeroize::Zeroizing<Vec<u8>> {
+    replica_tkd_share_to_vault_bytes(rep)
 }
 
-/// Reconstructs and algebraically verifies a Module-MP12 [`ReplicaVetKdShare`] from compact
-/// vault bytes (`SignerVaultData::vetkd_mp12_payload`, format v23).
-pub fn vetkd_share_from_vault_bytes(
+/// Reconstructs and algebraically verifies a Module-MP12 [`ReplicaTkdShare`] from compact
+/// vault bytes (`SignerVaultData::tkd_mp12_payload`, format v23).
+pub fn tkd_share_from_vault_bytes(
     node_id: NodeId,
     epoch: u64,
-    mpk: &VetKdIbeMasterPublicKeyV3,
+    mpk: &TkdIbeMasterPublicKeyV3,
     raw_cbor: &[u8],
     prf_book: PairwisePrfBook,
-) -> Result<ReplicaVetKdShare, String> {
-    replica_vetkd_share_from_vault_bytes(node_id, epoch, mpk, raw_cbor, prf_book)
+) -> Result<ReplicaTkdShare, String> {
+    replica_tkd_share_from_vault_bytes(node_id, epoch, mpk, raw_cbor, prf_book)
 }
 
 /// Verifies every private secret opening in `raw_cbor` against the embedded `public_anchor` (`V14`)
 /// and returns the canonical Poseidon2 active anchor commitment `C_i^(e)`.
-pub fn compute_vetkd_vault_bytes_share_commitment(
+pub fn compute_tkd_vault_bytes_share_commitment(
     epoch: u64,
     node_id: NodeId,
     raw_cbor: &[u8],
 ) -> Result<[u8; 32], String> {
-    verify_vetkd_vault_bytes_and_anchor_commitment(epoch, node_id, raw_cbor)
+    verify_tkd_vault_bytes_and_anchor_commitment(epoch, node_id, raw_cbor)
 }
 
-/// Serializes a Module-MP12 [`ReplicaVetKdShare`] into `u64` words (legacy test wrapper).
-pub fn vetkd_share_to_u64(rep: &ReplicaVetKdShare) -> Vec<u64> {
-    replica_vetkd_share_to_vault_u64(rep)
+/// Serializes a Module-MP12 [`ReplicaTkdShare`] into `u64` words (legacy test wrapper).
+pub fn tkd_share_to_u64(rep: &ReplicaTkdShare) -> Vec<u64> {
+    replica_tkd_share_to_vault_u64(rep)
 }
 
-/// Reconstructs a Module-MP12 [`ReplicaVetKdShare`] from `SignerVaultData::share_coeffs`.
-pub fn vetkd_share_from_u64(
+/// Reconstructs a Module-MP12 [`ReplicaTkdShare`] from `SignerVaultData::share_coeffs`.
+pub fn tkd_share_from_u64(
     node_id: NodeId,
     epoch: u64,
-    mpk: &VetKdIbeMasterPublicKeyV3,
+    mpk: &TkdIbeMasterPublicKeyV3,
     coeffs: &[u64],
     prf_book: PairwisePrfBook,
-) -> Result<ReplicaVetKdShare, String> {
-    replica_vetkd_share_from_vault_u64(node_id, epoch, mpk, coeffs, prf_book)
+) -> Result<ReplicaTkdShare, String> {
+    replica_tkd_share_from_vault_u64(node_id, epoch, mpk, coeffs, prf_book)
 }
 
 /// Computes the canonical Poseidon2 active share commitment `C_i^(e)` for an `ML-DSA-65` replica.
@@ -675,23 +675,23 @@ pub fn compute_mldsa_share_commitment(
     )
 }
 
-/// Computes the canonical Poseidon2 active anchor commitment `C_i^(e)` for a Module-MP12 `PQ-vetKD` replica.
-pub fn compute_vetkd_share_commitment(
+/// Computes the canonical Poseidon2 active anchor commitment `C_i^(e)` for a Module-MP12 `PQ-TKD` replica.
+pub fn compute_tkd_share_commitment(
     epoch: u64,
     node_id: NodeId,
-    rep: &ReplicaVetKdShare,
+    rep: &ReplicaTkdShare,
 ) -> Result<[u8; 32], String> {
     rep.public_anchor.anchor_commitment(epoch, node_id)
 }
 
 /// Computes the canonical Poseidon2 active anchor commitment `C_i^(e)` directly from
 /// `SignerVaultData::share_coeffs` (`u64` words) without requiring the external `MPK`.
-pub fn compute_vetkd_vault_share_commitment(
+pub fn compute_tkd_vault_share_commitment(
     epoch: u64,
     node_id: NodeId,
     coeffs: &[u64],
 ) -> Result<[u8; 32], String> {
-    vetkd_vault_u64_anchor_commitment(epoch, node_id, coeffs)
+    tkd_vault_u64_anchor_commitment(epoch, node_id, coeffs)
 }
 
 /// Computes the canonical Poseidon2 sub-share commitment `D_{i,j}` for an `ML-DSA-65` sub-share.
@@ -837,9 +837,9 @@ pub fn validate_committee_membership(
 pub fn mp12_offline_privacy(n: usize, threshold: usize) -> Result<usize, String> {
     if !(4..=31).contains(&n)
         || !(2..n).contains(&threshold)
-        || threshold > crate::pq_vetkd::MAX_VETKD_THRESHOLD
+        || threshold > crate::pq_tkd::MAX_TKD_THRESHOLD
     {
-        return Err("INVALID_VETKD_OFFLINE_ROSTER".into());
+        return Err("INVALID_TKD_OFFLINE_ROSTER".into());
     }
     let budget = (n - 1) / 3;
     let f = (threshold - 1).min(n - threshold).min(budget);
@@ -858,7 +858,7 @@ pub fn mp12_passive_vault_breach_threshold(n: usize, threshold: usize) -> Result
 }
 
 #[test]
-fn vetkd_offline_roster_is_shared_with_l1() {
+fn tkd_offline_roster_is_shared_with_l1() {
     for (n, t, expected) in [
         (3, 2, None),
         (4, 3, Some(1)),
@@ -890,7 +890,7 @@ fn vetkd_offline_roster_is_shared_with_l1() {
             expected.map(|f| f + 1)
         );
         assert_eq!(
-            validate_committee_membership_for_slot(ThresholdKeySlot::VetKd, &roster, t).is_ok(),
+            validate_committee_membership_for_slot(ThresholdKeySlot::Tkd, &roster, t).is_ok(),
             expected.is_some()
         );
         if let Some(f) = expected {
@@ -902,7 +902,7 @@ fn vetkd_offline_roster_is_shared_with_l1() {
 /// Slot-aware committee membership validation enforcing the active MPC engine's capability bounds
 /// at registration/rotation time (`R2-TS-02` / `S02`):
 /// - `Root` / `Ica` (`ML-DSA-65`): `threshold <= MAX_SIGNING_THRESHOLD (15)` (`2f + 1 <= 15` over `GF(2^4)`).
-/// - `VetKd` (`Module-MP12`): `threshold <= MAX_VETKD_THRESHOLD (21)` and [`mp12_offline_privacy`].
+/// - `Tkd` (`Module-MP12`): `threshold <= MAX_TKD_THRESHOLD (21)` and [`mp12_offline_privacy`].
 pub fn validate_committee_membership_for_slot(
     key_slot: ThresholdKeySlot,
     members: &BTreeMap<NodeId, AccountId>,
@@ -920,12 +920,12 @@ pub fn validate_committee_membership_for_slot(
                 ));
             }
         }
-        ThresholdKeySlot::VetKd => {
-            if threshold > crate::pq_vetkd::MAX_VETKD_THRESHOLD {
+        ThresholdKeySlot::Tkd => {
+            if threshold > crate::pq_tkd::MAX_TKD_THRESHOLD {
                 return Err(format!(
-                    "INVALID_COMMITTEE_PARAMS: vetKD threshold {} exceeds MAX_VETKD_THRESHOLD {}",
+                    "INVALID_COMMITTEE_PARAMS: TKD threshold {} exceeds MAX_TKD_THRESHOLD {}",
                     threshold,
-                    crate::pq_vetkd::MAX_VETKD_THRESHOLD
+                    crate::pq_tkd::MAX_TKD_THRESHOLD
                 ));
             }
             mp12_offline_privacy(members.len(), threshold)?;
@@ -1053,8 +1053,8 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         committee_public_key: &[u8],
         deal_proof: &[u8],
     ) -> Result<[u8; 32], String> {
-        let max_deal_bytes = if key_slot == ThresholdKeySlot::VetKd {
-            MAX_VETKD_MP12_RESHARE_PROOF_BYTES
+        let max_deal_bytes = if key_slot == ThresholdKeySlot::Tkd {
+            MAX_TKD_MP12_RESHARE_PROOF_BYTES
         } else {
             MAX_RESHARE_PAYLOAD_BYTES
         };
@@ -1065,10 +1065,10 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
                 max_deal_bytes
             ));
         }
-        if key_slot == ThresholdKeySlot::VetKd && target_threshold > MAX_VETKD_THRESHOLD {
+        if key_slot == ThresholdKeySlot::Tkd && target_threshold > MAX_TKD_THRESHOLD {
             return Err(format!(
-                "INVALID_DEAL_PROOF: VetKd threshold {} exceeds MAX_VETKD_THRESHOLD {}",
-                target_threshold, MAX_VETKD_THRESHOLD
+                "INVALID_DEAL_PROOF: Tkd threshold {} exceeds MAX_TKD_THRESHOLD {}",
+                target_threshold, MAX_TKD_THRESHOLD
             ));
         }
         if subshare_commitments.len() != target_members.len()
@@ -1093,8 +1093,8 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
             raw_sub_comms.insert(*id, **comm);
         }
 
-        if key_slot == ThresholdKeySlot::VetKd {
-            let mpk: VetKdIbeMasterPublicKeyV3 = cbor2::from_slice(committee_public_key)
+        if key_slot == ThresholdKeySlot::Tkd {
+            let mpk: TkdIbeMasterPublicKeyV3 = cbor2::from_slice(committee_public_key)
                 .map_err(|e| format!("INVALID_DEAL_PROOF: invalid committee MPK: {e}"))?;
             verify_mp12_reshare_deal(
                 &mpk.rho_a,
@@ -1144,8 +1144,8 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         if qualified_subshare_commitments.is_empty() {
             return Err("INVALID_ACC_PROOF: empty qualified dealer set".into());
         }
-        let max_acc_bytes = if key_slot == ThresholdKeySlot::VetKd {
-            MAX_VETKD_MP12_RESHARE_PROOF_BYTES
+        let max_acc_bytes = if key_slot == ThresholdKeySlot::Tkd {
+            MAX_TKD_MP12_RESHARE_PROOF_BYTES
         } else {
             MAX_RESHARE_PAYLOAD_BYTES
         };
@@ -1156,8 +1156,8 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
                 max_acc_bytes
             ));
         }
-        if key_slot == ThresholdKeySlot::VetKd {
-            let mpk: VetKdIbeMasterPublicKeyV3 = cbor2::from_slice(committee_public_key)
+        if key_slot == ThresholdKeySlot::Tkd {
+            let mpk: TkdIbeMasterPublicKeyV3 = cbor2::from_slice(committee_public_key)
                 .map_err(|e| format!("INVALID_ACC_PROOF: invalid committee MPK: {e}"))?;
             let mut target_auth_pks = BTreeMap::new();
             for (&nid, acct) in target_members {
@@ -1206,8 +1206,8 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
         kem_seed_m: &[u8; 32],
         ciphertext_bytes: &[u8],
     ) -> Result<bool, String> {
-        let max_ct_bytes = if key_slot == ThresholdKeySlot::VetKd {
-            MAX_VETKD_MP12_RESHARE_PROOF_BYTES
+        let max_ct_bytes = if key_slot == ThresholdKeySlot::Tkd {
+            MAX_TKD_MP12_RESHARE_PROOF_BYTES
         } else {
             MAX_RESHARE_PAYLOAD_BYTES
         };
@@ -1215,7 +1215,7 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
             validate_ml_kem_768_ek(receiver_kem_ek)?;
             return Ok(false);
         }
-        if key_slot == ThresholdKeySlot::VetKd {
+        if key_slot == ThresholdKeySlot::Tkd {
             return replay_mp12_subshare_complaint(
                 rotation_id,
                 target_epoch,
@@ -1272,21 +1272,21 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
                 }
                 Ok(())
             }
-            ThresholdKeySlot::VetKd => {
+            ThresholdKeySlot::Tkd => {
                 if test_msg_sig.is_empty() || test_msg_sig.len() > MAX_RESHARE_PAYLOAD_BYTES {
-                    return Err("INVALID_VETKD_SELFTEST_SIG: empty or oversized attestation".into());
+                    return Err("INVALID_TKD_SELFTEST_SIG: empty or oversized attestation".into());
                 }
-                let att: VetKdSelfTestAttestation = cbor2::from_slice(test_msg_sig).map_err(
-                    |e| format!("INVALID_VETKD_SELFTEST_SIG: CBOR decode failed: {e}"),
+                let att: TkdSelfTestAttestation = cbor2::from_slice(test_msg_sig).map_err(
+                    |e| format!("INVALID_TKD_SELFTEST_SIG: CBOR decode failed: {e}"),
                 )?;
                 if att.cosignatures.len() < target_threshold {
                     return Err(format!(
-                        "SELFTEST_SIG_REJECTED: vetKD attestation has {} cosignatures, need >= {}",
+                        "SELFTEST_SIG_REJECTED: TKD attestation has {} cosignatures, need >= {}",
                         att.cosignatures.len(),
                         target_threshold
                     ));
                 }
-                let payload = VetKdSelfTestAttestation::signing_payload(
+                let payload = TkdSelfTestAttestation::signing_payload(
                     target_epoch,
                     test_message_digest,
                     public_key_bytes,
@@ -1313,16 +1313,16 @@ impl ReshareProofVerifier for Plonky3ReshareProofVerifier {
                     }
                     let pk = ml_dsa_65::PublicKey::try_from_bytes(*reg.auth_pk)
                         .map_err(|_| "INVALID_AUTH_PK: malformed cosigner ML-DSA-65 public key")?;
-                    if !pk.verify(&payload, sig, VETKD_SELFTEST_SIG_CTX) {
+                    if !pk.verify(&payload, sig, TKD_SELFTEST_SIG_CTX) {
                         return Err(format!(
-                            "SELFTEST_SIG_REJECTED: vetKD cosignature from NodeId {} failed FIPS 204 check",
+                            "SELFTEST_SIG_REJECTED: TKD cosignature from NodeId {} failed FIPS 204 check",
                             node_id
                         ));
                     }
                     valid_count += 1;
                 }
                 if valid_count < target_threshold {
-                    return Err("SELFTEST_SIG_REJECTED: insufficient valid vetKD cosignatures".into());
+                    return Err("SELFTEST_SIG_REJECTED: insufficient valid TKD cosignatures".into());
                 }
                 Ok(())
             }
@@ -1643,7 +1643,7 @@ pub fn verify_signing_fraud_evidence_full<'a>(
             dispute_packets,
             pair_seeds_with_culprit,
         } => {
-            if matches!(key_slot, ThresholdKeySlot::VetKd) {
+            if matches!(key_slot, ThresholdKeySlot::Tkd) {
                 return Err("FRAUD_EVIDENCE_REJECTED: ProvenInvalidSlotShare requires Root/Ica".into());
             }
             let state = committee_state

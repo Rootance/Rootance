@@ -16,8 +16,8 @@ fn early_wots_shares_can_progress_after_buffer_saturation() {
 }
 
 #[test]
-fn largest_vetkd_handover_fits_the_http_and_proposal_limit() {
-    use rta_core::pq_vetkd::PackedVetKdIdentityKeyV3;
+fn largest_tkd_handover_fits_the_http_and_proposal_limit() {
+    use rta_core::pq_tkd::PackedTkdIdentityKeyV3;
     use serde_bytes::{ByteArray, ByteBuf};
     let members: Vec<u32> = (65_505..=65_535).collect();
     let ids: Vec<_> = (0..16).map(|i| ByteArray::new([i; 32])).collect();
@@ -33,19 +33,19 @@ fn largest_vetkd_handover_fits_the_http_and_proposal_limit() {
     let signatures: BTreeMap<_, _> = members.iter().map(|&id| {
         (id, ByteBuf::from(vec![0; rta_core::ring::SIG_BYTES]))
     }).collect();
-    let op = SystemOp::CompleteVetKdBatchHandover {
+    let op = SystemOp::CompleteTkdBatchHandover {
         target_epoch: u64::MAX,
         master_anchors: ids.iter().map(|&k| (k, anchors.clone())).collect(),
         master_pairs: ids.iter().map(|&k| (k, pairs.clone())).collect(),
         master_capacities: ids.iter().map(|&k| (k, u64::MAX)).collect(),
         outgoing_signatures: signatures.clone(),
         readiness_signatures: signatures,
-        test_keys: ids.iter().map(|&k| (k, PackedVetKdIdentityKeyV3 {
+        test_keys: ids.iter().map(|&k| (k, PackedTkdIdentityKeyV3 {
             version: 5,
             mpk_digest: k,
             canister_scope: "X".repeat(256),
             identity: "0".repeat(64),
-            sk_packed_22bit: ByteBuf::from(vec![0; rta_core::pq_vetkd::VETKD_PACKED_SK_20BIT_BYTES]),
+            sk_packed_22bit: ByteBuf::from(vec![0; rta_core::pq_tkd::TKD_PACKED_SK_20BIT_BYTES]),
         })).collect(),
     };
     let size = cbor2::to_canonical_vec(&op).unwrap().len();
@@ -207,13 +207,13 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         BeaconPkBatchRecord,
     };
     use rta_core::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
-    use rta_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
-    use rta_core::state_delta::{beacon_batch_state_key, BeaconNamespaceEntry, VetKdMasterRecord};
+    use rta_core::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use rta_core::state_delta::{beacon_batch_state_key, BeaconNamespaceEntry, TkdMasterRecord};
 
     let (template, schemes) = four_validator_setup(0x51);
     let mut st = ConsensusState::new(template, schemes[0].clone());
 
-    // Install a 2-of-4 vetKD committee and active batch 1 covering rounds [1, 5).
+    // Install a 2-of-4 TKD committee and active batch 1 covering rounds [1, 5).
     let mut l2_seeds = BTreeMap::new();
     let mut l2_pks = BTreeMap::new();
     let mut members = BTreeMap::new();
@@ -260,10 +260,10 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         members.insert(id, acct);
         share_coms.insert(id, ByteArray::new([id as u8; 32]));
     }
-    let mpk_cbor = cbor2::to_canonical_vec(&st.canonical_chain.vetkd_mpk).unwrap();
+    let mpk_cbor = cbor2::to_canonical_vec(&st.canonical_chain.tkd_mpk).unwrap();
     st.canonical_chain
         .bootstrap_committee_epoch(CommitteeEpochState {
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor),
@@ -339,11 +339,11 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
     let (pk1, proof1, sk1) = open_round(1);
     let (pk2, proof2, sk2) = open_round(2);
     let (pk3, proof3, sk3) = open_round(3);
-    let bogus_mpk = st.canonical_chain.vetkd_mpk.clone();
+    let bogus_mpk = st.canonical_chain.tkd_mpk.clone();
     let bogus_kid = ByteArray::new([0xAA; 32]);
     let bogus_purpose = Purpose::Utc { first_year: 2027 };
-    let bogus_master = SystemOp::RegisterVetKdMaster {
-        master_record: VetKdMasterRecord {
+    let bogus_master = SystemOp::RegisterTkdMaster {
+        master_record: TkdMasterRecord {
             master_key_id: bogus_kid,
             generation: 1,
             purpose: bogus_purpose,
@@ -363,13 +363,13 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         },
         readiness_signatures: BTreeMap::new(),
     };
-    let bogus_transition = SystemOp::TransitionVetKdMasterStatus {
+    let bogus_transition = SystemOp::TransitionTkdMasterStatus {
         target_master_key_id: bogus_kid,
         new_status: MasterLifecycleStatus::ExtractOnly { sunset_height: 100 },
         height: 1,
         readiness_signatures: BTreeMap::new(),
     };
-    let bogus_handover = SystemOp::CompleteVetKdBatchHandover {
+    let bogus_handover = SystemOp::CompleteTkdBatchHandover {
         target_epoch: 2,
         master_anchors: BTreeMap::new(),
         master_pairs: BTreeMap::new(),
@@ -413,13 +413,13 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
 
     let state = Mutex::new(st);
 
-    assert!(transient_proposal_error("VETKD_MASTER_CAPACITY_BUSY"));
+    assert!(transient_proposal_error("TKD_MASTER_CAPACITY_BUSY"));
     assert!(transient_proposal_error(
         "TIMELOCK_DERIVATION_ALREADY_PENDING"
     ));
     assert!(!transient_proposal_error("NO_UNRESERVED_CAPACITY"));
     let mut alternate = bogus_transition.clone();
-    if let SystemOp::TransitionVetKdMasterStatus {
+    if let SystemOp::TransitionTkdMasterStatus {
         readiness_signatures,
         ..
     } = &mut alternate

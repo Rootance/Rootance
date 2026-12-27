@@ -262,7 +262,7 @@ pub(crate) fn reconcile_governance(
                         .g3_at(p.created_height)
                         .ok_or("sealed proposal before G3")?;
                     let master = s
-                        .vetkd_masters
+                        .tkd_masters
                         .iter()
                         .find(|m| m.master_key_id == seal.request.master)
                         .ok_or("unknown G3 master")?;

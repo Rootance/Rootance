@@ -51,14 +51,14 @@ impl Chain {
                     tx_dirty.ct_events.push(record);
                 }
                 if let (
-                    QueuedThresholdSyscall::VetKdDerive {
+                    QueuedThresholdSyscall::TkdDerive {
                         enforced_scope,
                         identity,
                         tpk,
                         execution,
                         ..
                     },
-                    ThresholdSyscallReceipt::VetKdDerived {
+                    ThresholdSyscallReceipt::TkdDerived {
                         aggregated_share, ..
                     },
                 ) = (call, &rec)
@@ -71,25 +71,25 @@ impl Chain {
                             .maps
                             .masters
                             .get(&*key)
-                            .ok_or("UNKNOWN_VETKD_MASTER")?
+                            .ok_or("UNKNOWN_TKD_MASTER")?
                             .mpk
                     } else {
-                        &self.vetkd_mpk
+                        &self.tkd_mpk
                     };
                     let master = if simplex {
                         order_mpk.for_epoch(
                             staged
                                 .maps
                                 .committee_epochs
-                                .get(&ThresholdKeySlot::VetKd)
-                                .ok_or("missing vetKD epoch")?,
+                                .get(&ThresholdKeySlot::Tkd)
+                                .ok_or("missing TKD epoch")?,
                         )?
                     } else {
-                        std::borrow::Cow::Borrowed(&self.vetkd_mpk)
+                        std::borrow::Cow::Borrowed(&self.tkd_mpk)
                     };
                     let beacon_round =
                         execution.as_ref().and_then(|e| e.beacon_round).or_else(|| {
-                            (identity == crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY)
+                            (identity == crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY)
                                 .then(|| {
                                     parse_chain_beacon_round_scope(&self.chain_id, enforced_scope)
                                 })
@@ -106,7 +106,7 @@ impl Chain {
                             ));
                         }
                         let (expected_tpk, pub_tsk) =
-                            crate::pq_vetkd::derive_public_transport_keypair(
+                            crate::pq_tkd::derive_public_transport_keypair(
                                 &self.chain_id,
                                 enforced_scope,
                                 identity,
@@ -118,7 +118,7 @@ impl Chain {
                             );
                         }
                         let sk_beacon =
-                            match crate::pq_vetkd::client_recover_and_verify_identity_key(
+                            match crate::pq_tkd::client_recover_and_verify_identity_key(
                                 &master,
                                 &pub_tsk,
                                 enforced_scope,
@@ -131,7 +131,7 @@ impl Chain {
                                     // to `SyscallFailed` while retiring `round` (`weak = true`) and
                                     // purging `NS_BEACON_BUF` so seed collection never re-opens on `round`.
                                     self.retire_failed_strong_beacon_round(
-                                        staged.accounting.active_vetkd_master(),
+                                        staged.accounting.active_tkd_master(),
                                         round,
                                         call.enqueued_height(),
                                         execution.as_ref().and_then(|ex| ex.beacon_seed_set_root),
@@ -211,7 +211,7 @@ impl Chain {
                             if a.round != round
                                 || a.master_key_id
                                     != registered_key
-                                        .or_else(|| staged.accounting.active_vetkd_master())
+                                        .or_else(|| staged.accounting.active_tkd_master())
                                 || a.target_height != enqueued_h
                                 || a.resolved_height != new_height
                                 || a.resolved_timestamp_unix_ms != timestamp_unix_ms
@@ -230,7 +230,7 @@ impl Chain {
                         };
                         let decrypt = |rec: &BeaconSeedCommitmentRecord| {
                             let pt = zeroize::Zeroizing::new(
-                                crate::pq_vetkd::vetkd_ibe_decrypt(
+                                crate::pq_tkd::tkd_ibe_decrypt(
                                     &master,
                                     &sk_beacon,
                                     rec.ciphertext.as_deref()?,
@@ -331,7 +331,7 @@ impl Chain {
                                     min_contributors,
                                     seed_set_root: ByteArray::new(actual_seed_set_root),
                                     master_key_id: registered_key
-                                        .or_else(|| staged.accounting.active_vetkd_master()),
+                                        .or_else(|| staged.accounting.active_tkd_master()),
                                 },
                             },
                         );
@@ -351,10 +351,10 @@ impl Chain {
                         parse_chain_timelock_utc_scope(&self.chain_id, enforced_scope)
                     {
                         if identity.is_empty()
-                            || identity == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
+                            || identity == crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
                         {
                             let (pub_tpk, pub_tsk) =
-                                crate::pq_vetkd::derive_public_transport_keypair(
+                                crate::pq_tkd::derive_public_transport_keypair(
                                     &self.chain_id,
                                     enforced_scope,
                                     identity,
@@ -365,7 +365,7 @@ impl Chain {
                                     |key| timelock_utc_key_scoped_state_key(&key, unlock_unix_secs),
                                 );
                                 if !staged.maps.beacon_entries.contains_key(&tl_key) {
-                                    let sk_tl = match crate::pq_vetkd::client_recover_and_verify_identity_key(
+                                    let sk_tl = match crate::pq_tkd::client_recover_and_verify_identity_key(
                                         &master,
                                         &pub_tsk,
                                         enforced_scope,
@@ -493,7 +493,7 @@ impl Chain {
                     self.retire_failed_strong_beacon_round(
                         call.execution()
                             .and_then(|ex| ex.registered_hold.map(|_| ex.context.key_id))
-                            .or_else(|| staged.accounting.active_vetkd_master()),
+                            .or_else(|| staged.accounting.active_tkd_master()),
                         round,
                         call.enqueued_height(),
                         frozen_root,

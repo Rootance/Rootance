@@ -6,15 +6,15 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     use rta_core::{
         committee::{CommitteeEpochPhase, ReshareSession},
         p2p_node::sign_threshold_vote,
-        pq_vetkd::{
+        pq_tkd::{
             lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose},
             protocol::{epoch_pair_commitment, Session},
-            run_pq_vetkd_dkg_with_rho, run_quorum_distributed_sample_g, TransportKeyRef,
+            run_pq_tkd_dkg_with_rho, run_quorum_distributed_sample_g, TransportKeyRef,
         },
-        state_delta::{timelock_utc_key_scoped_state_key, VetKdMasterRecord},
+        state_delta::{timelock_utc_key_scoped_state_key, TkdMasterRecord},
         threshold::{
             Action, CeremonyState, Command, Id, RotationPass, Roster, TestTarget,
-            VetKdAggregatedReceipt,
+            TkdAggregatedReceipt,
         },
     };
     use rta_zk::threshold::hash;
@@ -32,10 +32,10 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     c.beacon_window_blocks = 0;
     c.beacon_window_slots = 0;
     let (seeds, keys) = setup_2_of_4_l2_committee(&mut c, &mut rng);
-    let genesis_key = c.vetkd_mpk.master_key_id().unwrap();
+    let genesis_key = c.tkd_mpk.master_key_id().unwrap();
     let genesis_committee = c
         .committee_epochs
-        .get_mut(&ThresholdKeySlot::VetKd)
+        .get_mut(&ThresholdKeySlot::Tkd)
         .unwrap();
     for (&id, rep) in &genesis_shares {
         genesis_committee.share_commitments.insert(
@@ -73,12 +73,12 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .unwrap();
     }
     c.pending_system_ops.clear();
-    // `[P0-2]` regression: keep `vetkd_policy == None` (legacy `K_0` unprovisioned!) while
+    // `[P0-2]` regression: keep `tkd_policy == None` (legacy `K_0` unprovisioned!) while
     // `signed_genesis = true` so registered multi-masters `K_1..K_16` operate purely on their own budget!
-    c.threshold_accounting.vetkd_policy = None;
+    c.threshold_accounting.tkd_policy = None;
     c.threshold_accounting.signed_genesis = true;
     c.threshold_accounting.ceremonies.insert(
-        ThresholdKeySlot::VetKd,
+        ThresholdKeySlot::Tkd,
         CeremonyState {
             active_epoch: 1,
             sequence: 1,
@@ -91,13 +91,13 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         compute_randao_commit(&c.chain_id, alice, 0, &reveal0).into();
 
     let books1 = setup_pairwise_prf_network(4, &mut rng);
-    let (mpk, shares1) = run_pq_vetkd_dkg_with_rho(
+    let (mpk, shares1) = run_pq_tkd_dkg_with_rho(
         1,
         3,
         &[1, 2, 3, 4],
         3,
         &books1,
-        *c.vetkd_mpk.rho_a,
+        *c.tkd_mpk.rho_a,
         &mut rng,
     )
     .unwrap();
@@ -129,7 +129,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             )
         })
         .collect();
-    let rec = VetKdMasterRecord {
+    let rec = TkdMasterRecord {
         master_key_id: key.into(),
         generation: 1,
         purpose,
@@ -147,7 +147,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         retired_effective_height: None,
         authority: None,
     };
-    let ready_d = Chain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
+    let ready_d = Chain::tkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let sign_quorum = |msg: &[u8], ctx: &[u8]| -> BTreeMap<u32, ByteBuf> {
         [1u32, 2, 3, 4]
             .into_iter()
@@ -207,18 +207,18 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     let start_snap = c.export_ledger_snapshot();
     let mut blocks = Vec::new();
 
-    // Block 1: Register K1 + enqueue Order A (Alice, tau_a) & Order B (Bob, tau_b) with `vetkd_policy == None`!
-    let scope_a = VetKdIdentityScope::TimeLockUnixSec {
+    // Block 1: Register K1 + enqueue Order A (Alice, tau_a) & Order B (Bob, tau_b) with `tkd_policy == None`!
+    let scope_a = TkdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: tau_a,
     };
-    let scope_b = VetKdIdentityScope::TimeLockUnixSec {
+    let scope_b = TkdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: tau_b,
     };
     let tx_a = sign_passkey_tx(
         alice,
         "alice",
         1,
-        SystemPrimitivePayload::DeriveVetKdByKey {
+        SystemPrimitivePayload::DeriveTkdByKey {
             app_read_deps: vec![],
             master_key_id: key.into(),
             scope: scope_a.clone(),
@@ -232,7 +232,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         bob,
         "bob",
         1,
-        SystemPrimitivePayload::DeriveVetKdByKey {
+        SystemPrimitivePayload::DeriveTkdByKey {
             app_read_deps: vec![],
             master_key_id: key.into(),
             scope: scope_b.clone(),
@@ -244,9 +244,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     );
     blocks.push(next(
         &mut c,
-        vec![SystemOp::RegisterVetKdMaster {
+        vec![SystemOp::RegisterTkdMaster {
             master_record: rec,
-            readiness_signatures: sign_quorum(&ready_d, b"QTN-VETKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&ready_d, b"QTN-TKD-MASTER-READY-SIG-V1"),
         }],
         vec![tx_a, tx_b],
     ));
@@ -254,8 +254,8 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     let call_a_id = c.pending_syscalls[0].call_id();
 
     // Block 2: Authorize Order A under Epoch 1 (so Order A has an open attempt while Order B is unauthorized).
-    let st1 = c.vetkd_masters[&key]
-        .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
+    let st1 = c.tkd_masters[&key]
+        .order_committee(&c.committee_epochs[&ThresholdKeySlot::Tkd])
         .unwrap();
     let ids = vec![1u32, 2, 3];
     let roster1 = Roster {
@@ -272,9 +272,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         vec![SystemOp::Threshold {
             command: Command {
                 call_id: call_a_id,
-                action: Action::AuthorizeVetKdAttempt {
+                action: Action::AuthorizeTkdAttempt {
                     signers: ids.clone(),
-                    votes: votes("AuthorizeVetKdAttempt", &auth1.authorization_id),
+                    votes: votes("AuthorizeTkdAttempt", &auth1.authorization_id),
                 },
             },
         }],
@@ -282,8 +282,8 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     ));
     assert!(c.pending_syscalls[0].execution().unwrap().current().is_some());
 
-    // Block 3 (`[P0-1]` regression!): Activate Epoch 2 BEFORE `CompleteVetKdBatchHandover(2)`!
-    // Stage a finalized SelfTest rotation on `ThresholdKeySlot::VetKd` and execute `ActivateResharedEpoch`.
+    // Block 3 (`[P0-1]` regression!): Activate Epoch 2 BEFORE `CompleteTkdBatchHandover(2)`!
+    // Stage a finalized SelfTest rotation on `ThresholdKeySlot::Tkd` and execute `ActivateResharedEpoch`.
     let books2 = setup_pairwise_prf_network(4, &mut rng);
     let shares2: BTreeMap<_, _> = shares1
         .iter()
@@ -299,7 +299,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     {
         let st = c
             .committee_epochs
-            .get_mut(&ThresholdKeySlot::VetKd)
+            .get_mut(&ThresholdKeySlot::Tkd)
             .unwrap();
         let mut target_pairs = BTreeMap::new();
         let mut target_pair_versions = BTreeMap::new();
@@ -347,7 +347,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     let target = TestTarget::next(
         &c.chain_id,
         &c.threshold_accounting,
-        &c.committee_epochs[&ThresholdKeySlot::VetKd],
+        &c.committee_epochs[&ThresholdKeySlot::Tkd],
         &c.l2_signers,
         next_h,
     )
@@ -357,7 +357,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         let cer = c
             .threshold_accounting
             .ceremonies
-            .get_mut(&ThresholdKeySlot::VetKd)
+            .get_mut(&ThresholdKeySlot::Tkd)
             .unwrap();
         cer.sequence = target.sequence;
         cer.passed_rotation = Some(RotationPass {
@@ -375,7 +375,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         2,
         SystemPrimitivePayload::ActivateResharedEpoch {
             rotation_id,
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             target_epoch: 2,
             test_msg_sig: ByteBuf::from(pass_receipt.as_slice().to_vec()),
         },
@@ -385,8 +385,8 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     post_act_blocks.push(next(&mut c, vec![], vec![act_tx]));
 
     // CRITICAL `[P0-1]` assertions:
-    assert_eq!(c.committee_epochs[&ThresholdKeySlot::VetKd].epoch, 2);
-    assert_eq!(c.vetkd_masters[&key].activated_epoch, 1);
+    assert_eq!(c.committee_epochs[&ThresholdKeySlot::Tkd].epoch, 2);
+    assert_eq!(c.tkd_masters[&key].activated_epoch, 1);
     assert_eq!(
         c.pending_syscalls.len(),
         2,
@@ -410,7 +410,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     // Filtered Simplex block before handover MUST defer premature threshold commands instead of killing orders!
     let dummy_cmd = Command {
         call_id: call_a_id,
-        action: Action::AuthorizeVetKdAttempt {
+        action: Action::AuthorizeTkdAttempt {
             signers: ids.clone(),
             votes: BTreeMap::new(),
         },
@@ -439,10 +439,10 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     assert_eq!(
         filt.deferred_threshold_keys,
         vec![dummy_cmd.pool_key()],
-        "threshold commands before CompleteVetKdBatchHandover must defer, not evict or fail the order"
+        "threshold commands before CompleteTkdBatchHandover must defer, not evict or fail the order"
     );
 
-    // Block 4: CompleteVetKdBatchHandover(2) updates K1 to Epoch 2!
+    // Block 4: CompleteTkdBatchHandover(2) updates K1 to Epoch 2!
     let anchors2: BTreeMap<_, _> = shares2
         .iter()
         .map(|(&id, sh)| {
@@ -472,36 +472,36 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .collect();
     let master_anchors = BTreeMap::from([(ByteArray::new(key), anchors2.clone())]);
     let master_pairs = BTreeMap::from([(ByteArray::new(key), pairs2)]);
-    let dh = Chain::vetkd_batch_handover_digest(
+    let dh = Chain::tkd_batch_handover_digest(
         &c.chain_id,
         2,
         &master_anchors,
         &master_pairs,
         &[(ByteArray::new(key), 3)].into(),
-        &c.vetkd_handover_roster_root().unwrap(),
+        &c.tkd_handover_roster_root().unwrap(),
     )
     .unwrap();
     let test_key = handover_key(&c.chain_id, &dh, &shares2, &mut rng);
     let test_keys = [(key.into(), test_key)].into();
-    let ready = Chain::vetkd_handover_readiness_digest(&dh, &test_keys).unwrap();
+    let ready = Chain::tkd_handover_readiness_digest(&dh, &test_keys).unwrap();
     post_act_blocks.push(next(
         &mut c,
-        vec![SystemOp::CompleteVetKdBatchHandover {
+        vec![SystemOp::CompleteTkdBatchHandover {
             target_epoch: 2,
             master_anchors,
             master_pairs,
             master_capacities: [(ByteArray::new(key), 3)].into(),
-            outgoing_signatures: sign_quorum(&dh, b"QTN-VETKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_quorum(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
             test_keys,
-            readiness_signatures: sign_quorum(&ready, b"QTN-VETKD-BATCH-HANDOVER-SIG-V2"),
+            readiness_signatures: sign_quorum(&ready, b"QTN-TKD-BATCH-HANDOVER-SIG-V2"),
         }],
         vec![],
     ));
-    assert_eq!(c.vetkd_masters[&key].activated_epoch, 2);
+    assert_eq!(c.tkd_masters[&key].activated_epoch, 2);
 
     // Block 5 & 6: Re-authorize and deliver Order A under Epoch 2!
-    let st2 = c.vetkd_masters[&key]
-        .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
+    let st2 = c.tkd_masters[&key]
+        .order_committee(&c.committee_epochs[&ThresholdKeySlot::Tkd])
         .unwrap();
     let roster2 = Roster {
         state: &st2,
@@ -517,9 +517,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         vec![SystemOp::Threshold {
             command: Command {
                 call_id: call_a_id,
-                action: Action::AuthorizeVetKdAttempt {
+                action: Action::AuthorizeTkdAttempt {
                     signers: ids.clone(),
-                    votes: votes("AuthorizeVetKdAttempt", &auth2.authorization_id),
+                    votes: votes("AuthorizeTkdAttempt", &auth2.authorization_id),
                 },
             },
         }],
@@ -540,7 +540,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         sid: d2.session_id,
         use_index: d2.use_index,
         slot_id: d2.slot_id,
-        decision: hash("VetKdDecision", &d2).unwrap(),
+        decision: hash("TkdDecision", &d2).unwrap(),
         request: *c.pending_syscalls[0].execution().unwrap().context.request_digest,
         signers: &ids,
         master: &mpk,
@@ -581,9 +581,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .iter()
         .map(|c| (c.node, c.claim().unwrap().output_digest))
         .collect();
-    let contributions_root2 = ByteArray::new(hash("VetKdContributions", &contributions2).unwrap());
+    let contributions_root2 = ByteArray::new(hash("TkdContributions", &contributions2).unwrap());
     let sig_hash2 = hash(
-        "VetKdAggregatedReceipt",
+        "TkdAggregatedReceipt",
         &(&d2, contributions_root2, &output_digests2, &aggregate2),
     )
     .unwrap();
@@ -592,12 +592,12 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         vec![SystemOp::Threshold {
             command: Command {
                 call_id: call_a_id,
-                action: Action::DeliverVetKdReceipt {
-                    derivation: VetKdAggregatedReceipt {
+                action: Action::DeliverTkdReceipt {
+                    derivation: TkdAggregatedReceipt {
                         aggregate: aggregate2,
                         contributions_root: contributions_root2,
                         output_digests: output_digests2,
-                        witnesses: votes("VetKdAggregatedReceipt", &sig_hash2),
+                        witnesses: votes("TkdAggregatedReceipt", &sig_hash2),
                     },
                 },
             },
@@ -623,9 +623,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         vec![SystemOp::Threshold {
             command: Command {
                 call_id: call_b_id,
-                action: Action::AuthorizeVetKdAttempt {
+                action: Action::AuthorizeTkdAttempt {
                     signers: ids.clone(),
-                    votes: votes("AuthorizeVetKdAttempt", &auth_b.authorization_id),
+                    votes: votes("AuthorizeTkdAttempt", &auth_b.authorization_id),
                 },
             },
         }],
@@ -649,7 +649,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         sid: d_b.session_id,
         use_index: d_b.use_index,
         slot_id: d_b.slot_id,
-        decision: hash("VetKdDecision", &d_b).unwrap(),
+        decision: hash("TkdDecision", &d_b).unwrap(),
         request: *c.pending_syscalls[0].execution().unwrap().context.request_digest,
         signers: &ids,
         master: &mpk,
@@ -689,7 +689,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             .unwrap();
 
     let mut shares2_repl = shares2.clone();
-    let added = rta_core::pq_vetkd::replenish_vetkd_perturbation_pool_dev(
+    let added = rta_core::pq_tkd::replenish_tkd_perturbation_pool_dev(
         &mut shares2_repl,
         2,
         &mut rng,
@@ -700,7 +700,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .iter()
         .map(|(&id, sh)| (id, sh.public_anchor.anchor_commitment(2, id).unwrap().into()))
         .collect();
-    let repl_d1 = Chain::vetkd_master_pool_replenish_digest(
+    let repl_d1 = Chain::tkd_master_pool_replenish_digest(
         &c.chain_id,
         &key,
         2,
@@ -710,7 +710,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     .unwrap();
     // Back-to-back second early replenishment (`5 -> 6`) with zero authorizations in between
     // (`epoch_slots_used == 2`) must preserve `anchors2` at cutoff `2` without clobbering it!
-    let added2 = rta_core::pq_vetkd::replenish_vetkd_perturbation_pool_dev(
+    let added2 = rta_core::pq_tkd::replenish_tkd_perturbation_pool_dev(
         &mut shares2_repl,
         1,
         &mut rng,
@@ -721,7 +721,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .iter()
         .map(|(&id, sh)| (id, sh.public_anchor.anchor_commitment(2, id).unwrap().into()))
         .collect();
-    let repl_d2 = Chain::vetkd_master_pool_replenish_digest(
+    let repl_d2 = Chain::tkd_master_pool_replenish_digest(
         &c.chain_id,
         &key,
         2,
@@ -732,17 +732,17 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     // Also enqueue Order C (which will be authorized AFTER replenishment on `slot_id = 2`,
     // testing the exact `P1-1` low-water boundary where `slot_id = 2 < old_pool_slots = 3`!).
     let tau_c = tau_b + 5;
-    let scope_c = VetKdIdentityScope::TimeLockUnixSec {
+    let scope_c = TkdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: tau_c,
     };
     let (tag_c, _) = scope_c.extraction_input(&c.chain_id, "").unwrap();
     let (tpk_c, tsk_c) =
-        rta_core::pq_vetkd::derive_public_transport_keypair(&c.chain_id, &tag_c, "public");
+        rta_core::pq_tkd::derive_public_transport_keypair(&c.chain_id, &tag_c, "public");
     let tx_c = sign_passkey_tx(
         alice,
         "alice",
         c.accounts[&alice].tx_nonce + 1,
-        SystemPrimitivePayload::DeriveVetKdByKey {
+        SystemPrimitivePayload::DeriveTkdByKey {
             app_read_deps: vec![],
             master_key_id: key.into(),
             scope: scope_c,
@@ -755,36 +755,36 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     post_act_blocks.push(next(
         &mut c,
         vec![
-            SystemOp::ReplenishVetKdMasterPool {
+            SystemOp::ReplenishTkdMasterPool {
                 target_master_key_id: key.into(),
                 target_epoch: 2,
                 new_pool_slots: 5,
                 anchor_commitments: anchors2_repl1,
-                readiness_signatures: sign_quorum(&repl_d1, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1"),
+                readiness_signatures: sign_quorum(&repl_d1, b"QTN-TKD-MASTER-REPLENISH-SIG-V1"),
             },
-            SystemOp::ReplenishVetKdMasterPool {
+            SystemOp::ReplenishTkdMasterPool {
                 target_master_key_id: key.into(),
                 target_epoch: 2,
                 new_pool_slots: 6,
                 anchor_commitments: anchors2_repl.clone(),
-                readiness_signatures: sign_quorum(&repl_d2, b"QTN-VETKD-MASTER-REPLENISH-SIG-V1"),
+                readiness_signatures: sign_quorum(&repl_d2, b"QTN-TKD-MASTER-REPLENISH-SIG-V1"),
             },
         ],
         vec![tx_c],
     ));
-    assert_eq!(c.vetkd_masters[&key].pool_capacity(), 6);
+    assert_eq!(c.tkd_masters[&key].pool_capacity(), 6);
     assert_eq!(
-        c.vetkd_masters[&key].prior_anchor_generations.get(&2),
+        c.tkd_masters[&key].prior_anchor_generations.get(&2),
         Some(&anchors2),
         "P1-1: prior_anchor_generations must be keyed by epoch_slots_used=2 (not old pool_slots=3) and preserved across back-to-back refills"
     );
-    assert!(!c.vetkd_masters[&key].prior_anchor_generations.contains_key(&3));
+    assert!(!c.tkd_masters[&key].prior_anchor_generations.contains_key(&3));
 
-    // 3. `[P1-5]`: Deliver Order B AFTER `ReplenishVetKdMasterPool` — MUST NOT hit `stale attempt`!
+    // 3. `[P1-5]`: Deliver Order B AFTER `ReplenishTkdMasterPool` — MUST NOT hit `stale attempt`!
     //    AND simultaneously authorize Order C on newly replenished `slot_id = 2`!
     let call_c_id = c.pending_syscalls[1].call_id();
-    let st2_repl = c.vetkd_masters[&key]
-        .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
+    let st2_repl = c.tkd_masters[&key]
+        .order_committee(&c.committee_epochs[&ThresholdKeySlot::Tkd])
         .unwrap();
     let roster2_repl = Roster {
         state: &st2_repl,
@@ -799,9 +799,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .iter()
         .map(|ch| (ch.node, ch.claim().unwrap().output_digest))
         .collect();
-    let contrib_root_b = ByteArray::new(hash("VetKdContributions", &contributions_b).unwrap());
+    let contrib_root_b = ByteArray::new(hash("TkdContributions", &contributions_b).unwrap());
     let sig_hash_b = hash(
-        "VetKdAggregatedReceipt",
+        "TkdAggregatedReceipt",
         &(&d_b, contrib_root_b, &out_digests_b, &aggregate_b),
     )
     .unwrap();
@@ -811,12 +811,12 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             SystemOp::Threshold {
                 command: Command {
                     call_id: call_b_id,
-                    action: Action::DeliverVetKdReceipt {
-                        derivation: VetKdAggregatedReceipt {
+                    action: Action::DeliverTkdReceipt {
+                        derivation: TkdAggregatedReceipt {
                             aggregate: aggregate_b,
                             contributions_root: contrib_root_b,
                             output_digests: out_digests_b,
-                            witnesses: votes("VetKdAggregatedReceipt", &sig_hash_b),
+                            witnesses: votes("TkdAggregatedReceipt", &sig_hash_b),
                         },
                     },
                 },
@@ -824,9 +824,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             SystemOp::Threshold {
                 command: Command {
                     call_id: call_c_id,
-                    action: Action::AuthorizeVetKdAttempt {
+                    action: Action::AuthorizeTkdAttempt {
                         signers: ids.clone(),
-                        votes: votes("AuthorizeVetKdAttempt", &auth_c.authorization_id),
+                        votes: votes("AuthorizeTkdAttempt", &auth_c.authorization_id),
                     },
                 },
             },
@@ -849,7 +849,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         sid: d_c.session_id,
         use_index: d_c.use_index,
         slot_id: d_c.slot_id,
-        decision: hash("VetKdDecision", &d_c).unwrap(),
+        decision: hash("TkdDecision", &d_c).unwrap(),
         request: *c.pending_syscalls[0].execution().unwrap().context.request_digest,
         signers: &ids,
         master: &mpk,
@@ -891,9 +891,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         .iter()
         .map(|ch| (ch.node, ch.claim().unwrap().output_digest))
         .collect();
-    let contrib_root_c = ByteArray::new(hash("VetKdContributions", &contributions_c).unwrap());
+    let contrib_root_c = ByteArray::new(hash("TkdContributions", &contributions_c).unwrap());
     let sig_hash_c = hash(
-        "VetKdAggregatedReceipt",
+        "TkdAggregatedReceipt",
         &(&d_c, contrib_root_c, &out_digests_c, &aggregate_c),
     )
     .unwrap();
@@ -902,12 +902,12 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         vec![SystemOp::Threshold {
             command: Command {
                 call_id: call_c_id,
-                action: Action::DeliverVetKdReceipt {
-                    derivation: VetKdAggregatedReceipt {
+                action: Action::DeliverTkdReceipt {
+                    derivation: TkdAggregatedReceipt {
                         aggregate: aggregate_c,
                         contributions_root: contrib_root_c,
                         output_digests: out_digests_c,
-                        witnesses: votes("VetKdAggregatedReceipt", &sig_hash_c),
+                        witnesses: votes("TkdAggregatedReceipt", &sig_hash_c),
                     },
                 },
             },

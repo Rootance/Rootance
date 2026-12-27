@@ -72,7 +72,7 @@ pub const BURN_EMA_WINDOW_EPOCHS: u64 = 30;
 
 /// Five-pool Proof-of-Service distribution shares in basis points (sum == `10_000`).
 pub const POOL_SHARE_VALIDATOR_BPS: u64 = 3_500; // 35% L1 PoS validators & multi-vantage dACME
-pub const POOL_SHARE_SIGNER_BPS: u64 = 4_000; // 40% L2 threshold ML-DSA-65 / HSM & PQ-vetKD
+pub const POOL_SHARE_SIGNER_BPS: u64 = 4_000; // 40% L2 threshold ML-DSA-65 / HSM & PQ-TKD
 pub const POOL_SHARE_ARCHIVE_BPS: u64 = 1_500; // 15% MTC-CT archive & independent mirror cosigners
 pub const POOL_SHARE_TREASURY_BPS: u64 = 700; // 7% compliance audit treasury (Track A WebTrust/HSM)
 pub const POOL_SHARE_INSURANCE_BPS: u64 = 300; // 3% PKI misissuance insurance reserve
@@ -94,10 +94,10 @@ pub const GAS_COST_MTC_ENTRY: u64 = 5;
 /// Certificate / identity revocation is **prepaid at issuance (`0 Gas`)** for zero-friction WebPKI
 /// emergency response upon key compromise.
 pub const GAS_COST_REVOCATION: u64 = 0;
-/// `9-of-13` ZK-bound `PQ-vetKD` threshold derivation (high-margin confidential compute primitive).
-pub const GAS_COST_PQ_VETKD: u64 = 50;
+/// `9-of-13` ZK-bound `PQ-TKD` threshold derivation (high-margin confidential compute primitive).
+pub const GAS_COST_PQ_TKD: u64 = 50;
 /// Signed fallback submission carries a full FO-IBE ciphertext. Proposer system ops remain free.
-pub const GAS_COST_BEACON_SEED: u64 = GAS_COST_PQ_VETKD;
+pub const GAS_COST_BEACON_SEED: u64 = GAS_COST_PQ_TKD;
 /// 7-day short-lived `9-of-13` threshold `ML-DSA-65` X.509 issuance (includes prepaid revocation).
 pub const GAS_COST_THRESHOLD_X509_SHORTLIVED: u64 = 80;
 /// 90-day standard `9-of-13` threshold `ML-DSA-65` X.509 issuance (includes 90d CRL + prepaid revocation).

@@ -14,14 +14,14 @@ impl WorkerNetwork {
             }
             Job::ApproveDerivation { call_id, signers }
                 if *call_id > 0
-                    && slot == Slot::VetKd
-                    && (2..=rta_core::pq_vetkd::MAX_VETKD_THRESHOLD).contains(&signers.len())
+                    && slot == Slot::Tkd
+                    && (2..=rta_core::pq_tkd::MAX_TKD_THRESHOLD).contains(&signers.len())
                     && signers.windows(2).all(|w| w[0] < w[1])
                     && signers.contains(&node) =>
             {
                 (
                     *call_id,
-                    "AuthorizeVetKdAttempt",
+                    "AuthorizeTkdAttempt",
                     hash("DerivationSelection", &(call_id, signers))?,
                 )
             }
@@ -34,7 +34,7 @@ impl WorkerNetwork {
             return Err("missing accounting".into());
         };
         let usage = &g.threshold_accounting;
-        let master = &self.genesis.vetkd_mpk;
+        let master = &self.genesis.tkd_mpk;
         usage.validate(master.master_key_id()?)?;
         if !usage.signed_genesis || g.height != height {
             return Err("untrusted head".into());
@@ -106,7 +106,7 @@ impl WorkerNetwork {
                     .as_ref()
                     .and_then(|v| v.execution())
                     .ok_or("missing order")?;
-                if e.context.key_slot != Slot::VetKd
+                if e.context.key_slot != Slot::Tkd
                     || e.context.call_id != id
                     || e.current().is_some()
                     || height >= e.context.expires_at_height
@@ -114,7 +114,7 @@ impl WorkerNetwork {
                     || e.next_attempt >= 5
                     || usage.master.retired
                     || usage.master.used >= usage.master.limit
-                    || usage.vetkd_epoch_remaining_slots(target.epoch) == 0
+                    || usage.tkd_epoch_remaining_slots(target.epoch) == 0
                     || signers.iter().any(|i| {
                         target
                             .members
@@ -125,7 +125,7 @@ impl WorkerNetwork {
                 {
                     return Err("derivation not authorized".into());
                 }
-                let next_slot_id = *usage.vetkd_epoch_used.get(&target.epoch).unwrap_or(&0);
+                let next_slot_id = *usage.tkd_epoch_used.get(&target.epoch).unwrap_or(&0);
                 if let Some(t) = test {
                     t.resolve(chain, usage, &current, &regs, height)?;
                 }
@@ -160,12 +160,12 @@ impl WorkerNetwork {
         // sees the promoted `HEADER` / `SLOT_INDEX` immediately!
         if let Some(next_slot_id) = check_next_slot {
             let local_rep =
-                v.load_cached_vetkd_share(target.epoch, master.for_epoch(&target)?.as_ref())?;
+                v.load_cached_tkd_share(target.epoch, master.for_epoch(&target)?.as_ref())?;
             if !local_rep.has_available_slot(next_slot_id)
                 || (v.imported_mode() && !v.has_scoped_slot(target.epoch, next_slot_id, &key_id))
             {
                 return Err(format!(
-                    "VETKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id={next_slot_id}"
+                    "TKD_PERTURBATION_POOL_EXHAUSTED: local vault missing slot_id={next_slot_id}"
                 ));
             }
         }
@@ -202,7 +202,7 @@ impl WorkerNetwork {
         };
         let usage = &g.threshold_accounting;
         let (h, d) = head.checkpoint();
-        usage.validate(self.genesis.vetkd_mpk.master_key_id()?)?;
+        usage.validate(self.genesis.tkd_mpk.master_key_id()?)?;
         let registered = head.registered_master(&proofs, &call, usage)?;
         let projected = registered.as_ref().map(|r| r.order_accounting(usage));
         let usage = projected.as_ref().unwrap_or(usage);
@@ -219,7 +219,7 @@ impl WorkerNetwork {
             hash("BatchContext", &s.batch)?
         } else {
             hash(
-                "VetKdDecision",
+                "TkdDecision",
                 e.derivation.as_ref().ok_or("missing decision")?,
             )?
         };

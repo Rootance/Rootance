@@ -1,6 +1,6 @@
 # 节点运行人能偷走主密钥吗？—— 门限主密钥托管与安全边界通俗科普
 
-> **语言**: [English](master-key-custody-explained.md) | 简体中文 · **关联文档**: [`PQ-vetKD` 通俗指南](pq-vetkd.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [21 步门限协议规范](threshold-protocol-21.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [存储架构 RFC](storage-architecture-rfc.zh-CN.md) · [治理与角色说明](governance-and-roles.zh-CN.md)
+> **语言**: [English](master-key-custody-explained.md) | 简体中文 · **关联文档**: [`PQ-TKD` 通俗指南](pq-tkd.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [21 步门限协议规范](threshold-protocol-21.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [存储架构 RFC](storage-architecture-rfc.zh-CN.md) · [治理与角色说明](governance-and-roles.zh-CN.md)
 
 每当普通用户或架构师第一次听说“全网有一把主公钥，能给任意账户和未来时间加密，或者能签发 TLS 证书”时，脑海里冒出的第一个问题几乎总是同一个：
 
@@ -22,18 +22,18 @@
 | 先生成再拆分 | 原始生成设备及副本 | 生成期间失陷可能暴露完整密钥。 |
 | 无庄家门限生成 | 各持有人、主机及配置通道 | 收集足够的同届份额会危及对应主钥。较少持有人也可能妨碍服务并暴露自己的协议状态。 |
 
-示例部署的根 CA 为 11/16 门限，签发 CA 和 PQ-vetKD 各为 9/13 门限。实际授权以已认证名册为准。
+示例部署的根 CA 为 11/16 门限，签发 CA 和 PQ-TKD 各为 9/13 门限。实际授权以已认证名册为准。
 
 ## 三、打开一台签名节点的硬盘，里面到底存了什么？
 
-在签名守护进程 `rta-signer` 的隔离密钥库中（核心实现位于 `crates/rta-node/src/signer_vault.rs`、`signer_material.rs` 和 `signer_vetkd_masters.rs`），本地数据被拆成 **4 层隔离存储**，各司其职：
+在签名守护进程 `rta-signer` 的隔离密钥库中（核心实现位于 `crates/rta-node/src/signer_vault.rs`、`signer_material.rs` 和 `signer_tkd_masters.rs`），本地数据被拆成 **4 层隔离存储**，各司其职：
 
 ```mermaid
 flowchart TB
     Pass["运维本地口令（不在链上）"] -->|"Argon2id 64 MiB · 3 轮"| RootKey["根加密密钥"]
     RootKey -->|"ChaCha20-Poly1305"| VaultMeta["1. 根密钥库 (vault_meta): 长期身份私钥 auth_sk_seed + 当前届临时密钥 kem_dk"]
 
-    VaultMeta -->|"届绑定密钥 SHA3(node_id + epoch + kem_dk)"| StaticMeta["2. 准静态元数据 (vetkd_slots): 单份碎片 HEADER + SLOT_INDEX + RETIRED 墓碑"]
+    VaultMeta -->|"届绑定密钥 SHA3(node_id + epoch + kem_dk)"| StaticMeta["2. 准静态元数据 (tkd_slots): 单份碎片 HEADER + SLOT_INDEX + RETIRED 墓碑"]
     VaultMeta -->|"届绑定密钥（逐槽独立 AEAD）"| Blobs["3. 分块磁盘文件 (VSK1 Blobs): 64 槽打包一次性扰动槽（平时不进内存，用完即删）"]
     VaultMeta -->|"长期身份密钥 auth_sk_seed"| HotMeta["4. 记账本与争议库 (nonce_wal + scoped_runtime_meta): 128B 防重放 WAL + 跨届争议 BINDING（不含主密钥）"]
 ```
@@ -43,7 +43,7 @@ flowchart TB
 1. **根密钥库（`vault_meta`）**：用口令经内存硬化 KDF（`Argon2id`，64 MiB）加密保存两样东西：
    - 节点的**长期身份证私钥** `auth_sk_seed`（用于表明“我是哪号节点”、给协议消息签名、加密跨届争议凭证）；
    - **当前届临时传输密钥** `kem_dk`（每换一届就扔掉换新）。
-2. **主密钥碎片头（`vetkd_slots` 中的 `HEADER`）**：存放本节点在每一把在役主密钥中的那 **1 份**格陷门碎片，用“当前届临时密钥 `kem_dk`”加密，并用链上公开锚点承诺做防篡改认证（AAD）。
+2. **主密钥碎片头（`tkd_slots` 中的 `HEADER`）**：存放本节点在每一把在役主密钥中的那 **1 份**格陷门碎片，用“当前届临时密钥 `kem_dk`”加密，并用链上公开锚点承诺做防篡改认证（AAD）。
 3. **一次性扰动槽位**逐槽加密，每 64 个槽位打包为一个冷存储分块文件。仪式配置阶段，节点按批（每份证明最多 22 个槽位）校验新槽位的正确性，先将所有分块同步落盘，再更新头部与索引。输入份额、元数据与密码运算工作区在内存中彼此分离。
 4. **预写日志与争议记录**绑定主密钥、届次、会话、授权序号、物理槽位与实际交付输出。节点在返回份额前先同步预写日志，并留存可能面临质疑所需的公开输入。换届前，节点为仍在争议期内的交付生成证明，并用长期身份密钥加密保存。若旧记录缺少留存输入，换届将等待其争议期结束。
 
@@ -57,7 +57,7 @@ flowchart TB
 
 ## 五、轮换与退役
 
-目录最多容纳 16 把在役主密钥。委员会换届需要完整在役集合、相邻新届次及目标名册的证书。本地退役以持久墓碑为提交点，重启后先完成残留元数据的清理，再构建缓存。旧届交付可在含截止高度的争议期内凭保存的公开证明核验。一次性信标批次为所覆盖的每一轮提供专用公钥，消耗零次 `PQ-vetKD` 主密钥提取授权。
+目录最多容纳 16 把在役主密钥。委员会换届需要完整在役集合、相邻新届次及目标名册的证书。本地退役以持久墓碑为提交点，重启后先完成残留元数据的清理，再构建缓存。旧届交付可在含截止高度的争议期内凭保存的公开证明核验。一次性信标批次为所覆盖的每一轮提供专用公钥，消耗零次 `PQ-TKD` 主密钥提取授权。
 
 ## 六、部署边界
 
@@ -67,11 +67,11 @@ flowchart TB
 
 如果你想继续深入了解底层机制或直接核查源码：
 
-- **通俗应用指南**：[`PQ-vetKD` 后量子身份加密与时间锁指南](pq-vetkd.zh-CN.md)、[可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md)
+- **通俗应用指南**：[`PQ-TKD` 后量子身份加密与时间锁指南](pq-tkd.zh-CN.md)、[可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md)
 - **协议与工程规范**：[21 步门限协议规范](threshold-protocol-21.zh-CN.md)、[门限 ML-DSA-65 签名指南](threshold-mldsa65.zh-CN.md)、[存储架构 RFC](storage-architecture-rfc.zh-CN.md)
 - **核心代码位置**：
   - 签名节点隔离密钥库与 WAL：[`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs)
   - 届绑定加密与争议留存密钥分离：[`crates/rta-node/src/signer_material.rs`](../crates/rta-node/src/signer_material.rs)
-  - 多主密钥分块存储、流式跨届交接与崩溃自愈：[`crates/rta-node/src/signer_vetkd_masters.rs`](../crates/rta-node/src/signer_vetkd_masters.rs)
-  - 无庄家分布式密钥生成（DKG）与重分享：[`crates/rta-mpc/src/vetkd_trapdoor_dkg.rs`](../crates/rta-mpc/src/vetkd_trapdoor_dkg.rs)
+  - 多主密钥分块存储、流式跨届交接与崩溃自愈：[`crates/rta-node/src/signer_tkd_masters.rs`](../crates/rta-node/src/signer_tkd_masters.rs)
+  - 无庄家分布式密钥生成（DKG）与重分享：[`crates/rta-mpc/src/tkd_trapdoor_dkg.rs`](../crates/rta-mpc/src/tkd_trapdoor_dkg.rs)
   - 一次性门限信标 PKE（零主密钥消耗）：[`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs)

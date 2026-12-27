@@ -26,14 +26,14 @@ ledger_maps! {
     beacon_entries: OverlayMap<'a, Hash256, BeaconNamespaceEntry>,
     tpk_expiries: OverlaySet<'a, (u64, Hash256)>,
     account_tpks: OverlaySet<'a, (AccountId, Hash256)>,
-    vetkd_slot_expiries: OverlaySet<'a, (u64, Hash256, AccountId, u8)>,
-    vetkd_master_reservations: OverlaySet<'a, (Hash256, AccountId)>,
+    tkd_slot_expiries: OverlaySet<'a, (u64, Hash256, AccountId, u8)>,
+    tkd_master_reservations: OverlaySet<'a, (Hash256, AccountId)>,
     used_dacme: OverlayMap<'a, Hash256, u64>,
     l2_signers: OverlayMap<'a, AccountId, L2SignerRegistration>,
     committee_epochs: OverlayMap<'a, ThresholdKeySlot, CommitteeEpochState>,
     processed_fraud_proofs: OverlaySet<'a, (ThresholdKeySlot, u64, u32, AccountId)>,
     rewards: RewardLedgerOverlay<'a>,
-    masters: OverlayMap<'a, Hash256, VetKdMasterRecord>,
+    masters: OverlayMap<'a, Hash256, TkdMasterRecord>,
     stake: OverlayMap<'a, StakeKey, StakeRow>,
     apps: OverlayMap<'a, Hash256, crate::qvsp::AppValue>,
     reserve_votes: OverlayMap<'a, AccountId, u64>,
@@ -46,9 +46,9 @@ impl LedgerMaps<'_> {
             .count_range((owner, [0u8; 32])..=(owner, [0xffu8; 32]))
     }
 
-    /// Atomically updates a `RegisteredTransportKey` or `VetKdUseReservation` in `beacon_entries`
+    /// Atomically updates a `RegisteredTransportKey` or `TkdUseReservation` in `beacon_entries`
     /// while keeping all four derived limit/expiry `OverlaySet`s strictly aligned across savepoints.
-    pub(crate) fn put_vetkd_limit_entry(
+    pub(crate) fn put_tkd_limit_entry(
         &mut self,
         key: Hash256,
         next: Option<BeaconNamespaceEntry>,
@@ -64,16 +64,16 @@ impl LedgerMaps<'_> {
                 self.tpk_expiries.remove(&(*expires_at_unix_ms, **tpk_id));
                 self.account_tpks.remove(&(*owner, **tpk_id));
             }
-            Some(BeaconNamespaceEntry::VetKdUseReservation {
+            Some(BeaconNamespaceEntry::TkdUseReservation {
                 master_key_id,
                 owner,
                 slots,
             }) => {
-                self.vetkd_master_reservations
+                self.tkd_master_reservations
                     .remove(&(**master_key_id, *owner));
                 for s in slots {
                     if !s.in_use {
-                        self.vetkd_slot_expiries.remove(&(
+                        self.tkd_slot_expiries.remove(&(
                             s.expires_at_unix_ms,
                             **master_key_id,
                             *owner,
@@ -96,16 +96,16 @@ impl LedgerMaps<'_> {
                         self.tpk_expiries.insert((*expires_at_unix_ms, **tpk_id));
                         self.account_tpks.insert((*owner, **tpk_id));
                     }
-                    BeaconNamespaceEntry::VetKdUseReservation {
+                    BeaconNamespaceEntry::TkdUseReservation {
                         master_key_id,
                         owner,
                         slots,
                     } if !slots.is_empty() => {
-                        self.vetkd_master_reservations
+                        self.tkd_master_reservations
                             .insert((**master_key_id, *owner));
                         for s in slots {
                             if !s.in_use {
-                                self.vetkd_slot_expiries.insert((
+                                self.tkd_slot_expiries.insert((
                                     s.expires_at_unix_ms,
                                     **master_key_id,
                                     *owner,
@@ -125,7 +125,7 @@ impl LedgerMaps<'_> {
     }
 
     /// Settles the per-account reservation slot (if `e.registered_hold` is `Targeted`) at `now_coord`
-    /// and returns `slot_expired` for [`VetKdMasterRecord::settle_order`].
+    /// and returns `slot_expired` for [`TkdMasterRecord::settle_order`].
     pub(super) fn settle_reservation_slot_for_order(
         &mut self,
         call: &QueuedThresholdSyscall,
@@ -138,8 +138,8 @@ impl LedgerMaps<'_> {
             return false;
         };
         let owner = call.caller_account();
-        let key = crate::state_delta::vetkd_reservation_state_key(&e.context.key_id, &owner);
-        let Some(BeaconNamespaceEntry::VetKdUseReservation {
+        let key = crate::state_delta::tkd_reservation_state_key(&e.context.key_id, &owner);
+        let Some(BeaconNamespaceEntry::TkdUseReservation {
             master_key_id,
             owner: rec_owner,
             slots,
@@ -159,19 +159,19 @@ impl LedgerMaps<'_> {
             }
         }
         let next_entry =
-            (!next_slots.is_empty()).then_some(BeaconNamespaceEntry::VetKdUseReservation {
+            (!next_slots.is_empty()).then_some(BeaconNamespaceEntry::TkdUseReservation {
                 master_key_id,
                 owner: rec_owner,
                 slots: next_slots,
             });
-        self.put_vetkd_limit_entry(key, next_entry);
+        self.put_tkd_limit_entry(key, next_entry);
         dirty_beacon.insert(key);
         slot_expired
     }
 
-    /// Reclaims all `RegisteredTransportKey` and idle `VetKdReservationSlot` entries with
+    /// Reclaims all `RegisteredTransportKey` and idle `TkdReservationSlot` entries with
     /// `expires_at_unix_ms <= now_coord` in `O(k log N)` at the start of Stage 1 block execution.
-    pub(super) fn expire_vetkd_limits_at_block_start(
+    pub(super) fn expire_tkd_limits_at_block_start(
         &mut self,
         now_coord: u64,
         tx_dirty: &mut DirtyStateTracker,
@@ -181,11 +181,11 @@ impl LedgerMaps<'_> {
             .collect_range(..=(now_coord, [0xffu8; 32]));
         for (_, tpk_id) in due_tpks {
             let key = crate::state_delta::registered_tpk_state_key(&tpk_id);
-            self.put_vetkd_limit_entry(key, None);
+            self.put_tkd_limit_entry(key, None);
             tx_dirty.beacon_entries.insert(key);
         }
 
-        let due_slots = self.vetkd_slot_expiries.collect_range(
+        let due_slots = self.tkd_slot_expiries.collect_range(
             ..=(
                 now_coord,
                 [0xffu8; 32],
@@ -194,8 +194,8 @@ impl LedgerMaps<'_> {
             ),
         );
         for (_, master_id, owner, slot_id) in due_slots {
-            let res_key = crate::state_delta::vetkd_reservation_state_key(&master_id, &owner);
-            let Some(BeaconNamespaceEntry::VetKdUseReservation {
+            let res_key = crate::state_delta::tkd_reservation_state_key(&master_id, &owner);
+            let Some(BeaconNamespaceEntry::TkdUseReservation {
                 master_key_id,
                 owner: rec_owner,
                 mut slots,
@@ -213,17 +213,17 @@ impl LedgerMaps<'_> {
             let rec = self
                 .masters
                 .get_mut(&master_id)
-                .ok_or("UNKNOWN_VETKD_MASTER")?;
+                .ok_or("UNKNOWN_TKD_MASTER")?;
             rec.budget
                 .unreserve(removed.from_recovery, rec.purpose, rec.status)?;
-            tx_dirty.vetkd_masters.insert(master_id);
+            tx_dirty.tkd_masters.insert(master_id);
             let next_entry =
-                (!slots.is_empty()).then_some(BeaconNamespaceEntry::VetKdUseReservation {
+                (!slots.is_empty()).then_some(BeaconNamespaceEntry::TkdUseReservation {
                     master_key_id,
                     owner: rec_owner,
                     slots,
                 });
-            self.put_vetkd_limit_entry(res_key, next_entry);
+            self.put_tkd_limit_entry(res_key, next_entry);
             tx_dirty.beacon_entries.insert(res_key);
         }
         Ok(())
@@ -305,7 +305,7 @@ impl ExecutionOverlay<'_> {
                 | SystemPrimitivePayload::RespondReshareComplaint { .. }
                 | SystemPrimitivePayload::AdvanceResharePhase { .. }
                 | SystemPrimitivePayload::ActivateResharedEpoch { .. }
-                | SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
+                | SystemPrimitivePayload::ReplenishTkdPerturbationPool { .. }
         );
         let new_seed_round = match payload {
             SystemPrimitivePayload::SubmitBeaconSeed { beacon_round, .. }

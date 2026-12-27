@@ -12,7 +12,7 @@ impl Chain {
         block: &BlockContext<'_>,
         staged: &mut ExecutionOverlay<'_>,
         tx_dirty: &mut DirtyStateTracker,
-        stage1_new_vetkd_count: u64,
+        stage1_new_tkd_count: u64,
         mut filter_ctx: Option<&mut Stage12FilterContext>,
         system_ops: &mut Vec<SystemOp>,
     ) -> Result<ReadyCalls, String> {
@@ -77,9 +77,9 @@ impl Chain {
                 let initial_attempt = e.next_attempt;
                 let registered_key = e.registered_hold.map(|_| *e.context.key_id);
                 let record = registered_key
-                    .map(|key| staged.maps.masters.get(&key).ok_or("UNKNOWN_VETKD_MASTER"))
+                    .map(|key| staged.maps.masters.get(&key).ok_or("UNKNOWN_TKD_MASTER"))
                     .transpose()?;
-                let order_mpk = record.map_or(&self.vetkd_mpk, |rec| &rec.mpk);
+                let order_mpk = record.map_or(&self.tkd_mpk, |rec| &rec.mpk);
                 let mut projected = record.map(|rec| rec.order_accounting(&staged.accounting));
                 let accounting = projected.as_mut().unwrap_or(&mut staged.accounting);
                 call.validate_pending(&self.chain_id, accounting, &self.ica_transcript.pk_bytes)?;
@@ -141,7 +141,7 @@ impl Chain {
                     })
                     || if e.self_test.is_some() {
                         committee.is_none()
-                            || (slot == ThresholdKeySlot::VetKd && accounting.master.retired)
+                            || (slot == ThresholdKeySlot::Tkd && accounting.master.retired)
                     } else if let Some(crl) = &e.crl {
                         crl_tbs = staged
                             .maps
@@ -165,10 +165,10 @@ impl Chain {
                                         != (CertLifecycleStatus::PendingIssuance { call_id: id })
                                 })
                             }
-                            QueuedThresholdSyscall::VetKdDerive { .. } => {
+                            QueuedThresholdSyscall::TkdDerive { .. } => {
                                 // Only genuine master retirement (or missing master) invalidates an
                                 // in-flight order; during the 1-block epoch gap between
-                                // `ActivateResharedEpoch` and `CompleteVetKdBatchHandover`,
+                                // `ActivateResharedEpoch` and `CompleteTkdBatchHandover`,
                                 // `committee` is temporarily `None` so any open attempt closes
                                 // below while preserving the order and its reserved hold.
                                 accounting.master.retired
@@ -220,7 +220,7 @@ impl Chain {
                             let state = match committee {
                                 Some(st) => st,
                                 None if is_filtering_cmd && registered_key.is_some() => {
-                                    return Err("DEFER:VETKD_MASTER_COMMITTEE_NOT_READY".into());
+                                    return Err("DEFER:TKD_MASTER_COMMITTEE_NOT_READY".into());
                                 }
                                 None => return Err("committee not active".into()),
                             };
@@ -240,7 +240,7 @@ impl Chain {
                             // attests to a previously authorized, durably bound output.
                             if matches!(
                                 action,
-                                crate::threshold::Action::AuthorizeVetKdAttempt { .. }
+                                crate::threshold::Action::AuthorizeTkdAttempt { .. }
                             ) {
                                 if staged
                                     .qvsp
@@ -253,7 +253,7 @@ impl Chain {
                                         staged.qvsp,
                                         new_height,
                                         record,
-                                        accounting.vetkd_active(),
+                                        accounting.tkd_active(),
                                     )?;
                                     app.check_overlay(
                                         staged.qvsp,
@@ -278,12 +278,12 @@ impl Chain {
                             )? {
                                 if is_filtering_cmd
                                     && registered_key.is_none()
-                                    && stage1_new_vetkd_count > 0
+                                    && stage1_new_tkd_count > 0
                                     && (accounting.master.retired
                                         || accounting
                                             .master
                                             .used
-                                            .saturating_add(stage1_new_vetkd_count)
+                                            .saturating_add(stage1_new_tkd_count)
                                             > accounting.master.limit)
                                 {
                                     return Err("DEFER:MASTER_HEADROOM_RESERVED".into());
@@ -317,7 +317,7 @@ impl Chain {
                                     }
                                 }
                                 if let (
-                                    Action::DeliverVetKdReceipt { derivation: x },
+                                    Action::DeliverTkdReceipt { derivation: x },
                                     Some(d),
                                     None,
                                 ) = (action, e.derivation.as_ref(), &e.self_test)
@@ -328,7 +328,7 @@ impl Chain {
                                         &staged.maps.l2_signers,
                                     )?;
                                     let input =
-                                        crate::pq_vetkd::protocol::ShareInput::from_call(&call, d)?;
+                                        crate::pq_tkd::protocol::ShareInput::from_call(&call, d)?;
                                     let input_digest = input.digest()?;
                                     let deriv_rec = Record::new(
                                         new_height,
@@ -343,9 +343,9 @@ impl Chain {
                                             .is_some_and(|_| {
                                                 (input.identity.is_empty()
                                                     || input.identity
-                                                        == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                                                        == crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
                                                     && input.tpk
-                                                        == crate::pq_vetkd::derive_public_transport_keypair(
+                                                        == crate::pq_tkd::derive_public_transport_keypair(
                                                             &self.chain_id,
                                                             &input.scope,
                                                             &input.identity,
@@ -353,11 +353,11 @@ impl Chain {
                                                         .0
                                             });
                                     let aggregate_digest = crate::threshold::Id::new(
-                                        rta_zk::threshold::hash("VetKdAggregate", &x.aggregate)?,
+                                        rta_zk::threshold::hash("TkdAggregate", &x.aggregate)?,
                                     );
                                     let delivery_rec = Record::new(
                                         new_height,
-                                        EvidenceRecord::VetKdDelivery {
+                                        EvidenceRecord::TkdDelivery {
                                             derivation_anchor: deriv_rec.id,
                                             call_id: id,
                                             contributions_root: x.contributions_root,
@@ -365,7 +365,7 @@ impl Chain {
                                             paid_gas: call.paid_gas(),
                                             delivered_height: new_height,
                                             challenge_until_height: new_height.saturating_add(
-                                                crate::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
+                                                crate::threshold_history::TKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
                                             ),
                                             response_deadline_height: 0,
                                             proven_signers: Vec::new(),
@@ -383,10 +383,10 @@ impl Chain {
                                     }
                                 }
                                 let rec = if let Some(t) = &e.self_test {
-                                    let master = if slot == ThresholdKeySlot::VetKd {
-                                        self.vetkd_mpk.for_epoch(state)?
+                                    let master = if slot == ThresholdKeySlot::Tkd {
+                                        self.tkd_mpk.for_epoch(state)?
                                     } else {
-                                        std::borrow::Cow::Borrowed(&self.vetkd_mpk)
+                                        std::borrow::Cow::Borrowed(&self.tkd_mpk)
                                     };
                                     call.finish_test(t, accounting, &master, new_height, action)?
                                 } else {
@@ -394,13 +394,13 @@ impl Chain {
                                 };
                                 if is_filtering_cmd {
                                     if let (
-                                        QueuedThresholdSyscall::VetKdDerive {
+                                        QueuedThresholdSyscall::TkdDerive {
                                             enforced_scope,
                                             identity,
                                             tpk,
                                             ..
                                         },
-                                        ThresholdSyscallReceipt::VetKdDerived {
+                                        ThresholdSyscallReceipt::TkdDerived {
                                             aggregated_share,
                                             ..
                                         },
@@ -410,12 +410,12 @@ impl Chain {
                                             staged
                                                 .maps
                                                 .committee_epochs
-                                                .get(&ThresholdKeySlot::VetKd)
-                                                .ok_or("missing vetKD epoch")?,
+                                                .get(&ThresholdKeySlot::Tkd)
+                                                .ok_or("missing TKD epoch")?,
                                         )?;
                                         let b_round = e.beacon_round.or_else(|| {
                                             (identity
-                                                == crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY)
+                                                == crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY)
                                                 .then(|| {
                                                     parse_chain_beacon_round_scope(
                                                         &self.chain_id,
@@ -429,7 +429,7 @@ impl Chain {
                                                 return Err("DEFER:BEACON_SEED_IN_DELIVERY_BLOCK".into());
                                             }
                                             let (expected_tpk, pub_tsk) =
-                                                crate::pq_vetkd::derive_public_transport_keypair(
+                                                crate::pq_tkd::derive_public_transport_keypair(
                                                     &self.chain_id,
                                                     enforced_scope,
                                                     identity,
@@ -437,7 +437,7 @@ impl Chain {
                                             if *tpk != expected_tpk {
                                                 return Err("STRONG_BEACON_TPK_MISMATCH".into());
                                             }
-                                            crate::pq_vetkd::client_recover_and_verify_identity_key(
+                                            crate::pq_tkd::client_recover_and_verify_identity_key(
                                                 &master,
                                                 &pub_tsk,
                                                 enforced_scope,
@@ -451,16 +451,16 @@ impl Chain {
                                         .is_some()
                                             && (identity.is_empty()
                                                 || identity
-                                                    == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                                                    == crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
                                         {
                                             let (pub_tpk, pub_tsk) =
-                                                crate::pq_vetkd::derive_public_transport_keypair(
+                                                crate::pq_tkd::derive_public_transport_keypair(
                                                     &self.chain_id,
                                                     enforced_scope,
                                                     identity,
                                                 );
                                             if *tpk == pub_tpk {
-                                                let sk_tl = crate::pq_vetkd::client_recover_and_verify_identity_key(
+                                                let sk_tl = crate::pq_tkd::client_recover_and_verify_identity_key(
                                                     &master,
                                                     &pub_tsk,
                                                     enforced_scope,
@@ -476,12 +476,12 @@ impl Chain {
                             } else {
                                 if is_filtering_cmd
                                     && registered_key.is_none()
-                                    && stage1_new_vetkd_count > 0
+                                    && stage1_new_tkd_count > 0
                                     && (accounting.master.retired
                                         || accounting
                                             .master
                                             .used
-                                            .saturating_add(stage1_new_vetkd_count)
+                                            .saturating_add(stage1_new_tkd_count)
                                             > accounting.master.limit)
                                 {
                                     return Err("DEFER:MASTER_HEADROOM_RESERVED".into());
@@ -524,7 +524,7 @@ impl Chain {
                                         let derivation =
                                             e.derivation.clone().ok_or("missing decision")?;
                                         let input_digest =
-                                            crate::pq_vetkd::protocol::ShareInput::from_call(
+                                            crate::pq_tkd::protocol::ShareInput::from_call(
                                                 &call,
                                                 &derivation,
                                             )?
@@ -583,7 +583,7 @@ impl Chain {
                     if result.is_none() && new_height == until {
                         result = Some(Err("ORDER_EXPIRED".to_string()));
                     } else if result.is_none()
-                        && slot == ThresholdKeySlot::VetKd
+                        && slot == ThresholdKeySlot::Tkd
                         && e.derivation.is_none()
                         && accounting.master.used >= accounting.master.limit
                     {
@@ -600,12 +600,12 @@ impl Chain {
                                 .maps
                                 .masters
                                 .get_mut(&key)
-                                .ok_or("UNKNOWN_VETKD_MASTER")?;
+                                .ok_or("UNKNOWN_TKD_MASTER")?;
                             master.record_attempt(&e)?;
                         }
                         if result.is_some() {
                             let (now_coord, _) =
-                                crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+                                crate::pq_tkd::lifecycle::tkd_limit_coordinate(
                                     block.stake_time.clocked,
                                     new_height,
                                     timestamp_unix_ms,
@@ -620,7 +620,7 @@ impl Chain {
                                 .maps
                                 .masters
                                 .get_mut(&key)
-                                .ok_or("UNKNOWN_VETKD_MASTER")?;
+                                .ok_or("UNKNOWN_TKD_MASTER")?;
                             master.settle_order(&e, slot_expired)?;
                         }
                         if result.as_ref().is_some_and(Result::is_err) {
@@ -630,12 +630,12 @@ impl Chain {
                                 tx_dirty.beacon_entries.insert(key);
                             }
                         }
-                        tx_dirty.vetkd_masters.insert(key);
+                        tx_dirty.tkd_masters.insert(key);
                     }
                 }
                 if let Some(rec) = result {
                     if registered_key.is_none() {
-                        accounting.settle_vetkd(&e)?;
+                        accounting.settle_tkd(&e)?;
                     }
                     tx_dirty.syscalls.insert(id);
                     outcomes.insert(id, rec);
@@ -703,7 +703,7 @@ impl Chain {
                         &staged.accounting,
                         state,
                         &test_regs,
-                        &self.vetkd_mpk,
+                        &self.tkd_mpk,
                         witness_free_replay,
                     )?;
                     let id = allocate_call_id(&mut staged.next_call_id)?;
@@ -714,13 +714,13 @@ impl Chain {
                         &mut staged.accounting,
                     )?);
                     if is_filtering_cmd
-                        && stage1_new_vetkd_count > 0
+                        && stage1_new_tkd_count > 0
                         && (staged.accounting.master.retired
                             || staged
                                 .accounting
                                 .master
                                 .used
-                                .saturating_add(stage1_new_vetkd_count)
+                                .saturating_add(stage1_new_tkd_count)
                                 > staged.accounting.master.limit)
                     {
                         return Err("DEFER:MASTER_HEADROOM_RESERVED".into());
@@ -820,13 +820,13 @@ impl Chain {
             // paid-by-another-account requests and the gaps between attempts.
             let mut callers = BTreeSet::new();
             for call in &staged.queued {
-                if matches!(call, QueuedThresholdSyscall::VetKdDerive { .. })
+                if matches!(call, QueuedThresholdSyscall::TkdDerive { .. })
                     && call
                         .execution()
                         .is_none_or(|e| e.self_test.is_none() && e.beacon_round.is_none())
                     && !callers.insert(call.caller_account())
                 {
-                    return Err("vetKD order already pending for caller".into());
+                    return Err("TKD order already pending for caller".into());
                 }
             }
         } else {

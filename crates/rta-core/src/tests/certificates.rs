@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn test_onchain_vetkd_timelock_and_cross_module_zk_rejection() {
+fn test_onchain_tkd_timelock_and_cross_module_zk_rejection() {
     let mut rng = ChaCha20Rng::seed_from_u64(2026_99);
     let (mut chain, _) = boot_test_sovereign_chain();
     let val_acct = AccountId::GATEWAY_PROPOSER;
@@ -28,9 +28,9 @@ fn test_onchain_vetkd_timelock_and_cross_module_zk_rejection() {
         .mint_gas_by_burning_qtn(bidder, bidder, 60, 60 * INITIAL_GAS_MINT_RATE_UQTN)
         .unwrap();
 
-    let timelock_scope = compute_kernel_vetkd_scope("timelock-seal");
+    let timelock_scope = compute_kernel_tkd_scope("timelock-seal");
     let sealed_bid = b"SealedBid:1250000_QTN_for_RootDomain";
-    let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &timelock_scope, "unlock_height:4", sealed_bid, &mut rng);
+    let ct = pq_tkd_encrypt(&chain.tkd_mpk, &timelock_scope, "unlock_height:4", sealed_bid, &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
 
     // 1. Too early at block #3 -> TIMELOCK_LOCKED
@@ -67,7 +67,7 @@ fn test_onchain_vetkd_timelock_and_cross_module_zk_rejection() {
     assert!(chain
         .produce_and_finalize_block(val_acct, vec![tx_cross])
         .unwrap_err()
-        .contains("VETKD_SCOPE_MISMATCH"));
+        .contains("TKD_SCOPE_MISMATCH"));
 
     // Advance to block #3, then unlock at block #4, collect receipt at block #5
     let blk3 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
@@ -91,14 +91,14 @@ fn test_onchain_vetkd_timelock_and_cross_module_zk_rejection() {
     assert_eq!(blk4.height, 4);
 
     let blk5 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
-    let ThresholdSyscallReceipt::VetKdDerived {
+    let ThresholdSyscallReceipt::TkdDerived {
         aggregated_share, ..
     } = &blk5.delivered_receipts[0]
     else {
-        panic!("expected VetKdDerived");
+        panic!("expected TkdDerived");
     };
     let opened =
-        client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, aggregated_share).unwrap();
+        client_decrypt_with_tkd_share(&chain.tkd_mpk, &tsk, &ct, aggregated_share).unwrap();
     assert_eq!(opened.as_slice(), sealed_bid);
 }
 

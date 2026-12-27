@@ -1,6 +1,6 @@
 //! Common sealed transitions for team and protocol proposals.
 use super::*;
-use crate::pq_vetkd::lifecycle::MasterLifecycleStatus;
+use crate::pq_tkd::lifecycle::MasterLifecycleStatus;
 use crate::stake::DAY_MS;
 use crate::state_delta::BeaconNamespaceEntry;
 
@@ -43,7 +43,7 @@ impl Execution<'_, '_> {
             .ok_or("G3 master outside directory")?;
         let committee = ctx
             .committees
-            .get(&ThresholdKeySlot::VetKd)
+            .get(&ThresholdKeySlot::Tkd)
             .ok_or("G3 requires a serving UTC committee")?;
         if master.activated_epoch != committee.epoch
             || master.pair_commitments.is_empty()

@@ -91,8 +91,8 @@ fn committee_action(args: &[String]) -> Result<SystemGovAction, String> {
     let key_slot = match required(args, "--slot")?.as_str() {
         "root" => Slot::Root,
         "ica" => Slot::Ica,
-        "vetkd" => Slot::VetKd,
-        _ => return Err("expected --slot root, ica or vetkd".into()),
+        "tkd" => Slot::Tkd,
+        _ => return Err("expected --slot root, ica or tkd".into()),
     };
     let target_members = if required(args, "--members")?.ends_with(".json") {
         let raw = fs::read(required(args, "--members")?).map_err(|e| e.to_string())?;

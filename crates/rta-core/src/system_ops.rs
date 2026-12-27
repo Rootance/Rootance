@@ -198,7 +198,7 @@ pub enum SystemOp {
         #[cbor(key = 1)]
         account: AccountId,
         #[cbor(key = 33)]
-        ciphertext: crate::pq_vetkd::PqVetKdCiphertext,
+        ciphertext: crate::pq_tkd::PqTkdCiphertext,
     },
     /// Anchors an immutable 32-byte document digest into `NS_BEACON` (`"TSA|" || digest`) for
     /// post-quantum trusted timestamping (`POST /pki/tsa/timestamp`).
@@ -212,7 +212,7 @@ pub enum SystemOp {
         #[cbor(key = 19)]
         owner: AccountId,
     },
-    /// Archives a verified public `TimeLockUnixSec` identity private key (`PackedVetKdIdentityKeyV3`)
+    /// Archives a verified public `TimeLockUnixSec` identity private key (`PackedTkdIdentityKeyV3`)
     /// into `NS_BEACON` (`"TL|" || unlock_unix_secs_be64`, or `"TL2|" || master_key_id || secs_be64`
     /// when `master_key_id` is present).
     ArchivePublicTimelockKey {
@@ -263,28 +263,28 @@ pub enum SystemOp {
         #[cbor(key = 44)]
         sk_e_packed: ByteBuf,
     },
-    /// Registers a committee-signed `PQ-vetKD` master key (`K_1, K_2, ...`) into the bounded
-    /// on-chain multi-master directory (`NS_VETKD_KEY`, `<= 16` live masters; Phase 5).
-    RegisterVetKdMaster {
+    /// Registers a committee-signed `PQ-TKD` master key (`K_1, K_2, ...`) into the bounded
+    /// on-chain multi-master directory (`NS_TKD_KEY`, `<= 16` live masters; Phase 5).
+    RegisterTkdMaster {
         #[cbor(key = 45)]
-        master_record: crate::state_delta::VetKdMasterRecord,
+        master_record: crate::state_delta::TkdMasterRecord,
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
-    /// Transitions a registered multi-master `PQ-vetKD` key (`Active -> ExtractOnly -> Retired`; Phase 5).
-    TransitionVetKdMasterStatus {
+    /// Transitions a registered multi-master `PQ-TKD` key (`Active -> ExtractOnly -> Retired`; Phase 5).
+    TransitionTkdMasterStatus {
         #[cbor(key = 47)]
         target_master_key_id: ByteArray<32>,
         #[cbor(key = 48)]
-        new_status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+        new_status: crate::pq_tkd::lifecycle::MasterLifecycleStatus,
         #[cbor(key = 15)]
         height: u64,
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
     /// Atomically updates per-member anchor commitments for all live (`Active` + `ExtractOnly`)
-    /// multi-master `PQ-vetKD` keys across an epoch handover (`target_epoch`; Phase 5).
-    CompleteVetKdBatchHandover {
+    /// multi-master `PQ-TKD` keys across an epoch handover (`target_epoch`; Phase 5).
+    CompleteTkdBatchHandover {
         #[cbor(key = 49)]
         target_epoch: u64,
         #[cbor(key = 50)]
@@ -294,7 +294,7 @@ pub enum SystemOp {
         >,
         #[cbor(key = 51)]
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-        master_pairs: std::collections::BTreeMap<ByteArray<32>, crate::state_delta::VetKdPairRoots>,
+        master_pairs: std::collections::BTreeMap<ByteArray<32>, crate::state_delta::TkdPairRoots>,
         #[cbor(key = 54)]
         master_capacities: std::collections::BTreeMap<ByteArray<32>, u64>,
         #[cbor(key = 55)]
@@ -302,13 +302,13 @@ pub enum SystemOp {
         #[cbor(key = 56)]
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         test_keys:
-            std::collections::BTreeMap<ByteArray<32>, crate::pq_vetkd::PackedVetKdIdentityKeyV3>,
+            std::collections::BTreeMap<ByteArray<32>, crate::pq_tkd::PackedTkdIdentityKeyV3>,
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
     /// Replenishes intra-epoch perturbation pool slots (`new_pool_slots > current_pool_slots`)
-    /// and updates per-member anchor commitments for a live registered multi-master `PQ-vetKD` key.
-    ReplenishVetKdMasterPool {
+    /// and updates per-member anchor commitments for a live registered multi-master `PQ-TKD` key.
+    ReplenishTkdMasterPool {
         #[cbor(key = 47)]
         target_master_key_id: ByteArray<32>,
         #[cbor(key = 49)]
@@ -320,11 +320,11 @@ pub enum SystemOp {
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
-    /// Records a committee-signed successor generation plan (`PlanVetKdMaster`) once the active
+    /// Records a committee-signed successor generation plan (`PlanTkdMaster`) once the active
     /// `Identity` master crosses its 60% planning threshold (or for a scheduled horizon purpose).
-    PlanVetKdMaster {
+    PlanTkdMaster {
         #[cbor(key = 57)]
-        purpose: crate::pq_vetkd::lifecycle::Purpose,
+        purpose: crate::pq_tkd::lifecycle::Purpose,
         #[cbor(key = 58)]
         target_generation: u64,
         #[cbor(key = 15)]
@@ -334,7 +334,7 @@ pub enum SystemOp {
     },
     /// Autonomous committee-signed replenishment of the genesis/legacy `K_0` perturbation pool
     /// (`POST /rpc/beacon/op`, zero operator passkey cliff).
-    ReplenishLegacyVetKdPool {
+    ReplenishLegacyTkdPool {
         #[cbor(key = 49)]
         target_epoch: u64,
         #[cbor(key = 52)]
@@ -344,15 +344,15 @@ pub enum SystemOp {
         #[cbor(key = 46)]
         readiness_signatures: std::collections::BTreeMap<crate::shamir::NodeId, ByteBuf>,
     },
-    /// Autonomous gasless L2 signer submission of a post-delivery `PQ-vetKD` dispute proof
+    /// Autonomous gasless L2 signer submission of a post-delivery `PQ-TKD` dispute proof
     /// (`POST /rpc/beacon/op`), eliminating the 300-block manual operator passkey cliff.
-    SubmitVetKdDisputeProof {
+    SubmitTkdDisputeProof {
         #[cbor(key = 59)]
         delivery_anchor: crate::threshold::Id,
         #[cbor(key = 60)]
-        share_input: crate::pq_vetkd::protocol::ShareInput,
+        share_input: crate::pq_tkd::protocol::ShareInput,
         #[cbor(key = 61)]
-        contribution: crate::pq_vetkd::protocol::Contribution,
+        contribution: crate::pq_tkd::protocol::Contribution,
     },
     /// Deterministic multi-generation MTC issuance log rotation (`current_log_number -> current_log_number + 1`; `C2`).
     RotateMtcLog {
@@ -401,13 +401,13 @@ impl SystemOp {
             Self::RegisterBeaconPkBatch { .. } => "RegisterBeaconPkBatch",
             Self::SubmitEphemeralBeaconSeed { .. } => "SubmitEphemeralBeaconSeed",
             Self::SettleEphemeralBeaconRound { .. } => "SettleEphemeralBeaconRound",
-            Self::RegisterVetKdMaster { .. } => "RegisterVetKdMaster",
-            Self::TransitionVetKdMasterStatus { .. } => "TransitionVetKdMasterStatus",
-            Self::CompleteVetKdBatchHandover { .. } => "CompleteVetKdBatchHandover",
-            Self::ReplenishVetKdMasterPool { .. } => "ReplenishVetKdMasterPool",
-            Self::PlanVetKdMaster { .. } => "PlanVetKdMaster",
-            Self::ReplenishLegacyVetKdPool { .. } => "ReplenishLegacyVetKdPool",
-            Self::SubmitVetKdDisputeProof { .. } => "SubmitVetKdDisputeProof",
+            Self::RegisterTkdMaster { .. } => "RegisterTkdMaster",
+            Self::TransitionTkdMasterStatus { .. } => "TransitionTkdMasterStatus",
+            Self::CompleteTkdBatchHandover { .. } => "CompleteTkdBatchHandover",
+            Self::ReplenishTkdMasterPool { .. } => "ReplenishTkdMasterPool",
+            Self::PlanTkdMaster { .. } => "PlanTkdMaster",
+            Self::ReplenishLegacyTkdPool { .. } => "ReplenishLegacyTkdPool",
+            Self::SubmitTkdDisputeProof { .. } => "SubmitTkdDisputeProof",
             Self::RotateMtcLog { .. } => "RotateMtcLog",
             Self::PruneExpiredMtcLogs { .. } => "PruneExpiredMtcLogs",
         }
@@ -983,20 +983,20 @@ impl Chain {
                 if timestamp_unix_ms / 1_000 < *unlock_unix_secs {
                     return Err("TIMELOCK_LOCKED: cannot archive public timelock key before unlock_unix_secs".into());
                 }
-                let expected_scope = crate::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
+                let expected_scope = crate::pq_tkd::TkdIdentityScope::TimeLockUnixSec {
                     unlock_unix_secs: *unlock_unix_secs,
                 }
                 .canonical_scope_for_chain(&self.chain_id);
                 let target_mpk = match master_key_id {
                     Some(kid) => {
-                        if let Some(rec) = self.vetkd_masters.get(kid.as_ref()) {
+                        if let Some(rec) = self.tkd_masters.get(kid.as_ref()) {
                             rec.purpose.check_scope(
-                                &crate::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {
+                                &crate::pq_tkd::TkdIdentityScope::TimeLockUnixSec {
                                     unlock_unix_secs: *unlock_unix_secs,
                                 },
                             )?;
                             &rec.mpk
-                        } else if self.vetkd_mpk.master_key_id()? == **kid {
+                        } else if self.tkd_mpk.master_key_id()? == **kid {
                             // Legacy K0 archives MUST use `master_key_id: None` (`"TL|"`) so
                             // `/chain/timelock/utc/{secs}?key_id=<K0>` and write-once uniqueness
                             // stay single-canonical.
@@ -1005,9 +1005,9 @@ impl Chain {
                             return Err("UNKNOWN_TIMELOCK_MASTER_KEY".into());
                         }
                     }
-                    None => &self.vetkd_mpk,
+                    None => &self.tkd_mpk,
                 };
-                let sk = crate::pq_vetkd::VetKdDerivedIdentityKeyV3::from_cbor_bytes(
+                let sk = crate::pq_tkd::TkdDerivedIdentityKeyV3::from_cbor_bytes(
                     target_mpk,
                     packed_sk_cbor,
                 )?;
@@ -1015,7 +1015,7 @@ impl Chain {
                     .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
                 if sk.canister_scope != expected_scope
                     || !(id_str.is_empty()
-                        || id_str == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                        || id_str == crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
                 {
                     return Err(
                         "TIMELOCK_KEY_SCOPE_MISMATCH: archived key does not match canonical public timelock scope"
@@ -1086,24 +1086,24 @@ impl Chain {
                     dirty.as_deref_mut(),
                 )?;
             }
-            SystemOp::RegisterVetKdMaster {
+            SystemOp::RegisterTkdMaster {
                 master_record,
                 readiness_signatures,
             } => {
-                self.register_vetkd_master_on_chain(
+                self.register_tkd_master_on_chain(
                     master_record.clone(),
                     readiness_signatures,
                     dirty.as_deref_mut(),
                 )?;
             }
-            SystemOp::TransitionVetKdMasterStatus {
+            SystemOp::TransitionTkdMasterStatus {
                 target_master_key_id,
                 new_status,
                 height,
                 readiness_signatures,
             } => {
                 let exec_h = self.height.checked_add(1).ok_or("block height overflow")?;
-                self.transition_vetkd_master_status(
+                self.transition_tkd_master_status(
                     target_master_key_id.as_ref(),
                     *new_status,
                     *height,
@@ -1112,7 +1112,7 @@ impl Chain {
                     dirty.as_deref_mut(),
                 )?;
             }
-            SystemOp::CompleteVetKdBatchHandover {
+            SystemOp::CompleteTkdBatchHandover {
                 target_epoch,
                 master_anchors,
                 master_pairs,
@@ -1121,7 +1121,7 @@ impl Chain {
                 test_keys,
                 readiness_signatures,
             } => {
-                self.complete_vetkd_batch_handover(
+                self.complete_tkd_batch_handover(
                     *target_epoch,
                     master_anchors,
                     master_pairs,
@@ -1132,14 +1132,14 @@ impl Chain {
                     dirty.as_deref_mut(),
                 )?;
             }
-            SystemOp::ReplenishVetKdMasterPool {
+            SystemOp::ReplenishTkdMasterPool {
                 target_master_key_id,
                 target_epoch,
                 new_pool_slots,
                 anchor_commitments,
                 readiness_signatures,
             } => {
-                self.replenish_vetkd_master_pool(
+                self.replenish_tkd_master_pool(
                     target_master_key_id.as_ref(),
                     *target_epoch,
                     *new_pool_slots,
@@ -1148,14 +1148,14 @@ impl Chain {
                     dirty.as_deref_mut(),
                 )?;
             }
-            SystemOp::PlanVetKdMaster {
+            SystemOp::PlanTkdMaster {
                 purpose,
                 target_generation,
                 height,
                 readiness_signatures,
             } => {
                 let exec_h = self.height.checked_add(1).ok_or("block height overflow")?;
-                self.plan_vetkd_master_on_chain(
+                self.plan_tkd_master_on_chain(
                     *purpose,
                     *target_generation,
                     *height,
@@ -1164,13 +1164,13 @@ impl Chain {
                     dirty.as_deref_mut(),
                 )?;
             }
-            SystemOp::ReplenishLegacyVetKdPool {
+            SystemOp::ReplenishLegacyTkdPool {
                 target_epoch,
                 new_pool_slots,
                 anchor_commitments,
                 readiness_signatures,
             } => {
-                self.replenish_legacy_vetkd_pool(
+                self.replenish_legacy_tkd_pool(
                     *target_epoch,
                     *new_pool_slots,
                     anchor_commitments,
@@ -1178,15 +1178,15 @@ impl Chain {
                     dirty.as_deref_mut(),
                 )?;
             }
-            SystemOp::SubmitVetKdDisputeProof {
+            SystemOp::SubmitTkdDisputeProof {
                 delivery_anchor,
                 share_input,
                 contribution,
             } => {
                 if dirty.is_none() {
-                    return Err("vetKD dispute system ops require a Simplex block".into());
+                    return Err("TKD dispute system ops require a Simplex block".into());
                 }
-                self.preflight_vetkd_dispute_system_op(
+                self.preflight_tkd_dispute_system_op(
                     *delivery_anchor,
                     share_input,
                     contribution,

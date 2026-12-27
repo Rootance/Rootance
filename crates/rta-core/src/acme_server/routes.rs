@@ -11,4 +11,4 @@ pub(super) mod order;
 pub(super) mod pki;
 pub(super) mod randomness;
 pub(super) mod tsa;
-pub(super) mod vetkd;
+pub(super) mod tkd;

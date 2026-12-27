@@ -265,7 +265,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let meta = self.nonce_meta.as_ref().ok_or("missing vault")?;
         let slots_len = rta_zk::threshold::SLOTS;
         if bundle == 0
-            || self.data.key_slot == ThresholdKeySlot::VetKd
+            || self.data.key_slot == ThresholdKeySlot::Tkd
             || key_id == [0; 32]
             || !m.holders.contains(&node)
             || leaves.len() != slots_len

@@ -1,0 +1,222 @@
+//! Offline routing over locally pinned, already approved MPKs. This is not a
+//! verifier for a remote publication or for a DKG readiness certificate.
+use super::{
+    lifecycle::{tiered_public_pulse, MasterBudget, Purpose},
+    *,
+};
+
+type Key = [u8; 32];
+
+#[derive(Clone)]
+struct Entry {
+    purpose: Purpose,
+    generation: u64,
+    mpk: ValidatedTkdMpk,
+}
+
+/// A single-chain append-only view. Old identity keys remain addressable by
+/// K and can never become default again. Active selection never guesses K.
+pub struct PinnedDirectory {
+    chain: String,
+    rho: Key,
+    version: u64,
+    entries: BTreeMap<Key, Entry>,
+    identity: Option<Key>,
+    utc: BTreeMap<u64, Key>,
+    height: BTreeMap<u64, Key>,
+    beacon: BTreeMap<u64, Key>,
+}
+
+impl PinnedDirectory {
+    pub fn new(chain: &str, genesis: &ValidatedTkdMpk) -> Result<Self, String> {
+        tkd_bind_chain_scope(chain, "check")?;
+        Ok(Self {
+            chain: chain.into(),
+            rho: *genesis.raw_mpk().rho_a,
+            version: 0,
+            entries: BTreeMap::new(),
+            identity: None,
+            utc: BTreeMap::new(),
+            height: BTreeMap::new(),
+            beacon: BTreeMap::new(),
+        })
+    }
+
+    /// Import a pinned publication. Generation can skip aborted issuances.
+    /// Callers must establish freshness of the first snapshot independently.
+    pub fn publish(
+        &mut self,
+        version: u64,
+        generation: u64,
+        purpose: Purpose,
+        expected: Key,
+        mpk: ValidatedTkdMpk,
+    ) -> Result<(), String> {
+        if version <= self.version || generation == 0 {
+            return Err("STALE_TKD_DIRECTORY".into());
+        }
+        if expected != mpk.master_key_id()
+            || *mpk.raw_mpk().rho_a != self.rho
+            || self.entries.contains_key(&expected)
+        {
+            return Err("INVALID_TKD_MASTER".into());
+        }
+        let index = match purpose {
+            Purpose::Utc { .. } | Purpose::UtcLong { .. } => Some(&mut self.utc),
+            Purpose::Beacon { .. } => Some(&mut self.beacon),
+            Purpose::Height { .. } => Some(&mut self.height),
+            Purpose::Identity => None,
+        };
+        if let Some(index) = index {
+            let range = purpose.range()?.ok_or("INVALID_MASTER_RANGE")?;
+            if let Some((_, last)) = index.last_key_value() {
+                let prev = &self.entries[last];
+                purpose.follows(generation, prev.purpose, prev.generation)?;
+            }
+            index.insert(range.start, expected);
+        } else if self.identity.is_some() {
+            return Err("IDENTITY_SWITCH_REQUIRES_BUDGET".into());
+        } else {
+            self.identity = Some(expected);
+        }
+        self.entries.insert(
+            expected,
+            Entry {
+                purpose,
+                generation,
+                mpk,
+            },
+        );
+        self.version = version;
+        Ok(())
+    }
+
+    /// Optional audit for clients that require all intervals between their
+    /// first and last pins. Sparse clients may leave gaps, which never route.
+    pub fn verify_contiguous(&self) -> Result<(), String> {
+        for index in [&self.utc, &self.height, &self.beacon] {
+            let mut expected = None;
+            for (start, key) in index {
+                if expected.is_some_and(|end| end != *start) {
+                    return Err("NONCONTIGUOUS_TKD_DIRECTORY".into());
+                }
+                expected = Some(
+                    self.entries[key]
+                        .purpose
+                        .range()?
+                        .ok_or("INVALID_MASTER_RANGE")?
+                        .end,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply a freshly authenticated budget and a ready successor together.
+    pub fn switch_identity(
+        &mut self,
+        version: u64,
+        generation: u64,
+        previous: &MasterBudget,
+        expected: Key,
+        successor: ValidatedTkdMpk,
+    ) -> Result<(), String> {
+        let old = self.identity.ok_or("MASTER_NOT_READY")?;
+        if *previous.key_id != old
+            || generation <= self.entries[&old].generation
+            || !previous.should_switch_identity()?
+        {
+            return Err("PREMATURE_IDENTITY_SWITCH".into());
+        }
+        self.identity = None;
+        if let Err(e) = self.publish(version, generation, Purpose::Identity, expected, successor) {
+            self.identity = Some(old);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn for_extraction(
+        &self,
+        key: Key,
+        scope: &TkdIdentityScope,
+    ) -> Result<&ValidatedTkdMpk, String> {
+        let entry = self.entries.get(&key).ok_or("UNKNOWN_MASTER")?;
+        entry.purpose.check_scope(scope)?;
+        Ok(&entry.mpk)
+    }
+
+    pub fn select(&self, scope: &TkdIdentityScope) -> Result<&ValidatedTkdMpk, String> {
+        let find = |map: &BTreeMap<u64, Key>, n: u64| map.range(..=n).next_back().map(|(_, k)| *k);
+        let key = match scope {
+            TkdIdentityScope::TimeLock { unlock_height } => find(&self.height, *unlock_height),
+            TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => {
+                find(&self.utc, *unlock_unix_secs)
+            }
+            TkdIdentityScope::BeaconRound { round } => find(&self.beacon, *round),
+            TkdIdentityScope::AccountPrivate { .. }
+            | TkdIdentityScope::AppStateGuarded { .. }
+            | TkdIdentityScope::VerifiedDomain { .. } => self.identity,
+        }
+        .ok_or("MASTER_NOT_READY")?;
+        self.for_extraction(key, scope)
+            .map_err(|_| "MASTER_NOT_READY".into())
+    }
+
+    pub fn seal_public_pulse<R: Rng>(
+        &self,
+        earliest: u64,
+        plaintext: &[u8],
+        rng: &mut R,
+    ) -> Result<TkdEnvelope, String> {
+        self.seal_tiered_public_pulse(earliest, earliest, plaintext, rng)
+    }
+
+    pub fn seal_tiered_public_pulse<R: Rng>(
+        &self,
+        now_unix_secs: u64,
+        earliest: u64,
+        plaintext: &[u8],
+        rng: &mut R,
+    ) -> Result<TkdEnvelope, String> {
+        // Align strictly onto the covering UTC master's budgeted pulse grid so long-horizon
+        // tiered masters (`Purpose::UtcLong { tiered: true }`) never receive off-grid 600 s
+        // pulses in years 2..30. Fall back to `now_unix_secs` only when no master covers
+        // `earliest` yet (which `select` then rejects with `MASTER_NOT_READY`).
+        let aligned = if let Some((_, key)) = self.utc.range(..=earliest).next_back() {
+            let entry = &self.entries[key];
+            if entry
+                .purpose
+                .check_scope(&TkdIdentityScope::TimeLockUnixSec {
+                    unlock_unix_secs: earliest,
+                })
+                .is_ok()
+            {
+                entry.purpose.align_public_pulse(earliest)?
+            } else {
+                tiered_public_pulse(now_unix_secs, earliest)?
+            }
+        } else {
+            tiered_public_pulse(now_unix_secs, earliest)?
+        };
+        let scope = TkdIdentityScope::TimeLockUnixSec {
+            unlock_unix_secs: aligned,
+        };
+        self.select(&scope)?.seal(
+            &self.chain,
+            scope,
+            DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+            plaintext,
+            rng,
+        )
+    }
+
+    pub fn open(
+        &self,
+        sk: &TkdDerivedIdentityKeyV3,
+        env: TkdEnvelope,
+    ) -> Result<Vec<u8>, String> {
+        self.for_extraction(*env.master_key_id, &env.scope)?
+            .open(&self.chain, sk, env)
+    }
+}

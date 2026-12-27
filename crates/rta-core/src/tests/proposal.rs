@@ -106,9 +106,9 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
     // Alice has spent all her Gas. Only the order carrying Bob's fee consent
     // can succeed, even though both orders have the same request digest.
     let (tpk, _tsk) = generate_transport_keypair(&mut rng);
-    let ct = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
-        &compute_kernel_vetkd_scope("dmsg-vault"),
+    let ct = pq_tkd_encrypt(
+        &chain.tkd_mpk,
+        &compute_kernel_tkd_scope("dmsg-vault"),
         &format!("{alice}:inbox"),
         b"secret-key-material",
         &mut rng,
@@ -288,9 +288,9 @@ fn test_filtered_proposal_recorded_journal_order_fails_closed() {
     );
 
     let (tpk, _tsk) = generate_transport_keypair(&mut rng);
-    let ct = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
-        &compute_kernel_vetkd_scope("dmsg-vault"),
+    let ct = pq_tkd_encrypt(
+        &chain.tkd_mpk,
+        &compute_kernel_tkd_scope("dmsg-vault"),
         &format!("{alice}:inbox"),
         b"secret-key-material",
         &mut rng,
@@ -793,9 +793,9 @@ fn test_wave_l1_2_surgical_pq_segwit_mixed_block_witness_free_replay_and_active_
         alice,
         "alice-k0",
         4,
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             app_read_deps: vec![],
-            scope: crate::pq_vetkd::VetKdIdentityScope::AccountPrivate { owner: alice },
+            scope: crate::pq_tkd::TkdIdentityScope::AccountPrivate { owner: alice },
             sub_identity: "segwit".into(),
             tpk,
             dacme_attestations: vec![],

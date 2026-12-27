@@ -1,6 +1,6 @@
 //! Optional UniFFI bridge. Only the fixed public fixture exposes derived seed
 //! bytes. The application entry point returns public site material.
-use crate::pqii::{SiteContext, SiteMaterial};
+use crate::pq_auth::{SiteContext, SiteMaterial};
 use fips204::traits::SerDes;
 use rta_core::chain_kernel::AccountId;
 use zeroize::Zeroizing;
@@ -23,7 +23,7 @@ pub struct PublicSiteIdentity {
 }
 
 #[uniffi::export]
-pub fn pqii_site_identity(
+pub fn pq_auth_site_identity(
     site: MobileSite,
     root: Vec<u8>,
     level: u8,
@@ -53,8 +53,8 @@ pub fn pqii_site_identity(
 }
 
 #[uniffi::export]
-pub fn pqii_public_vectors() -> String {
-    crate::pqii::pqii_vectors()
+pub fn pq_auth_public_vectors() -> String {
+    crate::pq_auth::pq_auth_vectors()
         .expect("valid public fixture")
         .to_string()
 }
@@ -62,7 +62,7 @@ pub fn pqii_public_vectors() -> String {
 #[test]
 fn qvsp_q4_uniffi_mobile_site() {
     use sha2::{Digest, Sha256};
-    let vectors: serde_json::Value = serde_json::from_str(&pqii_public_vectors()).unwrap();
+    let vectors: serde_json::Value = serde_json::from_str(&pq_auth_public_vectors()).unwrap();
     let input = || MobileSite {
         account: (0..16).collect(),
         chain: "qtn-test".into(),
@@ -72,7 +72,7 @@ fn qvsp_q4_uniffi_mobile_site() {
         site_epoch: 0x0102030405060708,
     };
     for level in 1..=2 {
-        let id = pqii_site_identity(
+        let id = pq_auth_site_identity(
             input(),
             (0..96).collect(),
             level,
@@ -86,5 +86,5 @@ fn qvsp_q4_uniffi_mobile_site() {
             hex::encode(Sha256::digest(id.public_key))
         );
     }
-    assert!(pqii_site_identity(input(), (0..96).collect(), 2, None).is_none());
+    assert!(pq_auth_site_identity(input(), (0..96).collect(), 2, None).is_none());
 }

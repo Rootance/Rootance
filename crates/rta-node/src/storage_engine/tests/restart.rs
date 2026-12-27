@@ -7,8 +7,8 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         CollectionPolicy, GuardNode, QvspRequest, RecordInput, SubjectRef, VerifyGuard,
         FORMAL_SLOT, STAGED_SLOT,
     };
-    use rta_core::state_delta::{vetkd_budget_state_key, TAG_APP_COLLECTION, TAG_APP_RECORD};
-    use rta_core::threshold::VetKdPolicy;
+    use rta_core::state_delta::{tkd_budget_state_key, TAG_APP_COLLECTION, TAG_APP_RECORD};
+    use rta_core::threshold::TkdPolicy;
 
     deterministic::Runner::seeded(0x90DB_C001).start(|context| async move {
         let mut chain = make_small_chain(46);
@@ -16,8 +16,8 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         snap.schedule_qvsp(1).unwrap();
         snap.schedule_qvsp_q1(1).unwrap();
         snap.schedule_qvsp_q2(1, true).unwrap();
-        snap.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
-        let budget = vetkd_budget_state_key(&snap.threshold_accounting.master.master_key_id);
+        snap.threshold_accounting.tkd_policy = Some(TkdPolicy::at_height(1).unwrap());
+        let budget = tkd_budget_state_key(&snap.threshold_accounting.master.master_key_id);
         chain.restore_ledger_snapshot(snap).unwrap();
 
         let mut extra_members = Vec::new();
@@ -63,12 +63,12 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             })
             .unwrap();
         chain.committee_epochs.insert(
-            rta_core::committee::ThresholdKeySlot::VetKd,
+            rta_core::committee::ThresholdKeySlot::Tkd,
             rta_core::committee::CommitteeEpochState {
-                key_slot: rta_core::committee::ThresholdKeySlot::VetKd,
+                key_slot: rta_core::committee::ThresholdKeySlot::Tkd,
                 epoch: 1,
                 threshold: 3,
-                public_key_bytes: cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap().into(),
+                public_key_bytes: cbor2::to_canonical_vec(&chain.tkd_mpk).unwrap().into(),
                 members: BTreeMap::from([
                     (1, owner),
                     (2, extra_members[0]),
@@ -150,7 +150,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 pinned_record_key: Some(b"team:key".to_vec().into()),
                 expected_schema_id: Some([1; 32].into()),
             },
-            GuardNode::VetKdSubIdPrefixKey {
+            GuardNode::TkdSubIdPrefixKey {
                 dep_idx: 0,
                 delimiter: b'/',
                 key_delimiter: b':',
@@ -168,7 +168,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         ]);
         let mut docs = reference("docs", 3);
         docs.expected_policy_seq = 2;
-        let (tpk, _) = rta_core::pq_vetkd::generate_transport_keypair(
+        let (tpk, _) = rta_core::pq_tkd::generate_transport_keypair(
             &mut ChaCha20Rng::seed_from_u64(547),
         );
         let txs = vec![
@@ -195,10 +195,10 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                     write: VerifyGuard::owner(owner),
                     revoke_or_delete: None,
                     veto: None,
-                    vetkd_read_guard: Some(read),
+                    tkd_read_guard: Some(read),
                 },
             }),
-            sign(8, SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            sign(8, SystemPrimitivePayload::DeriveTkdIdentityKey {
                 app_read_deps: vec![dep.into()],
                 scope: docs.clone().into(),
                 sub_identity: "team/doc".into(),
@@ -312,14 +312,14 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         // S-04: `VerifiedHead::check_bundle` must accept `threshold_proofs` and reject any truncated Q2 `app_derivation` bundle!
         let (_, mut full_bundle) = reopened
             .threshold_proofs(
-                rta_core::committee::ThresholdKeySlot::VetKd,
+                rta_core::committee::ThresholdKeySlot::Tkd,
                 call.call_id(),
                 None,
             )
             .await
             .unwrap();
         head.check_bundle(
-            rta_core::committee::ThresholdKeySlot::VetKd,
+            rta_core::committee::ThresholdKeySlot::Tkd,
             call.call_id(),
             &full_bundle,
         )
@@ -333,7 +333,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             let saved = full_bundle.remove(&required_q2_key).unwrap();
             assert!(
                 head.check_bundle(
-                    rta_core::committee::ThresholdKeySlot::VetKd,
+                    rta_core::committee::ThresholdKeySlot::Tkd,
                     call.call_id(),
                     &full_bundle,
                 )
@@ -807,7 +807,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                                         write: VerifyGuard::owner(owner),
                                         revoke_or_delete: Some(VerifyGuard::owner(owner)),
                                         veto: None,
-                                        vetkd_read_guard: None,
+                                        tkd_read_guard: None,
                                     },
                                 }],
                                 initial_records: vec![],
@@ -1422,7 +1422,7 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
                                         write: VerifyGuard::owner(val_acct),
                                         revoke_or_delete: Some(VerifyGuard::owner(val_acct)),
                                         veto: None,
-                                        vetkd_read_guard: None,
+                                        tkd_read_guard: None,
                                     },
                                 }],
                                 initial_records: vec![],

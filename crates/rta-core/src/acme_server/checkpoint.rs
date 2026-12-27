@@ -933,7 +933,7 @@ fn checkpoint_is_never_signed_before_the_ledger_is_durable() {
         bind_addr: "127.0.0.1:0".into(),
         data_dir: Some(dir.clone()),
         initial_presig_bundles: 0,
-        vetkd_pool_slots: 16,
+        tkd_pool_slots: 16,
         eager_initial_crls: false,
         mtc_landmark_interval_secs: 0,
         ..GatewayConfig::devnet_local()
@@ -1096,7 +1096,7 @@ fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_che
         bind_addr: "127.0.0.1:0".into(),
         data_dir: Some(dir.clone()),
         initial_presig_bundles: 0,
-        vetkd_pool_slots: 16,
+        tkd_pool_slots: 16,
         eager_initial_crls: false,
         mtc_landmark_interval_secs: 0,
         ..GatewayConfig::devnet_local()

@@ -1,6 +1,6 @@
 # Threshold `ML-DSA-65` Signing: A Practical Guide
 
-> **Language**: English | [简体中文](threshold-mldsa65.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [PQ-vetKD Guide](pq-vetkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Simplex Threshold Protocol](threshold-protocol-21.md) · [RFC-001](multi-node-architecture-rfc.md)
+> **Language**: English | [简体中文](threshold-mldsa65.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [PQ-TKD Guide](pq-tkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Simplex Threshold Protocol](threshold-protocol-21.md) · [RFC-001](multi-node-architecture-rfc.md)
 
 This guide explains how Rootance turns **NIST FIPS 204 `ML-DSA-65`** — the primary post-quantum digital signature standard — into a **decentralized threshold Certificate Authority** without single points of compromise, custom verifier plugins, or secret-key leakage. It is written for software engineers and general technical readers who want clear intuition before diving into lattice math or source code.
 

@@ -1,15 +1,15 @@
 use super::*;
 
 #[test]
-fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
+fn test_tkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
     use crate::committee::{
         compute_mldsa_share_commitment, mldsa_share_to_u64, verify_sign_dispute_proof,
-        CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, VetKdSelfTestAttestation,
+        CommitteeEpochPhase, CommitteeEpochState, ThresholdKeySlot, TkdSelfTestAttestation,
     };
-    use crate::pq_vetkd::{
-        aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
-        generate_transport_keypair, pq_vetkd_encrypt, run_pq_vetkd_dkg_with_ids,
+    use crate::pq_tkd::{
+        aggregate_encrypted_tkd_shares, client_decrypt_with_tkd_share,
+        generate_transport_keypair, pq_tkd_encrypt, run_pq_tkd_dkg_with_ids,
     };
     use crate::ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L};
     use crate::shamir::{inv_mod_q, lagrange_coefficients, setup_pairwise_prf_network};
@@ -25,7 +25,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let proposer = AccountId::GATEWAY_PROPOSER;
 
     // ---------------------------------------------------------------------
-    // PART 1: Full PQ-vetKD (52-bit Q_C) On-Chain Plonky3 Resharing (2-of-4 -> 3-of-4)
+    // PART 1: Full PQ-TKD (52-bit Q_C) On-Chain Plonky3 Resharing (2-of-4 -> 3-of-4)
     // ---------------------------------------------------------------------
     let mut signers = Vec::new();
     for idx in 1..=5u8 {
@@ -63,14 +63,14 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     }
     let _ = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
 
-    // Boot epoch 1 (3-of-4) PQ-vetKD DKG and encrypt a secret BEFORE resharing!
+    // Boot epoch 1 (3-of-4) PQ-TKD DKG and encrypt a secret BEFORE resharing!
     let prf1 = setup_pairwise_prf_network(4, &mut rng);
     let (mpk1, reps1) =
-        run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 4, &prf1, &mut rng).unwrap();
-    let secret_msg = b"QNT-M2-VetKD-Post-Reshare-Continuity-Secret!";
+        run_pq_tkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 4, &prf1, &mut rng).unwrap();
+    let secret_msg = b"QNT-M2-TKD-Post-Reshare-Continuity-Secret!";
     let scope = "qtn-m2-test-scope";
     let identity = "alice:vault";
-    let ct_before_reshare = pq_vetkd_encrypt(&mpk1, scope, identity, secret_msg, &mut rng);
+    let ct_before_reshare = pq_tkd_encrypt(&mpk1, scope, identity, secret_msg, &mut rng);
     let mpk_cbor = cbor2::to_canonical_vec(&mpk1).unwrap();
 
     let vk_comms1: BTreeMap<NodeId, ByteArray<32>> = (1..=4u32)
@@ -85,7 +85,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     chain
         .bootstrap_committee_epoch(CommitteeEpochState {
             transport_keys: BTreeMap::new(),
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 3,
             public_key_bytes: ByteBuf::from(mpk_cbor.clone()),
@@ -98,7 +98,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         })
         .unwrap();
 
-    // Propose 2-of-4 -> 3-of-4 VetKd rotation onto {s1, s2, s4, s5} (including non-contiguous NodeId = 25 > 20!).
+    // Propose 2-of-4 -> 3-of-4 Tkd rotation onto {s1, s2, s4, s5} (including non-contiguous NodeId = 25 > 20!).
     let target_idx = [(1u32, 0usize), (2, 1), (4, 3), (25, 4)];
     let target_members: BTreeMap<NodeId, AccountId> = target_idx
         .iter()
@@ -114,7 +114,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         signers[0].7,
         SystemPrimitivePayload::ProposeCommitteeRotation {
             consent: None,
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             target_members: target_members.clone(),
             new_threshold: 3,
         },
@@ -125,7 +125,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let _ = chain
         .produce_and_finalize_block(proposer, vec![prop])
         .unwrap();
-    let rotation_id = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+    let rotation_id = chain.committee_epochs[&ThresholdKeySlot::Tkd]
         .pending_reshare
         .as_ref()
         .unwrap()
@@ -137,7 +137,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let mut vk_cts: BTreeMap<(NodeId, NodeId), Vec<u8>> = BTreeMap::new();
     let mut deal_txs = Vec::new();
     for (si, did) in [(0usize, 1u32), (1usize, 2u32), (2usize, 3u32)] {
-        let dealt = crate::pq_vetkd::deal_mp12_reshare_subshares(
+        let dealt = crate::pq_tkd::deal_mp12_reshare_subshares(
             &rotation_id,
             &reps1[&did],
             2,
@@ -149,7 +149,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         // Verify on-chain deterministic complaint replay accepts valid ciphertext and rejects tampered seed:
         let first_rid = target_idx[0].0;
         let first_ek = &target_kem_eks[&first_rid];
-        assert!(crate::pq_vetkd::replay_mp12_subshare_complaint(
+        assert!(crate::pq_tkd::replay_mp12_subshare_complaint(
             &rotation_id,
             2,
             did,
@@ -163,7 +163,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         .unwrap());
         let mut bad_seed = dealt.kem_seeds[&first_rid];
         bad_seed[0] ^= 0xFF;
-        assert!(!crate::pq_vetkd::replay_mp12_subshare_complaint(
+        assert!(!crate::pq_tkd::replay_mp12_subshare_complaint(
             &rotation_id,
             2,
             did,
@@ -186,7 +186,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             s.7,
             SystemPrimitivePayload::SubmitReshareDealing {
                 rotation_id,
-                key_slot: ThresholdKeySlot::VetKd,
+                key_slot: ThresholdKeySlot::Tkd,
                 target_epoch: 2,
                 dealer_id: did,
                 subshare_commitments: dealt.subshare_commitments.clone(),
@@ -200,7 +200,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     }
     let _ = chain.produce_and_finalize_block(proposer, deal_txs).unwrap();
 
-    let cw_dl = match chain.committee_epochs[&ThresholdKeySlot::VetKd]
+    let cw_dl = match chain.committee_epochs[&ThresholdKeySlot::Tkd]
         .pending_reshare
         .as_ref()
         .unwrap()
@@ -218,7 +218,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         signers[0].7,
         SystemPrimitivePayload::AdvanceResharePhase {
             rotation_id,
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
         },
         Some(&signers[0].2),
         None,
@@ -228,20 +228,20 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
 
     // Phase 3: all 4 new members decrypt via ML-KEM-768, accumulate Lagrange sum mod Q_MP12
     // into their REAL new Module-MP12 vaults, round-trip through format-v23 vault bytes, prove
-    // `112 x 4,096` `VetKdExtractShareAir` accumulation proofs, and commit `C_j^(2)`!
-    let q_dealers = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+    // `112 x 4,096` `TkdExtractShareAir` accumulation proofs, and commit `C_j^(2)`!
+    let q_dealers = chain.committee_epochs[&ThresholdKeySlot::Tkd]
         .pending_reshare
         .as_ref()
         .unwrap()
         .qualified_dealers
         .clone();
-    let d_snap = chain.committee_epochs[&ThresholdKeySlot::VetKd]
+    let d_snap = chain.committee_epochs[&ThresholdKeySlot::Tkd]
         .pending_reshare
         .as_ref()
         .unwrap()
         .dealings
         .clone();
-    let lams_mp12 = crate::pq_vetkd::lagrange_mp12_at_zero(&q_dealers).unwrap();
+    let lams_mp12 = crate::pq_tkd::lagrange_mp12_at_zero(&q_dealers).unwrap();
 
     let mut accumulated_r_shares = BTreeMap::new();
     let mut per_recv_yr: BTreeMap<NodeId, BTreeMap<NodeId, Vec<u8>>> = BTreeMap::new();
@@ -254,7 +254,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         for &did in &q_dealers {
             let d_com = *d_snap[&did].subshare_commitments[&rid];
             let ct_dig = *d_snap[&did].ciphertext_digests[&rid];
-            let (r_sub, yr_sub, trap_com) = crate::pq_vetkd::decrypt_mp12_reshare_subshare(
+            let (r_sub, yr_sub, trap_com) = crate::pq_tkd::decrypt_mp12_reshare_subshare(
                 &rotation_id,
                 2,
                 did,
@@ -288,7 +288,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let target_ids_vec: Vec<NodeId> = target_idx.iter().map(|&(id, _)| id).collect();
     let prf2 = crate::shamir::setup_pairwise_prf_network_for_ids(&target_ids_vec, &mut rng);
     let (mpk2, mut vk_reps2) =
-        crate::pq_vetkd::finalize_mp12_reshared_epoch_from_accumulated_trapdoors(
+        crate::pq_tkd::finalize_mp12_reshared_epoch_from_accumulated_trapdoors(
             &mpk1,
             q_dealers.len(),
             2,
@@ -312,7 +312,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let mut prepared_coms = BTreeMap::new();
     for &(rid, _) in &target_idx {
         let new_rep = vk_reps2.get_mut(&rid).unwrap();
-        let com = crate::pq_vetkd::prepare_mp12_reshare_selftest_slot(
+        let com = crate::pq_tkd::prepare_mp12_reshare_selftest_slot(
             &rotation_id,
             new_rep,
             &mut rng,
@@ -329,7 +329,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         for &(att_id, att_si) in &target_idx[..3] {
             attestations.insert(
                 att_id,
-                crate::pq_vetkd::sign_mp12_reshare_anchor_attestation(
+                crate::pq_tkd::sign_mp12_reshare_anchor_attestation(
                     &rotation_id,
                     2,
                     &mpk1.mpk_digest,
@@ -340,7 +340,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
                 .unwrap(),
             );
         }
-        let (ncom, acc_prf) = crate::pq_vetkd::prove_mp12_reshare_accumulate(
+        let (ncom, acc_prf) = crate::pq_tkd::prove_mp12_reshare_accumulate(
             &rotation_id,
             new_rep,
             per_recv_yr.remove(&rid).unwrap(),
@@ -357,7 +357,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             let mut other = mpk1.clone();
             other.mpk_digest[0] ^= 1;
             assert_eq!(
-                crate::pq_vetkd::verify_mp12_reshare_accumulate(
+                crate::pq_tkd::verify_mp12_reshare_accumulate(
                     &other,
                     &rotation_id,
                     2,
@@ -372,12 +372,12 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             );
             // P0 #2 regression: under-threshold roster anchor attestations must be rejected
             // so a unilateral receiver cannot commit a `ker(A_0)`-shifted `Z_R`.
-            let mut under_att: crate::pq_vetkd::VetKdMp12ReshareAccProofV3 =
+            let mut under_att: crate::pq_tkd::TkdMp12ReshareAccProofV3 =
                 cbor2::from_slice(&acc_prf).unwrap();
             under_att.roster_anchor_attestations.pop_last();
             let under_bytes = cbor2::to_canonical_vec(&under_att).unwrap();
             assert_eq!(
-                crate::pq_vetkd::verify_mp12_reshare_accumulate(
+                crate::pq_tkd::verify_mp12_reshare_accumulate(
                     &mpk1,
                     &rotation_id,
                     2,
@@ -392,7 +392,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             );
             // P0 #1 regression: mutating `zr_packed` without re-proving MUST fail Fiat-Shamir
             // even after recomputing `new_share_commitment` and re-signing attestations.
-            let mut forged: crate::pq_vetkd::VetKdMp12ReshareAccProofV3 =
+            let mut forged: crate::pq_tkd::TkdMp12ReshareAccProofV3 =
                 cbor2::from_slice(&acc_prf).unwrap();
             forged.new_public_anchor.zr_packed[0] ^= 1;
             let forged_com = forged.new_public_anchor.anchor_commitment(2, rid).unwrap();
@@ -400,7 +400,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             for &(att_id, att_si) in &target_idx[..3] {
                 forged.roster_anchor_attestations.insert(
                     att_id,
-                    crate::pq_vetkd::sign_mp12_reshare_anchor_attestation(
+                    crate::pq_tkd::sign_mp12_reshare_anchor_attestation(
                         &rotation_id,
                         2,
                         &mpk1.mpk_digest,
@@ -413,7 +413,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             }
             let forged_bytes = cbor2::to_canonical_vec(&forged).unwrap();
             assert!(
-                crate::pq_vetkd::verify_mp12_reshare_accumulate(
+                crate::pq_tkd::verify_mp12_reshare_accumulate(
                     &mpk1,
                     &rotation_id,
                     2,
@@ -427,12 +427,12 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             );
         }
         // Round-trip through v23 vault binary format and verify every secret opening (`V14`/`Z07`):
-        let vault_bytes = crate::committee::vetkd_share_to_vault_bytes(new_rep);
+        let vault_bytes = crate::committee::tkd_share_to_vault_bytes(new_rep);
         let verified_com =
-            crate::committee::compute_vetkd_vault_bytes_share_commitment(2, rid, &vault_bytes)
+            crate::committee::compute_tkd_vault_bytes_share_commitment(2, rid, &vault_bytes)
                 .unwrap();
         assert_eq!(verified_com, ncom);
-        let reloaded = crate::committee::vetkd_share_from_vault_bytes(
+        let reloaded = crate::committee::tkd_share_from_vault_bytes(
             rid,
             2,
             &mpk2,
@@ -449,7 +449,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             s.7,
             SystemPrimitivePayload::CommitResharedEpoch {
                 rotation_id,
-                key_slot: ThresholdKeySlot::VetKd,
+                key_slot: ThresholdKeySlot::Tkd,
                 target_epoch: 2,
                 receiver_id: rid,
                 new_share_commitment: ByteArray::new(ncom),
@@ -466,7 +466,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     // ciphertext using unconsumed physical slot 0 from their REAL accumulated vaults!
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let new_quorum = [1u32, 4u32, 25u32];
-    let (delta_z_packed, _) = crate::pq_vetkd::run_quorum_distributed_sample_g(
+    let (delta_z_packed, _) = crate::pq_tkd::run_quorum_distributed_sample_g(
         &vk_reps2,
         &new_quorum,
         1,
@@ -479,7 +479,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let enc_shares: Vec<_> = new_quorum
         .iter()
         .map(|&id| {
-            let sh = crate::pq_vetkd::replica_prove_standalone_vetkd_share_with_delta(
+            let sh = crate::pq_tkd::replica_prove_standalone_tkd_share_with_delta(
                 &vk_reps2[&id],
                 &new_quorum,
                 1,
@@ -492,12 +492,12 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
                 &mut rng,
             )
             .unwrap();
-            let exp_com = *chain.committee_epochs[&ThresholdKeySlot::VetKd]
+            let exp_com = *chain.committee_epochs[&ThresholdKeySlot::Tkd]
                 .pending_reshare
                 .as_ref()
                 .unwrap()
                 .new_share_commitments[&id];
-            crate::pq_vetkd::verify_replica_vetkd_share_proof_with_delta(
+            crate::pq_tkd::verify_replica_tkd_share_proof_with_delta(
                 &mpk2,
                 2,
                 &exp_com,
@@ -514,13 +514,13 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
             sh
         })
         .collect();
-    let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
-    let recovered = client_decrypt_with_vetkd_share(&mpk2, &tsk, &ct_before_reshare, &agg)
-        .expect("new reshared 3-of-4 PQ-vetKD committee must decrypt epoch-1 ciphertext");
+    let agg = aggregate_encrypted_tkd_shares(&enc_shares, 3).unwrap();
+    let recovered = client_decrypt_with_tkd_share(&mpk2, &tsk, &ct_before_reshare, &agg)
+        .expect("new reshared 3-of-4 PQ-TKD committee must decrypt epoch-1 ciphertext");
     assert_eq!(recovered, secret_msg);
 
-    // Activate epoch 2 via VetKdSelfTestAttestation (reject under-threshold < 3, accept 3 valid).
-    let vk_digest = *chain.committee_epochs[&ThresholdKeySlot::VetKd]
+    // Activate epoch 2 via TkdSelfTestAttestation (reject under-threshold < 3, accept 3 valid).
+    let vk_digest = *chain.committee_epochs[&ThresholdKeySlot::Tkd]
         .pending_reshare
         .as_ref()
         .unwrap()
@@ -529,11 +529,11 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     for &(rid, r_si) in &[(1u32, 0usize), (4u32, 3usize)] {
         cosigs.insert(
             rid,
-            VetKdSelfTestAttestation::sign_member(2, &vk_digest, &mpk_cbor, &signers[r_si].4)
+            TkdSelfTestAttestation::sign_member(2, &vk_digest, &mpk_cbor, &signers[r_si].4)
                 .unwrap(),
         );
     }
-    let short_att = cbor2::to_canonical_vec(&VetKdSelfTestAttestation {
+    let short_att = cbor2::to_canonical_vec(&TkdSelfTestAttestation {
         cosignatures: cosigs.clone(),
     })
     .unwrap();
@@ -543,7 +543,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         signers[0].7,
         SystemPrimitivePayload::ActivateResharedEpoch {
             rotation_id,
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             target_epoch: 2,
             test_msg_sig: ByteBuf::from(short_att),
         },
@@ -557,9 +557,9 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
 
     cosigs.insert(
         25,
-        VetKdSelfTestAttestation::sign_member(2, &vk_digest, &mpk_cbor, &signers[4].4).unwrap(),
+        TkdSelfTestAttestation::sign_member(2, &vk_digest, &mpk_cbor, &signers[4].4).unwrap(),
     );
-    let ok_att = cbor2::to_canonical_vec(&VetKdSelfTestAttestation {
+    let ok_att = cbor2::to_canonical_vec(&TkdSelfTestAttestation {
         cosignatures: cosigs,
     })
     .unwrap();
@@ -569,7 +569,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         signers[0].7,
         SystemPrimitivePayload::ActivateResharedEpoch {
             rotation_id,
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             target_epoch: 2,
             test_msg_sig: ByteBuf::from(ok_att),
         },
@@ -577,7 +577,7 @@ fn test_vetkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
         None,
     );
     let _ = chain.produce_and_finalize_block(proposer, vec![ok_act]).unwrap();
-    assert_eq!(chain.committee_epochs[&ThresholdKeySlot::VetKd].epoch, 2);
+    assert_eq!(chain.committee_epochs[&ThresholdKeySlot::Tkd].epoch, 2);
 
     // ---------------------------------------------------------------------
     // PART 2: On-Demand `SignDisputeAir` Closes Share-Tampering Attribution!

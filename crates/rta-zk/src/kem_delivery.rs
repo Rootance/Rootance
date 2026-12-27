@@ -19,7 +19,7 @@
 //! the cheating dealer or the false complainant with zero ambiguity.
 
 use crate::poseidon::{
-    compute_subshare_commitment, ShareProfile, MLDSA_COEFFS, Q_MLDSA, Q_VETKD, VETKD_COEFFS,
+    compute_subshare_commitment, ShareProfile, MLDSA_COEFFS, Q_MLDSA, Q_TKD, TKD_COEFFS,
 };
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -38,8 +38,8 @@ pub const ML_KEM_768_CT_BYTES: usize = ml_kem_768::CT_LEN;
 pub const AEAD_TAG_BYTES: usize = 16;
 /// Packed `ML-DSA-65` sub-share byte length (`1,280 * 23 / 8 = 3,680 B`).
 pub const MLDSA_PACKED_SHARE_BYTES: usize = MLDSA_COEFFS * 23 / 8;
-/// Packed `PQ-vetKD` sub-share byte length (`5,120 * 52 / 8 = 33,280 B`).
-pub const VETKD_PACKED_SHARE_BYTES: usize = VETKD_COEFFS * 52 / 8;
+/// Packed `PQ-TKD` sub-share byte length (`5,120 * 52 / 8 = 33,280 B`).
+pub const TKD_PACKED_SHARE_BYTES: usize = TKD_COEFFS * 52 / 8;
 
 /// Generates a deterministic FIPS 203 `ML-KEM-768` keypair `(ek_bytes, dk_bytes)` from `(d, z)`.
 pub fn ml_kem_768_keygen_from_seed(
@@ -142,21 +142,21 @@ pub fn unpack_mldsa_plaintext(bytes: &[u8]) -> Result<(Vec<u64>, [u8; 32]), Stri
     Ok((coeffs, salt))
 }
 
-/// Bit-packs `5,120` canonical 52-bit `PQ-vetKD` coefficients + 32-byte salt into `33,312 B`.
-pub fn pack_vetkd_plaintext(coeffs: &[u64], salt: &[u8; 32]) -> Result<Vec<u8>, String> {
-    if coeffs.len() != VETKD_COEFFS {
+/// Bit-packs `5,120` canonical 52-bit `PQ-TKD` coefficients + 32-byte salt into `33,312 B`.
+pub fn pack_tkd_plaintext(coeffs: &[u64], salt: &[u8; 32]) -> Result<Vec<u8>, String> {
+    if coeffs.len() != TKD_COEFFS {
         return Err(format!(
-            "INVALID_VETKD_COEFF_LEN: expected {}, got {}",
-            VETKD_COEFFS,
+            "INVALID_TKD_COEFF_LEN: expected {}, got {}",
+            TKD_COEFFS,
             coeffs.len()
         ));
     }
-    let mut out = Vec::with_capacity(VETKD_PACKED_SHARE_BYTES + 32);
+    let mut out = Vec::with_capacity(TKD_PACKED_SHARE_BYTES + 32);
     for pair in coeffs.chunks_exact(2) {
         let c0 = pair[0];
         let c1 = pair[1];
-        if c0 >= Q_VETKD || c1 >= Q_VETKD {
-            return Err("NON_CANONICAL_VETKD_COEFF".into());
+        if c0 >= Q_TKD || c1 >= Q_TKD {
+            return Err("NON_CANONICAL_TKD_COEFF".into());
         }
         // Pack 2 x 52 bits = 104 bits = 13 bytes little-endian.
         let v = (c0 as u128) | ((c1 as u128) << 52);
@@ -164,42 +164,42 @@ pub fn pack_vetkd_plaintext(coeffs: &[u64], salt: &[u8; 32]) -> Result<Vec<u8>, 
         out.extend_from_slice(&le[..13]);
     }
     out.extend_from_slice(salt);
-    debug_assert_eq!(out.len(), VETKD_PACKED_SHARE_BYTES + 32);
+    debug_assert_eq!(out.len(), TKD_PACKED_SHARE_BYTES + 32);
     Ok(out)
 }
 
-/// Unpacks `33,312 B` into `5,120` strictly canonical `< Q_VETKD` coefficients and a 32-byte salt.
-pub fn unpack_vetkd_plaintext(bytes: &[u8]) -> Result<(Vec<u64>, [u8; 32]), String> {
-    if bytes.len() != VETKD_PACKED_SHARE_BYTES + 32 {
+/// Unpacks `33,312 B` into `5,120` strictly canonical `< Q_TKD` coefficients and a 32-byte salt.
+pub fn unpack_tkd_plaintext(bytes: &[u8]) -> Result<(Vec<u64>, [u8; 32]), String> {
+    if bytes.len() != TKD_PACKED_SHARE_BYTES + 32 {
         return Err(format!(
-            "INVALID_VETKD_PLAINTEXT_LEN: expected {}, got {}",
-            VETKD_PACKED_SHARE_BYTES + 32,
+            "INVALID_TKD_PLAINTEXT_LEN: expected {}, got {}",
+            TKD_PACKED_SHARE_BYTES + 32,
             bytes.len()
         ));
     }
-    let mut coeffs = Vec::with_capacity(VETKD_COEFFS);
+    let mut coeffs = Vec::with_capacity(TKD_COEFFS);
     let mask = (1u128 << 52) - 1;
-    for chunk in bytes[..VETKD_PACKED_SHARE_BYTES].chunks_exact(13) {
+    for chunk in bytes[..TKD_PACKED_SHARE_BYTES].chunks_exact(13) {
         let mut le = [0u8; 16];
         le[..13].copy_from_slice(chunk);
         let v = u128::from_le_bytes(le);
         let c0 = (v & mask) as u64;
         let c1 = ((v >> 52) & mask) as u64;
-        if c0 >= Q_VETKD || c1 >= Q_VETKD {
-            return Err("NON_CANONICAL_VETKD_COEFF".into());
+        if c0 >= Q_TKD || c1 >= Q_TKD {
+            return Err("NON_CANONICAL_TKD_COEFF".into());
         }
         coeffs.push(c0);
         coeffs.push(c1);
     }
     let mut salt = [0u8; 32];
-    salt.copy_from_slice(&bytes[VETKD_PACKED_SHARE_BYTES..]);
+    salt.copy_from_slice(&bytes[TKD_PACKED_SHARE_BYTES..]);
     Ok((coeffs, salt))
 }
 
 pub fn expected_ciphertext_len(profile: ShareProfile) -> usize {
     let pt_len = match profile {
         ShareProfile::MlDsa65 => MLDSA_PACKED_SHARE_BYTES + 32,
-        ShareProfile::VetKd => VETKD_PACKED_SHARE_BYTES + 32,
+        ShareProfile::Tkd => TKD_PACKED_SHARE_BYTES + 32,
     };
     ML_KEM_768_CT_BYTES + pt_len + AEAD_TAG_BYTES
 }
@@ -257,7 +257,7 @@ pub fn encrypt_subshare_deterministic(
 
     let mut plaintext = match profile {
         ShareProfile::MlDsa65 => pack_mldsa_plaintext(coeffs, salt)?,
-        ShareProfile::VetKd => pack_vetkd_plaintext(coeffs, salt)?,
+        ShareProfile::Tkd => pack_tkd_plaintext(coeffs, salt)?,
     };
 
     let (ssk, kem_ct) = ek.encaps_from_seed(kem_seed_m);
@@ -360,7 +360,7 @@ pub fn decrypt_and_verify_subshare(
 
     let unpacked = match profile {
         ShareProfile::MlDsa65 => unpack_mldsa_plaintext(&plaintext),
-        ShareProfile::VetKd => unpack_vetkd_plaintext(&plaintext),
+        ShareProfile::Tkd => unpack_tkd_plaintext(&plaintext),
     };
     plaintext.zeroize();
     let (mut coeffs, mut salt) = unpacked?;
@@ -456,7 +456,7 @@ pub fn replay_subshare_complaint(
 
     let unpacked = match profile {
         ShareProfile::MlDsa65 => unpack_mldsa_plaintext(&plaintext),
-        ShareProfile::VetKd => unpack_vetkd_plaintext(&plaintext),
+        ShareProfile::Tkd => unpack_tkd_plaintext(&plaintext),
     };
     plaintext.zeroize();
     let Ok((mut coeffs, mut salt)) = unpacked else {
@@ -674,13 +674,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ml_kem_768_delivery_and_dispute_replay_mldsa_and_vetkd() {
+    fn ml_kem_768_delivery_and_dispute_replay_mldsa_and_tkd() {
         let (ek, dk) = ml_kem_768_keygen_from_seed([0x11u8; 32], [0x22u8; 32]);
         assert!(validate_ml_kem_768_ek(&ek).is_ok());
 
         for (slot, profile, modulus) in [
             (2u8, ShareProfile::MlDsa65, Q_MLDSA),
-            (3u8, ShareProfile::VetKd, Q_VETKD),
+            (3u8, ShareProfile::Tkd, Q_TKD),
         ] {
             let coeffs: Vec<u64> = (0..profile.num_coeffs())
                 .map(|i| ((i as u64).wrapping_mul(1_000_003).wrapping_add(17)) % modulus)

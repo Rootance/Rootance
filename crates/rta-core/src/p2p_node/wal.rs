@@ -3,28 +3,28 @@ use super::*;
 pub(super) fn compact_wal_tombstones_atomic(
     path: &PathBuf,
     bundles: &BTreeSet<u64>,
-    vetkd_sessions: &BTreeSet<u64>,
-    vetkd_slots: &BTreeSet<(u64, u64)>,
+    tkd_sessions: &BTreeSet<u64>,
+    tkd_slots: &BTreeSet<(u64, u64)>,
 ) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".compact.tmp");
     let tmp_path = PathBuf::from(tmp);
     let mut buf = String::with_capacity(
-        (bundles.len() + vetkd_sessions.len() + vetkd_slots.len()).saturating_mul(20),
+        (bundles.len() + tkd_sessions.len() + tkd_slots.len()).saturating_mul(20),
     );
     for &bid in bundles {
         buf.push_str("B:");
         buf.push_str(&bid.to_string());
         buf.push('\n');
     }
-    for &(ep, sl) in vetkd_slots {
+    for &(ep, sl) in tkd_slots {
         buf.push_str("VS:");
         buf.push_str(&ep.to_string());
         buf.push(':');
         buf.push_str(&sl.to_string());
         buf.push('\n');
     }
-    for &sid in vetkd_sessions {
+    for &sid in tkd_sessions {
         buf.push_str("V:");
         buf.push_str(&sid.to_string());
         buf.push('\n');
@@ -96,8 +96,8 @@ pub fn load_wal_tombstones(
     })?;
 
     let mut bundles = BTreeSet::new();
-    let mut vetkd_sessions = BTreeSet::new();
-    let mut vetkd_slots = BTreeSet::new();
+    let mut tkd_sessions = BTreeSet::new();
+    let mut tkd_slots = BTreeSet::new();
     let trimmed_eof = text.strip_suffix('\n').unwrap_or(text);
     let mut raw_line_count = 0usize;
     for (idx, raw_line) in trimmed_eof.split('\n').enumerate() {
@@ -139,7 +139,7 @@ pub fn load_wal_tombstones(
         } else if let Some(rest) = line.strip_prefix("VS:") {
             let Some((ep_s, sl_s)) = rest.split_once(':') else {
                 return Err(format!(
-                    "WAL_CORRUPT_RECORD: {}:{} malformed vetKD slot tombstone '{}'",
+                    "WAL_CORRUPT_RECORD: {}:{} malformed TKD slot tombstone '{}'",
                     path.display(),
                     line_no,
                     line
@@ -147,23 +147,23 @@ pub fn load_wal_tombstones(
             };
             let (Ok(ep), Ok(sl)) = (ep_s.parse::<u64>(), sl_s.parse::<u64>()) else {
                 return Err(format!(
-                    "WAL_CORRUPT_RECORD: {}:{} non-integer vetKD slot tombstone '{}'",
+                    "WAL_CORRUPT_RECORD: {}:{} non-integer TKD slot tombstone '{}'",
                     path.display(),
                     line_no,
                     line
                 ));
             };
-            vetkd_slots.insert((ep, sl));
+            tkd_slots.insert((ep, sl));
         } else if let Some(rest) = line.strip_prefix("V:") {
             let Ok(sid) = rest.parse::<u64>() else {
                 return Err(format!(
-                    "WAL_CORRUPT_RECORD: {}:{} non-integer vetKD session tombstone '{}'",
+                    "WAL_CORRUPT_RECORD: {}:{} non-integer TKD session tombstone '{}'",
                     path.display(),
                     line_no,
                     line
                 ));
             };
-            vetkd_sessions.insert(sid);
+            tkd_sessions.insert(sid);
         } else {
             return Err(format!(
                 "WAL_CORRUPT_RECORD: {}:{} unrecognized record '{}'",
@@ -173,11 +173,11 @@ pub fn load_wal_tombstones(
             ));
         }
     }
-    let deduplicated_total = bundles.len() + vetkd_sessions.len() + vetkd_slots.len();
+    let deduplicated_total = bundles.len() + tkd_sessions.len() + tkd_slots.len();
     if raw_line_count > WAL_COMPACT_MIN_LINES && raw_line_count > deduplicated_total + 512 {
-        compact_wal_tombstones_atomic(path, &bundles, &vetkd_sessions, &vetkd_slots)?;
+        compact_wal_tombstones_atomic(path, &bundles, &tkd_sessions, &tkd_slots)?;
     }
-    Ok((bundles, vetkd_sessions, vetkd_slots))
+    Ok((bundles, tkd_sessions, tkd_slots))
 }
 
 pub(super) fn append_wal_tombstone(path: &PathBuf, entry: &str) -> Result<(), String> {
@@ -217,12 +217,12 @@ pub(super) fn append_wal_tombstone(path: &PathBuf, entry: &str) -> Result<(), St
     Ok(())
 }
 
-/// Hard cap on vetKD derivations a replica serves under one key share (counted from the
+/// Hard cap on TKD derivations a replica serves under one key share (counted from the
 /// fsynced WAL tombstones, so it survives restarts). This is an OPERATIONAL limit that forces key
 /// rotation; it is NOT a security proof: the ciphertext ZK proof is relaxed (it only bounds the
 /// encryption randomness far above honest values) and the smudging margin has not been formally
-/// analysed, so treat vetKD as experimental.
-pub const MAX_VETKD_DERIVATIONS_PER_KEY: usize = 1 << 20;
+/// analysed, so treat TKD as experimental.
+pub const MAX_TKD_DERIVATIONS_PER_KEY: usize = 1 << 20;
 
 /// Coordinator RPC nonces more than this far below the highest accepted nonce are rejected as
 /// stale, so each replica remembers a BOUNDED set of recent nonces (the coordinator allocates

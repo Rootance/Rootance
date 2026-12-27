@@ -14,12 +14,12 @@
 
 1. **门限后量子 PKI（`ML-DSA-65`）**：根 CA 签名须满 16 个独立节点中的至少 11 方协作，签发 CA 与密钥派生委员会采用 9-of-13 门限，根私钥从不在任何单点密钥库中完整拼合。
 2. **默克尔树证书（`IETF PLANTS MTC`）**：高度 8 分片默克尔透明日志结合独立镜像共签地标，在 1 亿张活跃证书规模下仍可提供不足 `1 KB`（约 `960 B`）的微秒级离线包含证明，并支持无门槛优先紧急吊销。
-3. **离线按身份密钥派生（`Module-MP12 PQ-vetKD`）**：发送方仅凭主公钥即可在约 `52 μs` 内离线完成加密；合法身份持有人通过盲化传输密钥提取派生分片，全程无中心化私钥托管。
+3. **离线按身份密钥派生（`Module-MP12 PQ-TKD`）**：发送方仅凭主公钥即可在约 `52 μs` 内离线完成加密；合法身份持有人通过盲化传输密钥提取派生分片，全程无中心化私钥托管。
 4. **可信时间与可验证应用状态**依托 2 秒 BFT 物理时隙，支持文档时间戳（`PQ TSA`）、UTC 公开时间锁（`tlock`）与应用记录（`QVSP`）。在多主机网络中，客户端验证地标后，可为其覆盖的区块请求紧凑的 CBOR 时间戳证明。本地演示返回的 JSON 凭证体积更大。
 
 ## 双轨信任根架构
 
-- **Track B（应用与智能体原生根）**：应用与基础设施直接锚定 Rootance 信任根，用于微服务双向 `mTLS`、AI 智能体身份（`PQ-ICCSA`）、`PQ-vetKD` 机密派生与 `QVSP` 状态核验。
+- **Track B（应用与智能体原生根）**：应用与基础设施直接锚定 Rootance 信任根，用于微服务双向 `mTLS`、AI 智能体身份（`PQ-ICCSA`）、`PQ-TKD` 机密派生与 `QVSP` 状态核验。
 - **Track A（公共 WebPKI 浏览器根 — 入根前原型）**：遵循 RFC 8555 ACME v2 与 IETF PLANTS MTC 规范，待完成认证 FIPS 140-3 Level 3 HSM 密钥仪式与第三方独立审计后推进浏览器根计划准入。
 
 ## 公开文档索引
@@ -28,7 +28,7 @@
 - 协议与密码学蓝图：`https://github.com/Rootance/rootance/blob/main/docs/blueprint.zh-CN.md`
 - 主密钥门限托管通俗科普：`https://github.com/Rootance/rootance/blob/main/docs/master-key-custody-explained.zh-CN.md`
 - 默克尔树证书（MTC）：`https://github.com/Rootance/rootance/blob/main/docs/merkle-tree-certificates.zh-CN.md`
-- 离线 Module-MP12 PQ-vetKD：`https://github.com/Rootance/rootance/blob/main/docs/pq-vetkd.zh-CN.md`
+- 离线 Module-MP12 PQ-TKD：`https://github.com/Rootance/rootance/blob/main/docs/pq-tkd.zh-CN.md`
 - 可信时间与随机信标：`https://github.com/Rootance/rootance/blob/main/docs/trusted-time-and-randomness-beacon.zh-CN.md`
 - 可验证应用状态层（QVSP）：`https://github.com/Rootance/rootance/blob/main/docs/qvsp.zh-CN.md`
 - 生态治理与主体权责：`https://github.com/Rootance/rootance/blob/main/docs/governance-and-roles.zh-CN.md`

@@ -135,7 +135,7 @@ fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
     let mut corrupt: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
     corrupt.staking_rewards.validator_carry_uqtn += 1;
     let (mut chain2, _) = boot_headless_test_chain();
-    chain2.vetkd_mpk = chain.vetkd_mpk.clone();
+    chain2.tkd_mpk = chain.tkd_mpk.clone();
     let h2 = chain2.height;
     assert!(chain2
         .restore_ledger_snapshot(corrupt)

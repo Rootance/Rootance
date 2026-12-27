@@ -1,6 +1,6 @@
 # `rta-mpc`
 
-Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack threshold FIPS 204 `ML-DSA-65` and Module-MP12 `PQ-vetKD` trapdoor keygen/resharing in **Rootance** (`github.com/Rootance/rootance`).
+Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack threshold FIPS 204 `ML-DSA-65` and Module-MP12 `PQ-TKD` trapdoor keygen/resharing in **Rootance** (`github.com/Rootance/rootance`).
 
 `rta-mpc` eliminates all trusted-dealer, plaintext-aggregator, `IdealFunctionality`, and ring-Pedersen assumptions from `ML-DSA-65` key generation, offline 16-slot nonce preprocessing, online private rejection sampling, and Module-MP12 trapdoor DKG/resharing—with **zero TEE / SGX / Nitro / vendor hardware dependencies**.
 
@@ -16,7 +16,7 @@ Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack t
   - Extended Sacrificing & Cut-and-Choose `daBit` compiler (~`4.0` core `Fq6` triples per `daBit` at `f = 4`), unbiased 25-plane 16-slot pre-signature pipeline (`PreSigBundleManifestV3`, zero `w_0` pre-filter bias, `~19.6%` per-slot / `~97%` single-bundle hit rate).
 - **Pre-Open `dZK`/MAC Gate & Zero-`z`-Leakage Fault-Isolated Online Signing (`online`, `active`)**:
   - Evaluates all four FIPS 204 rejection predicates privately inside malicious-secure bit-sliced MPC (`opened_z_slots == 1`; rejected slots NEVER open `z` or `v_pub` and immediately `Zeroize`). Unresponsive peers trigger non-slashable `ExcludeSilent` liveness retry, while active broadcast equivocation or share poisoning freezes before `OpenWinner` and emits verifiable `Equivocation` / zero-`z`-leakage `ZkSignDisputeProofV4` `InvalidShare` evidence.
-- **Dynamic `ML-DSA-65` & Module-MP12 Trapdoor DKG / Resharing (`dkg`, `vetkd_trapdoor_dkg`)**:
+- **Dynamic `ML-DSA-65` & Module-MP12 Trapdoor DKG / Resharing (`dkg`, `tkd_trapdoor_dkg`)**:
   - `run_profile_p2_dkg_for_ids` (`Poseidon2KoalaBear` share commitments, arbitrary `NodeId > 20`) and Schur-complement `12 × 12` Module-MP12 trapdoor DKG + cross-epoch `MPK = (rho_A, B)` bit-invariant `t-of-n -> t'-of-n'` resharing (`run_distributed_mp12_trapdoor_dkg_aead` / `run_distributed_mp12_trapdoor_reshare_aead`).
 
 ## Build & Test

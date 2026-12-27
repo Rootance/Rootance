@@ -23,13 +23,13 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     use fips204::traits::Signer;
     use rta_core::{
         p2p_node::sign_threshold_vote,
-        pq_vetkd::{
+        pq_tkd::{
             lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose},
             protocol::{epoch_pair_commitment, Session},
-            run_pq_vetkd_dkg_with_rho, run_quorum_distributed_sample_g, TransportKeyRef,
+            run_pq_tkd_dkg_with_rho, run_quorum_distributed_sample_g, TransportKeyRef,
         },
-        state_delta::{timelock_utc_key_scoped_state_key, VetKdMasterRecord},
-        threshold::{Action, Command, RegisteredHold, Roster, VetKdAggregatedReceipt, VetKdPolicy},
+        state_delta::{timelock_utc_key_scoped_state_key, TkdMasterRecord},
+        threshold::{Action, Command, RegisteredHold, Roster, TkdAggregatedReceipt, TkdPolicy},
     };
     use rta_zk::threshold::hash;
     let (mut c, mut rng, genesis_shares) = headless_chain_with_shares(0x40c1);
@@ -58,10 +58,10 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     c.beacon_window_blocks = if beacon { 3 } else { 0 };
     c.beacon_window_slots = 0;
     let (seeds, keys) = setup_2_of_4_l2_committee(&mut c, &mut rng);
-    let genesis_key = c.vetkd_mpk.master_key_id().unwrap();
+    let genesis_key = c.tkd_mpk.master_key_id().unwrap();
     let genesis_committee = c
         .committee_epochs
-        .get_mut(&ThresholdKeySlot::VetKd)
+        .get_mut(&ThresholdKeySlot::Tkd)
         .unwrap();
     for (&id, rep) in &genesis_shares {
         genesis_committee.share_commitments.insert(
@@ -95,11 +95,11 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     })
     .unwrap();
     c.pending_system_ops.clear();
-    c.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(1).unwrap());
+    c.threshold_accounting.tkd_policy = Some(TkdPolicy::at_height(1).unwrap());
     c.threshold_accounting.signed_genesis = true;
     c.threshold_accounting.master.used = rta_core::threshold::MASTER_LIMIT;
     c.threshold_accounting.ceremonies.insert(
-        ThresholdKeySlot::VetKd,
+        ThresholdKeySlot::Tkd,
         rta_core::threshold::CeremonyState {
             active_epoch: 1,
             sequence: 1,
@@ -112,7 +112,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     c.accounts.get_mut(&alice).unwrap().randao_commit = initial.into();
     let books = setup_pairwise_prf_network(4, &mut rng);
     let (mpk, shares) =
-        run_pq_vetkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &books, *c.vetkd_mpk.rho_a, &mut rng)
+        run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &books, *c.tkd_mpk.rho_a, &mut rng)
             .unwrap();
     let key = mpk.master_key_id().unwrap();
     let anchors: BTreeMap<_, _> = shares
@@ -143,7 +143,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         .into_iter()
         .collect();
     let budget = MasterBudget::prepare(key.into(), purpose).unwrap();
-    let rec = VetKdMasterRecord {
+    let rec = TkdMasterRecord {
         master_key_id: key.into(),
         generation: 1,
         purpose,
@@ -161,7 +161,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         retired_effective_height: None,
         authority: None,
     };
-    let h = Chain::vetkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
+    let h = Chain::tkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
     let signatures = [1, 2, 3, 4]
         .map(|i| {
             (
@@ -169,7 +169,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                 ByteBuf::from(
                     ml_dsa_65::KG::keygen_from_seed(&seeds[&i])
                         .1
-                        .try_sign(&h, b"QTN-VETKD-MASTER-READY-SIG-V1")
+                        .try_sign(&h, b"QTN-TKD-MASTER-READY-SIG-V1")
                         .unwrap()
                         .to_vec(),
                 ),
@@ -235,7 +235,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             );
             candidate
                 .state_delta()
-                .vetkd_masters
+                .tkd_masters
                 .get(&key)
                 .cloned()
                 .flatten()
@@ -255,7 +255,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             )
             .unwrap();
         if let Some(master) = projected {
-            assert_eq!(master, c.vetkd_masters[&key]);
+            assert_eq!(master, c.tkd_masters[&key]);
         }
         block
     };
@@ -287,11 +287,11 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         )
     };
     let scope = if app {
-        VetKdIdentityScope::from(target.clone())
+        TkdIdentityScope::from(target.clone())
     } else if beacon {
-        VetKdIdentityScope::BeaconRound { round: 1 }
+        TkdIdentityScope::BeaconRound { round: 1 }
     } else {
-        VetKdIdentityScope::TimeLockUnixSec {
+        TkdIdentityScope::TimeLockUnixSec {
             unlock_unix_secs: tau,
         }
     };
@@ -304,7 +304,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         "public"
     };
     let (tpk, tsk) = if app {
-        rta_core::pq_vetkd::generate_transport_keypair(&mut rng)
+        rta_core::pq_tkd::generate_transport_keypair(&mut rng)
     } else {
         derive_public_transport_keypair(&c.chain_id, &tag, sub)
     };
@@ -313,8 +313,8 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     } else {
         b"online delivery"
     };
-    let mut ct = pq_vetkd_encrypt(&mpk, &tag, sub, plaintext, &mut rng);
-    let register = SystemOp::RegisterVetKdMaster {
+    let mut ct = pq_tkd_encrypt(&mpk, &tag, sub, plaintext, &mut rng);
+    let register = SystemOp::RegisterTkdMaster {
         master_record: rec,
         readiness_signatures: signatures,
     };
@@ -331,12 +331,12 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             .apply_system_op(seed(ct.clone()))
             .unwrap_err()
             .contains("BEACON_SEED_MASTER_MISMATCH"));
-        ct = rta_core::pq_vetkd::ValidatedVetKdMpk::try_new(mpk.clone())
+        ct = rta_core::pq_tkd::ValidatedTkdMpk::try_new(mpk.clone())
             .unwrap()
             .encrypt_registered_beacon_seed(&c.chain_id, 1, &[17; 32], &mut rng)
             .unwrap();
         blocks.push(next(&mut c, vec![seed(ct.clone())], vec![]));
-        let change = SystemOp::TransitionVetKdMasterStatus {
+        let change = SystemOp::TransitionTkdMasterStatus {
             target_master_key_id: key.into(),
             new_status: MasterLifecycleStatus::ExtractOnly { sunset_height: 200 },
             height: c.height + 1,
@@ -360,7 +360,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                     write: VerifyGuard::owner(alice),
                     revoke_or_delete: Some(VerifyGuard::owner(alice)),
                     veto: None,
-                    vetkd_read_guard: Some(VerifyGuard::new(vec![
+                    tkd_read_guard: Some(VerifyGuard::new(vec![
                         GuardNode::CallerMatches {
                             subject: SubjectRef::PinnedAccount { account: alice },
                         },
@@ -399,7 +399,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             alice,
             "alice",
             if app { 2 } else { 1 },
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: if app {
                     vec![target
                         .record_key(rta_core::qvsp::FORMAL_SLOT, b"disabled")
@@ -423,7 +423,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         assert_eq!(tx.split_witness().0.tx_id(), tx.signing_digest());
         if app {
             let mut other = tx.clone();
-            let SystemPrimitivePayload::DeriveVetKdByKey { app_read_deps, .. } = &mut other.payload
+            let SystemPrimitivePayload::DeriveTkdByKey { app_read_deps, .. } = &mut other.payload
             else {
                 unreachable!()
             };
@@ -456,15 +456,15 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             RegisteredHold::Pooled
         })
     );
-    assert_eq!(c.vetkd_masters[&key].budget.pending, 5);
+    assert_eq!(c.tkd_masters[&key].budget.pending, 5);
     assert_eq!(
-        c.vetkd_masters[&key].budget.retry_pool,
+        c.tkd_masters[&key].budget.retry_pool,
         budget.retry_pool - if beacon || app { 0 } else { 4 }
     );
     let k0 = c.threshold_accounting.clone();
-    assert_eq!(k0.vetkd_budget().unwrap().unwrap().pending, 0);
-    let st = c.vetkd_masters[&key]
-        .order_committee(&c.committee_epochs[&ThresholdKeySlot::VetKd])
+    assert_eq!(k0.tkd_budget().unwrap().unwrap().pending, 0);
+    let st = c.tkd_masters[&key]
+        .order_committee(&c.committee_epochs[&ThresholdKeySlot::Tkd])
         .unwrap();
     let ids = vec![1, 2, 3];
     let roster = Roster {
@@ -497,9 +497,9 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             action,
         },
     };
-    let authorize = cmd(Action::AuthorizeVetKdAttempt {
+    let authorize = cmd(Action::AuthorizeTkdAttempt {
         signers: ids.clone(),
-        votes: votes("AuthorizeVetKdAttempt", &auth.authorization_id),
+        votes: votes("AuthorizeTkdAttempt", &auth.authorization_id),
     });
     let delete = || app_tx(3, target.clone(), QvspAction::DeleteAppCollection);
     if app {
@@ -530,7 +530,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     let pending = c.export_ledger_snapshot();
     c.restore_ledger_snapshot(pending.clone()).unwrap();
     let mut bad_source = pending.clone();
-    let rta_core::chain_kernel::QueuedThresholdSyscall::VetKdDerive {
+    let rta_core::chain_kernel::QueuedThresholdSyscall::TkdDerive {
         execution: Some(bad_execution), ..
     } = &mut bad_source.pending_syscalls[0]
     else {
@@ -539,7 +539,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     bad_execution.registered_hold = Some(RegisteredHold::Recovery);
     assert!(c.restore_ledger_snapshot(bad_source).is_err());
     let mut bad = pending.clone();
-    bad.vetkd_masters[0].budget.pending += 1;
+    bad.tkd_masters[0].budget.pending += 1;
     assert!(c.restore_ledger_snapshot(bad).is_err());
     let d = c.pending_syscalls[0]
         .execution()
@@ -555,7 +555,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         sid: d.session_id,
         use_index: 1,
         slot_id: 0,
-        decision: hash("VetKdDecision", &d).unwrap(),
+        decision: hash("TkdDecision", &d).unwrap(),
         request: *e.context.request_digest,
         signers: &ids,
         master: &mpk,
@@ -586,9 +586,9 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     let aggregate = session.aggregate(&contributions, &keys, &anchors).unwrap();
     let identity =
         client_recover_and_verify_identity_key(&mpk, &tsk, &tag, sub, &aggregate).unwrap();
-    assert_eq!(vetkd_ibe_decrypt(&mpk, &identity, &ct).unwrap(), plaintext);
+    assert_eq!(tkd_ibe_decrypt(&mpk, &identity, &ct).unwrap(), plaintext);
     if app {
-        let verified = rta_core::pq_vetkd::ValidatedVetKdMpk::try_new(mpk.clone()).unwrap();
+        let verified = rta_core::pq_tkd::ValidatedTkdMpk::try_new(mpk.clone()).unwrap();
         let envelope = verified
             .seal(&c.chain_id, scope.clone(), sub, plaintext, &mut rng)
             .unwrap();
@@ -606,20 +606,20 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         .iter()
         .map(|c| (c.node, c.claim().unwrap().output_digest))
         .collect();
-    let contributions_root = ByteArray::new(hash("VetKdContributions", &contributions).unwrap());
+    let contributions_root = ByteArray::new(hash("TkdContributions", &contributions).unwrap());
     let sig_hash = hash(
-        "VetKdAggregatedReceipt",
+        "TkdAggregatedReceipt",
         &(&d, contributions_root, &output_digests, &aggregate),
     )
     .unwrap();
     blocks.push(next(
         &mut c,
-        vec![cmd(Action::DeliverVetKdReceipt {
-            derivation: VetKdAggregatedReceipt {
+        vec![cmd(Action::DeliverTkdReceipt {
+            derivation: TkdAggregatedReceipt {
                 aggregate,
                 contributions_root,
                 output_digests,
-                witnesses: votes("VetKdAggregatedReceipt", &sig_hash),
+                witnesses: votes("TkdAggregatedReceipt", &sig_hash),
             },
         })],
         vec![],
@@ -628,7 +628,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     if beacon {
         // Settlement restored the entire unused hold and opened the original seed under K1.
         assert_eq!(c.threshold_accounting, k0);
-        let budget1 = &c.vetkd_masters[&key].budget;
+        let budget1 = &c.tkd_masters[&key].budget;
         assert_eq!(
             (budget1.used, budget1.pending, budget1.scheduled),
             (1, 0, budget.scheduled - 5)
@@ -671,7 +671,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         // An ExtractOnly Beacon master no longer routes active rounds; retiring it
         // after sunset must succeed even while K0 has buffered seeds for round 2.
         let sign_status = |chain_id: &str, status: MasterLifecycleStatus, height: u64| {
-            let digest = Chain::vetkd_master_status_transition_digest(
+            let digest = Chain::tkd_master_status_transition_digest(
                 chain_id, &key, status, height,
             )
             .unwrap();
@@ -682,7 +682,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                         ByteBuf::from(
                             ml_dsa_65::KG::keygen_from_seed(&seeds[&i])
                                 .1
-                                .try_sign(&digest, b"QTN-VETKD-MASTER-STATUS-SIG-V1")
+                                .try_sign(&digest, b"QTN-TKD-MASTER-STATUS-SIG-V1")
                                 .unwrap()
                                 .to_vec(),
                         ),
@@ -690,7 +690,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                 })
                 .into_iter()
                 .collect();
-            SystemOp::TransitionVetKdMasterStatus {
+            SystemOp::TransitionTkdMasterStatus {
                 target_master_key_id: key.into(),
                 new_status: status,
                 height,
@@ -707,9 +707,9 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         );
         next(&mut c, vec![to_extract_only], vec![]);
         assert!(c.beacon_master_for_round(2).is_none());
-        let r2_scope = VetKdIdentityScope::BeaconRound { round: 2 }
+        let r2_scope = TkdIdentityScope::BeaconRound { round: 2 }
             .canonical_scope_for_chain(&c.chain_id);
-        let k0_seed = pq_vetkd_encrypt(&c.vetkd_mpk, &r2_scope, "seed", &[29; 32], &mut rng);
+        let k0_seed = pq_tkd_encrypt(&c.tkd_mpk, &r2_scope, "seed", &[29; 32], &mut rng);
         next(
             &mut c,
             vec![SystemOp::SubmitBeaconSeed {
@@ -731,7 +731,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         preflight.verify(&retire_op).unwrap();
         next(&mut c, vec![retire_op], vec![]);
         assert_eq!(
-            c.vetkd_masters[&key].status,
+            c.tkd_masters[&key].status,
             MasterLifecycleStatus::Retired {
                 retired_height: sunset_h,
             }
@@ -743,7 +743,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         .threshold_history
         .iter()
         .find_map(|(_, record)| match &record.body {
-            rta_core::threshold_history::EvidenceRecord::VetKdDelivery {
+            rta_core::threshold_history::EvidenceRecord::TkdDelivery {
                 derivation_anchor,
                 aggregate_digest,
                 ..
@@ -751,7 +751,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             _ => None,
         })
         .unwrap();
-    let rta_core::chain_kernel::ThresholdSyscallReceipt::VetKdDerived {
+    let rta_core::chain_kernel::ThresholdSyscallReceipt::TkdDerived {
         aggregated_share,
         delivery_epoch: Some(delivery_epoch),
         ..
@@ -763,30 +763,30 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     assert_eq!(delivery_epoch.epoch, d.attempt.exec_epoch);
     assert_eq!(delivery_epoch.roster_root, d.attempt.roster_root);
     assert_eq!((delivery_epoch.threshold, delivery_epoch.members), (3, 4));
-    let input = rta_core::pq_vetkd::protocol::ShareInput::from_call(&call, &d).unwrap();
+    let input = rta_core::pq_tkd::protocol::ShareInput::from_call(&call, &d).unwrap();
     assert_eq!(
-        rta_core::threshold_history::verify_vetkd_invalid_delivery_refund_proof(
+        rta_core::threshold_history::verify_tkd_invalid_delivery_refund_proof(
             &c.chain_id,
             c.height,
             &c.threshold_history,
             derivation_anchor,
             aggregate_digest,
-            &c.vetkd_mpk,
+            &c.tkd_mpk,
             &input,
             aggregated_share,
             &tsk.to_cbor_bytes().unwrap(),
         )
         .unwrap_err(),
-        "VETKD_DELIVERED_AGGREGATE_IS_VALID",
+        "TKD_DELIVERED_AGGREGATE_IS_VALID",
     );
     assert_eq!(c.threshold_accounting, k0);
-    let b = &c.vetkd_masters[&key].budget;
+    let b = &c.tkd_masters[&key].budget;
     if app {
         assert_eq!((b.used, b.pending, b.pending_new), (1, 0, 0));
         assert!(!c
             .beacon_entries
             .contains_key(&timelock_utc_key_scoped_state_key(&key, tau)));
-        let delivery_anchor = rta_core::threshold_history::vetkd_delivery_anchor_id(
+        let delivery_anchor = rta_core::threshold_history::tkd_delivery_anchor_id(
             derivation_anchor,
             contributions_root,
         )
@@ -795,19 +795,19 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             alice,
             "alice",
             4,
-            SystemPrimitivePayload::ChallengeDeliveredVetKd { delivery_anchor },
+            SystemPrimitivePayload::ChallengeDeliveredTkd { delivery_anchor },
             Some(&sk),
             None,
         );
         blocks.push(next(&mut c, vec![], vec![challenge]));
         assert!(c
             .threshold_history
-            .open_vetkd_challenge_ids()
+            .open_tkd_challenge_ids()
             .any(|id| id == &delivery_anchor));
 
         // Any proof may slash and close the challenge, so a proposal takes one dispute op per
         // delivery: a second one used to fail at settlement and stall block production.
-        let decision = hash("VetKdDecision", &d).unwrap();
+        let decision = hash("TkdDecision", &d).unwrap();
         let mut prove = |i: u32| {
             let sk = ml_dsa_65::KG::keygen_from_seed(&seeds[&i]).1.into_bytes();
             let proof = session
@@ -821,12 +821,12 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         let claim = forged.claim().unwrap();
         forged.signature = sign_threshold_vote(
             2,
-            "VetKdShare",
+            "TkdShare",
             &claim.message(decision, d.session_id, d.use_index).unwrap(),
             &forged_sk,
         )
         .unwrap();
-        let op = |contribution| SystemOp::SubmitVetKdDisputeProof {
+        let op = |contribution| SystemOp::SubmitTkdDisputeProof {
             delivery_anchor,
             share_input: input.clone(),
             contribution,
@@ -859,7 +859,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             .iter()
             .map(|(_, e)| e.as_str())
             .collect();
-        assert_eq!(rejected, ["DEFER_VETKD_DISPUTE_CONFLICT"]);
+        assert_eq!(rejected, ["DEFER_TKD_DISPUTE_CONFLICT"]);
         c.restore_ledger_snapshot(before).unwrap();
     } else {
         assert_eq!(
@@ -915,7 +915,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     assert!(c.pending_syscalls.is_empty());
     if app {
         assert_eq!(c.accounts[&alice].received_gas, 40);
-        assert_eq!(c.vetkd_masters[&key].budget.pending, 0);
+        assert_eq!(c.tkd_masters[&key].budget.pending, 0);
         return;
     }
     assert!(c
@@ -925,7 +925,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         alice,
         "alice",
         2,
-        SystemPrimitivePayload::DeriveVetKdByKey {
+        SystemPrimitivePayload::DeriveTkdByKey {
             app_read_deps: vec![],
             master_key_id: key.into(),
             scope,
@@ -940,5 +940,5 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         c.pending_syscalls[0].execution().unwrap().registered_hold,
         Some(RegisteredHold::Free)
     );
-    assert_eq!(c.vetkd_masters[&key].budget.scheduled, budget.scheduled - 1);
+    assert_eq!(c.tkd_masters[&key].budget.scheduled, budget.scheduled - 1);
 }

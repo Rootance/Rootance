@@ -18,7 +18,7 @@
 	const capabilities = $derived([
 		{ service: m.cap.mtc, spec: m.cap.mtcVal },
 		{ service: m.cap.x509, spec: m.cap.x509Val },
-		{ service: m.cap.vetkd, spec: m.cap.vetkdVal },
+		{ service: m.cap.tkd, spec: m.cap.tkdVal },
 		{ service: m.cap.time, spec: m.cap.timeVal },
 		{ service: m.cap.custody, spec: m.cap.custodyVal }
 	])
@@ -84,7 +84,7 @@
 	const params = $derived([
 		{ num: '165-bit', gold: true, title: 'QUANTUM MLWE · FIPS 204', note: m.crypto.p1 },
 		{ num: '43-of-64', gold: false, title: 'SIMPLEX BFT · 2.0s SLOTS', note: m.crypto.p2 },
-		{ num: '9-of-13', gold: false, title: 'MODULE-MP12 · PQ-vetKD', note: m.crypto.p3 },
+		{ num: '9-of-13', gold: false, title: 'MODULE-MP12 · PQ-TKD', note: m.crypto.p3 },
 		{ num: '132-bit', gold: false, title: 'KOALABEAR · LOGUP STARK', note: m.crypto.p4 }
 	])
 

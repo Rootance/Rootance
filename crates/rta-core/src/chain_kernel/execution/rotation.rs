@@ -153,7 +153,7 @@ impl Chain {
                         Some(c.verify(&self.chain_id, seq, &r, target_members, *new_threshold)?);
                 } else if staged.accounting.signed_genesis
                     || staged.qvsp.and_then(|q| q.g2_at(new_height)).is_some()
-                    || (*key_slot == ThresholdKeySlot::VetKd
+                    || (*key_slot == ThresholdKeySlot::Tkd
                         && (simplex || !state.pairwise_seed_commitments.is_empty()))
                 {
                     return Err("rotation quorum and joining votes required".into());
@@ -533,15 +533,15 @@ impl Chain {
                     .committee_epochs
                     .get(key_slot)
                     .ok_or("COMMITTEE_SLOT_NOT_INITIALIZED")?;
-                if *key_slot == ThresholdKeySlot::VetKd
+                if *key_slot == ThresholdKeySlot::Tkd
                     && staged.maps.masters.values().any(|m| {
                         !matches!(
                             m.status,
-                            crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                            crate::pq_tkd::lifecycle::MasterLifecycleStatus::Retired { .. }
                         ) && m.activated_epoch != state.epoch
                     })
                 {
-                    return Err("VETKD_PREVIOUS_HANDOVER_INCOMPLETE".into());
+                    return Err("TKD_PREVIOUS_HANDOVER_INCOMPLETE".into());
                 }
                 let session = state
                     .pending_reshare
@@ -574,7 +574,7 @@ impl Chain {
                         return Err("candidate ineligible at activation".into());
                     }
                 }
-                if *key_slot == ThresholdKeySlot::VetKd
+                if *key_slot == ThresholdKeySlot::Tkd
                     && (simplex || !state.pairwise_seed_commitments.is_empty())
                 {
                     let next = crate::threshold::candidate(state, session.rotation_id, new_height)?;

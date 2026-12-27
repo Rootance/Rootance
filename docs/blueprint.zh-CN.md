@@ -1,6 +1,6 @@
 # Rootance 协议与密码学规范
 
-**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 > **成熟度声明**：`rootance` 当前处于活跃开发阶段的**多主机测试网就绪原型**（包含 `rta-node` Commonware BFT + 统一主动安全 `GF(2^4) \subset GF(2^128)` `rta-mpc` + `rta-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `rta-core --serve --dev-single-host-direct-sign --dev` 联调模拟器；线协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`），并非已完成外部审计的生产主网软件。本文明确区分 *（1）当前已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
 
@@ -72,17 +72,17 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
 | **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/rta-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | `crates/rta-mpc` 同时包含逐线带 MAC 的 `active` 参考工作进程引擎（`signer_worker.rs`）与硬件加速 128 路位切片 `GF(2^128)` + 1-RTT 后量子 AEAD 16 槽引擎（单槽 `~19.6%` / 16 槽包 `~97%` 命中率、`ExcludeSilent` 自动隔离重试；主网审计前将收敛为单一诚实多数恶意安全位切片引擎）。 |
 | **快速 BFT 平面**（`fast_plane.rs`，仅单机 Devnet） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 仅保留用于单机 Devnet 兼容；多机 `crates/rta-node` 已由 Commonware `simplex` + 面向 `~460 B` `SimplexHeader` 的独立可归因 FIPS 204 `ML-DSA-65` 投票 + 58-query Proven Johnson-Bound（`131.85b`）双层非对称 `43-of-64` Plonky3 `KoalaBear` `FinalityAggregateAir` 地标 STARK 取代。 |
-| **Module-MP12 离线 `PQ-vetKD`**（`pq_vetkd.rs` + `mp12_mpc.rs` + `rta-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，主动安全不经意 `SampleG`（`sample_g_draws = 1`, `σ_G = 150`, `σ_pre = 64,000`, `β_sk = 480,000`），稠密三元 `tpk` `P(±1)=7/64` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · **188.3b / 170.9b** 稠密 `RLWE-2048` `tpk` · **131.70b** Proven Johnson（`58` Q）/ **134.12b** 猜想争议 STARK | **真正离线 FO-IBE + 乐观提取（争议按需触发 `58` 查询 `112 × 4,096` `VetKdExtractShareAir`）。** 发送方本地离线加密约 `51.64 µs`（`ValidatedMpk`、0 STARK、0 RPC）；接收方一次乐观提取 `sk_id`（正常路径 0 STARK，本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 与范数界自检）后即可无限次离线解密（约 `59.36 µs`）；`MPK = (rho_A, B)` 跨届重分享逐比特不变。 |
-| **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**）+ 可选启用 PQ-II `-65570` 混合 | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。CLI/SDK 交易默认采用未绑定 `COSE_Sign1`（上下文 `webauthn-cose-49-mldsa65-rfc9964`）；可选启用的 PQ-II（`Q4`）支持绑定 RP 的 WebAuthn 断言（`ES256` 与 `-65570` 混合凭证）。 |
+| **Module-MP12 离线 `PQ-TKD`**（`pq_tkd.rs` + `mp12_mpc.rs` + `rta-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，主动安全不经意 `SampleG`（`sample_g_draws = 1`, `σ_G = 150`, `σ_pre = 64,000`, `β_sk = 480,000`），稠密三元 `tpk` `P(±1)=7/64` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · **188.3b / 170.9b** 稠密 `RLWE-2048` `tpk` · **131.70b** Proven Johnson（`58` Q）/ **134.12b** 猜想争议 STARK | **真正离线 FO-IBE + 乐观提取（争议按需触发 `58` 查询 `112 × 4,096` `TkdExtractShareAir`）。** 发送方本地离线加密约 `51.64 µs`（`ValidatedMpk`、0 STARK、0 RPC）；接收方一次乐观提取 `sk_id`（正常路径 0 STARK，本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 与范数界自检）后即可无限次离线解密（约 `59.36 µs`）；`MPK = (rho_A, B)` 跨届重分享逐比特不变。 |
+| **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**）+ 可选启用 PQ-Auth `-65570` 混合 | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。CLI/SDK 交易默认采用未绑定 `COSE_Sign1`（上下文 `webauthn-cose-49-mldsa65-rfc9964`）；可选启用的 PQ-Auth（`Q4`）支持绑定 RP 的 WebAuthn 断言（`ES256` 与 `-65570` 混合凭证）。 |
 
-离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-vetkd/README.md)
+离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-tkd/README.md)
 
 ### 3.1 已实现的信任模型
 
 依赖上文门限相关结论之前，请先阅读：
 
-- **门限执行。** `rta-core --serve --dev-single-host-direct-sign --dev` 运行开发模拟器（必须显式附带 `--dev`）。Simplex 处理有类型的订单、尝试和回执。[Simplex 门限协议说明](threshold-protocol-21.zh-CN.md) 列明独立 MPC 参考模块与守护进程各自支持的功能。 每个调用者最多有一笔在途 vetKD 派生。选定成员通过认证 Mesh 交换掩码数据。槽号在每届内独立计数，主密钥使用序号跨届累计。取消的预登记不进入 CRL。已签发证书的撤销按快照高度纳入清单。持份者独立核验 `/rpc/threshold/proofs/{slot}/{call_id}` 的同根证明。未激活的密钥仅允许专门授权的自测。签名者在挑战时限内切换无法提供完整同根证明的数据源。
-- **可复现安全估算与外部审计。** 全部 Core-SVP MLWE 估算、`PQ-vetKD` 噪声淹没余量与 Plonky3 STARK 安全性均已通过 `python3 -B scripts/verify_lattice_security.py` 可复现核验（支持 `--emit-sage` 导出上游 `malb/lattice-estimator` 脚本）。外部独立第三方密码学审计与 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前置门槛。
+- **门限执行。** `rta-core --serve --dev-single-host-direct-sign --dev` 运行开发模拟器（必须显式附带 `--dev`）。Simplex 处理有类型的订单、尝试和回执。[Simplex 门限协议说明](threshold-protocol-21.zh-CN.md) 列明独立 MPC 参考模块与守护进程各自支持的功能。 每个调用者最多有一笔在途 TKD 派生。选定成员通过认证 Mesh 交换掩码数据。槽号在每届内独立计数，主密钥使用序号跨届累计。取消的预登记不进入 CRL。已签发证书的撤销按快照高度纳入清单。持份者独立核验 `/rpc/threshold/proofs/{slot}/{call_id}` 的同根证明。未激活的密钥仅允许专门授权的自测。签名者在挑战时限内切换无法提供完整同根证明的数据源。
+- **可复现安全估算与外部审计。** 全部 Core-SVP MLWE 估算、`PQ-TKD` 噪声淹没余量与 Plonky3 STARK 安全性均已通过 `python3 -B scripts/verify_lattice_security.py` 可复现核验（支持 `--emit-sage` 导出上游 `malb/lattice-estimator` 脚本）。外部独立第三方密码学审计与 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前置门槛。
 
 ---
 
@@ -97,7 +97,7 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 - **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 22 个 `QTN-STATE-V8|<NS>|` 命名空间的 `StateDb::root()`）、`block_mmb_root`（映射自 `L1HeaderTiledLog` 的 `parent_header_log_root`）、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、物理墙钟槽增量（`wall_slot_emission_slots`，`0..=1,800`）、系统操作根、出块随机熵 `block_entropy`（`FastBeacon`）与单块账务根（`QTN-BLOCK-ACCOUNTING-V8|`，同时承诺 `pos_seal.randao_reveal` 与 `next_randao_commit`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots <= 1,800`（1 小时上限，同槽突发快块为 `0`），以及交易 / 系统操作根与区块体一致。
 - **统一状态树与 `StateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 22 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`VK`、`APPC`、`APPR`、`STKCP`、`TPK`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
 - **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`、`GET /rpc/randomness/*`）返回账户/证书/随机信标状态、包含或不存在证明、最新区块头字段及其终局证明（`Simplex` 支持按 `--known-landmark`、`--wots-root` 与 `--trusted-pk` 选择 `Landmark` / `Stark` / `Mldsa65` 三层证明）；`rta-cli verify account-proof --consensus-pk-digest <hex>`（以及 `rta-cli beacon verify` / `verify timestamp-token`）依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
-- **不再有块外状态变更**：非直接用户签名的网关与 Simplex 门限动作——全部 **29 类强类型 `SystemOp` 变体**（水龙头/开户/赞助/Gas 铸造、证书与 MTC 日志追加/轮换/清理/吊销/归属、身份绑定与取代、凭证轮换、验证者罚没、`StrongBeacon` 及临时信标批次注册/种子/结算、多主钥 `PQ-vetKD` 生命周期/交接/补池/争议操作、后量子 TSA 时间戳锚定、UTC 时间锁归档、`Threshold` 与 `EnqueueGatewayOrder`）——先记入日志再封装入区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
+- **不再有块外状态变更**：非直接用户签名的网关与 Simplex 门限动作——全部 **29 类强类型 `SystemOp` 变体**（水龙头/开户/赞助/Gas 铸造、证书与 MTC 日志追加/轮换/清理/吊销/归属、身份绑定与取代、凭证轮换、验证者罚没、`StrongBeacon` 及临时信标批次注册/种子/结算、多主钥 `PQ-TKD` 生命周期/交接/补池/争议操作、后量子 TSA 时间戳锚定、UTC 时间锁归档、`Threshold` 与 `EnqueueGatewayOrder`）——先记入日志再封装入区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
 - 已认证 L1 验证者可通过出块提议系统操作或签名 `SubmitBeaconSeed` 回退交易补交随机信标种子。任意账户对同一摘要重复提交经认证的 TSA 请求均可幂等获取原始锚点。
 - **重放**：区块携带完整交易、系统操作、网关手续费与出块熵；`Chain::replay_block` 以记录的高度、时间戳、熵与系统调用回执从父状态重新执行区块，并要求结果与记录完全一致。多机 `rta-validator` 将规范区块持久化至 `ColdCanonicalArchive`，将最近 24 小时见证与证书保存于 `PrunableAuthArchive`，并将永久锚点写入 `LandmarkAnchorStore`（`rta-core` 内存仅保留最近 128 个完整区块与 65,536 个摘要）。限制：重放方需要相同的创世配置（CA 身份、证明者公钥），系统操作仍由运营方授权而非用户签名。
 
@@ -116,11 +116,11 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 | **区块重放与归档** | 基于保留完整区块（`rta-core` 最近 128 个；`rta-node` 持久化 `zstd` `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + 永久 `LandmarkAnchorStore`）的 `replay_block` | 多运营商归档镜像与外部审计工具链 |
 | **网关系统操作** | 由运营方授权、写入区块的 `SystemOp`（水龙头 / 欢迎赠送仅限 devnet 且默认关闭） | 所有状态变更均为用户或验证者签名的交易；不再保留运营方特权铸造操作 |
 | **L2 签名者层级** | 链上 `RegisterL2Signer` 与 Plonky3 `KoalaBear` ZK-VSR 重分享（`rta-node` / `rta-zk`） | 认证 HSM 硬件证明与主网准入治理 |
-| **WebAuthn Passkey** | CLI/SDK 默认使用未绑定 `COSE_Sign1`；可选启用的 PQ-II（`Q4`）支持绑定 RP 的 WebAuthn 断言（`ES256` 与 `-65570` 混合凭证） | 主网级浏览器通行密钥交互体验与外部审计 |
-| **可复用密钥离线 IBE** | Module-MP12 真正离线 FO-IBE（`ValidatedMpk` 约 `51.64 µs` 加密 / `59.36 µs` 解密）+ 私有分布式 `SampleG` + 稠密三元 `RLWE-2048` `tpk` + 乐观 0-STARK 提取（争议按需触发 `112 × 4,096` `VetKdExtractShareAir`）+ Schur 补陷门 DKG/重分享及离线锚点 STARK | 外部独立第三方密码学审计签字与可编程访问策略 |
+| **WebAuthn Passkey** | CLI/SDK 默认使用未绑定 `COSE_Sign1`；可选启用的 PQ-Auth（`Q4`）支持绑定 RP 的 WebAuthn 断言（`ES256` 与 `-65570` 混合凭证） | 主网级浏览器通行密钥交互体验与外部审计 |
+| **可复用密钥离线 IBE** | Module-MP12 真正离线 FO-IBE（`ValidatedMpk` 约 `51.64 µs` 加密 / `59.36 µs` 解密）+ 私有分布式 `SampleG` + 稠密三元 `RLWE-2048` `tpk` + 乐观 0-STARK 提取（争议按需触发 `112 × 4,096` `TkdExtractShareAir`）+ Schur 补陷门 DKG/重分享及离线锚点 STARK | 外部独立第三方密码学审计签字与可编程访问策略 |
 | **HSM 托管与审计** | 纯软件原型（`fips_140_3_l3_hsm_attested = false`） | PKCS#11 / FIPS 140-3 Level 3 HSM 集成 + 独立第三方密码学与 WebTrust / ETSI 审计 |
 
 ### 5.1 工作进程与注册主钥说明
 
-- 本地 worker 输入使用规范 CBOR。`IssuerJob` 的 5 个整数键和 `CancelVetKd` 的订单、决策字段见[接口定义](api-reference.md#63-local-holder-interface)。签名转录的可选键 8 记录换届门限，QSSU 交付头的 20 位元数据分配给版本低 4 位和接收方 16 位。
+- 本地 worker 输入使用规范 CBOR。`IssuerJob` 的 5 个整数键和 `CancelTkd` 的订单、决策字段见[接口定义](api-reference.md#63-local-holder-interface)。签名转录的可选键 8 记录换届门限，QSSU 交付头的 20 位元数据分配给版本低 4 位和接收方 16 位。
 - 注册主钥按纪元记录槽位上限并固定旧委员会身份。L1 核验两届背书及逐钥公开自测后才开放新池。新委员会签名覆盖挑战和自测输出。补池按新旧两个锚点验证每个保留槽位的开口。详见[运营协议](threshold-protocol-21.zh-CN.md)。

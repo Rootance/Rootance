@@ -7,7 +7,7 @@ pub(crate) fn verified_test_dealing<'a>(
     member: &'a SignerVaultData,
 ) -> impl Fn() -> StagedBeaconAccept + 'a {
     let peer =
-        SignerVaultData::generate_fresh_vetkd(2, 1, Zeroizing::new(vec![]), BTreeMap::new());
+        SignerVaultData::generate_fresh_tkd(2, 1, Zeroizing::new(vec![]), BTreeMap::new());
     let params = BeaconBatchParams {
         batch_id: 9,
         epoch: 1,
@@ -52,7 +52,7 @@ fn legacy_first_reveal_repairs_live_shards_from_verified_dealing() {
         std::env::temp_dir().join(format!("qtn-beacon-old-repair-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let member =
-        SignerVaultData::generate_fresh_vetkd(1, 1, Zeroizing::new(vec![]), BTreeMap::new());
+        SignerVaultData::generate_fresh_tkd(1, 1, Zeroizing::new(vec![]), BTreeMap::new());
     let dealing = verified_test_dealing(chain, &member);
     let stream = dealing();
     let params = stream.params().clone();
@@ -139,7 +139,7 @@ fn first_reveal_pins_unsigned_batch_through_directory_retry_and_share_repair() {
     let dir =
         std::env::temp_dir().join(format!("qtn-beacon-first-reveal-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let member = SignerVaultData::generate_fresh_vetkd(
+    let member = SignerVaultData::generate_fresh_tkd(
         1,
         1,
         Zeroizing::new(Vec::new()),
@@ -201,7 +201,7 @@ fn beacon_file_recovery_defers_unreadable_header_and_keeps_retirement_floor() {
         rta_core::clock::unix_now_ms()
     ));
     std::fs::create_dir(&dir).unwrap();
-    let member = SignerVaultData::generate_fresh_vetkd(
+    let member = SignerVaultData::generate_fresh_tkd(
         1,
         1,
         Zeroizing::new(Vec::new()),
@@ -262,7 +262,7 @@ fn beacon_file_reconnect_validates_every_round_and_removes_old_generation() {
         rta_core::clock::unix_now_ms()
     ));
     std::fs::create_dir(&dir).unwrap();
-    let member = SignerVaultData::generate_fresh_vetkd(
+    let member = SignerVaultData::generate_fresh_tkd(
         1,
         1,
         Zeroizing::new(Vec::new()),
@@ -344,7 +344,7 @@ fn accept_binds_verified_transcript_on_sign_enforces_strict_erasure_and_kem_dk_r
         let (ek, dk) = kem::KG::keygen_from_seed([seed_byte; 32], [seed_byte + 1; 32]);
         SignerVaultData {
             node_id,
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             auth_sk_seed: ByteArray::new([seed_byte + 2; 32]),
             kem_ek: ByteBuf::from(ek.into_bytes().to_vec()),
@@ -354,7 +354,7 @@ fn accept_binds_verified_transcript_on_sign_enforces_strict_erasure_and_kem_dk_r
             share_salt: ByteArray::new([0u8; 32]),
             pairwise_seeds: BTreeMap::new(),
             offline: None,
-            vetkd_mp12_payload: None,
+            tkd_mp12_payload: None,
         }
     };
     let mut m1 = make_member(1, 0x11);
@@ -888,7 +888,7 @@ fn regression_p1_1_p2_4_p2_5_p2_7_reactivation_sync_failure_crash_and_recovery()
         let (ek, dk) = kem::KG::keygen_from_seed([seed_byte; 32], [seed_byte + 1; 32]);
         SignerVaultData {
             node_id,
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             auth_sk_seed: ByteArray::new([seed_byte + 2; 32]),
             kem_ek: ByteBuf::from(ek.into_bytes().to_vec()),
@@ -898,7 +898,7 @@ fn regression_p1_1_p2_4_p2_5_p2_7_reactivation_sync_failure_crash_and_recovery()
             share_salt: ByteArray::new([0u8; 32]),
             pairwise_seeds: BTreeMap::new(),
             offline: None,
-            vetkd_mp12_payload: None,
+            tkd_mp12_payload: None,
         }
     };
     let m1 = make_member(1, 0x31);
@@ -1222,7 +1222,7 @@ fn beacon_batch_isolation_reveal_reconnect_and_start_round_switch() {
         rta_core::clock::unix_now_ms()
     ));
     std::fs::create_dir(&dir).unwrap();
-    let member = SignerVaultData::generate_fresh_vetkd(
+    let member = SignerVaultData::generate_fresh_tkd(
         1,
         1,
         Zeroizing::new(Vec::new()),

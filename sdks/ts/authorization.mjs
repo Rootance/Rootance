@@ -7,7 +7,7 @@ const s256 = (value) => createHash("sha256").update(value).digest("base64url");
 const opaque = (s) => typeof s === "string" && /^[A-Za-z0-9_-]{43}$/.test(s);
 export const MAX_PENDING_CODES = 16_384;
 function requireValue(ok) {
-  if (!ok) throw new Error("invalid PQ-II authorization");
+  if (!ok) throw new Error("invalid PQ-Auth authorization");
 }
 function one(url, name) {
   const values = url.searchParams.getAll(name);

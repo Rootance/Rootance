@@ -2,14 +2,14 @@
 
 use super::*;
 
-/// Canonical Kernel Scoped Namespace Function (`sys::vetkd_full_scope`).
-pub fn compute_kernel_vetkd_scope(caller_module_id: &str) -> String {
-    format!("sys:vetkd::{}", caller_module_id)
+/// Canonical Kernel Scoped Namespace Function (`sys::tkd_full_scope`).
+pub fn compute_kernel_tkd_scope(caller_module_id: &str) -> String {
+    format!("sys:tkd::{}", caller_module_id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum QueuedThresholdSyscall {
-    VetKdDerive {
+    TkdDerive {
         #[cbor(key = 13)]
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         app_guard_deps: Vec<ByteArray<32>>,
@@ -25,7 +25,7 @@ pub enum QueuedThresholdSyscall {
         identity: String,
         #[cbor(key = 6)]
         #[serde(default)]
-        ciphertext: Option<PqVetKdCiphertext>,
+        ciphertext: Option<PqTkdCiphertext>,
         #[cbor(key = 7)]
         tpk: PqTransportPublicKey,
         /// Prepaid Gas. Failure returns the unspent portion to the payer.
@@ -61,7 +61,7 @@ impl QueuedThresholdSyscall {
     pub(super) fn digest(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         match self {
-            Self::VetKdDerive {
+            Self::TkdDerive {
                 app_guard_deps,
                 call_id,
                 enqueued_height,
@@ -85,7 +85,7 @@ impl QueuedThresholdSyscall {
                 match ciphertext {
                     Some(ct) => {
                         sha3::Digest::update(&mut h, [1u8]);
-                        hash_vetkd_ct_and_tpk(&mut h, ct, tpk);
+                        hash_tkd_ct_and_tpk(&mut h, ct, tpk);
                     }
                     None => {
                         sha3::Digest::update(&mut h, [0u8]);
@@ -128,13 +128,13 @@ impl QueuedThresholdSyscall {
 
     pub fn call_id(&self) -> u64 {
         match self {
-            Self::VetKdDerive { call_id, .. } | Self::ThresholdX509Sign { call_id, .. } => *call_id,
+            Self::TkdDerive { call_id, .. } | Self::ThresholdX509Sign { call_id, .. } => *call_id,
         }
     }
 
     pub fn enqueued_height(&self) -> u64 {
         match self {
-            Self::VetKdDerive {
+            Self::TkdDerive {
                 enqueued_height, ..
             }
             | Self::ThresholdX509Sign {
@@ -145,14 +145,14 @@ impl QueuedThresholdSyscall {
 
     pub fn caller_account(&self) -> AccountId {
         match self {
-            Self::VetKdDerive { caller_account, .. }
+            Self::TkdDerive { caller_account, .. }
             | Self::ThresholdX509Sign { caller_account, .. } => *caller_account,
         }
     }
 
     pub fn paid_gas(&self) -> u64 {
         match self {
-            Self::VetKdDerive { paid_gas, .. } | Self::ThresholdX509Sign { paid_gas, .. } => {
+            Self::TkdDerive { paid_gas, .. } | Self::ThresholdX509Sign { paid_gas, .. } => {
                 *paid_gas
             }
         }
@@ -161,7 +161,7 @@ impl QueuedThresholdSyscall {
 
 /// Committee coordinates attested by the finalized receipt, independent of MPK issuance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdDeliveryEpoch {
+pub struct TkdDeliveryEpoch {
     #[cbor(key = 1)]
     pub master_key_id: ByteArray<32>,
     #[cbor(key = 2)]
@@ -174,15 +174,15 @@ pub struct VetKdDeliveryEpoch {
     pub roster_root: ByteArray<32>,
 }
 
-impl VetKdDeliveryEpoch {
+impl TkdDeliveryEpoch {
     pub fn validate(&self) -> Result<(), String> {
         if self.epoch == 0
             || *self.master_key_id == [0; 32]
-            || !(2..=self.members.min(crate::pq_vetkd::MAX_VETKD_THRESHOLD as u8))
+            || !(2..=self.members.min(crate::pq_tkd::MAX_TKD_THRESHOLD as u8))
                 .contains(&self.threshold)
             || self.members > 31
         {
-            return Err("INVALID_VETKD_DELIVERY_EPOCH".into());
+            return Err("INVALID_TKD_DELIVERY_EPOCH".into());
         }
         Ok(())
     }
@@ -220,7 +220,7 @@ pub enum ThresholdSyscallReceipt {
         #[cbor(key = 13)]
         signature: ByteBuf,
     },
-    VetKdDerived {
+    TkdDerived {
         #[cbor(key = 1)]
         call_id: u64,
         #[cbor(key = 2)]
@@ -230,11 +230,11 @@ pub enum ThresholdSyscallReceipt {
         #[cbor(key = 4)]
         identity: String,
         #[cbor(key = 5)]
-        aggregated_share: AggregatedEncryptedVetKdShare,
+        aggregated_share: AggregatedEncryptedTkdShare,
         /// Absent on historical receipts and the direct single-host simulator.
         #[cbor(key = 16)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        delivery_epoch: Option<VetKdDeliveryEpoch>,
+        delivery_epoch: Option<TkdDeliveryEpoch>,
     },
     X509CertificateIssued {
         #[cbor(key = 1)]
@@ -287,7 +287,7 @@ impl ThresholdSyscallReceipt {
             Self::Expired { call_id, .. }
             | Self::CommitteeTestPassed { call_id, .. }
             | Self::CrlPublished { call_id, .. }
-            | Self::VetKdDerived { call_id, .. }
+            | Self::TkdDerived { call_id, .. }
             | Self::X509CertificateIssued { call_id, .. }
             | Self::SyscallFailed { call_id, .. } => *call_id,
         }
@@ -304,7 +304,7 @@ impl ThresholdSyscallReceipt {
             | Self::CrlPublished {
                 completed_height, ..
             }
-            | Self::VetKdDerived {
+            | Self::TkdDerived {
                 completed_height, ..
             }
             | Self::X509CertificateIssued {
@@ -329,7 +329,7 @@ impl ThresholdSyscallReceipt {
             Self::CrlPublished { .. } => {
                 return rta_zk::threshold::hash("CrlPublished", self).expect("fixed receipt")
             }
-            Self::VetKdDerived {
+            Self::TkdDerived {
                 call_id,
                 completed_height,
                 enforced_scope,

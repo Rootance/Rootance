@@ -2,11 +2,11 @@ use super::*;
 
 impl ConsensusState {
     /// Deterministically builds an FO-IBE encrypted 32-byte `StrongBeacon` seed `SystemOp` for
-    /// `proposer_account` on `chain` when an active `VetKd` committee is collecting seeds for
+    /// `proposer_account` on `chain` when an active `Tkd` committee is collecting seeds for
     /// `latest_strong_beacon_round + 1` and the collection window is still open (`R2-TB-01`, `R2-TB-02`).
     pub(super) fn maybe_build_beacon_seed_sysop(
         randao_master_seed: &[u8; 32],
-        validated: Option<&rta_core::pq_vetkd::ValidatedVetKdMpk>,
+        validated: Option<&rta_core::pq_tkd::ValidatedTkdMpk>,
         cached: &mut Option<Arc<SystemOp>>,
         chain: &Chain,
         proposer_account: AccountId,
@@ -28,7 +28,7 @@ impl ConsensusState {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn maybe_build_beacon_seed_sysop_with_batch(
         randao_master_seed: &[u8; 32],
-        validated: Option<&rta_core::pq_vetkd::ValidatedVetKdMpk>,
+        validated: Option<&rta_core::pq_tkd::ValidatedTkdMpk>,
         cached: &mut Option<Arc<SystemOp>>,
         chain: &Chain,
         pending_batch_switch: Option<&rta_core::beacon_pke::BeaconPkBatchRecord>,
@@ -80,7 +80,7 @@ impl ConsensusState {
         }
         let state = chain
             .committee_epochs
-            .get(&rta_core::committee::ThresholdKeySlot::VetKd)?;
+            .get(&rta_core::committee::ThresholdKeySlot::Tkd)?;
         let usage = &chain.threshold_accounting;
         if usage.signed_genesis && !usage.active(state.key_slot, state.epoch) {
             return None;
@@ -92,11 +92,11 @@ impl ConsensusState {
             }
         } else if usage.master.retired
             || usage.master.used >= usage.master.limit
-            || usage.vetkd_epoch_remaining_slots(state.epoch) == 0
+            || usage.tkd_epoch_remaining_slots(state.epoch) == 0
             || usage
-                .vetkd_budget()
+                .tkd_budget()
                 .ok()?
-                .is_some_and(|b| b.free().unwrap_or(0) < rta_core::pq_vetkd::lifecycle::ATTEMPTS)
+                .is_some_and(|b| b.free().unwrap_or(0) < rta_core::pq_tkd::lifecycle::ATTEMPTS)
         {
             return None;
         }
@@ -120,12 +120,12 @@ impl ConsensusState {
 
         // Competing parents can select different keys for an unseeded round.
         let scoped_handle = scoped
-            .map(|m| rta_core::pq_vetkd::ValidatedVetKdMpk::try_new(m.mpk.clone()))
+            .map(|m| rta_core::pq_tkd::ValidatedTkdMpk::try_new(m.mpk.clone()))
             .transpose()
             .ok()?;
         let validated = scoped_handle
             .as_ref()
-            .or_else(|| validated.filter(|mpk| mpk.mpk_digest() == &*chain.vetkd_mpk.mpk_digest))?;
+            .or_else(|| validated.filter(|mpk| mpk.mpk_digest() == &*chain.tkd_mpk.mpk_digest))?;
         let key_id = scoped.map(|r| r.master_key_id);
         if matches!(cached.as_deref(), Some(SystemOp::SubmitBeaconSeed { round, account, ciphertext })
             if *round == active_round && *account == proposer_account && ciphertext.beacon_master_key_id == key_id)
@@ -155,13 +155,13 @@ impl ConsensusState {
                 &mut enc_rng,
             )
         } else {
-            let scope = rta_core::pq_vetkd::VetKdIdentityScope::BeaconRound {
+            let scope = rta_core::pq_tkd::TkdIdentityScope::BeaconRound {
                 round: active_round,
             }
             .canonical_scope_for_chain(&chain.chain_id);
             validated.encrypt(
                 &scope,
-                rta_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
+                rta_core::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY,
                 secret_seed.as_slice(),
                 &mut enc_rng,
             )
@@ -193,7 +193,7 @@ impl ConsensusState {
     }
 
     /// `SubmitEphemeralBeaconSeed` encrypted under the round key that the active (or same-block
-    /// switching) batch carries in committed state (`Phase 4A`): no MP12 master or vetKD budget.
+    /// switching) batch carries in committed state (`Phase 4A`): no MP12 master or TKD budget.
     #[allow(clippy::too_many_arguments)]
     fn build_ephemeral_beacon_seed(
         randao_master_seed: &[u8; 32],
@@ -237,11 +237,11 @@ impl ConsensusState {
         };
         let batch_id = batch.manifest.batch_id;
         // `P1-3` / `P1-5`: Never auto-open a brand-new round (`committed == 0`) under an
-        // outdated-epoch batch after the VetKd committee has rotated.
+        // outdated-epoch batch after the Tkd committee has rotated.
         if committed == 0 {
             if let Some(st) = chain
                 .committee_epochs
-                .get(&rta_core::committee::ThresholdKeySlot::VetKd)
+                .get(&rta_core::committee::ThresholdKeySlot::Tkd)
             {
                 if batch.manifest.epoch != st.epoch {
                     return None;
@@ -388,14 +388,14 @@ impl ConsensusState {
             }
             beacon_pool_keep(&st.beacon_op_pool, rank, op_bytes)?;
             let preflight = c.capture_beacon_op_preflight(&op)?;
-            let vetkd_epoch = c
+            let tkd_epoch = c
                 .committee_epochs
-                .get(&rta_core::committee::ThresholdKeySlot::VetKd)
+                .get(&rta_core::committee::ThresholdKeySlot::Tkd)
                 .map(|e| e.epoch);
             let beacon_state = (
                 c.active_beacon_batch_id,
                 c.latest_strong_beacon_round,
-                vetkd_epoch,
+                tkd_epoch,
             );
             (st.tip_digest, beacon_state, preflight)
         };
@@ -417,26 +417,26 @@ impl ConsensusState {
             if beacon_op_stale(c, &op) {
                 return Err("stale beacon system op".into());
             }
-            let cur_vetkd_epoch = c
+            let cur_tkd_epoch = c
                 .committee_epochs
-                .get(&rta_core::committee::ThresholdKeySlot::VetKd)
+                .get(&rta_core::committee::ThresholdKeySlot::Tkd)
                 .map(|e| e.epoch);
             let cur_beacon_state = (
                 c.active_beacon_batch_id,
                 c.latest_strong_beacon_round,
-                cur_vetkd_epoch,
+                cur_tkd_epoch,
             );
             if st.tip_digest != expected_tip
                 && (cur_beacon_state != expected_beacon_state
                     || c.is_beacon_pool_op_stale(&op)
                     || matches!(
                         op,
-                        SystemOp::RegisterVetKdMaster { .. }
-                            | SystemOp::CompleteVetKdBatchHandover { .. }
-                            | SystemOp::ReplenishVetKdMasterPool { .. }
-                            | SystemOp::PlanVetKdMaster { .. }
-                            | SystemOp::ReplenishLegacyVetKdPool { .. }
-                            | SystemOp::SubmitVetKdDisputeProof { .. }
+                        SystemOp::RegisterTkdMaster { .. }
+                            | SystemOp::CompleteTkdBatchHandover { .. }
+                            | SystemOp::ReplenishTkdMasterPool { .. }
+                            | SystemOp::PlanTkdMaster { .. }
+                            | SystemOp::ReplenishLegacyTkdPool { .. }
+                            | SystemOp::SubmitTkdDisputeProof { .. }
                     ))
             {
                 if attempt == 2 {
@@ -494,9 +494,9 @@ impl ConsensusState {
                 _ => None,
             }
         });
-        let vetkd = c
+        let tkd = c
             .committee_epochs
-            .get(&rta_core::committee::ThresholdKeySlot::VetKd);
+            .get(&rta_core::committee::ThresholdKeySlot::Tkd);
         serde_json::json!({
             "chain_id": c.chain_id,
             "height": c.height,
@@ -510,9 +510,9 @@ impl ConsensusState {
             "next_round_frozen": frozen.is_some() || c.beacon_round_frozen_at_tip(next_round),
             "frozen_seed_root": frozen.map(|(_, _, root)| hex::encode(*root)),
             "next_round_seeds": seeds,
-            "vetkd_epoch": vetkd.map(|st| st.epoch),
-            "vetkd_threshold": vetkd.map(|st| st.threshold),
-            "committee": vetkd.map(|st| st.members.keys().copied().collect::<Vec<_>>()).unwrap_or_default(),
+            "tkd_epoch": tkd.map(|st| st.epoch),
+            "tkd_threshold": tkd.map(|st| st.threshold),
+            "committee": tkd.map(|st| st.members.keys().copied().collect::<Vec<_>>()).unwrap_or_default(),
             "eligible_signers": c.l2_committee_auth_pks().keys().copied().collect::<Vec<_>>(),
             "active_batch": batch,
             "pending_ops": self.beacon_op_pool.len(),

@@ -1,6 +1,6 @@
 # 链上可信时间与后量子随机信标技术指南（通俗读本）
 
-> **语言**: [English](trusted-time-and-randomness-beacon.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-vetKD 指南](pq-vetkd.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](trusted-time-and-randomness-beacon.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-TKD 指南](pq-tkd.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向应用开发者、安全工程师与普通技术读者，通俗讲解 Rootance 如何在不信任任何单台服务器、单个授时中心或经典椭圆曲线密码的前提下，从底层构建**抗拜占庭篡改的链上可信物理时间**、**双层后量子公共随机信标**（逐块 `FastBeacon` + 按轮次终局确认的 `StrongBeacon`）、**后量子公共 UTC 时间锁加密（`tlock`）**与**后量子可信时间戳服务（`PQ TSA`）**。
 
@@ -93,7 +93,7 @@ sequenceDiagram
 
     Note over C,S: "到达槽边界：冻结窗口并自动入队"
     C->>S: "冻结收集 (拒绝迟到/交付块种子)，承诺 seed_set_root 与公开 tpk_pub"
-    S->>C: "返回聚合密态份额 AggregatedEncryptedVetKdShare (乐观 0-STARK；争议 58 查询 STARK)"
+    S->>C: "返回聚合密态份额 AggregatedEncryptedTkdShare (乐观 0-STARK；争议 58 查询 STARK)"
 
     Note over C: "结算区块：链上解盲、核验 seed_set_root 与零膨胀清理"
     C->>C: "1. 用公开 tsk_pub 解盲 sk_beacon 并校验 [A_0|B] sk == u_id (mod Q)"
@@ -111,7 +111,7 @@ Rootance 改用**无状态种子前向单步承诺（Stateless-Seed Forward Comm
 
 ### 3.2 冻结种子集合与一次性门限揭示
 
-启用专用信标创世策略的签名 Simplex 网络通过 `/rpc/beacon/status` 的 `mp12_master_key_id` 告知发布者本轮用钥。覆盖本轮的**一次性门限 RLWE-PKE 批次**拥有优先级，使 `StrongBeacon` 轮次消耗零次 `PQ-vetKD` 主密钥授权；无批次覆盖时回退至覆盖本轮的注册信标主密钥（目录缺口使用 `K₀`）。一旦录入种子或存在待结提取，该轮次路由即告锁定。
+启用专用信标创世策略的签名 Simplex 网络通过 `/rpc/beacon/status` 的 `mp12_master_key_id` 告知发布者本轮用钥。覆盖本轮的**一次性门限 RLWE-PKE 批次**拥有优先级，使 `StrongBeacon` 轮次消耗零次 `PQ-TKD` 主密钥授权；无批次覆盖时回退至覆盖本轮的注册信标主密钥（目录缺口使用 `K₀`）。一旦录入种子或存在待结提取，该轮次路由即告锁定。
 
 结算前，验证者逐份核对密文与其冻结承诺，仅将完整匹配的有效种子按账户顺序汇总（弱轮次保留上次强输出）。签名节点在返回揭示份额前独立从新鲜终局头核验冻结种子集根与本地份额承诺，丢弃其他轮次的迟到份额。底层批次清单键位、发牌证明字段、逐轮清理日志与解码误差上界详见 [21 步门限协议规范](threshold-protocol-21.zh-CN.md)。
 
@@ -129,7 +129,7 @@ Rootance 改用**无状态种子前向单步承诺（Stateless-Seed Forward Comm
 
 dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quorum(n) + 4))`。若只抽取部分节点，同一域名的所有见证必须签署相同的 `issued_at_height`。每 32 个高度保存一个检查点。验证者按签发高度所在区间的信标和候选节点编号重算抽样，覆盖完整的 14,400 块有效期。扩容后仍使用当前公钥和当前完整见证池的法定人数。13 人和 14 人池均使用全集，法定人数分别为 9 和 10。
 
-已有种子但 vetKD 无法入队时，若本轮已持续 `max(4 × 窗口长度, TTL)` 个槽位（无挂钟时按高度计），链上会归档弱轮次、清空缓冲并解除种子占用，不罚没质押。正常解绑冷却期仍然有效。已入队订单使用自身的超时规则。
+已有种子但 TKD 无法入队时，若本轮已持续 `max(4 × 窗口长度, TTL)` 个槽位（无挂钟时按高度计），链上会归档弱轮次、清空缓冲并解除种子占用，不罚没质押。正常解绑冷却期仍然有效。已入队订单使用自身的超时规则。
 
 ### 4.2 后量子公共 UTC 时间锁加密（`TimeLockUnixSec` / 抗量子 `tlock`）
 
@@ -138,10 +138,10 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 如果你想在今天发布一份加密的安全漏洞详情、密封招标报价、治理选票或定时新闻稿，规定在 **`2027-01-01 00:00:00 UTC`** 准时向全社会自动解密公开（哪怕发布者届时早已断网失联）：
 
 1. **发送方 100% 离线零成本加密（`51.64 µs`，完全离线）**：只需本地持有 `MPK`，指定未来 Unix UTC 秒级时间戳（规范作用域 `"chain:<chain_id>|timelock-utc:<secs>"`，默认子身份 `"public"`）即可离线生成抗量子密文，无需注册链上账户或联网。
-2. **BFT 时钟严格看门（`HTTP 425 Too Early`）**：单机与多机路径统一以链上已终局 BFT 时钟（`last_block_timestamp_ms`）为准；在达到 `unlock_unix_secs * 1000` 之前，`GET /chain/timelock/utc/{secs}` 与 `POST /pki/vetkd/derive` 均严格拦截并返回 `425 Too Early` 及 `Retry-After` 倒计时响应头。
+2. **BFT 时钟严格看门（`HTTP 425 Too Early`）**：单机与多机路径统一以链上已终局 BFT 时钟（`last_block_timestamp_ms`）为准；在达到 `unlock_unix_secs * 1000` 之前，`GET /chain/timelock/utc/{secs}` 与 `POST /pki/tkd/derive` 均严格拦截并返回 `425 Too Early` 及 `Retry-After` 倒计时响应头。
 3. **一次写死归档，全网 CDN 离线解密（纯格载荷 `26,880 B`）**：到点解锁后，首个使用 `--public-tpk` 触发提取的调用者（并发/重复提取自动去重）触发一次写死（write-once）链上归档 `PublicTimelockKeyRecord`（20-bit 偏移二进制纯格载荷 `26,880 B` 加紧凑 CBOR 元数据）。此后全球读者访问 `GET /chain/timelock/utc/{secs}`（JSON 与 CBOR 均携带 `StateProofEnvelope`；单机对 CBOR 返回 `immutable`、对 JSON 返回 `max-age=60` + `Vary: Accept`，多机网关对双格式均返回 `immutable`）即可拿回解锁密钥并在本地以 **`59.36 µs`/条**的速度离线解密！
 
-离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-vetkd/README.md)
+离线加密与解密的耗时来自同一台 M1 Pro 上 64 字节消息的成对复测，使用已验证公钥及仓库 test 配置，报告 15 批均值的中位数。[实验方法和数据](research/pq-tkd/README.md)
 
 ### 4.3 后量子可信时间戳服务（`AnchorTimestampDigest` / `POST /pki/tsa/timestamp`）
 
@@ -163,7 +163,7 @@ dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quo
 
 启动本地 `rta-core` 开发节点后，使用**零外部运行时依赖**（零 `commonware-*` 依赖、零 OpenSSL 依赖）的 `rta-cli` 即可在 1 分钟内走完随机信标验真、UTC 时间锁加解密与后量子 TSA 存证闭环：
 
-对 UTC 文件，`vetkd timelock-encrypt --envelope` 输出规范 CBOR。也可指定 `--master-key-id <64个十六进制字符>` 选择同一格式，并校验主钥标识与本地公钥一致。请提供独立认证过的 `--mpk` 和预期的 `--chain-id`。`timelock-decrypt` 自动识别信封，核对链、主钥及 UTC 作用域后，为公共身份查询 `/chain/timelock/utc/{secs}?key_id={K}`。离线解密或使用自定义后缀时须提供 `--key`。显式要求信封或主钥标识时拒绝旧密文。省略这两个选项时，加密沿用旧格式，解密也接受旧 JSON 和 CBOR。
+对 UTC 文件，`tkd timelock-encrypt --envelope` 输出规范 CBOR。也可指定 `--master-key-id <64个十六进制字符>` 选择同一格式，并校验主钥标识与本地公钥一致。请提供独立认证过的 `--mpk` 和预期的 `--chain-id`。`timelock-decrypt` 自动识别信封，核对链、主钥及 UTC 作用域后，为公共身份查询 `/chain/timelock/utc/{secs}?key_id={K}`。离线解密或使用自定义后缀时须提供 `--key`。显式要求信封或主钥标识时拒绝旧密文。省略这两个选项时，加密沿用旧格式，解密也接受旧 JSON 和 CBOR。
 
 ```bash
 # 0. 使用适合 16 GB 内存开发机的 CI 配置快速编译
@@ -181,7 +181,7 @@ cargo build --profile ci -p rta-core -p rta-cli
 # TSA_TOKEN_UNPINNED，Simplex 证明报 SIMPLEX_PROOF_UNPINNED。
 # 间接终局跨越 Epoch 时，固定直签后继区块所属 Epoch 的验证者集合。
 PK_PIN=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
-curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
+curl -s http://127.0.0.1:18880/pki/tkd/mpk -o /tmp/mpk.json
 
 # 3. 拉取最新后量子随机信标并离线校验状态证明（同时派生业务专属随机数）
 ./target/ci/rta-cli beacon get --out /tmp/beacon.json
@@ -193,20 +193,20 @@ curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 
 # 4. 后量子公共 UTC 时间锁（100% 离线指向未来时间戳加密 -> 到点提取归档 -> 免私钥离线解密，全程统一 JSON 格式）
 UNLOCK_UTC=$(($(date +%s) + 3))
-./target/ci/rta-cli vetkd timelock-encrypt \
+./target/ci/rta-cli tkd timelock-encrypt \
   --mpk /tmp/mpk.json \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "将在 UTC $UNLOCK_UTC 准时自动解禁的后量子机密！" \
   --out /tmp/sealed.ct.json
 sleep 4
-./target/ci/rta-cli vetkd extract-key \
+./target/ci/rta-cli tkd extract-key \
   --key /tmp/alice.json \
   --mpk /tmp/mpk.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock.sk.json
-./target/ci/rta-cli vetkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
+./target/ci/rta-cli tkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
 
 # 5. 后量子可信时间戳服务 PQ TSA（多机 Simplex 集群加 `--multi-host`，`tsa-get` 可重查已锚定令牌）
 ./target/ci/rta-cli beacon tsa \
@@ -235,9 +235,9 @@ sleep 4
 | [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT 有界单调物理时钟出块节拍、实时 `+5 s` 投票上界门禁、无状态种子 `RANDAO` 与自动 `StrongBeacon` 种子提案 |
 | [`crates/rta-node/src/bin/signer/beacon.rs`](../crates/rta-node/src/bin/signer/beacon.rs)、[`crates/rta-node/src/signer_beacon.rs`](../crates/rta-node/src/signer_beacon.rs) | `rta-signer --driver` 一次性批次调度器（各 worker 独立出份、密封份额转发、manifest 签名、reveal / 重构 / 结算）与 worker 端加密份额存储 |
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | 批次一次性 RLWE-PKE，4,720 字节密文，一轮揭示；核验已承诺份额及诚实解码的条件误差界 |
-| [`crates/rta-core/src/pq_vetkd.rs`](../crates/rta-core/src/pq_vetkd.rs) | 确定性公开传输密钥对 `derive_public_transport_keypair`（`tpk_pub`）、`VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`、`Purpose::UtcLong` 30 年分层时间锁与 `26,880 B` 20-bit `PackedVetKdIdentityKeyV3` |
+| [`crates/rta-core/src/pq_tkd.rs`](../crates/rta-core/src/pq_tkd.rs) | 确定性公开传输密钥对 `derive_public_transport_keypair`（`tpk_pub`）、`TkdIdentityScope::{TimeLockUnixSec, BeaconRound}`、`Purpose::UtcLong` 30 年分层时间锁与 `26,880 B` 20-bit `PackedTkdIdentityKeyV3` |
 | [`crates/rta-core/src/state_delta.rs`](../crates/rta-core/src/state_delta.rs) | 信标缓冲、已结算信标记录、公共时间锁归档、时间戳锚点与多主密钥目录命名空间（详见 [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md)） |
-| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | 零依赖同构双格式（`WireFormat::Json` / `WireFormat::Cbor`）离线验证函数 `verify_randomness_beacon_proof_wire`、`verify_timestamp_token_wire`、`verify_vetkd_master_wire` 与 `verify_app_master_wire` |
+| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | 零依赖同构双格式（`WireFormat::Json` / `WireFormat::Cbor`）离线验证函数 `verify_randomness_beacon_proof_wire`、`verify_timestamp_token_wire`、`verify_tkd_master_wire` 与 `verify_app_master_wire` |
 
 ---
 
@@ -245,6 +245,6 @@ sleep 4
 
 遵循 Rootance 如实披露安全边界的原则（公开测试网正式启动时，线上协议、存储 Schema 与签名密钥库等内部版本号将统一重置为 `1`）：
 
-1. **部署与批次运行。** 单机模拟器从创世种子派生测试钥。建批驱动器目前需要联合托管本地工作管道，通常每批覆盖 64 轮（上限 128 轮）。活跃一次性批次覆盖的轮次消耗零次 `PQ-vetKD` 授权，未覆盖轮次可回退使用在役信标主密钥。首颗轮次种子入账后，旧届成员推迟退役直至 L1 结算或超时清空，各工作节点在揭示前独立核验新鲜终局链头上的冻结证明。缺失见证会暂停结算直至恢复。密钥配置、建批协议线格式与补池运维细则详见 [21 步门限协议规范](threshold-protocol-21.zh-CN.md#pool-replenish)。
-2. **委员会离线与长宕机恢复**：若 L2 `PQ-vetKD` 委员会暂时不可达或扰动池槽位耗尽，`FastBeacon` 仍逐块推进、绝不卡停 L1 出块；贡献者不足下限的轮次会清晰记为 `weak = true` 且不覆盖 `latest_strong_beacon`，基于 30 墙钟槽的窗口起点推进机制在恢复后直接衔接当前窗口，不会积压空轮次重放。
+1. **部署与批次运行。** 单机模拟器从创世种子派生测试钥。建批驱动器目前需要联合托管本地工作管道，通常每批覆盖 64 轮（上限 128 轮）。活跃一次性批次覆盖的轮次消耗零次 `PQ-TKD` 授权，未覆盖轮次可回退使用在役信标主密钥。首颗轮次种子入账后，旧届成员推迟退役直至 L1 结算或超时清空，各工作节点在揭示前独立核验新鲜终局链头上的冻结证明。缺失见证会暂停结算直至恢复。密钥配置、建批协议线格式与补池运维细则详见 [21 步门限协议规范](threshold-protocol-21.zh-CN.md#pool-replenish)。
+2. **委员会离线与长宕机恢复**：若 L2 `PQ-TKD` 委员会暂时不可达或扰动池槽位耗尽，`FastBeacon` 仍逐块推进、绝不卡停 L1 出块；贡献者不足下限的轮次会清晰记为 `weak = true` 且不覆盖 `latest_strong_beacon`，基于 30 墙钟槽的窗口起点推进机制在恢复后直接衔接当前窗口，不会积压空轮次重放。
 3. **外部独立密码学审计门禁**：无状态种子 `RANDAO` 与 `Module-MP12` `StrongBeacon` 组合安全性证明（含全合法原像集合的 FO-IBE 解密等价性与主动敌手多查询界）、跨洲广域网时钟漂移混沌压测及认证 FIPS 140-3 Level 3 HSM / CCADB 合规仍是主网上线前必须完成的准入门槛。

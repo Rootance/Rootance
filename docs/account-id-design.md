@@ -1,6 +1,6 @@
 # Rootance Unified `AccountId` Specification
 
-**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
+**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
 This document is the canonical specification for **Rootance `AccountId`** (`rta-core`).
 
@@ -8,7 +8,7 @@ This document is the canonical specification for **Rootance `AccountId`** (`rta-
 
 ## 1. Overview & Core Invariants
 
-Rootance uses a **single, unified 16-byte `AccountId`** across the entire protocol stack — L1 PoS-BFT state, Passkey transactions, ACME v2 (`kid`), `PQ-ICCSA`, `PQ-vetKD`, certificate ownership, validator delegations, recovery guardians, reward pools, and CLI tooling.
+Rootance uses a **single, unified 16-byte `AccountId`** across the entire protocol stack — L1 PoS-BFT state, Passkey transactions, ACME v2 (`kid`), `PQ-ICCSA`, `PQ-TKD`, certificate ownership, validator delegations, recovery guardians, reward pools, and CLI tooling.
 
 The implementation enforces six protocol-level invariants:
 
@@ -31,7 +31,7 @@ An `AccountId` is a fixed-width **128-bit (16-byte)** identifier with three equi
 | :--- | :--- | :---: | :--- | :--- |
 | **Raw Bytes** | `[u8; 16]` | 16 bytes (128 bits) | Network byte order (Big-Endian) | State keys, CBOR `bstr(16)`, SHA3-256 preimages, COSE `external_aad` |
 | **Unsigned Integer** | `u128` | 128 bits | `u128::from_be_bytes` / `to_be_bytes` | Reserved-range checks (`<= u32::MAX`), system constants, vanity bitmasks |
-| **Canonical String** | ASCII `str` | **22 characters** | **RFC 4648 §5 Base64URL, no `=` padding** | URLs & ACME `kid`, JSON fields, CLI flags, `vetKD` identity prefix, QR codes, logs |
+| **Canonical String** | ASCII `str` | **22 characters** | **RFC 4648 §5 Base64URL, no `=` padding** | URLs & ACME `kid`, JSON fields, CLI flags, `TKD` identity prefix, QR codes, logs |
 
 **Why Big-Endian?**
 1. Byte lexicographic order matches `u128` numeric order directly (`BTreeMap`, `OverlayMap`, and deterministic KV range scans).
@@ -42,7 +42,7 @@ An `AccountId` is a fixed-width **128-bit (16-byte)** identifier with three equi
 
 > [!IMPORTANT]
 > **Non-canonical trailing bits MUST be rejected.**
-> 16 bytes = 128 bits, while 22 Base64URL characters encode $22 \times 6 = 132$ bits, leaving **4 trailing padding bits**. Allowing non-zero trailing bits would create **16 distinct strings for the same `AccountId`**, enabling routing ambiguity and `vetKD` identity malleability.
+> 16 bytes = 128 bits, while 22 Base64URL characters encode $22 \times 6 = 132$ bits, leaving **4 trailing padding bits**. Allowing non-zero trailing bits would create **16 distinct strings for the same `AccountId`**, enabling routing ambiguity and `TKD` identity malleability.
 
 ```text
 Bytes (128 bits):  [ b0 ][ b1 ] ... [ b14 ][ b15: hh_xxxx_yy ]
@@ -121,7 +121,7 @@ A canonical `AccountId` string MUST satisfy all of the following:
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | Default single-host devnet block proposer |
 | `VALIDATOR_POOL` | `6` | `00000000000000000000000000000006` | `AAAAAAAAAAAAAAAAAAAABg` | 35% L1 validator / delegator reward pool (credited pro rata to bonded + delegated stake) |
 | `SYS_QTN` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::qtn` module identifier |
-| `SYS_PQ_VETKD` | `257` (`0x101`) | `00000000000000000000000000000101` | `AAAAAAAAAAAAAAAAAAABAQ` | `sys::pq_vetkd` module identifier |
+| `SYS_PQ_TKD` | `257` (`0x101`) | `00000000000000000000000000000101` | `AAAAAAAAAAAAAAAAAAABAQ` | `sys::pq_tkd` module identifier |
 | `SYS_MTC_CT` | `258` (`0x102`) | `00000000000000000000000000000102` | `AAAAAAAAAAAAAAAAAAABAg` | `sys::mtc_ct` module identifier |
 | `SYS_DACME` | `259` (`0x103`) | `00000000000000000000000000000103` | `AAAAAAAAAAAAAAAAAAABAw` | `sys::dacme` module identifier |
 | `SYS_ICCSA` | `260` (`0x104`) | `00000000000000000000000000000104` | `AAAAAAAAAAAAAAAAAAABBA` | `sys::iccsa` module identifier |
@@ -236,7 +236,7 @@ Stored under the `QTN-STATE-V8|ACCT|` namespace of the unified state root (`stat
 - **Four-State Balances, Tiered Staking & `RANDAO` State (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_unix_ms` (CBOR key `26`, physical BFT wall-clock unlock timestamp; `unbond_unlock_height` retained as clockless fallback), `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers), and proposer stateless-seed `RANDAO` fields `randao_nonce: u64` (key `24`) + `randao_commit: [u8; 32]` (key `25`).
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
 - [QVSP](qvsp.md) stores `locked_storage_gas` at key 27 and omits zero. Locked Gas cannot be spent or transferred. Refunds return to `received_gas`. Account `total_gas` reports spendable balances only.
-- [PQ-II](qvsp-reference.md#pq-ii-device-login-and-recovery) reserves keys 28–30 for a mutually exclusive guardian policy, a pending replacement and the veto freeze deadline. Registration with an RP binding uses the Q4 assertion over the registration PoP challenge. Adding or recovering a hybrid requires both components. The 16-byte ID stays fixed after recovery. ACME JWS accepts only unbound credentials.
+- [PQ-Auth](qvsp-reference.md#pq-auth-device-login-and-recovery) reserves keys 28–30 for a mutually exclusive guardian policy, a pending replacement and the veto freeze deadline. Registration with an RP binding uses the Q4 assertion over the registration PoP challenge. Adding or recovering a hybrid requires both components. The 16-byte ID stays fixed after recovery. ACME JWS accepts only unbound credentials.
 - [Stake accounting](qvsp-reference.md#stake-accounting) adds optional account key 31. Its sheet separates L1 and L2 collateral, outgoing and incoming delegation, dated principal, cooling tranches and two reward cursors. The old balance fields are checked projections. The 16-byte ID and its derivation stay unchanged. Pending system stake updates awaiting block sealing track opening validator weight and remaining new principal inside the sheet until settled and cleared.
 - [Team governance](qvsp-reference.md#transparent-team-governance) adds account key 32 for `locked_governance_gas`, omitted at zero. A nonzero balance adds `QTN-GOV-LOCK-V1|` and the big-endian u64 amount to the account digest. Proposal escrow is separate from key 27. A refund goes to the proposer’s spendable, non-transferable `received_gas`.
 - A team can enable [credential handover](qvsp-reference.md#protocol-governance) at installation with permission bit 16 and a minimum 72-hour delay. The ticket is bound to the account key epoch. Each fresh credential must prove possession. Delivery preserves PQ lock, replaces the set and invalidates cached verification for the rest of that block.
@@ -257,14 +257,14 @@ Keyed directly by `AccountId` without duplicating authoritative keys or `pq_lock
 
 Because ACME JWS verification reads `credentials[active_cred_id]` and `pq_lock` **directly from on-chain `AccountState`**, enabling `pq_lock` or revoking a key on-chain takes effect on the ACME gateway immediately with zero split-brain drift.
 
-### 5.3 Unified Routes, Ownership & `vetKD` Binding
+### 5.3 Unified Routes, Ownership & `TKD` Binding
 
 - **REST / ACME routes**:
   - `GET /chain/account/{22-b64url}`
   - `POST /acme/acct/{22-b64url}` and `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`: `{base_url}/acme/acct/{22-b64url}`
 - **Certificate & URI ownership**: `chain.cert_owners` (`serial_be -> AccountId`), `chain.identity_registry` (`identity_uri -> IdentityRegistration`), `cert_id_to_account`, `AcmeOrder.account_id`, and `AcmeAuthz.account_id` all store `AccountId` directly.
-- **`PQ-vetKD` identity binding**: `DeriveVetKdIdentityKey`, `DeriveVetKdByKey`, and `POST /pki/vetkd/derive` bind scoped identities via `VetKdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), `TimeLockUnixSec { unlock_unix_secs }` (`"chain:{chain_id}|timelock-utc:{secs}"`, default sub-identity `"public"`, permissionless once BFT clock reaches `unlock_unix_secs * 1000` and archivable write-once into `NS_BEACON`), `AppStateGuarded` (`"chain:{chain_id}|app:self:{22-char-b64url}:{slug}:{instance}:{policy}"`, authorized by a QVSP `vetkd_read_guard`), and consensus-only `BeaconRound { round }` (`"chain:{chain_id}|beacon-round:{round}"`, default sub-identity `"seed"`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
+- **`PQ-TKD` identity binding**: `DeriveTkdIdentityKey`, `DeriveTkdByKey`, and `POST /pki/tkd/derive` bind scoped identities via `TkdIdentityScope` — `AccountPrivate { owner }` (`"self:{22-char-b64url}"` + `sub_identity`, authorized exclusively by `owner`), `VerifiedDomain { identity_uri }` (`"dacme:{identity_uri}"`, authorized by corroborated DNS / `IdentityRegistry` ownership), `TimeLock { unlock_height }` (`"timelock:{unlock_height}"`, permissionless once `height >= unlock_height`), `TimeLockUnixSec { unlock_unix_secs }` (`"chain:{chain_id}|timelock-utc:{secs}"`, default sub-identity `"public"`, permissionless once BFT clock reaches `unlock_unix_secs * 1000` and archivable write-once into `NS_BEACON`), `AppStateGuarded` (`"chain:{chain_id}|app:self:{22-char-b64url}:{slug}:{instance}:{policy}"`, authorized by a QVSP `tkd_read_guard`), and consensus-only `BeaconRound { round }` (`"chain:{chain_id}|beacon-round:{round}"`, default sub-identity `"seed"`), while retaining legacy `CallAppVaultDerive` (`"{22-char-b64url}:{identity_suffix}"`) compatibility.
 - **Web2 EAB Sponsors**: Sponsors are standard registered user accounts (`AccountId > u32::MAX`) mapped from EAB `kid -> AccountId` (configured explicitly or derived via `derive_account_id(ML-DSA-65, pk, 0)` on devnet genesis).
 
 ### 5.4 Registration & Mandatory Proof of Possession (PoP)
@@ -297,7 +297,7 @@ sequenceDiagram
 - Signed by `initial_cred` as an RFC 9052 `COSE_Sign1` message (`alg = -49` for `ML-DSA-65` with context `b"webauthn-cose-49-mldsa65-rfc9964"`, or `alg = -7` for `ES256`).
 - **Payload**: `SHA3-256("QTN-ACCOUNT-POP-V5|" || len_str(chain_id) || new_account_id[16] || nonce_be128 || len_str(cred_id) || pq_lock_u8)`.
 - **External AAD**: `"QTN-COSE-POP-V5|" || u32be(len(chain_id)) || chain_id || new_account_id[16] || nonce_be128`.
-- **Properties**: Prevents mempool front-running of `cred_id`/`pq_lock` and prevents permanently locking initial funds behind an unowned public key. Opt-in PQ-II (`Q4`) RP-bound WebAuthn credentials (`-65570` hybrid and RP-bound `ES256`) sign the same digest using role `QTN-WEBAUTHN-REGISTER-V1` over a WebAuthn assertion envelope.
+- **Properties**: Prevents mempool front-running of `cred_id`/`pq_lock` and prevents permanently locking initial funds behind an unowned public key. Opt-in PQ-Auth (`Q4`) RP-bound WebAuthn credentials (`-65570` hybrid and RP-bound `ES256`) sign the same digest using role `QTN-WEBAUTHN-REGISTER-V1` over a WebAuthn assertion envelope.
 
 **ACME `POST /acme/key-change` (RFC 8555 §7.3.5)**:
 - Reads `pq_lock` from on-chain `AccountState` and rejects classical new keys whenever `pq_lock` is active or requested.
@@ -334,7 +334,7 @@ sequenceDiagram
 | `QTN-STATE-V8\|<NS>\|` | Unified 22-namespace `StateDb` hashed state keys (incl. `NS_TPK` & `NS_STAKE_CHECKPOINT`; [RFC-002](storage-architecture-rfc.md)) |
 | `QTN-RANDAO-MASTER-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | Validator stateless-seed `RANDAO` derivation & commitment verification |
 | `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | Per-block `FastBeacon`, round-finalized `StrongBeacon`, and `derive_onchain_randomness` |
-| `QTN-VETKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
+| `QTN-TKD-PUBLIC-TPK-SEED-V1\|` | Deterministic public `RLWE-2048` transport keypair `derive_public_transport_keypair` |
 | `QTN-STATE-ROOT-V9-EMPTY\|` | Standalone state root of an empty state |
 | `QTN-STATE-LEAF-V9\|` / `QTN-STATE-NODE-V9\|` | Standalone state tree leaf & branch domain tags (`state_tree.rs`) |
 | `QTN-PASSKEY-TX\|` | `SignedPasskeyTx::signing_digest()` |
@@ -354,7 +354,7 @@ sequenceDiagram
 | `QTN-WIRE-SLOT-MASK-DIGEST-V3\|` | `WireSlotMaskOpening::canonical_digest()` (disputed-slot mask opening) |
 | `QTN-PAIRWISE-MASK-V1\|` / `QTN-WIRE-PAIRWISE-MASK-DIGEST-V1\|` | Pairwise mask AEAD `external_aad` and canonical digest |
 | `QTN-RESHARE-SELFTEST-V2\|` | `compute_reshare_selftest_digest()` (epoch activation self-test message) |
-| `QTN-VETKD-SELFTEST-ATTEST-V1\|` | `VetKdSelfTestAttestation` per-member `ML-DSA-65` cosignature payload (context `qtn-vetkd-selftest-v1`) |
+| `QTN-TKD-SELFTEST-ATTEST-V1\|` | `TkdSelfTestAttestation` per-member `ML-DSA-65` cosignature payload (context `qtn-tkd-selftest-v1`) |
 | `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` sub-share `ChaCha20-Poly1305` AEAD key derivation (`crates/rta-zk`) |
 | `QTN-OFFLINE-AEAD-KEY-21\|` | Offline delivery key bound to session, recipient key fingerprint, shared secret and KEM ciphertext |
 | `QTN-RESHARE-SUBSHARE-AAD-V2\|` | `ML-KEM-768` sub-share AEAD associated data binding `(rotation_id, slot, epoch, dealer, receiver, D_{i,j})` |
@@ -362,7 +362,7 @@ sequenceDiagram
 | `QTN-ZK-RESHARE-ACC-FS-V3-KB\|` | Plonky3 `ReshareAccAir` Fiat-Shamir challenge seed (`crates/rta-zk`) |
 | `QTN-ZK-SIGN-DISPUTE-FS-V4-ZERO-Z\|` | Plonky3 `SignDisputeAir` Fiat-Shamir challenge seed (`-V3-KB\|` retained for helper checks) |
 | `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 counter-mode XOF for 31-bit `KoalaBear` quintic-extension ($\mathbb{F}_{p^5}$) and lattice ring challenges |
-| `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4-byte `ascii_tag4` `Poseidon2KoalaBear<16>` domain tags (`poseidon.rs`) for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and Module-MP12 `PQ-vetKD` trapdoor, perturbation, and extraction commitments |
+| `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4-byte `ascii_tag4` `Poseidon2KoalaBear<16>` domain tags (`poseidon.rs`) for $C_i^{(e)}$, $D_{i,j}$, $Y_i^{(b,s)}$, $C_Q$, and Module-MP12 `PQ-TKD` trapdoor, perturbation, and extraction commitments |
 
 ---
 

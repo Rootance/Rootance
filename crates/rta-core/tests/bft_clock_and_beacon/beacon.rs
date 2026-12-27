@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() {
+fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x57B0_0021);
     let (_addr, shared_st) =
         rta_core::acme_server::start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19998, 0, false);
@@ -15,8 +15,8 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     let trigger_height = chain.height + 3;
     chain.set_local_randao_seed_from_genesis(&[0x77; 32]);
 
-    // Register 13 L2 signers in `chain.l2_signers` + bootstrap `CommitteeEpochState(VetKd)`.
-    let mpk_cbor = cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap();
+    // Register 13 L2 signers in `chain.l2_signers` + bootstrap `CommitteeEpochState(Tkd)`.
+    let mpk_cbor = cbor2::to_canonical_vec(&chain.tkd_mpk).unwrap();
     let mut members = BTreeMap::new();
     let mut share_coms = BTreeMap::new();
     for i in 1..=13u32 {
@@ -41,7 +41,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     }
     chain
         .bootstrap_committee_epoch(CommitteeEpochState {
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 9,
             public_key_bytes: mpk_cbor.into(),
@@ -83,7 +83,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     chain.pending_system_ops.clear();
 
     let r1_scope =
-        VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
+        TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
 
     // 1. Prove subset-invariance of FO-IBE decrypted seeds across distinct t-of-n subsets `[1, 2]` vs `[2, 3]`!
     let (tpk_pub, tsk_pub) = derive_public_transport_keypair(
@@ -94,15 +94,15 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     {
         let prf3 = setup_pairwise_prf_network(3, &mut rng);
         let (mpk3, reps3) =
-            run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 4, &prf3, &mut rng).unwrap();
-        let sub_ct = pq_vetkd_encrypt(
+            run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 4, &prf3, &mut rng).unwrap();
+        let sub_ct = pq_tkd_encrypt(
             &mpk3,
             &r1_scope,
             DEFAULT_STRONG_BEACON_IDENTITY,
             &[0xA5; 32],
             &mut rng,
         );
-        let (sh12, _) = derive_quorum_encrypted_vetkd_shares(
+        let (sh12, _) = derive_quorum_encrypted_tkd_shares(
             &reps3,
             &[1, 2],
             101,
@@ -114,7 +114,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             &mut rng,
         )
         .unwrap();
-        let (sh23, _) = derive_quorum_encrypted_vetkd_shares(
+        let (sh23, _) = derive_quorum_encrypted_tkd_shares(
             &reps3,
             &[2, 3],
             102,
@@ -126,8 +126,8 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             &mut rng,
         )
         .unwrap();
-        let agg12 = aggregate_encrypted_vetkd_shares(&sh12, 2).unwrap();
-        let agg23 = aggregate_encrypted_vetkd_shares(&sh23, 2).unwrap();
+        let agg12 = aggregate_encrypted_tkd_shares(&sh12, 2).unwrap();
+        let agg23 = aggregate_encrypted_tkd_shares(&sh23, 2).unwrap();
         let sk12 = client_recover_and_verify_identity_key(
             &mpk3,
             &tsk_pub,
@@ -146,14 +146,14 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
         .unwrap();
         assert_ne!(sk12.canonical_sk_digest(), sk23.canonical_sk_digest());
         assert_eq!(
-            vetkd_ibe_decrypt(&mpk3, &sk12, &sub_ct).unwrap(),
-            vetkd_ibe_decrypt(&mpk3, &sk23, &sub_ct).unwrap()
+            tkd_ibe_decrypt(&mpk3, &sk12, &sub_ct).unwrap(),
+            tkd_ibe_decrypt(&mpk3, &sk23, &sub_ct).unwrap()
         );
 
         // Verify 20-bit compact packing (`26,880 B` payload) roundtrips losslessly!
         let compact = sk12.to_compact_cbor_bytes().unwrap();
-        assert!(compact.len() >= VETKD_PACKED_SK_22BIT_BYTES && compact.len() < 27_500);
-        let unpacked = VetKdDerivedIdentityKeyV3::from_cbor_bytes(&mpk3, &compact).unwrap();
+        assert!(compact.len() >= TKD_PACKED_SK_22BIT_BYTES && compact.len() < 27_500);
+        let unpacked = TkdDerivedIdentityKeyV3::from_cbor_bytes(&mpk3, &compact).unwrap();
         assert_eq!(
             unpacked.canonical_sk_digest().unwrap(),
             sk12.canonical_sk_digest().unwrap()
@@ -162,8 +162,8 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
 
     // 2. Submit 22 honest validator encrypted seeds and one malformed ciphertext.
     for (i, account) in extra_accounts.into_iter().enumerate() {
-        let ciphertext = pq_vetkd_encrypt(
-            &chain.vetkd_mpk,
+        let ciphertext = pq_tkd_encrypt(
+            &chain.tkd_mpk,
             &r1_scope,
             DEFAULT_STRONG_BEACON_IDENTITY,
             &[i as u8 + 64; 32],
@@ -177,22 +177,22 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
             })
             .unwrap();
     }
-    let ct1 = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let ct1 = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &[0x11; 32],
         &mut rng,
     );
-    let ct2 = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let ct2 = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &[0x22; 32],
         &mut rng,
     );
-    let mut bad_ct = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let mut bad_ct = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &[0x33; 32],
@@ -258,12 +258,12 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
 
     // 3. Test `TimeLockUnixSec` archival + `AnchorTimestampDigest` + offline light-client verifiers!
     let unlock_secs = chain.last_block_timestamp_ms / 1_000;
-    let tl_scope = VetKdIdentityScope::TimeLockUnixSec {
+    let tl_scope = TkdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: unlock_secs,
     }
     .canonical_scope_for_chain(&chain.chain_id);
-    let tl_ct = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let tl_ct = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &tl_scope,
         DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
         b"sealed-until-utc",
@@ -273,7 +273,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
         derive_public_transport_keypair(&chain.chain_id, &tl_scope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY);
     let tl_agg = chain
         .p2p_cluster
-        .derive_vetkd_with_live_quorum_optional_ct(
+        .derive_tkd_with_live_quorum_optional_ct(
             9001,
             &tl_scope,
             DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
@@ -283,7 +283,7 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
         )
         .unwrap();
     let tl_sk = client_recover_and_verify_identity_key(
-        &chain.vetkd_mpk,
+        &chain.tkd_mpk,
         &tl_tsk,
         &tl_scope,
         DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
@@ -334,10 +334,10 @@ fn pq_vetkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa(
     };
     let timelock_key = timelock_key.clone();
     let loaded_tl_sk =
-        VetKdDerivedIdentityKeyV3::from_cbor_bytes(&chain.vetkd_mpk, &timelock_key.packed_sk_cbor)
+        TkdDerivedIdentityKeyV3::from_cbor_bytes(&chain.tkd_mpk, &timelock_key.packed_sk_cbor)
             .unwrap();
     assert_eq!(
-        vetkd_ibe_decrypt(&chain.vetkd_mpk, &loaded_tl_sk, &tl_ct).unwrap(),
+        tkd_ibe_decrypt(&chain.tkd_mpk, &loaded_tl_sk, &tl_ct).unwrap(),
         b"sealed-until-utc"
     );
 
@@ -614,8 +614,8 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     let trigger_height = chain.height + 3;
     chain.set_local_randao_seed_from_genesis(&[0x55; 32]);
 
-    // Bootstrap VetKd committee epoch (9-of-13).
-    let mpk_cbor = cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap();
+    // Bootstrap Tkd committee epoch (9-of-13).
+    let mpk_cbor = cbor2::to_canonical_vec(&chain.tkd_mpk).unwrap();
     let mut members = BTreeMap::new();
     let mut share_coms = BTreeMap::new();
     for i in 1..=13u32 {
@@ -640,7 +640,7 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     }
     chain
         .bootstrap_committee_epoch(CommitteeEpochState {
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 9,
             public_key_bytes: mpk_cbor.into(),
@@ -669,9 +669,9 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     chain.pending_system_ops.clear();
 
     let r1_scope =
-        VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
-    let sybil_ct = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+        TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
+    let sybil_ct = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &[0x99; 32],
@@ -697,15 +697,15 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     //    `verify_randomness_beacon_proof_json` refuses `--domain` derivation on `weak = true` (`R2-TB-03`)!
     let (v0, ref v0_sk) = l1_accounts[0];
     let (v1, _) = l1_accounts[1];
-    let ct0 = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let ct0 = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &[0x12; 32],
         &mut rng,
     );
-    let ct1 = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let ct1 = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &r1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &[0x34; 32],
@@ -990,7 +990,7 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
     bchain.genesis_unix_ms = genesis_ms;
     bchain.last_block_timestamp_ms = genesis_ms;
     bchain.beacon_window_slots = 2;
-    let mpk_cbor = cbor2::to_canonical_vec(&bchain.vetkd_mpk).unwrap();
+    let mpk_cbor = cbor2::to_canonical_vec(&bchain.tkd_mpk).unwrap();
     let mut members = BTreeMap::new();
     let mut share_coms = BTreeMap::new();
     for i in 1..=13u32 {
@@ -1015,7 +1015,7 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
     }
     bchain
         .bootstrap_committee_epoch(CommitteeEpochState {
-            key_slot: ThresholdKeySlot::VetKd,
+            key_slot: ThresholdKeySlot::Tkd,
             epoch: 1,
             threshold: 9,
             public_key_bytes: mpk_cbor.into(),
@@ -1031,10 +1031,10 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
     let (val, _, vsk) =
         register_pq_account(&mut bchain, &mut brng, "val-1", 20 * MICRO_QTN, 50 * MICRO_QTN);
     bchain.beacon_l1_validators = vec![val].into_iter().collect();
-    let round1_scope = VetKdIdentityScope::BeaconRound { round: 1 }
+    let round1_scope = TkdIdentityScope::BeaconRound { round: 1 }
         .canonical_scope_for_chain(&bchain.chain_id);
-    let ct1 = pq_vetkd_encrypt(
-        &bchain.vetkd_mpk,
+    let ct1 = pq_tkd_encrypt(
+        &bchain.tkd_mpk,
         &round1_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &[0x55u8; 32],
@@ -1151,10 +1151,10 @@ fn pruned_beacon_seeds_replay_and_stalled_window_releases_bonds() {
     chain.pending_system_ops.clear();
     let snapshot = chain.export_ledger_snapshot();
     let scope =
-        VetKdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
+        TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
     let mut seed = |byte| {
-        pq_vetkd_encrypt(
-            &chain.vetkd_mpk,
+        pq_tkd_encrypt(
+            &chain.tkd_mpk,
             &scope,
             DEFAULT_STRONG_BEACON_IDENTITY,
             &[byte; 32],

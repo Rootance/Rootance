@@ -1,6 +1,6 @@
 # Rootance 白皮书
 
-**[English](whitepaper.md) | [简体中文](whitepaper.zh-CN.md)** · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [L1 默克尔树区块 (MTB)](merkle-tree-blocks.zh-CN.md) · [可信时间与随机信标](trusted-time-and-randomness-beacon.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](whitepaper.md) | [简体中文](whitepaper.zh-CN.md)** · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [L1 默克尔树区块 (MTB)](merkle-tree-blocks.zh-CN.md) · [可信时间与随机信标](trusted-time-and-randomness-beacon.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 **后量子门限公钥基础设施（Threshold PKI）与机密密钥派生主权公链**
 *Trust a quorum, not a key vault. — 信任交给门限，而非单点密钥库。*
@@ -16,7 +16,7 @@
 
 当代互联网的数字信任建立在两大脆弱前提之上：其一，基于椭圆曲线（ECDSA `P-256`）与大整数分解（RSA）的传统公钥密码学在容错量子计算机面前具备已知的多项式时间破解路径，且“先截获、后解密”（Harvest Now, Decrypt Later, HNDL）威胁已在当下发生；其二，尽管主流浏览器根计划与 IETF 标准工作组（如 IETF PLANTS 默克尔树证书、TLS 证书压缩与信任锚协商）正在积极推进握手层面的后量子体积优化，传统证书颁发机构（CA）与云端密钥托管服务（KMS）在信任根层面依然依赖单点硬件安全模块（HSM）密钥库与封闭运维控制平面——当海量证书被浓缩为默克尔树头时，单点私钥泄露、内部越权或违规签发所引发的全局性信任风险反而愈发集中。
 
-**Rootance** 是一条经济自维持（Self-Sustaining）、开源（Apache-2.0）的后量子门限公钥基础设施与机密密钥派生专用主权公链。Rootance 将根与中间 CA 私钥以及去中心化密钥管理服务（dKMS）主密钥彻底消除单点存在形态，拆分为独立节点委员会持有的格密码门限分片：通过 **`11-of-16` / `9-of-13` 门限 `ML-DSA-65`（FIPS 204）** 签发标准后量子证书与树头，通过 **`43-of-64` 后量子 Simplex BFT 终局平面（`2.0 s` 墙钟槽位）与 L1 默克尔树区块（`MTB`）** 锚定 **双轨高度-8 瓦片 IETF PLANTS 默克尔树证书（`ct_mmb_root`）及统一区块头历史树（`L1HeaderTiledLog`）**——0 签名 Landmark-Relative 证书证明与历史区块地标证明均恒控制在 **`< 1 KB`（微秒级纯哈希离线验真）**；并通过零知识可追责的 **Module-MP12 真正离线 `PQ-vetKD`** 委员会（发送方 `51.64 µs` 0-STARK 纯离线加密、乐观单轮盲化密钥提取、争议按需触发 `KoalaBear` STARK 追责、接收方 `59.36 µs` 可复用身份密钥离线解密）向链上应用、跨网 AI 智能体与端到端加密系统交付可复用的后量子身份密钥。
+**Rootance** 是一条经济自维持（Self-Sustaining）、开源（Apache-2.0）的后量子门限公钥基础设施与机密密钥派生专用主权公链。Rootance 将根与中间 CA 私钥以及去中心化密钥管理服务（dKMS）主密钥彻底消除单点存在形态，拆分为独立节点委员会持有的格密码门限分片：通过 **`11-of-16` / `9-of-13` 门限 `ML-DSA-65`（FIPS 204）** 签发标准后量子证书与树头，通过 **`43-of-64` 后量子 Simplex BFT 终局平面（`2.0 s` 墙钟槽位）与 L1 默克尔树区块（`MTB`）** 锚定 **双轨高度-8 瓦片 IETF PLANTS 默克尔树证书（`ct_mmb_root`）及统一区块头历史树（`L1HeaderTiledLog`）**——0 签名 Landmark-Relative 证书证明与历史区块地标证明均恒控制在 **`< 1 KB`（微秒级纯哈希离线验真）**；并通过零知识可追责的 **Module-MP12 真正离线 `PQ-TKD`** 委员会（发送方 `51.64 µs` 0-STARK 纯离线加密、乐观单轮盲化密钥提取、争议按需触发 `KoalaBear` STARK 追责、接收方 `59.36 µs` 可复用身份密钥离线解密）向链上应用、跨网 AI 智能体与端到端加密系统交付可复用的后量子身份密钥。
 
 在架构演进与合规策略上，Rootance 首创**双根并行架构（Dual-Root Architecture）**：**Track B（主权原生信任根）** 率先面向跨网 AI 智能体（`PQ-ICCSA`）、零信任微服务（SPIFFE / `mTLS`）、端到端加密私密工作台（`dMsg 端密`）、物联网与 Web3 轻客户端提供离线自验证信任闭环；**Track A（公共 WebPKI 合规根）** 从创世区块起内置 CA/Browser Forum 基线要求与 Chrome 抗量子根计划（`CQRP`）的严苛约束，在非营利法人实体 **`Rootance Authority`** 治理下平滑衔接主流浏览器根库审计。在运行与治理层，Rootance 将确定性的区块资源准入控制与永不限流的**独立优先吊销通道**相结合——确保私钥泄露时的紧急证书与身份吊销绝不因网络拥堵而受阻——并通过可独立核验的密码学争议证明对共识验证者及门限持份节点实施精准问责。
 
@@ -65,11 +65,11 @@ Rootance 的核心命题正是将行业前沿的 **IETF PLANTS 亚千字节默�
 
 Rootance 的协议架构与代码实现严格遵循以下五大第一性原理：
 
-1. **门限优先于密钥库（Quorum Over Key Vault）**：无论是签发标准证书与树头的 `11-of-16` Root CA 与 `9-of-13` Issuing CA，驱动区块终局的 `43-of-64` BFT 验证者集合，还是执行机密派生的 `9-of-13` `PQ-vetKD` 委员会，目标架构均要求完整私钥在全生命周期内从不拼合于任何单点密钥库。
+1. **门限优先于密钥库（Quorum Over Key Vault）**：无论是签发标准证书与树头的 `11-of-16` Root CA 与 `9-of-13` Issuing CA，驱动区块终局的 `43-of-64` BFT 验证者集合，还是执行机密派生的 `9-of-13` `PQ-TKD` 委员会，目标架构均要求完整私钥在全生命周期内从不拼合于任何单点密钥库。
 2. **全链路纯整数确定性（Zero-Float Bit-Exact Determinism）**：从格密码多项式环数论变换（NTT）、瓦片化默克尔树证书与区块证明核验，到单调 BFT 物理墙钟槽推进，共识内核**零浮点数运算**，全部采用带溢出检查的定长整数算术与 RFC 8949 规范化整数键 CBOR 编码，杜绝跨平台舍入分叉。
 3. **紧急吊销永不阻塞（Priority Revocation Never Blocks）**：安全基础设施绝不能在私钥泄露时阻碍受害者吊销受损证书。网关吊销端点（`/acme/revoke-cert` 与 `/pki/iccsa/revoke`）通过独立优先通道立即提交执行，**豁免出块限速与队列上限**。
 4. 用户可先用 `ES256` 注册账户，再添加 `ML-DSA-65` 凭证。**启用 `pq_lock` 后不可回退**，账本和 ACME 网关将永久拒绝使用经典签名变更状态。
-5. **可归因密码学问责取代隐式信任（Cryptographic Accountability Over Implicit Trust）**：验证者双签、主动安全 MPC 交互故障以及无效 `PQ-vetKD` 份额交付均会生成确定性、可独立核验的密码学争议证明，绝不依赖单一运营方的主观承诺。
+5. **可归因密码学问责取代隐式信任（Cryptographic Accountability Over Implicit Trust）**：验证者双签、主动安全 MPC 交互故障以及无效 `PQ-TKD` 份额交付均会生成确定性、可独立核验的密码学争议证明，绝不依赖单一运营方的主观承诺。
 
 ---
 
@@ -83,10 +83,10 @@ flowchart TB
         BFT["43-of-64 Simplex ML-DSA-65 BFT & 地标 STARK (2.0s 墙钟槽位)"]
         SMT["双轨 IETF PLANTS 高度-8 瓦片透明日志 (ct_mmb_root)"]
         TDSA["门限 ML-DSA-65 委员会 (Root 11-of-16 / ICA 9-of-13)"]
-        VETKD["可追责 9-of-13 Module-MP12 离线 PQ-vetKD 委员会"]
+        TKD["可追责 9-of-13 Module-MP12 离线 PQ-TKD 委员会"]
         BFT --> SMT
         BFT --> TDSA
-        BFT --> VETKD
+        BFT --> TKD
     end
 
     subgraph TrackB["Track B：主权原生信任根 (PEN 56555.2 · Day-1 即刻投产)"]
@@ -102,7 +102,7 @@ flowchart TB
     end
 
     SMT --> TrackB
-    VETKD --> TrackB
+    TKD --> TrackB
     SMT --> MTC
     TDSA --> MTC
     TDSA --> X509
@@ -116,7 +116,7 @@ Track B（`<56555>.2`）直接以 Rootance 认证验证者集合（或 WOTS 地�
 - **全离线亚千字节验证**：依赖方通过钉住受信任验证者集摘要或滚动 MTC / L1 地标锚点，即可在完全离线（零 OCSP 外联延迟、零访问轨迹泄露）状态下微秒级校验 `< 1 KB` 的 IETF PLANTS 默克尔树证书证明、后量子可信时间戳（PQ TSA）、随机信标与轻客户端状态证明。
 - **核心应用场景**：
   - **跨网 AI 智能体身份与授权（`PQ-ICCSA`）**：为自主智能体绑定统一 `AccountId`、经核验的 DNS 域名主权与最小权限身份 URI。
-  - **端到端加密私密工作台（`dMsg 端密`）与机密协作**：结合 MTC 身份锚定与 `PQ-vetKD` 按身份盲化派生会话与加密保险库恢复密钥，彻底消除单点解密托管服务器。
+  - **端到端加密私密工作台（`dMsg 端密`）与机密协作**：结合 MTC 身份锚定与 `PQ-TKD` 按身份盲化派生会话与加密保险库恢复密钥，彻底消除单点解密托管服务器。
   - **多云零信任服务网格（SPIFFE / `mTLS`）与边缘物联网**：以拜占庭容错门限 CA 替代易成为内网单点突破口的传统自建密钥库。
 
 ### 3.2 Track A：公共 WebPKI 合规根（Public WebPKI Compliance Root）
@@ -143,7 +143,7 @@ Rootance 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离�
 | :--- | :--- | :--- | :--- |
 | **门限 `ML-DSA-65` 证书签名** | Root `11-of-16` ( $f = 5$ ) / ICA `9-of-13` ( $f = 4$ ) <br> $q = 8,380,417$ (23-bit NTT), $(K, L) = (6, 5)$, $N = 1,280$ | 标准 FIPS 204 输出（公钥 `1,952 B`，签名 `3,309 B`）；分片具备 `~182-bit` 经典 / `~165-bit` 量子 MLWE 强度 | 经硬件加速 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 可归责位切片 MPC 签发与所有 FIPS 204 / RFC 9881 验证器逐比特兼容的 X.509 证书链与双层 CRL |
 | **Simplex BFT 终局与 WOTS-C 地标 STARK** | `43-of-64` ( $f = 21$ ) 可归因 `ML-DSA-65` 投票 <br> `KoalaBear` $p = 2^{31} - 2^{24} + 1$ 5 次扩域 + 58 查询 FRI | FIPS 204 L3 区块头投票 + 双层非对称 `FinalityAggregateAir` **`>= 131.8-bit` 无条件 Proven Johnson-Bound**（单机模拟器兼容层保留 $Q_C = 2^{52} - 4095$ 快速格签名） | 面向定长 `~460 B` `SimplexHeader` 的 `2.0 s` 墙钟槽位终局（突发 `250 ms`）及每 30 槽 `< 1 KB` 零签名地标历史锚定 |
-| **Module-MP12 真正离线 `PQ-vetKD`** | 动态 `t-of-n`（`9-of-13` / `11-of-16`） <br> $Q = 2^{30} - 2^{18} + 1$, $(k, m_0, m_1) = (6, 12, 30)$, $\mathrm{sk} = 42$ | `148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP 陷门与 FO-IBE；稠密三元 `188.3b / 170.9b` $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化；争议按需触发 `131.70b` Proven Johnson-Bound `VetKdExtractShareAir` | 发送方 `51.64 µs` 0-STARK 纯离线加密 + 接收方乐观 0-STARK 单轮盲化提取可复用身份密钥（`59.36 µs` 可复用身份密钥离线解密），支持 `AccountPrivate`、`VerifiedDomain`、`TimeLock`、`TimeLockUnixSec` 与按轮次终局确认的 `StrongBeacon` |
+| **Module-MP12 真正离线 `PQ-TKD`** | 动态 `t-of-n`（`9-of-13` / `11-of-16`） <br> $Q = 2^{30} - 2^{18} + 1$, $(k, m_0, m_1) = (6, 12, 30)$, $\mathrm{sk} = 42$ | `148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP 陷门与 FO-IBE；稠密三元 `188.3b / 170.9b` $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化；争议按需触发 `131.70b` Proven Johnson-Bound `TkdExtractShareAir` | 发送方 `51.64 µs` 0-STARK 纯离线加密 + 接收方乐观 0-STARK 单轮盲化提取可复用身份密钥（`59.36 µs` 可复用身份密钥离线解密），支持 `AccountPrivate`、`VerifiedDomain`、`TimeLock`、`TimeLockUnixSec` 与按轮次终局确认的 `StrongBeacon` |
 | **传输编码与账户认证** | `cbor2`（RFC 8949）+ `cose2`（RFC 9052 / 9053 / 9964） | `ML-DSA-65`（`COSE -49`, `kty: AKP`）后量子；`ES256`（`COSE -7`, `33 B` 压缩 SEC1）过渡期兼容 | 规范化整数键序列化、开户私钥持有证明（PoP）、链上签名交易与 `X25519 + ML-KEM-768 + ML-DSA-65` 混合后量子 P2P 鉴权 |
 
 ### 4.1 门限 `ML-DSA-65`（零修改兼容 NIST FIPS 204）
@@ -164,7 +164,7 @@ Rootance 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离�
 - **定长 `~460 B` `SimplexHeader` 投票与物理墙钟槽解耦**：验证者仅对定长区块头摘要投票（以 2 字节排序验证者下标替代 `1,952 B` 内联公钥），支持有待办任务时 `250 ms` 突发快块、稳态 `2.0 s` 物理墙钟槽位（每年 `15,768,000` 个槽位），同槽突发块零额外基础增发。
 - **双层非对称 58 查询 `FinalityAggregateAir` 地标证明**：每个验证者在纪元启动时仅在本地派生自身 `2,048` 个地标槽位的 WOTS-C 公钥（`< 15 ms`）；每跨越 30 个墙钟槽位，后台异步将 $2f + 1$ 份验证者背书聚合为单份 **`>= 131.8-bit` 无条件 Proven Johnson-Bound** 的 Plonky3 `KoalaBear` STARK，使此后一切历史区块、随机信标与时间戳均可通过 `< 1 KB` 零签名路径离线验真。
 
-### 4.3 Module-MP12 真正离线门限机密密钥派生（`PQ-vetKD`，FO-IBE）
+### 4.3 Module-MP12 真正离线门限机密密钥派生（`PQ-TKD`，FO-IBE）
 
 Rootance 基于 **Module-MP12 格陷门**（参数 $k = 6, m_0 = 12, b = 64, \ell = 5, m_1 = 30, \mathrm{sk} = 42$ ，多项式环 $R_Q = \mathbb{Z}_Q[X] / (X^{256} + 1)$ ，模数 $Q = 2^{30} - 2^{18} + 1 = 1,073,479,681$ ，具备 `148.0-bit` 经典 / `134.4-bit` 量子 Core-SVP 强度）构建真正离线的门限身份密钥提取与加解密：
 
@@ -172,7 +172,7 @@ Rootance 基于 **Module-MP12 格陷门**（参数 $k = 6, m_0 = 12, b = 64, \el
 2. **乐观单轮盲化可复用密钥提取（仅争议触发 STARK 追责）**：获授权接收方仅需提取 **1 次**可复用身份私钥 $\mathbf{sk} _ {\mathsf{id}}$ 。各参与副本运行主动安全不经意 `SampleG`（`sample_g_draws = 1` ，参数 $\sigma _ G = 150$ 、 $\sigma _ {\mathrm{pre}} = 64,000$ 、 $\beta _ {\mathrm{sk}} = 480,000$ ，零公开 `SampleG` 种子）与稠密三元 $\mathbb{Z}_Q[Y] / (Y^{2048} + 1)$ Ring-LWE 传输盲化，在物理 `fsync` `128 B` WAL 墓碑后释放盲化分片（聚合传输分片为 `68,992 B` 的 28/23 位模数切换格式；乐观正常路径 `0` STARK，争议裁决按需触发 58 查询 Proven Johnson-Bound `KoalaBear` STARK）。“单轮”指接收方只需一轮请求和回执；签名者内部使用多轮认证 Mesh 交互，先持久化真实槽号，再读取一次性材料，并在返回贡献前同步争议所需的原始路径和摘要。
 3. **代数自检、可复用身份密钥离线解密（`59.36 µs`）与跨届 MPK 不变**：接收方解盲后在本地核验 $[A_0 \mid B] \mathbf{sk} _ {\mathsf{id}} \equiv \mathbf{u} _ {\mathsf{id}} \pmod Q$ 及 $\lVert \mathbf{sk} _ {\mathsf{id}} \rVert _ {\infty} \le \beta _ {\mathrm{sk}}$ ，即可完全离线解密任意历史与未来密文；在动态委员会换届重分享后，主公钥 $\mathsf{MPK} = (\rho_A, B)$ 逐比特保持不变。
 
-每把在役主密钥在委员会交接时均须公开自测派生结果并由新旧两届共同背书。分布式预处理期间，三元组来源限制合谋成员上限为 `min(t−1, n−t, floor((n−1)/3))`；正常在线提取保持免证明。相关信任边界详见 [`PQ-vetKD` 指南](pq-vetkd.zh-CN.md) 与 [多主钥研究](research/pq-vetkd/paper.zh-CN.md)：归档的 30 位研究排除了 17 位量化并给出了精确 30 位编码下的条件诚实解码界（文中 `51.64 µs` / `59.36 µs` 取自同一台 M1 Pro 上已验证公钥的 64 字节消息 15 批均值中位数，详见 [实验方法与数据](research/pq-vetkd/README.md)），而当前 27 位确定性舍入的形式化解码界与完整主动安全性分析仍待主网前完成。
+每把在役主密钥在委员会交接时均须公开自测派生结果并由新旧两届共同背书。分布式预处理期间，三元组来源限制合谋成员上限为 `min(t−1, n−t, floor((n−1)/3))`；正常在线提取保持免证明。相关信任边界详见 [`PQ-TKD` 指南](pq-tkd.zh-CN.md) 与 [多主钥研究](research/pq-tkd/paper.zh-CN.md)：归档的 30 位研究排除了 17 位量化并给出了精确 30 位编码下的条件诚实解码界（文中 `51.64 µs` / `59.36 µs` 取自同一台 M1 Pro 上已验证公钥的 64 字节消息 15 批均值中位数，详见 [实验方法与数据](research/pq-tkd/README.md)），而当前 27 位确定性舍入的形式化解码界与完整主动安全性分析仍待主网前完成。
 
 ---
 
@@ -200,7 +200,7 @@ Rootance 将 IETF PLANTS 的瓦片化默克尔树与地标思想进一步下沉�
 - **统一 22 命名空间可验证状态根**：将账户、委托、证书、身份、域名见证、门限委员会、奖励、随机信标、已登记传输公钥、可验证应用集合与记录（`QVSP`）及分源质押检查点统一纳入单一可验证状态根，同时支持包含与排除证明；
 - **统一区块头与证书透明日志根**：每个终局块头追加至高度-8 RFC 9162 瓦片树（使子孙证书与每 30 槽地标天然背书全部祖先历史，导出 `< 1 KB` 0 签名证明与静态 CDN 瓦片），并与双轨 IETF PLANTS 证书透明日志根并行锚定；
 - **外科手术式后量子分离见证**：将 `3,309 B` 一次性鉴权大签名剥离至分离见证包（实时投票全量核验，地标覆盖满 24 小时后可安全裁剪，冷归档体积缩减 `92%–96%`），配合无锁快照并行预验签、单遍回滚过滤、去重微批与 `~1.35 KB` 紧凑提案，支撑单块最高 **`1,024` 笔后量子交易**；
-- **强类型系统操作（`29` 种）与门限协议**：将全部网关签发、吊销、身份绑定、MTC 代际轮换与清理、信标结算、多主密钥 `PQ-vetKD` 交接与争议证明作为确定性系统操作封入终局区块（完整目录详见 [协议蓝图](blueprint.zh-CN.md) 与 [API 参考](api-reference.md)）；
+- **强类型系统操作（`29` 种）与门限协议**：将全部网关签发、吊销、身份绑定、MTC 代际轮换与清理、信标结算、多主密钥 `PQ-TKD` 交接与争议证明作为确定性系统操作封入终局区块（完整目录详见 [协议蓝图](blueprint.zh-CN.md) 与 [API 参考](api-reference.md)）；
 - **BFT 可信物理墙钟与双层后量子随机信标承诺**：协议窗口、退出冷却与信标周期均按单调 2 秒物理墙钟槽位推进（同槽突发快块槽差为 `0`），并由提案者无状态种子 `RANDAO` 揭示值与按轮次终局确认的 `StrongBeacon` 混合导出 `block_entropy`（`FastBeacon`）。
 
 任何审计节点即使在 24 小时前的一次性签名见证被裁剪后，依然能从父状态起逐块确定性重放并 100% 逐比特复现每一个历史状态根；零运行时依赖的 `rta-cli` 可在 JSON 与二进制 CBOR 双格式下直接离线核验账户、证书、随机信标与后量子时间戳证明。
@@ -211,7 +211,7 @@ Rootance 将 IETF PLANTS 的瓦片化默克尔树与地标思想进一步下沉�
 
 ### 6.1 三态严格双射编码与低 32-bit 系统保留区
 
-Rootance 在 L1 链账本、Passkey 交易、ACME v2 网关（`kid`）、`PQ-ICCSA` 与 `PQ-vetKD` 之间共享**唯一的 16 字节（128-bit）`AccountId`**：
+Rootance 在 L1 链账本、Passkey 交易、ACME v2 网关（`kid`）、`PQ-ICCSA` 与 `PQ-TKD` 之间共享**唯一的 16 字节（128-bit）`AccountId`**：
 
 - **零歧义三态双射**：大端字节数组 `[u8; 16]`（CBOR 编码为 `17 B` 的 `bstr(16)`）、无符号整数 `u128` 与 **22 字符无填充 Base64URL 字符串**构成严格 $1 : 1$ 双射。由于 $22 \times 6 = 132$ bits 多出 4 个尾部比特，协议强制第 22 个字符必须属于 `{A, Q, g, w}`（正则 `^[A-Za-z0-9_-]{21}[AQgw]$`），彻底封死同一账户对应多个字符串的编码延展性漏洞。
 - **系统保留命名空间（`0 ..= u32::MAX`）**：高 96 bits 全零的低位区间在 Base64URL 下统一以 `AAAAAAAAAAAAAAAA`（16 个 `'A'`）开头，永久保留给无私钥协议系统账户（`0..=6`）、内置系统模块（`0x0100..=0x0105`），以及主网严禁启用的测试保留段 `TESTNET_RESERVED_START = 0x8000_0000`。
@@ -262,7 +262,7 @@ Rootance 支持 ACME v2 和 ACME 续期信息（ARI）。客户端可以用 `ES2
 | **`urn:<nid>:<nss>` 与非 Web `did:<method>:<id>`** | 先到先得，注册后仅归属原所有者；即使主动吊销凭证仍保留命名所有权，防止恶意抢注顶替 |
 | **`dns:...`** | 系统内核保留供 ACME 域名验证绑定使用，禁止外部无验证抢注 |
 
-依赖方无需在线回调任何中心化 OAuth / IAM 服务器，仅凭智能体出示的 `< 1 KB` 默克尔包含证明与 `ML-DSA-65` 签名即可在微秒级完成离线零信任鉴权；配合 `PQ-vetKD`，两个跨网智能体或 `dMsg 端密` 工作空间可直接建立无托管的后量子端到端加密通道。
+依赖方无需在线回调任何中心化 OAuth / IAM 服务器，仅凭智能体出示的 `< 1 KB` 默克尔包含证明与 `ML-DSA-65` 签名即可在微秒级完成离线零信任鉴权；配合 `PQ-TKD`，两个跨网智能体或 `dMsg 端密` 工作空间可直接建立无托管的后量子端到端加密通道。
 
 ---
 
@@ -274,7 +274,7 @@ Rootance 支持 ACME v2 和 ACME 续期信息（ARI）。客户端可以用 `ES2
 
 Rootance 通过**有界单调 BFT 物理墙钟（`2.0 s` 墙钟槽）**将物理时间与区块高度解耦，并对单块执行负载实施严格定界：
 
-- **确定性区块准入上限**：每个终局区块对规范交易条目、分离式 `COSE_Sign1` 后量子见证以及入队门限委员会订单（`ML-DSA-65` X.509 签发、`PQ-vetKD` 密钥提取与 `StrongBeacon` 轮次结算）施加明确上限，防止突发流量拖垮状态机重放。
+- **确定性区块准入上限**：每个终局区块对规范交易条目、分离式 `COSE_Sign1` 后量子见证以及入队门限委员会订单（`ML-DSA-65` X.509 签发、`PQ-TKD` 密钥提取与 `StrongBeacon` 轮次结算）施加明确上限，防止突发流量拖垮状态机重放。
 - **短周期 MTC 路径优先扩展**：IETF PLANTS 默克尔树证书（`7 天`短周期配置）仅将紧凑叶子写入高度为 8 的分块透明日志（`ct_mmb_root`），无需逐张证书触发在线 `ML-DSA-65` 门限交互签名，从而将宝贵的 `9-of-13` 在线门限签名产能留给传统 X.509 兼容证书与周期性地标（Landmark）检查点。
 
 ### 8.2 独立优先吊销通道
@@ -290,7 +290,7 @@ Rootance 通过**有界单调 BFT 物理墙钟（`2.0 s` 墙钟槽）**将物理
 
 1. **L1 Simplex BFT 双签检测与时钟边界**：同一视图下对冲突提案的双重投票会生成紧凑自验证的 `ML-DSA-65` 双签证据；超出 `MAX_FUTURE_CLOCK_SKEW_MS = 5,000` 的超前时间戳提案会被诚实验证者确定性拒绝。
 2. **L2 主动安全 MPC 与零知识争议证明**：在线门限 `ML-DSA-65` 签名在打开掩码份额前先行核验 $\mathrm{GF}(2^{128})$ SPDZ MAC 与回声转录摘要（零废份额 `z` 泄露）；任何畸形份额或重分享分发均可由 58 次查询 Proven Johnson-Bound `KoalaBear` STARK 精准定位到具体副本。
-3. **乐观 `PQ-vetKD` 与仅争议触发的 STARK 裁决**：正常路径下的身份密钥提取零 STARK 证明开销；一旦加密份额未能通过本地格代数关系校验，争议 STARK 即可在链上锁定故障签名副本，配合 L2 签名节点 `28 天`退出冷却窗口防止故障后逃逸。
+3. **乐观 `PQ-TKD` 与仅争议触发的 STARK 裁决**：正常路径下的身份密钥提取零 STARK 证明开销；一旦加密份额未能通过本地格代数关系校验，争议 STARK 即可在链上锁定故障签名副本，配合 L2 签名节点 `28 天`退出冷却窗口防止故障后逃逸。
 
 ### 8.4 标准 ACME EAB 与企业自动化集成
 
@@ -321,7 +321,7 @@ Rootance 通过**有界单调 BFT 物理墙钟（`2.0 s` 墙钟槽）**将物理
 
 | 威胁向量 | Rootance 协议防御机制 |
 | :--- | :--- |
-| **容错量子计算机攻击（Shor / Grover）** | 证书、共识投票与交易采用 FIPS 204 `ML-DSA-65`（RFC 9881 / RFC 9964），地标终局与争议追责采用 58 查询 Proven Johnson-Bound `KoalaBear` STARK，Module-MP12 `PQ-vetKD` 采用高维模格 MLWE/MSIS（内部量子 Core-SVP 估算 `~130–165 bits`），默克尔树与账户派生统一采用 `SHA-256` / `SHA3-256` |
+| **容错量子计算机攻击（Shor / Grover）** | 证书、共识投票与交易采用 FIPS 204 `ML-DSA-65`（RFC 9881 / RFC 9964），地标终局与争议追责采用 58 查询 Proven Johnson-Bound `KoalaBear` STARK，Module-MP12 `PQ-TKD` 采用高维模格 MLWE/MSIS（内部量子 Core-SVP 估算 `~130–165 bits`），默克尔树与账户派生统一采用 `SHA-256` / `SHA3-256` |
 | **经典密钥过渡期降级攻击** | 账户级不可逆 `pq_lock` 棘轮 + `LOCKOUT_GUARD` 防自锁校验，一旦开启在链内核与 ACME 网关同步永久阻断 `COSE -7`（`ES256`） |
 | **宿主机崩溃重启引发门限 Nonce 重用** | 对冲随机源（Hedged Nonces）+ 释放份额前强制 `fsync` 落盘单调 WAL 墓碑（`rta-signer` 采用 `128 B` 定长帧日志，单机模拟器采用 `wal/replica-*.wal`）+ 被拒槽位即时 `zeroize` |
 | **内存池开户抢注与编码延展性攻击** | 严格第 22 字符 `{A, Q, g, w}` 校验、`33 B` 压缩 SEC1 规范化公钥、禁止向未注册地址转账，以及强制 `COSE_Sign1` 开户持有证明（PoP） |
@@ -329,9 +329,9 @@ Rootance 通过**有界单调 BFT 物理墙钟（`2.0 s` 墙钟槽）**将物理
 
 ### 10.2 三级成熟度分层与主网前置门槛（未经外部审计严禁直接用于生产）
 
-当前代码库明确区分**三级部署与信任边界**：*（1）* 单机 ACME 联调模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`，未显式传入 `--dev` 时严格失败关闭，其开发密钥由 `genesis_seed` 确定性派生，运行于独立隔离密钥库 `vaults/{root,ica,mirrors}/` 与外部独立 HTTP 镜像共签守护进程）；*（2）* 多进程分布式 BFT 与门限节点栈（基于 Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合传输、L1 默克尔树区块 `MTB` 与四支柱 `StorageEngine` 的 `rta-validator`、RFC 9106 `Argon2id` `rta-signer --passphrase-file`、`rta-gateway`，以及统一主动安全 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 位切片 MPC + 58 查询 Proven Johnson-Bound 争议与终局 STARK、Module-MP12 真正离线 FO-IBE + 乐观 `PQ-vetKD`、可选启用的 `QVSP` 可验证应用状态 / WebAuthn / 时间锁恢复 / 组织 RA 认证 / `G0–G3` 治理分级，以及双轨高度-8 瓦片 IETF PLANTS MTC 日志——注：开发期内部协议/存储/密钥库格式号在公开测试网创世时将统一重置为 `1`）；*（3）* 上线主网前必须跨越的四道认证门控：
+当前代码库明确区分**三级部署与信任边界**：*（1）* 单机 ACME 联调模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`，未显式传入 `--dev` 时严格失败关闭，其开发密钥由 `genesis_seed` 确定性派生，运行于独立隔离密钥库 `vaults/{root,ica,mirrors}/` 与外部独立 HTTP 镜像共签守护进程）；*（2）* 多进程分布式 BFT 与门限节点栈（基于 Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合传输、L1 默克尔树区块 `MTB` 与四支柱 `StorageEngine` 的 `rta-validator`、RFC 9106 `Argon2id` `rta-signer --passphrase-file`、`rta-gateway`，以及统一主动安全 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 位切片 MPC + 58 查询 Proven Johnson-Bound 争议与终局 STARK、Module-MP12 真正离线 FO-IBE + 乐观 `PQ-TKD`、可选启用的 `QVSP` 可验证应用状态 / WebAuthn / 时间锁恢复 / 组织 RA 认证 / `G0–G3` 治理分级，以及双轨高度-8 瓦片 IETF PLANTS MTC 日志——注：开发期内部协议/存储/密钥库格式号在公开测试网创世时将统一重置为 `1`）；*（3）* 上线主网前必须跨越的四道认证门控：
 
-1. **外部独立第三方密码学审计**：对统一诚实多数恶意安全位切片 MPC 引擎、分布式私有 `SampleG` `pq_vetkd`（含当前 27 位确定性舍入的形式化解码界）及 `KoalaBear` 5 次扩域 Plonky3 AIR 约束取得正式独立第三方审计签字。
+1. **外部独立第三方密码学审计**：对统一诚实多数恶意安全位切片 MPC 引擎、分布式私有 `SampleG` `pq_tkd`（含当前 27 位确定性舍入的形式化解码界）及 `KoalaBear` 5 次扩域 Plonky3 AIR 约束取得正式独立第三方审计签字。
 2. **运维方授权 `SystemOp` → 全量去中心化用户/验证者签名交易**：单机 ACME 模拟器侧生成的 `SystemOp` 由网关运维方授权封入区块（水龙头与欢迎赠送默认关闭，仅 `--dev` 开启）；主网须在全部入口消除运维方特权操作并配套多运营商归档镜像。
 3. **单解析器域名校验 → 跨自治系统（Multi-ASN）MPIC 交叉核验**：当前 `HTTP-01`、`DNS-01` 与 `CAA` 经单一网络视角发起查询；主网须由 L1 验证者满足 CA/B Forum 跨 ASN 多视角交叉核验（MPIC）并支持 `TLS-ALPN-01`。
 4. **Track A 认证 HSM、浏览器互通联调与合规审计**：当前 Track A 运行于纯软件原型（`fips_140_3_l3_hsm_attested = false`）；正式申请浏览器入根前须切换至认证 **FIPS 140-3 Level 3 HSM**、完成浏览器 MTC 互通验收与独立 WebTrust / ETSI / CCADB 年度审计。
@@ -344,9 +344,9 @@ Rootance 拒绝以营销日历倒推安全发布，严格按**可公开复核的
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：全栈核心子系统、L1 默克尔树区块（`MTB`）、可验证应用状态与多节点 BFT 原型**<br>*（仓库当前已落地）* | 开源 `rta-zk`（`KoalaBear` 5 次扩域 + 58 查询 Proven Johnson-Bound STARK）、`rta-core`、`rta-mpc`、`rta-node`（Commonware `simplex` BFT、L1 `MTB` 分离见证与 `1,024` 笔/块紧凑提案、高度-8 RFC 9162 `L1HeaderTiledLog`、`< 1 KB` 零签名地标证明、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `StorageEngine`）与零依赖 `rta-cli`；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-vetKD`、按轮次终局确认的 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；可选启用的 `QVSP` 可验证应用状态、条件多主密钥 `PQ-vetKD`、组织 RA 认证、共识 WebAuthn 断言与 48h 时间锁恢复以及 `G0–G3` 治理分级；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与确定性资源准入内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
+| **Phase 0：全栈核心子系统、L1 默克尔树区块（`MTB`）、可验证应用状态与多节点 BFT 原型**<br>*（仓库当前已落地）* | 开源 `rta-zk`（`KoalaBear` 5 次扩域 + 58 查询 Proven Johnson-Bound STARK）、`rta-core`、`rta-mpc`、`rta-node`（Commonware `simplex` BFT、L1 `MTB` 分离见证与 `1,024` 笔/块紧凑提案、高度-8 RFC 9162 `L1HeaderTiledLog`、`< 1 KB` 零签名地标证明、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `StorageEngine`）与零依赖 `rta-cli`；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-TKD`、按轮次终局确认的 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；可选启用的 `QVSP` 可验证应用状态、条件多主密钥 `PQ-TKD`、组织 RA 认证、共识 WebAuthn 断言与 48h 时间锁恢复以及 `G0–G3` 治理分级；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与确定性资源准入内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
 | **Phase 1：密码加固、默认启用与公开多机测试网**<br>*（公开测试网创世时版本号统一重置为 `1`）* | 单一诚实多数恶意安全位切片 MPC 引擎收敛、可验证应用状态与 WebAuthn/时间锁恢复的全网默认启用与互通联调、跨分布式 L1 验证者的多 ASN MPIC 域名校验网络及首轮独立第三方密码学审计 | 跨云独立验证者与门限签名集群经广域网混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
-| **Phase 2：Track B 主权主网上线**<br>*（Track B Sovereign Mainnet）* | Rootance 主网创世启动；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台、离线 `PQ-vetKD` 与多云零信任 `mTLS`；发布多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，多运营方 L1 验证者与 L2 门限签名委员会全链路稳定运行 |
+| **Phase 2：Track B 主权主网上线**<br>*（Track B Sovereign Mainnet）* | Rootance 主网创世启动；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台、离线 `PQ-TKD` 与多云零信任 `mTLS`；发布多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，多运营方 L1 验证者与 L2 门限签名委员会全链路稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `Rootance Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，完成浏览器 MTC 互通验收与 WebTrust / ETSI 年度审计，向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |
 
 ---
@@ -355,7 +355,7 @@ Rootance 拒绝以营销日历倒推安全发布，严格按**可公开复核的
 
 当量子计算瓦解经典公钥密码的数学地基、自主 AI 智能体将机器间高频身份互信推向百亿级规模时，互联网既需要顺应 IETF PLANTS 趋势向亚千字节默克尔树证明演进，更需要在信任根层面彻底告别单点密钥库托管架构。
 
-**Rootance** 给出了从底层数学到顶层治理自洽的开源答案：以**格密码门限委员会**终结单点密钥库托管风险，以 **`< 1 KB` 双轨 IETF PLANTS 默克尔树证书与 L1 默克尔树区块（`MTB`）** 兼顾抗量子安全与微秒级极速离线验真，以**乐观零知识可追责的离线 `PQ-vetKD`** 为每个账户与跨网智能体赋予无托管机密密钥派生能力，并以**纯整数确定性共识与永不限流的独立优先吊销机制**为全球公共数字基础设施构筑去中心化信任底座。
+**Rootance** 给出了从底层数学到顶层治理自洽的开源答案：以**格密码门限委员会**终结单点密钥库托管风险，以 **`< 1 KB` 双轨 IETF PLANTS 默克尔树证书与 L1 默克尔树区块（`MTB`）** 兼顾抗量子安全与微秒级极速离线验真，以**乐观零知识可追责的离线 `PQ-TKD`** 为每个账户与跨网智能体赋予无托管机密密钥派生能力，并以**纯整数确定性共识与永不限流的独立优先吊销机制**为全球公共数字基础设施构筑去中心化信任底座。
 
 **信任交给门限，而非单点密钥库。**
 

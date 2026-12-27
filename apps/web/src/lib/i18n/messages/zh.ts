@@ -150,8 +150,8 @@ export const zh: Messages = {
 		mtcVal: 'IETF PLANTS · < 1 KB 微秒级离线验签',
 		x509: '门限 X.509 与 ACME v2',
 		x509Val: '11/16 根 · 9/13 签发 CA (ML-DSA-65)',
-		vetkd: '按身份机密密钥派生',
-		vetkdVal: '离线 Module-MP12 PQ-vetKD',
+		tkd: '按身份机密密钥派生',
+		tkdVal: '离线 Module-MP12 PQ-TKD',
 		time: '可信时间与时间锁',
 		timeVal: '可验证时间戳 · UTC 公开时间锁',
 		custody: '无庄家门限主密钥托管',
@@ -195,7 +195,7 @@ export const zh: Messages = {
 		title: '演进状态',
 		ready: '仓库现已提供',
 		readyDesc:
-			'可在本地完整体验 ACME v2、默克尔树证书、离线 Module-MP12 PQ-vetKD、抗量子时间戳与多主机 Simplex BFT 共识。',
+			'可在本地完整体验 ACME v2、默克尔树证书、离线 Module-MP12 PQ-TKD、抗量子时间戳与多主机 Simplex BFT 共识。',
 		next: '生产环境上线前',
 		nextDesc:
 			'仍需完成第三方独立密码学与共识审计、多网络视角域名控制权核验（MPIC）及认证硬件密钥仪式。',

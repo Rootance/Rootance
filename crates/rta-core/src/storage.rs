@@ -3,7 +3,7 @@
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
 //! CRL, rolling MTC tree head, ACME accounts/orders/certificates, `PQ-ICCSA` registry, and
-//! monotonically increasing `next_bundle_id` / `next_vetkd_session` survive process restarts.
+//! monotonically increasing `next_bundle_id` / `next_tkd_session` survive process restarts.
 //!
 //! Per-replica consumed nonce tombstones live in separate `fsync`ed append-only WAL files at
 //! `<data_dir>/wal/replica-{id}.wal` so no pre-signature nonce bundle can ever be reused even
@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for ML-DSA-44 MTC leaf keys (`SettledMtcOrderProgress.subject_pk` as `ByteBuf`).
-pub const STORAGE_SCHEMA_VERSION: u32 = 46;
+/// Bumped for neutral `PQ-TKD` / `PQ-Auth` state namespaces (`NS_TKD_KEY`, `sys:auth-portal`) and domain tags.
+pub const STORAGE_SCHEMA_VERSION: u32 = 47;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

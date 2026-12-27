@@ -1,9 +1,9 @@
 //! Apply finalized master registrations, handovers and retirements to local custody.
 use super::*;
 use crate::signer_vault::decrypt_vault_bytes;
-use rta_core::pq_vetkd::{
+use rta_core::pq_tkd::{
     lifecycle::MasterLifecycleStatus, protocol::epoch_pair_commitment,
-    replica_vetkd_share_from_vault_bytes, ReplicaVetKdShare,
+    replica_tkd_share_from_vault_bytes, ReplicaTkdShare,
 };
 use sha3::Digest as _;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ impl Candidate {
         let data = &self.data;
         if data.node_id != local.node_id
             || data.epoch != epoch
-            || data.key_slot != Slot::VetKd
+            || data.key_slot != Slot::Tkd
             || data.auth_sk_seed != local.auth_sk_seed
             || &data.kem_ek != expected_ek
             || other.is_some_and(|t| {
@@ -80,7 +80,7 @@ fn transport_candidate(
     let path = dir.join(format!("epoch-{epoch}-transport.vault"));
     let Some(input) = Candidate::read(path, pass, rounds)? else { return Ok(None) };
     input.validate_identity(local, epoch, ek, (local.epoch == epoch).then_some(local))?;
-    if input.data.vetkd_mp12_payload.is_some() {
+    if input.data.tkd_mp12_payload.is_some() {
         return Err("expected transport-only candidate".into());
     }
     Ok(Some(input))
@@ -90,19 +90,19 @@ struct Prepared {
     input: Candidate,
     id: Hash,
     anchor: Hash,
-    share: ReplicaVetKdShare,
+    share: ReplicaTkdShare,
 }
 
-fn active_directory(head: &VerifiedHead, proofs: &Proofs) -> Result<VetKdDirectorySummary, String> {
-    match head.lookup_optional(proofs, vetkd_directory_state_key())? {
-        Some(DecodedStateEntry::VetKdDirectory(dir)) => Ok(dir),
-        None => Ok(VetKdDirectorySummary::default()),
+fn active_directory(head: &VerifiedHead, proofs: &Proofs) -> Result<TkdDirectorySummary, String> {
+    match head.lookup_optional(proofs, tkd_directory_state_key())? {
+        Some(DecodedStateEntry::TkdDirectory(dir)) => Ok(dir),
+        None => Ok(TkdDirectorySummary::default()),
         _ => Err("invalid master directory".into()),
     }
 }
 
-fn record(head: &VerifiedHead, proofs: &Proofs, id: &Hash) -> Result<VetKdMasterRecord, String> {
-    let DecodedStateEntry::VetKdMaster(rec) = head.lookup(proofs, vetkd_master_state_key(id))?
+fn record(head: &VerifiedHead, proofs: &Proofs, id: &Hash) -> Result<TkdMasterRecord, String> {
+    let DecodedStateEntry::TkdMaster(rec) = head.lookup(proofs, tkd_master_state_key(id))?
     else {
         return Err("missing finalized master".into());
     };
@@ -112,11 +112,11 @@ fn record(head: &VerifiedHead, proofs: &Proofs, id: &Hash) -> Result<VetKdMaster
     Ok(rec)
 }
 
-type RetiredKeys = BTreeMap<Hash, rta_core::pq_vetkd::PqVetKdMasterPublicKey>;
+type RetiredKeys = BTreeMap<Hash, rta_core::pq_tkd::PqTkdMasterPublicKey>;
 
 fn missing_retired_ids(
     installed: &BTreeSet<Hash>,
-    dir: &VetKdDirectorySummary,
+    dir: &TkdDirectorySummary,
     k0: Hash,
 ) -> Vec<Hash> {
     let mut present: BTreeSet<_> = dir.entries.iter().map(|m| *m.master_key_id).collect();
@@ -147,7 +147,7 @@ impl WorkerNetwork {
         let mut retired = BTreeMap::new();
         if v.imported_mode() {
             let installed = v.installed_master_ids()?;
-            let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+            let k0 = self.genesis.tkd_mpk.master_key_id()?;
             let missing = missing_retired_ids(&installed, &active_directory(&head, &proofs)?, k0);
             for page in missing.chunks(16) {
                 let (next, bundle) = self.fresh_with_masters(v, 0, action, None, page)?;
@@ -192,7 +192,7 @@ impl WorkerNetwork {
             return Err("waiting for current transport credentials".into());
         }
         let mut retained = v.installed_master_ids()?;
-        let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+        let k0 = self.genesis.tkd_mpk.master_key_id()?;
         if !global.threshold_accounting.master.retired {
             retained.remove(&k0);
         }
@@ -226,7 +226,7 @@ impl WorkerNetwork {
             action_digest("ScopedMasterLifecycle", node, &[0; 32])?,
         )?;
         let DecodedStateEntry::CommitteeEpoch(state) =
-            head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+            head.lookup(&proofs, comm_state_key(Slot::Tkd))?
         else {
             return Err("missing finalized committee".into());
         };
@@ -250,7 +250,7 @@ impl WorkerNetwork {
         v: &IsolatedSignerVault<E>,
         state: &CommitteeEpochState,
         reg: &L2SignerRegistration,
-        rec: &VetKdMasterRecord,
+        rec: &TkdMasterRecord,
         mut input: Candidate,
         first: Option<&Prepared>,
     ) -> Result<Option<Prepared>, String> {
@@ -269,18 +269,18 @@ impl WorkerNetwork {
             transport,
         )?;
         let mpk = rec.mpk.for_epoch(state)?;
-        let share = replica_vetkd_share_from_vault_bytes(
+        let share = replica_tkd_share_from_vault_bytes(
             node,
             state.epoch,
             &mpk,
             input
                 .data
-                .vetkd_mp12_payload
+                .tkd_mp12_payload
                 .as_deref()
                 .ok_or("missing encrypted candidate share")?,
             input.data.pairwise_prf_book(),
         )?;
-        if let Some(mut bytes) = input.data.vetkd_mp12_payload.take() {
+        if let Some(mut bytes) = input.data.tkd_mp12_payload.take() {
             bytes.as_mut().zeroize();
         }
         if installed {
@@ -369,7 +369,7 @@ impl WorkerNetwork {
         let action = action_digest("ScopedMasterLifecycle", node, &[0; 32])?;
         let (head, proofs, mut past) = self.fresh_for_custody(v, action)?;
         let DecodedStateEntry::CommitteeEpoch(state) =
-            head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+            head.lookup(&proofs, comm_state_key(Slot::Tkd))?
         else {
             return Err("missing finalized committee".into());
         };
@@ -383,11 +383,11 @@ impl WorkerNetwork {
         {
             return Err("invalid master lifecycle head".into());
         }
-        let k0 = self.genesis.vetkd_mpk.master_key_id()?;
+        let k0 = self.genesis.tkd_mpk.master_key_id()?;
         global.threshold_accounting.validate(k0)?;
         global
             .threshold_accounting
-            .require_active(Some(&state), Slot::VetKd)?;
+            .require_active(Some(&state), Slot::Tkd)?;
         let Some(acct) = state.members.get(&node) else {
             return Ok(unchanged(state.epoch == v.data.epoch, None));
         };
@@ -405,7 +405,7 @@ impl WorkerNetwork {
             &(
                 21u8,
                 &self.genesis.chain_id,
-                Slot::VetKd.tag_byte(),
+                Slot::Tkd.tag_byte(),
                 Id::new([0; 32]),
                 reg.account,
                 &reg.auth_pk,
@@ -418,7 +418,7 @@ impl WorkerNetwork {
             && Self::outgoing_beacon_round_in_flight(
                 &head,
                 &proofs,
-                Slot::VetKd,
+                Slot::Tkd,
                 v.data.epoch,
                 node,
                 &global,
@@ -443,15 +443,15 @@ impl WorkerNetwork {
                     }
                     continue;
                 }
-                self.genesis.vetkd_mpk.as_ref().clone()
+                self.genesis.tkd_mpk.as_ref().clone()
             } else {
                 past.remove(&id).ok_or("missing retired key")?
             };
             head.still_fresh()?;
             v.checkpoint(height, digest, 0, scope).await?;
-            match v.retire_imported_vetkd_master(&id, height).await {
+            match v.retire_imported_tkd_master(&id, height).await {
                 Ok(()) => changed = true,
-                Err(e) if e == "VETKD_DISPUTE_RETENTION" => {
+                Err(e) if e == "TKD_DISPUTE_RETENTION" => {
                     retired.insert(id, mpk);
                 }
                 Err(e) => return Err(e),
@@ -538,18 +538,18 @@ impl WorkerNetwork {
             || !now.threshold_accounting.signed_genesis
             || now.height != h
             || active_directory(&fresh, &current)? != directory
-            || !matches!(fresh.lookup(&current, comm_state_key(Slot::VetKd))?, DecodedStateEntry::CommitteeEpoch(st) if st == state)
+            || !matches!(fresh.lookup(&current, comm_state_key(Slot::Tkd))?, DecodedStateEntry::CommitteeEpoch(st) if st == state)
             || !matches!(fresh.lookup(&current, signer_state_key(acct))?, DecodedStateEntry::L2Signer(r) if r == reg)
         {
             return Err("lifecycle changed during candidate preparation".into());
         }
         now.threshold_accounting
-            .require_active(Some(&state), Slot::VetKd)?;
+            .require_active(Some(&state), Slot::Tkd)?;
         if rotating
             && Self::outgoing_beacon_round_in_flight(
                 &fresh,
                 &current,
-                Slot::VetKd,
+                Slot::Tkd,
                 v.data.epoch,
                 node,
                 &now,
@@ -583,7 +583,7 @@ impl WorkerNetwork {
         }
         fresh.still_fresh()?;
         v.checkpoint(h, d, 0, scope).await?;
-        let rho = &self.genesis.vetkd_mpk.rho_a;
+        let rho = &self.genesis.tkd_mpk.rho_a;
         let rotation_cleanup = if rotating {
             let data = &transport_only
                 .as_ref()
@@ -627,7 +627,7 @@ impl WorkerNetwork {
         };
         for p in &prepared {
             if !rotating {
-                v.import_vetkd_master(&p.id, rho, &p.anchor, &p.share)
+                v.import_tkd_master(&p.id, rho, &p.anchor, &p.share)
                     .await?;
             }
             let (used, slots) = usage[&p.id];
@@ -652,7 +652,7 @@ impl WorkerNetwork {
 #[test]
 fn retired_proofs_page_only_absent_non_genesis_ids() {
     let installed = (0..=39).map(|i| [i; 32]).collect();
-    let ids = missing_retired_ids(&installed, &VetKdDirectorySummary::default(), [0; 32]);
+    let ids = missing_retired_ids(&installed, &TkdDirectorySummary::default(), [0; 32]);
     assert_eq!(ids.len(), 39);
     assert_eq!(
         ids.chunks(16).map(|p| p.len()).collect::<Vec<_>>(),
@@ -666,7 +666,7 @@ fn local_candidate_uses_vault_kdf_and_checks_cleanup_identity() {
     use crate::signer_vault::encrypt_vault_bytes;
     let path =
         std::env::temp_dir().join(format!("qtn-master-candidate-{}.vault", std::process::id()));
-    let data = SignerVaultData::generate_fresh(1, Slot::VetKd, 3, vec![], vec![], BTreeMap::new());
+    let data = SignerVaultData::generate_fresh(1, Slot::Tkd, 3, vec![], vec![], BTreeMap::new());
     assert!(Candidate::read(path.clone(), b"pwd", 50).unwrap().is_none());
     let dir = path.with_extension("transport");
     std::fs::create_dir_all(&dir).unwrap();

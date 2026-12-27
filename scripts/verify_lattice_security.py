@@ -11,13 +11,13 @@ Implements:
 3. Exact arbitrary-precision integer verification of:
    - FIPS 204 `ML-DSA-65` (L1 Simplex consensus, Track A/B CA, Profile P2 threshold CA)
    - FIPS 203 `ML-KEM-768` (ZK-VSR encrypted delivery & PQ-hybrid P2P transport)
-   - Module-MP12 `PQ-vetKD` V3 (`Q_MP12 = 2^30 - 2^18 + 1 = 1,073,479,681`, `k = 6, m_0 = 12,
+   - Module-MP12 `PQ-TKD` V3 (`Q_MP12 = 2^30 - 2^18 + 1 = 1,073,479,681`, `k = 6, m_0 = 12,
      b = 64, ell = 5`, `m_1 = 30, sk = 42` polynomials) dual-LWE MPK trapdoor security, offline
      Fujisaki-Okamoto IND-CCA2 IBE ciphertext security (`> 27 sigma` decryption margin, 0 STARK),
      `Z_Q[Y]/(Y^2048 + 1)` transport Ring-LWE zero-error threshold rounding, and zero-leakage
      spherical Schur-complement preimage covariance (`Cov(sk_id) = sigma_pre^2 I_{42}`).
    - Plonky3 `KoalaBear` deg-5 + LogUp STARK soundness (`ReshareDealAir`, `ReshareAccAir`,
-     `SignDisputeAir`, `VetKdExtractShareAir` `112 x 4,096`, `FinalityAggregateAir`, and Protocol 21).
+     `SignDisputeAir`, `TkdExtractShareAir` `112 x 4,096`, `FinalityAggregateAir`, and Protocol 21).
 """
 
 from __future__ import annotations
@@ -50,29 +50,29 @@ MLKEM_ETA1 = 2
 # Legacy Q_C bridge for generic multi-limb ReshareDealAir/AccAir tests
 Q_C = (1 << 52) - 4_095  # 4,503,599,627,366,401
 
-# Module-MP12 Offline PQ-vetKD V3 (`QTN-REFACTOR-VETKD-V3`)
+# Module-MP12 Offline PQ-TKD V3 (`QTN-REFACTOR-TKD-V3`)
 Q_MP12 = (1 << 30) - (1 << 18) + 1  # 1,073,479,681 (< KOALABEAR_P)
 MP12_N = 256
-VETKD_K_MP12 = 6
-VETKD_M0_MP12 = 12
-VETKD_BIND_ROWS_MP12 = VETKD_M0_MP12 - VETKD_K_MP12  # 6
-VETKD_GADGET_BASE = 64
-VETKD_GADGET_ELL = 5
-VETKD_M1_MP12 = VETKD_K_MP12 * VETKD_GADGET_ELL  # 30
-VETKD_SK_POLYS_MP12 = VETKD_M0_MP12 + VETKD_M1_MP12  # 42
-VETKD_SHORT_ETA = 2  # U[-2, 2] (mod-5 dealerless sum)
-VETKD_SIGMA_G = 150
-VETKD_SIGMA_0 = 2.20
-VETKD_SIGMA_PRE = 64_000
-VETKD_BETA_SK = 480_000
-VETKD_MAX_SK_L2_SQ = 48_850_000_000_000
-VETKD_K_TPK = 8  # Z_Q[Y]/(Y^2048 + 1) ~= R_Q^8
-VETKD_TPK_COLS = 2 * VETKD_SK_POLYS_MP12  # 84
-VETKD_TPK_DELTA = 1536
-VETKD_TPK_DENSE_TRIT_VAR_NUM = 7
-VETKD_TPK_DENSE_TRIT_VAR_DEN = 32
-VETKD_TPK_DENSE_SIGMA = math.sqrt(VETKD_TPK_DENSE_TRIT_VAR_NUM / VETKD_TPK_DENSE_TRIT_VAR_DEN)
-VETKD_MAX_DERIVATIONS_PER_KEY = 1 << 20
+TKD_K_MP12 = 6
+TKD_M0_MP12 = 12
+TKD_BIND_ROWS_MP12 = TKD_M0_MP12 - TKD_K_MP12  # 6
+TKD_GADGET_BASE = 64
+TKD_GADGET_ELL = 5
+TKD_M1_MP12 = TKD_K_MP12 * TKD_GADGET_ELL  # 30
+TKD_SK_POLYS_MP12 = TKD_M0_MP12 + TKD_M1_MP12  # 42
+TKD_SHORT_ETA = 2  # U[-2, 2] (mod-5 dealerless sum)
+TKD_SIGMA_G = 150
+TKD_SIGMA_0 = 2.20
+TKD_SIGMA_PRE = 64_000
+TKD_BETA_SK = 480_000
+TKD_MAX_SK_L2_SQ = 48_850_000_000_000
+TKD_K_TPK = 8  # Z_Q[Y]/(Y^2048 + 1) ~= R_Q^8
+TKD_TPK_COLS = 2 * TKD_SK_POLYS_MP12  # 84
+TKD_TPK_DELTA = 1536
+TKD_TPK_DENSE_TRIT_VAR_NUM = 7
+TKD_TPK_DENSE_TRIT_VAR_DEN = 32
+TKD_TPK_DENSE_SIGMA = math.sqrt(TKD_TPK_DENSE_TRIT_VAR_NUM / TKD_TPK_DENSE_TRIT_VAR_DEN)
+TKD_MAX_DERIVATIONS_PER_KEY = 1 << 20
 
 KOALABEAR_P = (1 << 31) - (1 << 24) + 1  # 2,130,706,433
 KOALABEAR_EXT_DEG = 5
@@ -221,34 +221,34 @@ def qtn_mlwe_instances() -> list[MlweInstance]:
             min_quantum_bits=160.0,
         ),
         MlweInstance(
-            name="PQ-vetKD V3 Module-MP12 MPK Trapdoor (B = G - A_0 R, Dual-LWE n=(m_0-k)*256)",
-            n=(VETKD_M0_MP12 - VETKD_K_MP12) * MP12_N,
-            m_max=VETKD_K_MP12 * MP12_N,
+            name="PQ-TKD V3 Module-MP12 MPK Trapdoor (B = G - A_0 R, Dual-LWE n=(m_0-k)*256)",
+            n=(TKD_M0_MP12 - TKD_K_MP12) * MP12_N,
+            m_max=TKD_K_MP12 * MP12_N,
             q=Q_MP12,
-            sigma_s=uniform_sigma(VETKD_SHORT_ETA),
-            sigma_e=uniform_sigma(VETKD_SHORT_ETA),
+            sigma_s=uniform_sigma(TKD_SHORT_ETA),
+            sigma_e=uniform_sigma(TKD_SHORT_ETA),
             dist_desc="Uniform(-2, 2)",
             min_classical_bits=140.0,
             min_quantum_bits=128.0,
         ),
         MlweInstance(
-            name="PQ-vetKD V3 Offline FO-IBE Ciphertext (c = [A_0 | B]^T s + x, 0 STARK)",
-            n=VETKD_K_MP12 * MP12_N,
-            m_max=(VETKD_SK_POLYS_MP12 + 1) * MP12_N,
+            name="PQ-TKD V3 Offline FO-IBE Ciphertext (c = [A_0 | B]^T s + x, 0 STARK)",
+            n=TKD_K_MP12 * MP12_N,
+            m_max=(TKD_SK_POLYS_MP12 + 1) * MP12_N,
             q=Q_MP12,
-            sigma_s=uniform_sigma(VETKD_SHORT_ETA),
-            sigma_e=uniform_sigma(VETKD_SHORT_ETA),
+            sigma_s=uniform_sigma(TKD_SHORT_ETA),
+            sigma_e=uniform_sigma(TKD_SHORT_ETA),
             dist_desc="Uniform(-2, 2)",
             min_classical_bits=140.0,
             min_quantum_bits=128.0,
         ),
         MlweInstance(
-            name="PQ-vetKD V3 Transport & Zero-Kernel Pad Ring-LWE (Z_Q[Y]/(Y^2048+1) ~= R_Q^8)",
-            n=VETKD_K_TPK * MP12_N,
-            m_max=VETKD_TPK_COLS * MP12_N,
+            name="PQ-TKD V3 Transport & Zero-Kernel Pad Ring-LWE (Z_Q[Y]/(Y^2048+1) ~= R_Q^8)",
+            n=TKD_K_TPK * MP12_N,
+            m_max=TKD_TPK_COLS * MP12_N,
             q=Q_MP12,
-            sigma_s=VETKD_TPK_DENSE_SIGMA,
-            sigma_e=VETKD_TPK_DENSE_SIGMA,
+            sigma_s=TKD_TPK_DENSE_SIGMA,
+            sigma_e=TKD_TPK_DENSE_SIGMA,
             dist_desc="DenseTernary(P(+-1)=7/64, Var=7/32)",
             min_classical_bits=175.0,
             min_quantum_bits=160.0,
@@ -294,12 +294,12 @@ def verify_beacon_ephemeral_pke_bounds() -> bool:
     return det_zero_fail
 
 
-def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
+def verify_tkd_mp12_noise_and_trapdoor_leakage() -> bool:
     """Check Module-MP12 parameters and report the modeled noise margins."""
-    print("\n=== 2. Module-MP12 Offline PQ-vetKD V3 Noise, SampleG & Zero-Leakage Audit ===")
+    print("\n=== 2. Module-MP12 Offline PQ-TKD V3 Noise, SampleG & Zero-Leakage Audit ===")
 
     # 1. Exact gadget basis identity: g^T * B_q == [0, 0, 0, 0, Q_MP12]
-    g_vec = [VETKD_GADGET_BASE ** d for d in range(VETKD_GADGET_ELL)]
+    g_vec = [TKD_GADGET_BASE ** d for d in range(TKD_GADGET_ELL)]
     bq = [
         [64, 0, 0, 0, 1],
         [-1, 64, 0, 0, 0],
@@ -308,7 +308,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
         [0, 0, 0, -1, 64],
     ]
     g_times_bq = [sum(g_vec[r] * bq[r][c] for r in range(5)) for c in range(5)]
-    gadget_ok = (VETKD_GADGET_BASE ** VETKD_GADGET_ELL > Q_MP12) and (
+    gadget_ok = (TKD_GADGET_BASE ** TKD_GADGET_ELL > Q_MP12) and (
         g_times_bq == [0, 0, 0, 0, Q_MP12]
     )
 
@@ -317,7 +317,7 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     gram_bq = [[sum(bq[i][k] * bq[j][k] for k in range(5)) for j in range(5)] for i in range(5)]
     cov_p = [
         [
-            (VETKD_SIGMA_G ** 2 if i == j else 0.0) - (VETKD_SIGMA_0 ** 2) * gram_bq[i][j]
+            (TKD_SIGMA_G ** 2 if i == j else 0.0) - (TKD_SIGMA_0 ** 2) * gram_bq[i][j]
             for j in range(5)
         ]
         for i in range(5)
@@ -340,9 +340,9 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
 
     # 2. Schur-complement spectral contraction bound `||E||_2 < 0.25` (< 0.50 convergence radius)
     #    for single oblivious active-secure `SampleG` (`sample_g_draws = 1`, `mp12_mpc.rs`, `R2-VK-01`):
-    gamma_schur_oblivious = (VETKD_SIGMA_G ** 2) / ((VETKD_SIGMA_PRE ** 2) - (VETKD_SIGMA_G ** 2))
-    mp_s1_r = math.sqrt(MP12_N * (uniform_sigma(VETKD_SHORT_ETA) ** 2)) * (
-        math.sqrt(VETKD_M1_MP12) + math.sqrt(VETKD_M0_MP12)
+    gamma_schur_oblivious = (TKD_SIGMA_G ** 2) / ((TKD_SIGMA_PRE ** 2) - (TKD_SIGMA_G ** 2))
+    mp_s1_r = math.sqrt(MP12_N * (uniform_sigma(TKD_SHORT_ETA) ** 2)) * (
+        math.sqrt(TKD_M1_MP12) + math.sqrt(TKD_M0_MP12)
     )
     spectral_e = gamma_schur_oblivious * (mp_s1_r ** 2)
     # At the estimated norm, bound the remaining binomial series by a geometric tail.
@@ -352,27 +352,27 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
 
     # 3. Offline FO-IBE (27-bit coefficient-domain `c`, 8-bit `c_v`, `36,544 B`) decryption SNR
     #    both on average (`Cov(sk_id) = sigma_pre^2 I_{42}`) and at worst-case `VK-09` l_2 bound:
-    assert_rust_const_absent("crates/rta-core/src/pq_vetkd.rs", "VETKD_TPK_SPARSE_WEIGHT")
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_SIGMA_G") == VETKD_SIGMA_G
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_SIGMA_PRE") == VETKD_SIGMA_PRE
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_BETA_SK") == VETKD_BETA_SK
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_MAX_SK_L2_SQ") == VETKD_MAX_SK_L2_SQ
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_IBE_CT_VERSION") == 5
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd/transport.rs", "MAX_TPK_BLOCK_HAMMING_WEIGHT") == 1_150
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_NUM") == VETKD_TPK_DENSE_TRIT_VAR_NUM
-    assert parse_rust_int_const("crates/rta-core/src/pq_vetkd.rs", "VETKD_TPK_DENSE_TRIT_VAR_DEN") == VETKD_TPK_DENSE_TRIT_VAR_DEN
-    assert parse_rust_int_const("crates/rta-zk/src/vetkd_share.rs", "VETKD_TPK_DELTA") == VETKD_TPK_DELTA
+    assert_rust_const_absent("crates/rta-core/src/pq_tkd.rs", "TKD_TPK_SPARSE_WEIGHT")
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd.rs", "TKD_SIGMA_G") == TKD_SIGMA_G
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd.rs", "TKD_SIGMA_PRE") == TKD_SIGMA_PRE
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd.rs", "TKD_BETA_SK") == TKD_BETA_SK
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd.rs", "TKD_MAX_SK_L2_SQ") == TKD_MAX_SK_L2_SQ
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd.rs", "TKD_IBE_CT_VERSION") == 5
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd/transport.rs", "MAX_TPK_BLOCK_HAMMING_WEIGHT") == 1_150
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd.rs", "TKD_TPK_DENSE_TRIT_VAR_NUM") == TKD_TPK_DENSE_TRIT_VAR_NUM
+    assert parse_rust_int_const("crates/rta-core/src/pq_tkd.rs", "TKD_TPK_DENSE_TRIT_VAR_DEN") == TKD_TPK_DENSE_TRIT_VAR_DEN
+    assert parse_rust_int_const("crates/rta-zk/src/tkd_share.rs", "TKD_TPK_DELTA") == TKD_TPK_DELTA
 
     step_c27 = Q_MP12 / float(1 << 27)
     var_c27 = (step_c27 ** 2) / 12.0
     step_cv8 = Q_MP12 / 256.0
     var_x = cbd_sigma(4) ** 2  # FO e and e_v, distinct from the trapdoor sampler
     var_x_eff = var_x + var_c27
-    var_inner = (VETKD_SK_POLYS_MP12 * MP12_N) * var_x_eff * (VETKD_SIGMA_PRE ** 2)
+    var_inner = (TKD_SK_POLYS_MP12 * MP12_N) * var_x_eff * (TKD_SIGMA_PRE ** 2)
     var_cv = var_x + ((step_cv8 ** 2) / 12.0)
     sigma_ibe_noise = math.sqrt(var_inner + var_cv)
     ibe_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_noise
-    sigma_ibe_worst_l2 = math.sqrt(var_x_eff * VETKD_MAX_SK_L2_SQ + var_cv)
+    sigma_ibe_worst_l2 = math.sqrt(var_x_eff * TKD_MAX_SK_L2_SQ + var_cv)
     ibe_worst_l2_sigma_margin = (Q_MP12 / 4.0) / sigma_ibe_worst_l2
     # Conditional noise model: a centered error supported on [-4, 4] has
     # Hoeffding MGF <= exp(8 * t^2). Combining it with CBD_4 requires independent
@@ -381,26 +381,26 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     cv_error = math.ceil(Q_MP12 / 512 + (1 << 30) - Q_MP12 + 0.5)
     threshold = Q_MP12 // 4 - cv_error
     log2_seed_bound = math.log2(2 * MP12_N) - threshold**2 / (
-        4 * (9 * VETKD_MAX_SK_L2_SQ + 1) * math.log(2)
+        4 * (9 * TKD_MAX_SK_L2_SQ + 1) * math.log(2)
     )
-    beta_sk_sigma_ratio = VETKD_BETA_SK / float(VETKD_SIGMA_PRE)
+    beta_sk_sigma_ratio = TKD_BETA_SK / float(TKD_SIGMA_PRE)
 
     # 4. Transport Ring-LWE (`Delta = 1536`, 28-bit `u_sum` + 23-bit `v_sum` = `68,992 B` aggregated share):
-    max_vetkd_t = parse_rust_usize_const("crates/rta-core/src/pq_vetkd.rs", "MAX_VETKD_THRESHOLD")
-    assert max_vetkd_t == 21, f"MAX_VETKD_THRESHOLD={max_vetkd_t} exceeds verified signal+noise bound"
-    trit_var = VETKD_TPK_DENSE_TRIT_VAR_NUM / float(VETKD_TPK_DENSE_TRIT_VAR_DEN)
+    max_tkd_t = parse_rust_usize_const("crates/rta-core/src/pq_tkd.rs", "MAX_TKD_THRESHOLD")
+    assert max_tkd_t == 21, f"MAX_TKD_THRESHOLD={max_tkd_t} exceeds verified signal+noise bound"
+    trit_var = TKD_TPK_DENSE_TRIT_VAR_NUM / float(TKD_TPK_DENSE_TRIT_VAR_DEN)
     step_u28 = Q_MP12 / float(1 << 28)
     var_u_quant = 2048.0 * trit_var * ((step_u28 ** 2) / 12.0)
     v23_max_err = math.ceil(Q_MP12 / float(1 << 24))
-    tpk_eff_half_delta = (VETKD_TPK_DELTA / 2.0) - v23_max_err
+    tpk_eff_half_delta = (TKD_TPK_DELTA / 2.0) - v23_max_err
     # Per-replica transport error `r_i * e_pk - s_tpk * e_u,i + e_v,i` in `Z_Q[Y]/(Y^2048 + 1)` + 28-bit `u_sum` noise:
     var_tpk_per_replica = 2.0 * 2048.0 * (trit_var ** 2) + trit_var
     sigma_tpk_t9 = math.sqrt(9.0 * var_tpk_per_replica + var_u_quant)
-    sigma_tpk_t21 = math.sqrt(float(max_vetkd_t) * var_tpk_per_replica + var_u_quant)
+    sigma_tpk_t21 = math.sqrt(float(max_tkd_t) * var_tpk_per_replica + var_u_quant)
     tpk_margin_t9 = tpk_eff_half_delta / sigma_tpk_t9
     tpk_margin_t21 = tpk_eff_half_delta / sigma_tpk_t21
     max_tpk_signal_plus_18sigma_t21 = int(
-        max_vetkd_t * VETKD_TPK_DELTA * 16384 + v23_max_err + math.ceil(18.0 * sigma_tpk_t21)
+        max_tkd_t * TKD_TPK_DELTA * 16384 + v23_max_err + math.ceil(18.0 * sigma_tpk_t21)
     )
     tpk_no_wraparound = max_tpk_signal_plus_18sigma_t21 < (Q_MP12 // 2)
     # Prange / Stern combinatorial ISD cost on `(s_tpk; e_pk) in {-1, 0, 1}^4096` (`E[wt] = 896`):
@@ -411,17 +411,17 @@ def verify_vetkd_mp12_noise_and_trapdoor_leakage() -> bool:
     tpk_isd_quantum_bits = 0.5 * tpk_isd_classical_bits
 
     # 5. Full-domain `H_id` syndrome collision resistance (`6 * 256` uniform elements mod `Q_MP12`):
-    syndrome_birthday_bits = 0.5 * VETKD_K_MP12 * MP12_N * math.log2(Q_MP12)
+    syndrome_birthday_bits = 0.5 * TKD_K_MP12 * MP12_N * math.log2(Q_MP12)
 
     print(f"  Ring & Modulus:             R_Q (N=256), Q_MP12 = 2^30 - 2^18 + 1 = {Q_MP12:,}")
-    print(f"  Module-MP12 Dimensions:     k={VETKD_K_MP12}, m_0={VETKD_M0_MP12}, m_1={VETKD_M1_MP12}, sk={VETKD_SK_POLYS_MP12} polys")
+    print(f"  Module-MP12 Dimensions:     k={TKD_K_MP12}, m_0={TKD_M0_MP12}, m_1={TKD_M1_MP12}, sk={TKD_SK_POLYS_MP12} polys")
     print(f"  SampleG Short Basis B_q:    g^T B_q = {g_times_bq}, min Cholesky diag^2 = {min_chol_diag_sq:.2f} (> 0)")
     print(f"  Schur L_R Contraction:      oblivious sample_g_draws=1 (any t<=21) estimated ||E||_2={spectral_e:.5f} (< 0.25), series tail~{binom_rel_err:.2e}")
-    print(f"  sk_id Norm Gates (VK-09):   beta_sk = {VETKD_BETA_SK:,} ({beta_sk_sigma_ratio:.1f} sigma), max ||sk||_2^2 = {VETKD_MAX_SK_L2_SQ:,}")
+    print(f"  sk_id Norm Gates (VK-09):   beta_sk = {TKD_BETA_SK:,} ({beta_sk_sigma_ratio:.1f} sigma), max ||sk||_2^2 = {TKD_MAX_SK_L2_SQ:,}")
     print(f"  FO-IBE 27b Noise vs Q/4:    avg {ibe_sigma_margin:.2f} sigma, worst-l2 {ibe_worst_l2_sigma_margin:.2f} sigma (heuristic)")
     print(f"  FO-IBE modeled seed bound:  log2 upper bound {log2_seed_bound:.4f} (independent centered rounding model)")
     print("  FO-IBE actual DFR:          independence of deterministic 27-bit rounding is unproven; formal bound pending")
-    print(f"  Transport 28/23b Margin:    t=9 -> {tpk_margin_t9:.2f} sigma, t={max_vetkd_t} -> {tpk_margin_t21:.2f} sigma (heuristic)")
+    print(f"  Transport 28/23b Margin:    t=9 -> {tpk_margin_t9:.2f} sigma, t={max_tkd_t} -> {tpk_margin_t21:.2f} sigma (heuristic)")
     print(f"  Transport Wraparound Guard: max |sig+18sigma| = {max_tpk_signal_plus_18sigma_t21:,} < Q/2 = {Q_MP12 // 2:,}")
     print(f"  Transport Dense ISD Cost:   E[wt]={expected_tpk_hw}/4096 -> {tpk_isd_classical_bits:.1f}b classical / {tpk_isd_quantum_bits:.1f}b quantum ISD")
     print(f"  H_id Syndrome Birthday Sec: {syndrome_birthday_bits:.1f} bits (>= 128.0 bits)")
@@ -509,7 +509,7 @@ def verify_stark_and_protocol_soundness() -> bool:
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_BATCH_POW_BITS") == FRI_PUB_BATCH_POW_BITS
     assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "FINALITY_TRACE_WIDTH") == 223
     assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "WOTS_SLOT_TREE_DEPTH") == 11
-    assert_rust_const_absent("crates/rta-zk/src/stark_config.rs", "AIR_ID_VETKD_CIPHERTEXT_LEGACY")
+    assert_rust_const_absent("crates/rta-zk/src/stark_config.rs", "AIR_ID_TKD_CIPHERTEXT_LEGACY")
     assert parse_rust_usize_const("crates/rta-zk/src/mldsa_air.rs", "NUM_FRAC_COLS") == 40
 
     zk_q_err = fri_query_error(FRI_ZK_LOG_BLOWUP, FRI_ZK_QUERIES, FRI_ZK_POW_BITS)
@@ -535,10 +535,10 @@ def verify_stark_and_protocol_soundness() -> bool:
     sz_mldsa_dispute = math.log2((Q_MLDSA ** 6 - 1) / 516.0)
 
     # ReshareDealAir / ReshareAccAir (generic 52-bit profile, 3 challenges over Z_{Q_C}): deg <= 275
-    sz_vetkd_reshare = 3.0 * math.log2(Q_C / 275.0)
+    sz_tkd_reshare = 3.0 * math.log2(Q_C / 275.0)
 
-    # VetKdExtractShareAir (112 x 4,096 over F_{Q_MP12^5} = F_Q[u]/(u^5 - 2)): deg <= 255 + 87 folds
-    sz_vetkd_extract = math.log2((Q_MP12 ** 5 - 1) / 350.0)
+    # TkdExtractShareAir (112 x 4,096 over F_{Q_MP12^5} = F_Q[u]/(u^5 - 2)): deg <= 255 + 87 folds
+    sz_tkd_extract = math.log2((Q_MP12 ** 5 - 1) / 350.0)
 
     # FinalityAggregateAir (6 KoalaBear RLC challenges over 128 WOTS-C chains): deg = 127
     sz_finality_rlc = 6.0 * math.log2(KOALABEAR_P / 127.0)
@@ -549,16 +549,16 @@ def verify_stark_and_protocol_soundness() -> bool:
         ("Perm24 MMCS 9-limb digest collision resistance", mmcs_collision_bits, 128.0),
         ("Perm16 8-limb target 2nd-preimage / eTCR (WOTS+)", p2_16_etcr_preimage_bits, 240.0),
         ("Perm16 8-limb free-collision birthday bound (Note)", p2_16_free_collision_bits, 123.9),
-        ("Slashing/Reshare/Dispute-vetKD FRI [Johnson] (B=16,Q=58,PoW=16)", slashing_johnson_bits, 128.0),
-        ("Slashing/Reshare/Dispute-vetKD FRI [Conj]    (B=16,Q=58,PoW=16)", slashing_conj_bits, 128.0),
+        ("Slashing/Reshare/Dispute-TKD FRI [Johnson] (B=16,Q=58,PoW=16)", slashing_johnson_bits, 128.0),
+        ("Slashing/Reshare/Dispute-TKD FRI [Conj]    (B=16,Q=58,PoW=16)", slashing_conj_bits, 128.0),
         ("Worker Internal FRI [Conjectured]            (B=16,Q=30,PoW=16)", zk_fri_bits, 128.0),
         ("Worker Internal FRI [Johnson Note]           (B=16,Q=30,PoW=16)", zk_johnson_bits, 76.0),
         ("Public Landmark FRI [Proven Johnson]         (B=16,Q=58,PoW=16)", pub_johnson_bits, 128.0),
         ("Public Landmark FRI [Conjectured]            (B=16,Q=58,PoW=16)", pub_fri_bits, 128.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
-        ("ReshareDealAir/AccAir 52-bit SZ (3x Z_{Q_C})", sz_vetkd_reshare, 128.0),
-        ("VetKdExtractShareAir Module-MP12 SZ (F_{Q^5})", sz_vetkd_extract, 128.0),
+        ("ReshareDealAir/AccAir 52-bit SZ (3x Z_{Q_C})", sz_tkd_reshare, 128.0),
+        ("TkdExtractShareAir Module-MP12 SZ (F_{Q^5})", sz_tkd_extract, 128.0),
         ("FinalityAggregateAir WOTS-C RLC (6x KoalaBear)", sz_finality_rlc, 128.0),
     ]
     all_ok = True
@@ -592,21 +592,21 @@ instances = [
                     Xs=ND.CenteredBinomial({MLKEM_ETA1}),
                     Xe=ND.CenteredBinomial({MLKEM_ETA1}),
                     m={MLKEM_K * MLKEM_N})),
-    ("PQ-vetKD V3 Module-MP12 MPK Trapdoor (B = G - A_0 R)",
-     LWE.Parameters(n={(VETKD_M0_MP12 - VETKD_K_MP12) * MP12_N}, q={Q_MP12},
-                    Xs=ND.Uniform(-{VETKD_SHORT_ETA}, {VETKD_SHORT_ETA}),
-                    Xe=ND.Uniform(-{VETKD_SHORT_ETA}, {VETKD_SHORT_ETA}),
-                    m={VETKD_K_MP12 * MP12_N})),
-    ("PQ-vetKD V3 Offline FO-IBE Ciphertext (R_Q^6)",
-     LWE.Parameters(n={VETKD_K_MP12 * MP12_N}, q={Q_MP12},
-                    Xs=ND.Uniform(-{VETKD_SHORT_ETA}, {VETKD_SHORT_ETA}),
-                    Xe=ND.Uniform(-{VETKD_SHORT_ETA}, {VETKD_SHORT_ETA}),
-                    m={(VETKD_SK_POLYS_MP12 + 1) * MP12_N})),
-    ("PQ-vetKD V3 Transport & Zero-Kernel Pad Ring-LWE (Z_Q[Y]/(Y^2048+1), Dense Ternary Var=7/32)",
-     LWE.Parameters(n={VETKD_K_TPK * MP12_N}, q={Q_MP12},
-                    Xs=ND.SparseTernary(p=224, m=224, n={VETKD_K_TPK * MP12_N}),
-                    Xe=ND.SparseTernary(p=224, m=224, n={VETKD_K_TPK * MP12_N}),
-                    m={VETKD_TPK_COLS * MP12_N})),
+    ("PQ-TKD V3 Module-MP12 MPK Trapdoor (B = G - A_0 R)",
+     LWE.Parameters(n={(TKD_M0_MP12 - TKD_K_MP12) * MP12_N}, q={Q_MP12},
+                    Xs=ND.Uniform(-{TKD_SHORT_ETA}, {TKD_SHORT_ETA}),
+                    Xe=ND.Uniform(-{TKD_SHORT_ETA}, {TKD_SHORT_ETA}),
+                    m={TKD_K_MP12 * MP12_N})),
+    ("PQ-TKD V3 Offline FO-IBE Ciphertext (R_Q^6)",
+     LWE.Parameters(n={TKD_K_MP12 * MP12_N}, q={Q_MP12},
+                    Xs=ND.Uniform(-{TKD_SHORT_ETA}, {TKD_SHORT_ETA}),
+                    Xe=ND.Uniform(-{TKD_SHORT_ETA}, {TKD_SHORT_ETA}),
+                    m={(TKD_SK_POLYS_MP12 + 1) * MP12_N})),
+    ("PQ-TKD V3 Transport & Zero-Kernel Pad Ring-LWE (Z_Q[Y]/(Y^2048+1), Dense Ternary Var=7/32)",
+     LWE.Parameters(n={TKD_K_TPK * MP12_N}, q={Q_MP12},
+                    Xs=ND.SparseTernary(p=224, m=224, n={TKD_K_TPK * MP12_N}),
+                    Xe=ND.SparseTernary(p=224, m=224, n={TKD_K_TPK * MP12_N}),
+                    m={TKD_TPK_COLS * MP12_N})),
 ]
 
 for name, params in instances:
@@ -714,20 +714,20 @@ def verify_protocol_21() -> bool:
             return False
         print(f"  {label} padded rows {padded}")
 
-    # Exact VetKdExtractShareAir (112 cols x 4,096 rows) row budget verification:
+    # Exact TkdExtractShareAir (112 cols x 4,096 rows) row budget verification:
     # Block 0 (228 ternary pad * 6 + 4) = 1372
     # Block 1 (100 ternary LWE * 6 + 1 + 24 y0 * 16 + 4) = 989
     # Block 2 (12 p0 * 32 + 30 fused * 32 + 4) = 1348
     # Block 3 (5 quot * 32 + 4) = 164
     # Plus 87 FOLD rows -> 1372 + 989 + 1348 + 164 + 86 = 3959 <= 4096!
     extract_active_rows = (228 * 6 + 4) + (100 * 6 + 1 + 24 * 16 + 4) + (42 * 32 + 4) + (5 * 32 + 4) + 86
-    if extract_active_rows != 3959 or VETKD_MAX_DERIVATIONS_PER_KEY != 1 << 20:
+    if extract_active_rows != 3959 or TKD_MAX_DERIVATIONS_PER_KEY != 1 << 20:
         return False
-    print(f"  VetKdExtractShareAir (112 cols) active rows {extract_active_rows}, padded rows 4096")
+    print(f"  TkdExtractShareAir (112 cols) active rows {extract_active_rows}, padded rows 4096")
 
     for label, risk in (
         ("SignAndShare / ZkSignDisputeV4", 516 / (Q_MLDSA**6 - 1)),
-        ("VetKdExtractShareAir (dispute-only)", 350 / (Q_MP12**5 - 1)),
+        ("TkdExtractShareAir (dispute-only)", 350 / (Q_MP12**5 - 1)),
         ("offline folding", Q_MLDSA**-6),
     ):
         print(f"  {label} algebraic term {-math.log2(risk):.3f} bits per fixed statement")
@@ -744,18 +744,18 @@ def verify_protocol_21() -> bool:
     pub_john_err = fri_johnson_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
 
     mldsa_frac_cols = parse_rust_usize_const("crates/rta-zk/src/mldsa_air.rs", "NUM_FRAC_COLS")
-    vetkd_frac_cols = parse_rust_usize_const("crates/rta-zk/src/vetkd_share.rs", "NUM_FRAC_COLS")
+    tkd_frac_cols = parse_rust_usize_const("crates/rta-zk/src/tkd_share.rs", "NUM_FRAC_COLS")
 
     # Main trace, quintic fractions and accumulator, preprocessed columns,
     # Poseidon subtrace and its two quintic permutation columns.
     mldsa_columns = MLDSA_MAIN_WIDTH + 5 * (mldsa_frac_cols + 1) + 17 + 165 + 10
     air_specs = (
         # (label, rows, total_base_cols_opened, max_deg, q_chunks_per_inst, profile, stark_mult, bus_events_per_row, max_tuple_w, alg_err, min_johnson_bits)
-        # profile: "johnson" (slashing/resharing/vetKD dispute: >= 128b Proven Johnson Bound), "zk" (internal worker), "pub" (finality checkpoint, conjectured)
+        # profile: "johnson" (slashing/resharing/TKD dispute: >= 128b Proven Johnson Bound), "zk" (internal worker), "pub" (finality checkpoint, conjectured)
         ("ZkSignDisputeProofV4 (2xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 2, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignDisputeAir (1xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
         ("ReshareDeal/AccAir (Q=58)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (48 * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("VetKdExtractShareAir (Q=58)", 4096, 112 + 225 + (1 + vetkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "johnson", 1, (vetkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
+        ("TkdExtractShareAir (Q=58)", 4096, 112 + 225 + (1 + tkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "johnson", 1, (tkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
         ("SignAndShareAir (B=2, Q=58)", 8192, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignAndShareAir (B=4, Q=58)", 16384, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignAndShareAir (B=8, Q=58)", 32768, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
@@ -854,7 +854,7 @@ def main() -> int:
             f"[min {inst.min_classical_bits:.0f}/{inst.min_quantum_bits:.0f}] [{'PASS' if ok else 'FAIL'}]"
         )
 
-    all_ok &= verify_vetkd_mp12_noise_and_trapdoor_leakage()
+    all_ok &= verify_tkd_mp12_noise_and_trapdoor_leakage()
     all_ok &= verify_beacon_ephemeral_pke_bounds()
     all_ok &= verify_stark_and_protocol_soundness()
     all_ok &= verify_protocol_21()

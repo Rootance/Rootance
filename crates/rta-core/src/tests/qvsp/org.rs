@@ -316,10 +316,10 @@ fn qvsp_q3_genesis_template_and_revocations() {
     c.restore_ledger_snapshot(c.export_ledger_snapshot())
         .unwrap();
     let audit = audit_access_ref();
-    let scope = crate::pq_vetkd::VetKdIdentityScope::from(audit.clone());
+    let scope = crate::pq_tkd::TkdIdentityScope::from(audit.clone());
     let tag = scope.canonical_scope_for_chain(&c.chain_id);
     assert_eq!(
-        crate::pq_vetkd::VetKdIdentityScope::parse_app_scope(&c.chain_id, &tag).unwrap(),
+        crate::pq_tkd::TkdIdentityScope::parse_app_scope(&c.chain_id, &tag).unwrap(),
         Some(scope.clone())
     );
     let deps = [audit

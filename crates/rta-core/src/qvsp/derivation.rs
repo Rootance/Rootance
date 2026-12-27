@@ -3,11 +3,11 @@
 use super::*;
 use crate::{
     chain_kernel::QueuedThresholdSyscall,
-    pq_vetkd::{
+    pq_tkd::{
         lifecycle::{MasterLifecycleStatus, Purpose},
-        VetKdIdentityScope,
+        TkdIdentityScope,
     },
-    state_delta::VetKdMasterRecord,
+    state_delta::TkdMasterRecord,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
@@ -18,7 +18,7 @@ pub struct AppDerivationSchedule {
     pub allow_k0: bool,
 }
 
-impl VetKdIdentityScope {
+impl TkdIdentityScope {
     pub fn app_reference(&self) -> Result<Option<CollectionRef>, String> {
         let Self::AppStateGuarded {
             ns_owner,
@@ -54,7 +54,7 @@ impl VetKdIdentityScope {
             || deps.len() > 4
             || deps.iter().collect::<BTreeSet<_>>().len() != deps.len()
         {
-            return Err("invalid vetKD application read dependencies".into());
+            return Err("invalid TKD application read dependencies".into());
         }
         Ok(())
     }
@@ -114,7 +114,7 @@ impl VetKdIdentityScope {
     }
 }
 
-impl From<CollectionRef> for VetKdIdentityScope {
+impl From<CollectionRef> for TkdIdentityScope {
     fn from(r: CollectionRef) -> Self {
         Self::AppStateGuarded {
             ns_owner: r.ns_owner,
@@ -129,7 +129,7 @@ impl QueuedThresholdSyscall {
     /// Only structural checks here. A revoked or subsequently deleted grant must
     /// not prevent restart, timeout, a bound receipt, or historical verification.
     pub fn app_derivation(&self, chain: &str) -> Result<Option<AppDerivation<'_>>, String> {
-        let Self::VetKdDerive {
+        let Self::TkdDerive {
             enforced_scope,
             identity,
             caller_account,
@@ -142,7 +142,7 @@ impl QueuedThresholdSyscall {
         else {
             return Ok(None);
         };
-        let Some(scope) = VetKdIdentityScope::parse_app_scope(chain, enforced_scope)? else {
+        let Some(scope) = TkdIdentityScope::parse_app_scope(chain, enforced_scope)? else {
             if !app_guard_deps.is_empty() {
                 return Err("unexpected application keys on non-app call".into());
             }
@@ -174,13 +174,13 @@ pub struct AppDerivation<'a> {
 }
 impl<'a> AppDerivation<'a> {
     pub fn new(
-        scope: &VetKdIdentityScope,
+        scope: &TkdIdentityScope,
         caller: AccountId,
         suffix: &'a str,
         deps: &'a [ByteArray<32>],
     ) -> Result<Self, String> {
         scope.validate_app_deps(deps)?;
-        crate::chain_kernel::validate_vetkd_identity_suffix(suffix)?;
+        crate::chain_kernel::validate_tkd_identity_suffix(suffix)?;
         if caller.is_system_reserved() {
             return Err("reserved application caller".into());
         }
@@ -196,7 +196,7 @@ impl<'a> AppDerivation<'a> {
         &self,
         schedule: Option<QvspEconomics>,
         height: u64,
-        registered: Option<&VetKdMasterRecord>,
+        registered: Option<&TkdMasterRecord>,
         k0_active: bool,
     ) -> Result<(), String> {
         if schedule.is_some_and(|q| q.derivations_paused(height)) {
@@ -256,10 +256,10 @@ impl<'a> AppDerivation<'a> {
         }
         let target = load_spec(&self.target, &mut row, false)?;
         let guard = target
-            .vetkd_read_guard
+            .tkd_read_guard
             .as_ref()
             .ok_or("missing application read guard")?;
-        guard.validate(GuardRole::VetKdRead)?;
+        guard.validate(GuardRole::TkdRead)?;
         let mut slots = BTreeMap::new();
         let mut identities = BTreeMap::new();
         for node in &guard.nodes {
@@ -351,7 +351,7 @@ impl<'a> AppDerivation<'a> {
             }
         }
         if slots.len() != self.deps.len() {
-            return Err("unused vetKD read key".into());
+            return Err("unused TKD read key".into());
         }
         let deps = slots
             .iter()
@@ -378,7 +378,7 @@ impl<'a> AppDerivation<'a> {
             deps: &deps,
             owns_identity: &|uri, id| identities.get(uri) == Some(&Some(id)),
         };
-        if !guard.evaluate_inner(GuardRole::VetKdRead, &ctx, Some(self.suffix))? {
+        if !guard.evaluate_inner(GuardRole::TkdRead, &ctx, Some(self.suffix))? {
             return Err("application derivation denied".into());
         }
         Ok(())

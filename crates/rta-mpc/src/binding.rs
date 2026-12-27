@@ -12,7 +12,7 @@ use rta_zk::{
 use serde_bytes::Bytes;
 use std::collections::BTreeMap;
 
-/// Bound memory to one vector per hash. Encoding the entire vetKD dealer
+/// Bound memory to one vector per hash. Encoding the entire TKD dealer
 /// matrix as millions of individual CBOR integers in every process can
 /// exhaust a shared host before the proof stage even starts.
 fn row_digests(rows: &BTreeMap<u32, Vec<u64>>) -> Result<BTreeMap<u32, Id>, String> {

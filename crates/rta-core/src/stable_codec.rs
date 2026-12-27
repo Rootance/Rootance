@@ -11,7 +11,7 @@
 //!   defaults are omitted via `skip_serializing_if`.
 //! - `issued_certs_pem_chain` persists only leaf X.509 DER bytes (`ByteBuf`) and reconstructs
 //!   the exact 3-cert PEM chain using `ica_cert_der` + `root_cert_der` on restore.
-//! - `AggregatedEncryptedVetKdShare` uses tight 52-bit coefficient packing (`1,664 B` / poly,
+//! - `AggregatedEncryptedTkdShare` uses tight 52-bit coefficient packing (`1,664 B` / poly,
 //!   `18,304 B` per share) with an automatic raw fallback if a polynomial is non-canonical.
 
 use crate::account_id::AccountId;
@@ -30,8 +30,8 @@ use crate::mtc_plants::{CertLifecycleStatus, CertRegistrySnapshot, CtCertRecord}
 #[cfg(any(test, feature = "standalone-gateway"))]
 use crate::p2p_node::SignedNodeAcmeAttestation;
 use crate::pki_chain::PkiBlockHeader;
-use crate::pq_vetkd::{
-    AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqVetKdCiphertext,
+use crate::pq_tkd::{
+    AggregatedEncryptedTkdShare, PqTransportPublicKey, PqTkdCiphertext,
 };
 use crate::rewards::StakingRewardLedger;
 use crate::shamir::NodeId;
@@ -757,7 +757,7 @@ impl StableCodec for FinalizedBlockSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct AggregatedVetKdShareRepr {
+pub struct AggregatedTkdShareRepr {
     /// Tight 28-bit/coeff modulus-switched `u_sum` (`8 * 896 = 7,168 B`; 30-bit `7,680 B` when `share_count == 1`).
     #[cbor(key = 1)]
     pub u_sum_packed: ByteBuf,
@@ -769,12 +769,12 @@ pub struct AggregatedVetKdShareRepr {
     pub share_count: u32,
 }
 
-impl StableCodec for AggregatedEncryptedVetKdShare {
-    type Repr = AggregatedVetKdShareRepr;
+impl StableCodec for AggregatedEncryptedTkdShare {
+    type Repr = AggregatedTkdShareRepr;
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
         self.validate()?;
-        Ok(AggregatedVetKdShareRepr {
+        Ok(AggregatedTkdShareRepr {
             u_sum_packed: self.u_sum_packed.clone(),
             v_sum_packed: self.v_sum_packed.clone(),
             share_count: self.share_count,
@@ -794,7 +794,7 @@ impl StableCodec for AggregatedEncryptedVetKdShare {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct QueuedThresholdSyscallRepr {
-    /// `1` = `VetKdDerive`, `2` = `ThresholdX509Sign`.
+    /// `1` = `TkdDerive`, `2` = `ThresholdX509Sign`.
     #[cbor(key = 1)]
     pub kind: u8,
     #[cbor(key = 2)]
@@ -811,7 +811,7 @@ pub struct QueuedThresholdSyscallRepr {
     pub identity: Option<String>,
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ciphertext: Option<PqVetKdCiphertext>,
+    pub ciphertext: Option<PqTkdCiphertext>,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tpk: Option<PqTransportPublicKey>,
@@ -839,7 +839,7 @@ impl StableCodec for QueuedThresholdSyscall {
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
         match self {
-            Self::VetKdDerive {
+            Self::TkdDerive {
                 app_guard_deps,
                 call_id,
                 enqueued_height,
@@ -896,17 +896,17 @@ impl StableCodec for QueuedThresholdSyscall {
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
         match repr.kind {
-            1 => Ok(Self::VetKdDerive {
+            1 => Ok(Self::TkdDerive {
                 app_guard_deps: repr.app_guard_deps,
                 call_id: repr.call_id,
                 enqueued_height: repr.enqueued_height,
                 caller_account: repr.caller_account,
                 enforced_scope: repr
                     .enforced_scope
-                    .ok_or("VetKdDerive missing enforced_scope")?,
-                identity: repr.identity.ok_or("VetKdDerive missing identity")?,
+                    .ok_or("TkdDerive missing enforced_scope")?,
+                identity: repr.identity.ok_or("TkdDerive missing identity")?,
                 ciphertext: repr.ciphertext,
-                tpk: repr.tpk.ok_or("VetKdDerive missing tpk")?,
+                tpk: repr.tpk.ok_or("TkdDerive missing tpk")?,
                 paid_gas: repr.paid_gas,
                 execution: repr.execution,
             }),
@@ -927,7 +927,7 @@ impl StableCodec for QueuedThresholdSyscall {
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ThresholdSyscallReceiptRepr {
-    /// `1` = `VetKdDerived`, `2` = `X509CertificateIssued`.
+    /// `1` = `TkdDerived`, `2` = `X509CertificateIssued`.
     #[cbor(key = 1)]
     pub kind: u8,
     #[cbor(key = 2)]
@@ -942,7 +942,7 @@ pub struct ThresholdSyscallReceiptRepr {
     pub identity: Option<String>,
     #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aggregated_share: Option<AggregatedVetKdShareRepr>,
+    pub aggregated_share: Option<AggregatedTkdShareRepr>,
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_bytes: Option<ByteBuf>,
@@ -965,7 +965,7 @@ pub struct ThresholdSyscallReceiptRepr {
     pub debited_account: Option<AccountId>,
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery_epoch: Option<crate::chain_kernel::VetKdDeliveryEpoch>,
+    pub delivery_epoch: Option<crate::chain_kernel::TkdDeliveryEpoch>,
 }
 
 impl StableCodec for ThresholdSyscallReceipt {
@@ -1038,7 +1038,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 error: None,
                 refunded_gas: 0,
             }),
-            Self::VetKdDerived {
+            Self::TkdDerived {
                 call_id,
                 completed_height,
                 enforced_scope,
@@ -1116,7 +1116,7 @@ impl StableCodec for ThresholdSyscallReceipt {
                 || repr.aggregated_share.as_ref().map(|a| a.share_count)
                     != Some(u32::from(epoch.threshold))
             {
-                return Err("INVALID_VETKD_RECEIPT_CONTEXT".into());
+                return Err("INVALID_TKD_RECEIPT_CONTEXT".into());
             }
         }
         match repr.kind {
@@ -1151,17 +1151,17 @@ impl StableCodec for ThresholdSyscallReceipt {
                     signature,
                 })
             }
-            1 => Ok(Self::VetKdDerived {
+            1 => Ok(Self::TkdDerived {
                 delivery_epoch: repr.delivery_epoch,
                 call_id: repr.call_id,
                 completed_height: repr.completed_height,
                 enforced_scope: repr
                     .enforced_scope
-                    .ok_or("VetKdDerived missing enforced_scope")?,
-                identity: repr.identity.ok_or("VetKdDerived missing identity")?,
-                aggregated_share: AggregatedEncryptedVetKdShare::from_repr(
+                    .ok_or("TkdDerived missing enforced_scope")?,
+                identity: repr.identity.ok_or("TkdDerived missing identity")?,
+                aggregated_share: AggregatedEncryptedTkdShare::from_repr(
                     repr.aggregated_share
-                        .ok_or("VetKdDerived missing aggregated_share")?,
+                        .ok_or("TkdDerived missing aggregated_share")?,
                 )?,
             }),
             2 => Ok(Self::X509CertificateIssued {
@@ -1426,10 +1426,10 @@ pub struct ChainLedgerSnapshotRepr {
     pub active_beacon_batch_id: Option<u64>,
     #[cbor(key = 48)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vetkd_masters: Vec<crate::state_delta::VetKdMasterRecord>,
+    pub tkd_masters: Vec<crate::state_delta::TkdMasterRecord>,
     #[cbor(key = 49)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vetkd_directory: Option<crate::state_delta::VetKdDirectorySummary>,
+    pub tkd_directory: Option<crate::state_delta::TkdDirectorySummary>,
     #[cbor(key = 50)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qvsp: Option<crate::qvsp::QvspEconomics>,
@@ -1515,8 +1515,8 @@ impl StableCodec for ChainLedgerSnapshot {
             header_log_peaks: self.header_log_peaks.clone(),
             header_log_tree_size: self.header_log_tree_size,
             active_beacon_batch_id: self.active_beacon_batch_id,
-            vetkd_masters: self.vetkd_masters.clone(),
-            vetkd_directory: self.vetkd_directory.clone(),
+            tkd_masters: self.tkd_masters.clone(),
+            tkd_directory: self.tkd_directory.clone(),
             qvsp: self.qvsp,
             g0_cutover: self.g0_cutover.clone(),
             stake_rows: self.stake_rows.clone(),
@@ -1590,8 +1590,8 @@ impl StableCodec for ChainLedgerSnapshot {
             header_log_peaks: repr.header_log_peaks,
             header_log_tree_size: repr.header_log_tree_size,
             active_beacon_batch_id: repr.active_beacon_batch_id,
-            vetkd_masters: repr.vetkd_masters,
-            vetkd_directory: repr.vetkd_directory,
+            tkd_masters: repr.tkd_masters,
+            tkd_directory: repr.tkd_directory,
             qvsp: repr.qvsp,
             g0_cutover: repr.g0_cutover,
             stake_rows: repr.stake_rows,
@@ -1737,7 +1737,7 @@ pub struct GatewaySnapshotRepr {
     #[cbor(key = 6)]
     pub mtc_window_id: u64,
     #[cbor(key = 7)]
-    pub next_vetkd_session: u64,
+    pub next_tkd_session: u64,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sponsor_accounts: BTreeMap<String, AccountId>,
@@ -1935,7 +1935,7 @@ impl StableCodec for GatewayPersistentSnapshot {
             ica_cert_der: self.ica_cert_der.clone(),
             latest_crl_der: self.latest_crl_der.clone(),
             mtc_window_id: self.mtc_window_id,
-            next_vetkd_session: self.next_vetkd_session,
+            next_tkd_session: self.next_tkd_session,
             sponsor_accounts: self.sponsor_accounts.iter().cloned().collect(),
             blocks,
             accounts,
@@ -2075,7 +2075,7 @@ impl StableCodec for GatewayPersistentSnapshot {
             ica_cert_der: repr.ica_cert_der,
             latest_crl_der: repr.latest_crl_der,
             mtc_window_id: repr.mtc_window_id,
-            next_vetkd_session: repr.next_vetkd_session,
+            next_tkd_session: repr.next_tkd_session,
             sponsor_accounts: repr.sponsor_accounts.into_iter().collect(),
             blocks,
             accounts,

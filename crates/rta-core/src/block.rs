@@ -13,7 +13,7 @@ use crate::mtc_plants::{
     l1_header_leaf_hash, mtc_leaf_hash, mth_from_leaf_hashes, Hash256, MtcSingleLogFrontier,
 };
 use crate::pki_chain::{RootTrack, StrippedDAcmeAttestation};
-use crate::pq_vetkd::{PqTransportPublicKey, VetKdIdentityScope};
+use crate::pq_tkd::{PqTransportPublicKey, TkdIdentityScope};
 use crate::ring::PK_BYTES;
 use crate::state_delta::StrongBeaconRecord;
 use crate::system_ops::{
@@ -1014,12 +1014,12 @@ pub enum CanonicalTxPayload {
         #[cbor(key = 11)]
         initial_liquid_uqtn: u64,
     },
-    DeriveVetKdIdentityKey {
+    DeriveTkdIdentityKey {
         #[cbor(key = 147)]
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         app_read_deps: Vec<ByteArray<32>>,
         #[cbor(key = 80)]
-        scope: VetKdIdentityScope,
+        scope: TkdIdentityScope,
         #[cbor(key = 81)]
         sub_identity: String,
         #[cbor(key = 18)]
@@ -1090,7 +1090,7 @@ impl CanonicalTxPayload {
                 *profile,
             )?;
         }
-        if let Self::DeriveVetKdIdentityKey {
+        if let Self::DeriveTkdIdentityKey {
             scope,
             app_read_deps,
             dacme_attestations,
@@ -1103,7 +1103,7 @@ impl CanonicalTxPayload {
             }
         }
         if let Self::Standard { payload } = self {
-            if let SystemPrimitivePayload::DeriveVetKdByKey {
+            if let SystemPrimitivePayload::DeriveTkdByKey {
                 scope,
                 app_read_deps,
                 ..
@@ -1115,7 +1115,7 @@ impl CanonicalTxPayload {
                 payload,
                 SystemPrimitivePayload::RegisterAccount { .. }
                     | SystemPrimitivePayload::SubmitBeaconSeed { .. }
-                    | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
+                    | SystemPrimitivePayload::DeriveTkdIdentityKey { .. }
                     | SystemPrimitivePayload::RegisterMtcCert { .. }
                     | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
             ) {
@@ -1162,7 +1162,7 @@ pub struct TxWitnessEntry {
     pub qvsp_auth_bundle: Option<ByteBuf>,
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beacon_seed: Option<crate::pq_vetkd::PqVetKdCiphertext>,
+    pub beacon_seed: Option<crate::pq_tkd::PqTkdCiphertext>,
 }
 
 struct Sha256Writer<'a>(&'a mut sha2::Sha256);
@@ -1230,14 +1230,14 @@ impl SignedPasskeyTx {
                 Some(initial_pop.clone()),
                 Vec::new(),
             ),
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            SystemPrimitivePayload::DeriveTkdIdentityKey {
                 app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
                 dacme_attestations,
             } => (
-                CanonicalTxPayload::DeriveVetKdIdentityKey {
+                CanonicalTxPayload::DeriveTkdIdentityKey {
                     app_read_deps: app_read_deps.clone(),
                     scope: scope.clone(),
                     sub_identity: sub_identity.clone(),
@@ -1434,7 +1434,7 @@ impl CanonicalTxEntry {
                     initial_liquid_uqtn: *initial_liquid_uqtn,
                 }
             }
-            CanonicalTxPayload::DeriveVetKdIdentityKey {
+            CanonicalTxPayload::DeriveTkdIdentityKey {
                 app_read_deps,
                 scope,
                 sub_identity,
@@ -1444,7 +1444,7 @@ impl CanonicalTxEntry {
                 if w.initial_pop.is_some() {
                     return Err("TX_WITNESS_MISMATCH: unexpected initial_pop".into());
                 }
-                SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                SystemPrimitivePayload::DeriveTkdIdentityKey {
                     app_read_deps: app_read_deps.clone(),
                     scope: scope.clone(),
                     sub_identity: sub_identity.clone(),
@@ -1522,7 +1522,7 @@ impl CanonicalTxEntry {
                 ciphertext_digest,
             } => SystemPrimitivePayload::SubmitBeaconSeed {
                 beacon_round: *beacon_round,
-                ciphertext: crate::pq_vetkd::PqVetKdCiphertext::pruned_seed(*ciphertext_digest),
+                ciphertext: crate::pq_tkd::PqTkdCiphertext::pruned_seed(*ciphertext_digest),
             },
             CanonicalTxPayload::Standard { payload } => payload.clone(),
             CanonicalTxPayload::RegisterAccount {
@@ -1541,13 +1541,13 @@ impl CanonicalTxEntry {
                 initial_bond_uqtn: *initial_bond_uqtn,
                 initial_liquid_uqtn: *initial_liquid_uqtn,
             },
-            CanonicalTxPayload::DeriveVetKdIdentityKey {
+            CanonicalTxPayload::DeriveTkdIdentityKey {
                 app_read_deps,
                 scope,
                 sub_identity,
                 tpk,
                 dacme_attestations,
-            } => SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            } => SystemPrimitivePayload::DeriveTkdIdentityKey {
                 app_read_deps: app_read_deps.clone(),
                 scope: scope.clone(),
                 sub_identity: sub_identity.clone(),
@@ -1673,7 +1673,7 @@ pub enum SysOpWitnessEntry {
     },
     BeaconSeed {
         #[cbor(key = 4)]
-        ciphertext: crate::pq_vetkd::PqVetKdCiphertext,
+        ciphertext: crate::pq_tkd::PqTkdCiphertext,
     },
 }
 
@@ -1780,7 +1780,7 @@ impl CanonicalSysOpEntry {
             } => Ok(SystemOp::SubmitBeaconSeed {
                 round: *round,
                 account: *account,
-                ciphertext: crate::pq_vetkd::PqVetKdCiphertext::pruned_seed(*ciphertext_digest),
+                ciphertext: crate::pq_tkd::PqTkdCiphertext::pruned_seed(*ciphertext_digest),
             }),
             Self::Standard { op } => Ok(op.clone()),
             Self::Threshold { command } => Ok(SystemOp::Threshold {
@@ -2209,7 +2209,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
             initial_pop: None,
             dacme_signatures: Vec::new(),
             qvsp_auth_bundle: None,
-            beacon_seed: Some(crate::pq_vetkd::PqVetKdCiphertext::pruned_seed(
+            beacon_seed: Some(crate::pq_tkd::PqTkdCiphertext::pruned_seed(
                 ByteArray::new([0x77; 32]),
             )),
         },

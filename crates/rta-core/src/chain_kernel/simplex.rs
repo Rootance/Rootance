@@ -22,13 +22,13 @@ impl Chain {
                         | SystemOp::RegisterBeaconPkBatch { .. }
                         | SystemOp::SubmitEphemeralBeaconSeed { .. }
                         | SystemOp::SettleEphemeralBeaconRound { .. }
-                        | SystemOp::RegisterVetKdMaster { .. }
-                        | SystemOp::TransitionVetKdMasterStatus { .. }
-                        | SystemOp::CompleteVetKdBatchHandover { .. }
-                        | SystemOp::ReplenishVetKdMasterPool { .. }
-                        | SystemOp::PlanVetKdMaster { .. }
-                        | SystemOp::ReplenishLegacyVetKdPool { .. }
-                        | SystemOp::SubmitVetKdDisputeProof { .. }
+                        | SystemOp::RegisterTkdMaster { .. }
+                        | SystemOp::TransitionTkdMasterStatus { .. }
+                        | SystemOp::CompleteTkdBatchHandover { .. }
+                        | SystemOp::ReplenishTkdMasterPool { .. }
+                        | SystemOp::PlanTkdMaster { .. }
+                        | SystemOp::ReplenishLegacyTkdPool { .. }
+                        | SystemOp::SubmitTkdDisputeProof { .. }
                 )
             })
         {
@@ -42,7 +42,7 @@ impl Chain {
                     op,
                     SystemOp::Threshold { .. }
                         | SystemOp::EnqueueGatewayOrder { .. }
-                        | SystemOp::SubmitVetKdDisputeProof { .. }
+                        | SystemOp::SubmitTkdDisputeProof { .. }
                 )
             })
             .then(|| LedgerUndo::capture(self, &ops));
@@ -180,7 +180,7 @@ impl Chain {
                         }
                     }
                 }
-                SystemOp::TransitionVetKdMasterStatus {
+                SystemOp::TransitionTkdMasterStatus {
                     height,
                     new_status,
                     ..
@@ -188,24 +188,24 @@ impl Chain {
                     if *height == 0
                         || new_height < *height
                         || new_height
-                            > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                            > height.saturating_add(TKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
                     {
                         return Err("INVALID_TRANSITION_HEIGHT".into());
                     }
-                    if let crate::pq_vetkd::lifecycle::MasterLifecycleStatus::ExtractOnly {
+                    if let crate::pq_tkd::lifecycle::MasterLifecycleStatus::ExtractOnly {
                         sunset_height,
                     } = new_status
                     {
                         if *sunset_height <= new_height {
-                            return Err("INVALID_VETKD_SUNSET_HEIGHT".into());
+                            return Err("INVALID_TKD_SUNSET_HEIGHT".into());
                         }
                     }
                 }
-                SystemOp::PlanVetKdMaster { height, .. } => {
+                SystemOp::PlanTkdMaster { height, .. } => {
                     if *height == 0
                         || new_height < *height
                         || new_height
-                            > height.saturating_add(VETKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
+                            > height.saturating_add(TKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
                     {
                         return Err("INVALID_PLAN_HEIGHT".into());
                     }
@@ -495,7 +495,7 @@ impl Chain {
                     op,
                     SystemOp::Threshold { .. }
                         | SystemOp::EnqueueGatewayOrder { .. }
-                        | SystemOp::SubmitVetKdDisputeProof { .. }
+                        | SystemOp::SubmitTkdDisputeProof { .. }
                 )
             })
             .then(|| LedgerUndo::capture(self, &system_ops));
@@ -698,13 +698,13 @@ impl Chain {
                         | SystemOp::RegisterBeaconPkBatch { .. }
                         | SystemOp::SubmitEphemeralBeaconSeed { .. }
                         | SystemOp::SettleEphemeralBeaconRound { .. }
-                        | SystemOp::RegisterVetKdMaster { .. }
-                        | SystemOp::TransitionVetKdMasterStatus { .. }
-                        | SystemOp::CompleteVetKdBatchHandover { .. }
-                        | SystemOp::ReplenishVetKdMasterPool { .. }
-                        | SystemOp::PlanVetKdMaster { .. }
-                        | SystemOp::ReplenishLegacyVetKdPool { .. }
-                        | SystemOp::SubmitVetKdDisputeProof { .. }
+                        | SystemOp::RegisterTkdMaster { .. }
+                        | SystemOp::TransitionTkdMasterStatus { .. }
+                        | SystemOp::CompleteTkdBatchHandover { .. }
+                        | SystemOp::ReplenishTkdMasterPool { .. }
+                        | SystemOp::PlanTkdMaster { .. }
+                        | SystemOp::ReplenishLegacyTkdPool { .. }
+                        | SystemOp::SubmitTkdDisputeProof { .. }
                 )
             {
                 rejected_pre_sys_op_errors
@@ -933,7 +933,7 @@ impl Chain {
             active_beacon_round_start_height: self.active_beacon_round_start_height,
             active_beacon_round_start_slot: self.active_beacon_round_start_slot,
             active_beacon_batch_id: self.active_beacon_batch_id,
-            vetkd_directory: self.vetkd_directory.clone(),
+            tkd_directory: self.tkd_directory.clone(),
         };
 
         let mut prev_accounts = BTreeMap::new();
@@ -1090,7 +1090,7 @@ impl Chain {
                 Some(entry) => self.beacon_entries.insert(*k, entry.clone()),
                 None => self.beacon_entries.remove(k),
             };
-            self.sync_vetkd_limit_entry(old.as_ref(), opt.as_ref());
+            self.sync_tkd_limit_entry(old.as_ref(), opt.as_ref());
             prev_beacon_entries.insert(*k, old);
         }
         let prev_g0 = std::mem::replace(&mut self.staking_rewards.g0, g.g0.clone());
@@ -1120,16 +1120,16 @@ impl Chain {
             Some(None) | None => None,
         };
         let prev_qvsp = std::mem::replace(&mut self.qvsp, g.qvsp);
-        let mut prev_vetkd_masters = BTreeMap::new();
-        for (k, opt) in &delta.vetkd_masters {
+        let mut prev_tkd_masters = BTreeMap::new();
+        for (k, opt) in &delta.tkd_masters {
             let old = match opt {
-                Some(rec) => self.vetkd_masters.insert(*k, rec.clone()),
-                None => self.vetkd_masters.remove(k),
+                Some(rec) => self.tkd_masters.insert(*k, rec.clone()),
+                None => self.tkd_masters.remove(k),
             };
-            prev_vetkd_masters.insert(*k, old);
+            prev_tkd_masters.insert(*k, old);
         }
-        if let Some(dir) = &delta.vetkd_directory {
-            self.vetkd_directory = Some(dir.clone());
+        if let Some(dir) = &delta.tkd_directory {
+            self.tkd_directory = Some(dir.clone());
         }
 
         self.height = g.height;
@@ -1202,7 +1202,7 @@ impl Chain {
             prev_paged_cache,
             prev_dacme_roster,
             prev_qvsp,
-            prev_vetkd_masters,
+            prev_tkd_masters,
             pushed_summary,
         })
     }

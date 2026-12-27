@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::mtc_plants::PrefetchedBacking;
-use crate::pq_vetkd::VetKdIdentityScope;
+use crate::pq_tkd::TkdIdentityScope;
 use crate::qvsp::{
     accreditation_ref, app_collection_state_key, app_record_state_key, governance_proxy_key,
     AppValue, GovernanceAction, GovernanceCommand, GovernanceProposal, GovernanceState, GuardNode,
@@ -673,12 +673,12 @@ fn collect_single_tx_round1(
                 _ => {}
             }
         }
-        SystemPrimitivePayload::DeriveVetKdByKey {
+        SystemPrimitivePayload::DeriveTkdByKey {
             scope,
             app_read_deps,
             ..
         }
-        | SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        | SystemPrimitivePayload::DeriveTkdIdentityKey {
             scope,
             app_read_deps,
             ..
@@ -686,7 +686,7 @@ fn collect_single_tx_round1(
             for dep in app_read_deps {
                 plan.app_keys.insert(**dep);
             }
-            if let VetKdIdentityScope::AppStateGuarded {
+            if let TkdIdentityScope::AppStateGuarded {
                 ns_owner,
                 collection_slug,
                 ..
@@ -887,7 +887,7 @@ pub fn collect_block_prefetch_round2<'a>(
         match val {
             AppValue::Collection(col_wire) => {
                 let s = &col_wire.spec;
-                if let Some(ref vg) = s.vetkd_read_guard {
+                if let Some(ref vg) = s.tkd_read_guard {
                     for node in &vg.nodes {
                         if let GuardNode::DepRecordActive {
                             expected_ns_owner,

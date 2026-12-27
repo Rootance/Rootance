@@ -31,7 +31,7 @@ const pem = execFileSync(
   { stdio: ["ignore", "pipe", "ignore"] },
 );
 const browserJs = readFileSync(new URL("../browser.mjs", import.meta.url));
-const fixture = JSON.parse(readFileSync(new URL("../../pqii-vectors.json", import.meta.url)));
+const fixture = JSON.parse(readFileSync(new URL("../../pq-auth-vectors.json", import.meta.url)));
 const worker = (
   await build({ entryPoints: ["vault-worker.mjs"], write: false, bundle: true, format: "esm" })
 ).outputFiles[0].contents;

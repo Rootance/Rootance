@@ -13,7 +13,7 @@ pub struct CollectionPolicy {
     pub veto: Option<VerifyGuard>,
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vetkd_read_guard: Option<VerifyGuard>,
+    pub tkd_read_guard: Option<VerifyGuard>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -104,7 +104,7 @@ impl AppBlueprint {
         for guard in [
             Some(&mut policy.write),
             policy.veto.as_mut(),
-            policy.vetkd_read_guard.as_mut(),
+            policy.tkd_read_guard.as_mut(),
             policy.revoke_or_delete.as_mut(),
         ]
         .into_iter()

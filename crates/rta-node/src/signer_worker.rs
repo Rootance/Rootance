@@ -1,30 +1,30 @@
 //! Single-holder operations. Each method consumes a fresh state authorization.
 //! The caller must acquire a new challenge after any catch-up or delay.
 use crate::{
-    authorization::{VerifiedOrder, VetKdAuthStage},
+    authorization::{VerifiedOrder, TkdAuthStage},
     mldsa_scheme::MlDsa65PrivateKey,
     signer_vault::{
-        ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind, VetKdDerivedBinding,
+        ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind, TkdDerivedBinding,
     },
 };
 use commonware_storage::Context;
 use rta_core::{
     chain_kernel::QueuedThresholdSyscall as Call,
-    mp12_mpc::{InteractiveObliviousSampleG, VetKdSampleGRoundMsg},
-    pq_vetkd::{
-        compute_vetkd_delta_z_digest,
+    mp12_mpc::{InteractiveObliviousSampleG, TkdSampleGRoundMsg},
+    pq_tkd::{
+        compute_tkd_delta_z_digest,
         protocol::{Contribution, Session},
-        PqVetKdMasterPublicKey,
+        PqTkdMasterPublicKey,
     },
     ring::{os_seeded_rng, PK_BYTES},
     signing_batch::{DeferredProof, SigningBatch, SlotLeaf},
-    threshold::{Id, VetKdDecision},
+    threshold::{Id, TkdDecision},
 };
 use rta_core::{
     dkg::PqKeyTranscript,
     p2p_node::sign_threshold_vote,
     signing_batch::{DirectedCiphertext, Received, SignedHeader},
-    threshold::{DeliveryReady, SigningDecision, VetKdAggregatedReceipt, Votes},
+    threshold::{DeliveryReady, SigningDecision, TkdAggregatedReceipt, Votes},
 };
 use rta_mpc::active::{
     signing::{check_batch, release_winner, Inventory, Winner},
@@ -132,22 +132,22 @@ impl<E: Context> IsolatedSignerVault<E> {
         Ok((scope, key))
     }
     /// Step 1 of Oblivious Active-Secure `SampleG` (`R2-VK-01`, `V03`, `V09`): verifies L1
-    /// `VetKdDecision`, atomically records `derivation_frame(d)` in the `128 B` `fixed::Journal`
+    /// `TkdDecision`, atomically records `derivation_frame(d)` in the `128 B` `fixed::Journal`
     /// WAL before opening the slot. Return the initial Mesh or signed relay
     /// message alongside the live [`InteractiveObliviousSampleG`] state machine.
-    pub(crate) async fn vetkd_sample_g_begin(
+    pub(crate) async fn tkd_sample_g_begin(
         &mut self,
         auth: &VerifiedOrder,
-        mpk: &PqVetKdMasterPublicKey,
+        mpk: &PqTkdMasterPublicKey,
         direct: bool,
         prepared: Option<rta_core::mp12_mpc::PreparedSampleG>,
-    ) -> Result<(InteractiveObliviousSampleG, u64, u64, VetKdSampleGRoundMsg), String> {
-        if auth.stage != VetKdAuthStage::PreReleaseLiveGuard {
+    ) -> Result<(InteractiveObliviousSampleG, u64, u64, TkdSampleGRoundMsg), String> {
+        if auth.stage != TkdAuthStage::PreReleaseLiveGuard {
             return Err("receipt witness cannot authorize release".into());
         }
-        let key = self.pin(auth, "VetKdSampleGBegin").await?;
+        let key = self.pin(auth, "TkdSampleGBegin").await?;
         let call = auth.call()?;
-        let Call::VetKdDerive {
+        let Call::TkdDerive {
             enforced_scope,
             identity,
             ciphertext,
@@ -164,14 +164,14 @@ impl<E: Context> IsolatedSignerVault<E> {
             return Err("unauthorized derivation".into());
         }
         let expected_anchor = auth.state.share_commitments.get(&node).map(|a| &**a);
-        let rep = self.load_cached_vetkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
+        let rep = self.load_cached_tkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
         let session = Session {
             chain: &e.context.chain_id,
             epoch: auth.state.epoch,
             sid: d.session_id,
             use_index: d.use_index,
             slot_id: d.slot_id,
-            decision: hash("VetKdDecision", d)?,
+            decision: hash("TkdDecision", d)?,
             request: *e.context.request_digest,
             signers: &d.signers,
             master: mpk,
@@ -218,16 +218,16 @@ impl<E: Context> IsolatedSignerVault<E> {
     pub(crate) async fn derive_once(
         &mut self,
         auth: &VerifiedOrder,
-        mpk: &PqVetKdMasterPublicKey,
+        mpk: &PqTkdMasterPublicKey,
         delta_z_packed: &[u8],
         ready_binding: Option<([u8; 32], [u8; 32])>,
     ) -> Result<Contribution, String> {
-        if auth.stage != VetKdAuthStage::PreReleaseLiveGuard {
+        if auth.stage != TkdAuthStage::PreReleaseLiveGuard {
             return Err("receipt witness cannot authorize release".into());
         }
         let key = self.pin(auth, "DeriveAndWitness").await?;
         let call = auth.call()?;
-        let Call::VetKdDerive {
+        let Call::TkdDerive {
             enforced_scope,
             identity,
             ciphertext,
@@ -248,24 +248,24 @@ impl<E: Context> IsolatedSignerVault<E> {
             // Re-invoking `record_authorized` triggers the exact `"WAL ..."` single-use rejection
             // when a session was already consumed (e.g., across process crash & restart), or fails
             // closed if `SampleG` was bypassed!
-            if self.latest_vetkd_session(&frame).is_some() {
+            if self.latest_tkd_session(&frame).is_some() {
                 self.record_authorized(frame).await?;
             }
-            return Err("VetKd Oblivious SampleG not completed for session".into());
+            return Err("Tkd Oblivious SampleG not completed for session".into());
         };
-        let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
+        let delta_z_digest = compute_tkd_delta_z_digest(delta_z_packed);
         if delta_z_digest != expected_delta_digest {
-            return Err("VETKD_DERIVE_DELTA_Z_DIGEST_MISMATCH".into());
+            return Err("TKD_DERIVE_DELTA_Z_DIGEST_MISMATCH".into());
         }
-        let Some(prior) = self.latest_vetkd_session(&frame) else {
-            return Err("missing WAL reservation for VetKd session".into());
+        let Some(prior) = self.latest_tkd_session(&frame) else {
+            return Err("missing WAL reservation for Tkd session".into());
         };
         if prior.binding_digest != frame.binding_digest {
-            return Err("conflicting WAL reservation for VetKd session".into());
+            return Err("conflicting WAL reservation for Tkd session".into());
         }
         let expected_anchor = auth.state.share_commitments.get(&node).map(|a| &**a);
-        let rep = self.load_cached_vetkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
-        let decision_hash = hash("VetKdDecision", d)?;
+        let rep = self.load_cached_tkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
+        let decision_hash = hash("TkdDecision", d)?;
         let session = Session {
             chain: &e.context.chain_id,
             epoch: auth.state.epoch,
@@ -296,9 +296,9 @@ impl<E: Context> IsolatedSignerVault<E> {
             )
             .is_some_and(|_| {
                 (identity.is_empty()
-                    || identity == rta_core::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
+                    || identity == rta_core::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY)
                     && *tpk
-                        == rta_core::pq_vetkd::derive_public_transport_keypair(
+                        == rta_core::pq_tkd::derive_public_transport_keypair(
                             &e.context.chain_id,
                             enforced_scope,
                             identity,
@@ -310,7 +310,7 @@ impl<E: Context> IsolatedSignerVault<E> {
                 &frame,
                 &crate::signer_vault::DisputeInput {
                     decision: d.clone(),
-                    input: rta_core::pq_vetkd::protocol::ShareInput::from_call(call, d)?,
+                    input: rta_core::pq_tkd::protocol::ShareInput::from_call(call, d)?,
                     mpk_digest: mpk.mpk_digest,
                     versions: auth.state.pair_versions.clone(),
                     delta: ByteBuf::from(delta_z_packed.to_vec()),
@@ -324,15 +324,15 @@ impl<E: Context> IsolatedSignerVault<E> {
         } else {
             e.attempt_deadline
                 .saturating_add(
-                    rta_core::threshold_history::VETKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
+                    rta_core::threshold_history::TKD_DISPUTE_CHALLENGE_WINDOW_BLOCKS,
                 )
                 .saturating_add(
-                    rta_core::threshold_history::VETKD_DISPUTE_RESPONSE_WINDOW_BLOCKS,
+                    rta_core::threshold_history::TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS,
                 )
         };
         self.record_frame_binding(
             &frame,
-            &VetKdDerivedBinding {
+            &TkdDerivedBinding {
                 decision: serde_bytes::ByteArray::new(decision_hash),
                 epoch: auth.state.epoch,
                 session_id: d.session_id,
@@ -350,13 +350,13 @@ impl<E: Context> IsolatedSignerVault<E> {
         Ok(contrib)
     }
 
-    /// Dispute-only Plonky3 `112 x 4,096` `VetKdExtractShareAir` STARK prover (`VK-06`, `V02`),
+    /// Dispute-only Plonky3 `112 x 4,096` `TkdExtractShareAir` STARK prover (`VK-06`, `V02`),
     /// reproducing the exact optimistic `(U_i, V_i)` ONLY for the durably bound `delta_z_digest`
     /// recorded in `vault_meta` across restarts!
     pub async fn prove_disputed_derivation(
         &mut self,
         auth: VerifiedOrder,
-        mpk: &PqVetKdMasterPublicKey,
+        mpk: &PqTkdMasterPublicKey,
         delta_z_packed: &[u8],
     ) -> Result<Contribution, String> {
         // A pending-order compatibility proof cannot stand in for evidence
@@ -372,7 +372,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         }
         let key = self.pin(&auth, "ProveDisputedDerivation").await?;
         let call = auth.call()?;
-        let Call::VetKdDerive {
+        let Call::TkdDerive {
             enforced_scope,
             identity,
             ciphertext,
@@ -389,27 +389,27 @@ impl<E: Context> IsolatedSignerVault<E> {
             return Err("unauthorized derivation".into());
         }
         let frame = derivation_frame(d)?;
-        let Some(prior) = self.latest_vetkd_session(&frame) else {
+        let Some(prior) = self.latest_tkd_session(&frame) else {
             return Err("dispute proof refused: session was never WAL-authorized on this holder".into());
         };
         if prior.binding_digest != frame.binding_digest {
-            return Err("conflicting WAL reservation for disputed VetKd session".into());
+            return Err("conflicting WAL reservation for disputed Tkd session".into());
         }
-        let decision_hash = hash("VetKdDecision", d)?;
-        let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
+        let decision_hash = hash("TkdDecision", d)?;
+        let delta_z_digest = compute_tkd_delta_z_digest(delta_z_packed);
         // `V02`: Strictly bind dispute proof generation to the persisted `delta_z_digest` from `derive_once`!
         let Some(binding) = self.frame_binding(&frame)? else {
-            return Err("VETKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
+            return Err("TKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
         };
         if *binding.delta_z_digest != delta_z_digest
             || binding.epoch != auth.state.epoch
             || binding.session_id != d.session_id
             || binding.slot_id != d.slot_id
         {
-            return Err("VETKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
+            return Err("TKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
         }
         let expected_anchor = auth.state.share_commitments.get(&node).map(|a| &**a);
-        let rep = self.load_cached_vetkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
+        let rep = self.load_cached_tkd_share_for_anchor(auth.state.epoch, mpk, expected_anchor)?;
         let session = Session {
             chain: &e.context.chain_id,
             epoch: auth.state.epoch,
@@ -441,20 +441,20 @@ impl<E: Context> IsolatedSignerVault<E> {
         )?;
         let claim = contrib.claim()?;
         if claim.output_digest != binding.output_digest {
-            return Err("VETKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
+            return Err("TKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
         }
         Ok(contrib)
     }
 
     /// Post-delivery dispute prover (`V05`): allows a signer to generate its deterministic
-    /// `VetKdExtractShareAir` STARK proof AFTER `DeliverVetKdReceipt` has removed the order from
-    /// pending, bound strictly to the finalized `VetKdDecision`, `ShareInput`, WAL reservation, and
-    /// persisted [`VetKdDerivedBinding`] (`V02`)!
+    /// `TkdExtractShareAir` STARK proof AFTER `DeliverTkdReceipt` has removed the order from
+    /// pending, bound strictly to the finalized `TkdDecision`, `ShareInput`, WAL reservation, and
+    /// persisted [`TkdDerivedBinding`] (`V02`)!
     pub async fn prove_disputed_derivation_post_delivery(
         &mut self,
-        d: &VetKdDecision,
-        input: &rta_core::pq_vetkd::protocol::ShareInput,
-        mpk: &PqVetKdMasterPublicKey,
+        d: &TkdDecision,
+        input: &rta_core::pq_tkd::protocol::ShareInput,
+        mpk: &PqTkdMasterPublicKey,
         pair_versions: &BTreeMap<(u32, u32), u64>,
         delta_z_packed: &[u8],
     ) -> Result<Contribution, String> {
@@ -463,25 +463,25 @@ impl<E: Context> IsolatedSignerVault<E> {
             return Err("unauthorized post-delivery dispute proof".into());
         }
         let frame = derivation_frame(d)?;
-        let Some(prior) = self.latest_vetkd_session(&frame) else {
+        let Some(prior) = self.latest_tkd_session(&frame) else {
             return Err("post-delivery dispute refused: session was never WAL-authorized".into());
         };
         if prior.binding_digest != frame.binding_digest {
             return Err("conflicting WAL reservation for post-delivery dispute".into());
         }
-        let delta_z_digest = compute_vetkd_delta_z_digest(delta_z_packed);
+        let delta_z_digest = compute_tkd_delta_z_digest(delta_z_packed);
         let Some(binding) = self.frame_binding(&frame)? else {
-            return Err("VETKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
+            return Err("TKD_DISPUTE_MISSING_PERSISTED_BINDING".into());
         };
         if *binding.delta_z_digest != delta_z_digest
             || binding.epoch != d.attempt.exec_epoch
             || binding.session_id != d.session_id
             || binding.slot_id != d.slot_id
         {
-            return Err("VETKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
+            return Err("TKD_DISPUTE_DELTA_Z_BINDING_MISMATCH".into());
         }
         let local_epoch_erased =
-            self.data.kem_dk.is_empty() && self.data.vetkd_mp12_payload.is_none();
+            self.data.kem_dk.is_empty() && self.data.tkd_mp12_payload.is_none();
         if frame.epoch != self.data.epoch
             || local_epoch_erased
             || self.has_archived_dispute(&frame).await
@@ -490,7 +490,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             if proof.claim()?.output_digest != binding.output_digest
                 || proof.delta_z_packed.as_slice() != delta_z_packed
             {
-                return Err("VETKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
+                return Err("TKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
             }
             return Ok(proof);
         }
@@ -508,12 +508,12 @@ impl<E: Context> IsolatedSignerVault<E> {
 
     pub(crate) async fn prove_current_bound_delivery(
         &mut self,
-        d: &VetKdDecision,
-        input: &rta_core::pq_vetkd::protocol::ShareInput,
-        mpk: &PqVetKdMasterPublicKey,
+        d: &TkdDecision,
+        input: &rta_core::pq_tkd::protocol::ShareInput,
+        mpk: &PqTkdMasterPublicKey,
         pair_versions: &BTreeMap<(u32, u32), u64>,
         delta_z_packed: &[u8],
-        ciphertext: Option<&rta_core::pq_vetkd::PqVetKdCiphertext>,
+        ciphertext: Option<&rta_core::pq_tkd::PqTkdCiphertext>,
     ) -> Result<Contribution, String> {
         let frame = derivation_frame(d)?;
         let binding = self
@@ -521,7 +521,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             .ok_or("missing delivery binding")?;
         let decision_hash = frame.binding_digest;
         let expected_anchor = binding.path.as_ref().map(|p| p.anchor_commitment());
-        let rep = self.load_cached_vetkd_share_for_anchor(
+        let rep = self.load_cached_tkd_share_for_anchor(
             d.attempt.exec_epoch,
             mpk,
             expected_anchor,
@@ -544,7 +544,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             versions: pair_versions,
         };
         if &session.share_input()? != input {
-            return Err("VETKD_DISPUTE_INPUT_MISMATCH".into());
+            return Err("TKD_DISPUTE_INPUT_MISMATCH".into());
         }
         self.open_reserved_slot(&rep, &frame).await?;
         let contrib = session.prove_bound_dispute(
@@ -559,7 +559,7 @@ impl<E: Context> IsolatedSignerVault<E> {
         )?;
         let claim = contrib.claim()?;
         if claim.output_digest != binding.output_digest {
-            return Err("VETKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
+            return Err("TKD_DISPUTE_OUTPUT_DIGEST_DRIFT".into());
         }
         Ok(contrib)
     }
@@ -779,18 +779,18 @@ impl<E: Context> IsolatedSignerVault<E> {
         Ok(digest)
     }
 }
-pub(crate) fn derivation_frame(d: &VetKdDecision) -> Result<ConsumedNonceFrame, String> {
+pub(crate) fn derivation_frame(d: &TkdDecision) -> Result<ConsumedNonceFrame, String> {
     let c = &d.attempt.order;
     Ok(ConsumedNonceFrame {
-        kind: Kind::VetKdSession,
+        kind: Kind::TkdSession,
         key_slot: c.key_slot,
         epoch: d.attempt.exec_epoch,
         primary_id: d.session_id,
         sub_slot: d.use_index.try_into().map_err(|_| "invalid use index")?,
-        bitmap: u32::try_from(d.slot_id).map_err(|_| "vetKD slot_id overflow")?,
+        bitmap: u32::try_from(d.slot_id).map_err(|_| "TKD slot_id overflow")?,
         key_id: *c.key_id,
         request_digest: *c.request_digest,
-        binding_digest: hash("VetKdDecision", d)?,
+        binding_digest: hash("TkdDecision", d)?,
     })
 }
 
@@ -1307,12 +1307,12 @@ impl<E: Context> IsolatedSignerVault<E> {
     pub async fn witness_derivation(
         &mut self,
         auth: VerifiedOrder,
-        mpk: &PqVetKdMasterPublicKey,
+        mpk: &PqTkdMasterPublicKey,
         shares: &[Contribution],
-    ) -> Result<VetKdAggregatedReceipt, String> {
+    ) -> Result<TkdAggregatedReceipt, String> {
         let key = self.pin(&auth, "DeriveAndWitness").await?;
         let call = auth.call()?;
-        let Call::VetKdDerive {
+        let Call::TkdDerive {
             enforced_scope,
             identity,
             ciphertext,
@@ -1324,11 +1324,11 @@ impl<E: Context> IsolatedSignerVault<E> {
         };
         let e = call.execution().ok_or("missing execution")?;
         let d = e.derivation.as_ref().ok_or("missing decision")?;
-        if hash("VetKdDecision", d)? != auth.expected || mpk.master_key_id()? != *e.context.key_id {
+        if hash("TkdDecision", d)? != auth.expected || mpk.master_key_id()? != *e.context.key_id {
             return Err("wrong derivation".into());
         }
         if call.app_derivation(&e.context.chain_id)?.is_some() {
-            if auth.stage != VetKdAuthStage::PostWalSettlementWitness {
+            if auth.stage != TkdAuthStage::PostWalSettlementWitness {
                 return Err("application witness requires fresh settlement authorization".into());
             }
             let frame = derivation_frame(d)?;
@@ -1368,15 +1368,15 @@ impl<E: Context> IsolatedSignerVault<E> {
             .iter()
             .map(|c| Ok((c.node, Id::new(*c.claim()?.output_digest))))
             .collect::<Result<_, String>>()?;
-        let contributions_root = Id::new(hash("VetKdContributions", &shares)?);
+        let contributions_root = Id::new(hash("TkdContributions", &shares)?);
         let message = hash(
-            "VetKdAggregatedReceipt",
+            "TkdAggregatedReceipt",
             &(d, contributions_root, &output_digests, &aggregate),
         )?;
         auth.call()?;
         let id = self.data.node_id;
-        let vote = sign_threshold_vote(id, "VetKdAggregatedReceipt", &message, key.raw_sk_bytes())?;
-        Ok(VetKdAggregatedReceipt {
+        let vote = sign_threshold_vote(id, "TkdAggregatedReceipt", &message, key.raw_sk_bytes())?;
+        Ok(TkdAggregatedReceipt {
             contributions_root,
             aggregate,
             witnesses: BTreeMap::from([(id, vote)]),
@@ -1388,15 +1388,15 @@ impl<E: Context> IsolatedSignerVault<E> {
 /// Only a contributing holder may witness this application result. The vault
 /// reloaded the binding for this exact master and consumed session frame.
 pub(crate) fn check_app_witness(
-    d: &VetKdDecision,
+    d: &TkdDecision,
     node: u32,
-    b: &VetKdDerivedBinding,
+    b: &TkdDerivedBinding,
     own: &Contribution,
 ) -> Result<(), String> {
     let claim = own.claim()?;
     if own.node != node
         || !d.signers.contains(&node)
-        || *b.decision != hash("VetKdDecision", d)?
+        || *b.decision != hash("TkdDecision", d)?
         || b.epoch != d.attempt.exec_epoch
         || b.slot_id != d.slot_id
         || b.session_id != d.session_id

@@ -111,7 +111,7 @@ impl Chain {
                     new_height,
                 );
                 if unbond_reserve == acct.unbonding_uqtn {
-                    return Err("VETKD_HANDOVER_BOND_LOCKED".into());
+                    return Err("TKD_HANDOVER_BOND_LOCKED".into());
                 }
                 // `B05`: Keep unbonding stake locked while the account has an unsettled
                 // `StrongBeacon` seed commitment in `NS_BEACON_BUF` so garbage commitments

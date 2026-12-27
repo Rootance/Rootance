@@ -1,7 +1,7 @@
 //! Unified 16-byte `AccountId` specification (`v0.5.0`).
 //!
 //! Provides a single strongly-typed account identifier shared across L1 PoS-BFT state,
-//! Passkey transactions, ACME v2 (`kid`), `PQ-ICCSA`, `PQ-vetKD`, certificate ownership,
+//! Passkey transactions, ACME v2 (`kid`), `PQ-ICCSA`, `PQ-TKD`, certificate ownership,
 //! delegations, CLI keyfiles, and system pools.
 //!
 //! ## Three Canonical Bijective Representations
@@ -132,7 +132,7 @@ impl AccountId {
 
     /// Built-in system module pseudo-account identifiers (`0x0100..=0x0FFF`).
     pub const SYS_QTN: Self = Self::from_system_u32(0x0100);
-    pub const SYS_PQ_VETKD: Self = Self::from_system_u32(0x0101);
+    pub const SYS_PQ_TKD: Self = Self::from_system_u32(0x0101);
     pub const SYS_MTC_CT: Self = Self::from_system_u32(0x0102);
     pub const SYS_DACME: Self = Self::from_system_u32(0x0103);
     pub const SYS_ICCSA: Self = Self::from_system_u32(0x0104);
@@ -890,7 +890,7 @@ mod tests {
             (AccountId::TREASURY_POOL, 4, "AAAAAAAAAAAAAAAAAAAABA", true),
             (AccountId::GATEWAY_PROPOSER, 5, "AAAAAAAAAAAAAAAAAAAABQ", true),
             (AccountId::SYS_QTN, 0x100, "AAAAAAAAAAAAAAAAAAABAA", true),
-            (AccountId::SYS_PQ_VETKD, 0x101, "AAAAAAAAAAAAAAAAAAABAQ", true),
+            (AccountId::SYS_PQ_TKD, 0x101, "AAAAAAAAAAAAAAAAAAABAQ", true),
             (AccountId::SYS_MTC_CT, 0x102, "AAAAAAAAAAAAAAAAAAABAg", true),
             (AccountId::SYS_DACME, 0x103, "AAAAAAAAAAAAAAAAAAABAw", true),
             (AccountId::SYS_ICCSA, 0x104, "AAAAAAAAAAAAAAAAAAABBA", true),

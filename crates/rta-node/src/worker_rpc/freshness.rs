@@ -349,10 +349,10 @@ impl WorkerNetwork {
                             let proofs = bundle.proofs.into_iter().map(|(k, p)| (*k, p)).collect();
                             head.check_bundle(v.data.key_slot, id, &proofs)?;
                             for master in masters {
-                                head.lookup(&proofs, vetkd_master_state_key(master))?;
+                                head.lookup(&proofs, tkd_master_state_key(master))?;
                             }
                             if let Some(key) = history {
-                                if v.data.key_slot == Slot::VetKd {
+                                if v.data.key_slot == Slot::Tkd {
                                     head.historical_delivery(&proofs, key, v.data.node_id)?;
                                 } else {
                                     head.historical_batch(&proofs, key)?;

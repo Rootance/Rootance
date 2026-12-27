@@ -2,10 +2,10 @@
 //! projection. Only the opening, never the large named envelope, enters APPR.
 use super::*;
 use crate::{
-    chain_kernel::{ChainLedgerSnapshot, GAS_COST_PQ_VETKD},
-    pq_vetkd::{
-        lifecycle::Purpose, PackedVetKdIdentityKeyV3, ValidatedVetKdMpk, VetKdEnvelope,
-        VetKdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY, VETKD_CT_KEM_PACKED_BYTES,
+    chain_kernel::{ChainLedgerSnapshot, GAS_COST_PQ_TKD},
+    pq_tkd::{
+        lifecycle::Purpose, PackedTkdIdentityKeyV3, ValidatedTkdMpk, TkdEnvelope,
+        TkdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY, TKD_CT_KEM_PACKED_BYTES,
     },
     stake::DAY_MS,
     state_delta::{
@@ -27,7 +27,7 @@ pub const MAX_TEAM_SEALED_PROPOSAL_VOTES: u32 = 512;
 pub const MAX_TEAM_SEALED_VOTING_MS: u64 = 7 * DAY_MS;
 const MAX_RESERVED_BYTES: u64 = 32 * 1024 * 1024;
 const BUCKET: u64 = DAY_MS / 2;
-pub const PULSE_FEE: u64 = GAS_COST_PQ_VETKD;
+pub const PULSE_FEE: u64 = GAS_COST_PQ_TKD;
 
 fn zero_u32(x: &u32) -> bool {
     *x == 0
@@ -254,8 +254,8 @@ pub struct BallotOpening {
     pub salt: ByteArray<32>,
 }
 impl SealRequest {
-    pub fn scope(self) -> VetKdIdentityScope {
-        VetKdIdentityScope::TimeLockUnixSec {
+    pub fn scope(self) -> TkdIdentityScope {
+        TkdIdentityScope::TimeLockUnixSec {
             unlock_unix_secs: self.end_secs,
         }
     }
@@ -380,7 +380,7 @@ impl GovernanceProposal {
         &self,
         ns: &NamespaceOwner,
         opening: &BallotOpening,
-        mpk: &ValidatedVetKdMpk,
+        mpk: &ValidatedTkdMpk,
         mirrors: [AccountId; 2],
     ) -> Result<(MirrorTicket, Vec<u8>), String> {
         let s = self.seal()?;
@@ -419,9 +419,9 @@ impl MirrorTicket {
         format!("{}.cbor", hex::encode(*self.envelope_digest))
     }
     pub fn check(&self, s: &SealedProposal, voter: AccountId) -> Result<(), String> {
-        let header = VetKdEnvelope {
-            format: crate::pq_vetkd::ENVELOPE_FORMAT,
-            suite: crate::pq_vetkd::EXACT_SUITE,
+        let header = TkdEnvelope {
+            format: crate::pq_tkd::ENVELOPE_FORMAT,
+            suite: crate::pq_tkd::EXACT_SUITE,
             chain_id: s.chain.clone(),
             master_key_id: s.request.master,
             scope: s.request.scope(),
@@ -432,7 +432,7 @@ impl MirrorTicket {
         };
         // Both empty bstr headers grow from one to three bytes.
         let expected =
-            encode(&header)?.len() + VETKD_CT_KEM_PACKED_BYTES + SEALED_PLAINTEXT_BYTES + 4;
+            encode(&header)?.len() + TKD_CT_KEM_PACKED_BYTES + SEALED_PLAINTEXT_BYTES + 4;
         if self.mirrors[0] >= self.mirrors[1]
             || self
                 .mirrors
@@ -453,14 +453,14 @@ impl MirrorTicket {
         bytes: &[u8],
         chain: &str,
         req: SealRequest,
-    ) -> Result<VetKdEnvelope, String> {
+    ) -> Result<TkdEnvelope, String> {
         if bytes.len() != self.envelope_len as usize
             || bytes.len() > MAX_ENVELOPE_BYTES
             || Sha3_256::digest(bytes).as_slice() != self.envelope_digest.as_slice()
         {
             return Err("G3 missing or mismatched envelope".into());
         }
-        let e = VetKdEnvelope::from_canonical_bytes(bytes)?;
+        let e = TkdEnvelope::from_canonical_bytes(bytes)?;
         if e.chain_id != chain
             || e.master_key_id != req.master
             || e.scope != req.scope()
@@ -475,7 +475,7 @@ impl MirrorTicket {
         &self,
         ns: &NamespaceOwner,
         p: &GovernanceProposal,
-        mpk: &ValidatedVetKdMpk,
+        mpk: &ValidatedTkdMpk,
         record: &PublicTimelockKeyRecord,
         bytes: &[u8],
     ) -> Result<BallotOpening, String> {
@@ -490,7 +490,7 @@ impl MirrorTicket {
             return Err("late G3 archive".into());
         }
         let e = self.envelope(bytes, &s.chain, s.request)?;
-        let packed: PackedVetKdIdentityKeyV3 = governance::decode(&record.packed_sk_cbor)?;
+        let packed: PackedTkdIdentityKeyV3 = governance::decode(&record.packed_sk_cbor)?;
         let key = packed.into_verified_key(mpk.raw_mpk())?;
         let plain = zeroize::Zeroizing::new(mpk.open(&s.chain, &key, e)?);
         if plain.len() != SEALED_PLAINTEXT_BYTES {

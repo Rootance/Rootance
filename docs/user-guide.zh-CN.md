@@ -1,9 +1,9 @@
 # Rootance 用户与开发者指南
 
-**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 > **开发原型与安全边界提示**
-> 本仓库同时提供**单机持久化 ACME 联调模拟器**（`rta-core --serve --dev-single-host-direct-sign --dev`）与**多进程 Commonware BFT 及门限节点栈**（`rta-validator`、`rta-signer`、`rta-gateway`），配套零外部运行时依赖的 `rta-cli` 工具，完整覆盖统一 16 字节 `AccountId`、ACME v2（`ML-DSA-65` + `ES256`）、双轨 IETF PLANTS 默克尔树证书（`MTC`）、Track B `PQ-ICCSA` / `mTLS`、Module-MP12 真正离线 `PQ-vetKD` 以及轻客户端状态证明。
+> 本仓库同时提供**单机持久化 ACME 联调模拟器**（`rta-core --serve --dev-single-host-direct-sign --dev`）与**多进程 Commonware BFT 及门限节点栈**（`rta-validator`、`rta-signer`、`rta-gateway`），配套零外部运行时依赖的 `rta-cli` 工具，完整覆盖统一 16 字节 `AccountId`、ACME v2（`ML-DSA-65` + `ES256`）、双轨 IETF PLANTS 默克尔树证书（`MTC`）、Track B `PQ-ICCSA` / `mTLS`、Module-MP12 真正离线 `PQ-TKD` 以及轻客户端状态证明。
 > **当前处于未经外部审计的开发原型阶段，严禁用于生产 TLS 信任锚或托管真实资金。** 在单机模拟器模式下，所有开发密钥由 `genesis_seed` 确定性派生；内部协议/存储/密钥库格式号在开发阶段会持续迭代，并将在公开测试网启动时统一重置为 `1`。详见 [§7.3 三级成熟度分层与主网路线图](#73-三级成熟度分层与主网路线图)。
 
 ---
@@ -14,7 +14,7 @@
 2. [核心概念与安全模型](#2-核心概念与安全模型)
 3. [节点启动与 HTTPS 反向代理部署](#3-节点启动与-https-反向代理部署)
 4. [ACME v2 证书自动化指南](#4-acme-v2-证书自动化指南)
-5. [Track B 开发者实战（Agent 身份、mTLS、MTC、PQ-vetKD、轻客户端）](#5-track-b-开发者实战agent-身份mtlsmtcpq-vetkd轻客户端)
+5. [Track B 开发者实战（Agent 身份、mTLS、MTC、PQ-TKD、轻客户端）](#5-track-b-开发者实战agent-身份mtlsmtcpq-tkd轻客户端)
 6. [`rta-cli` 命令行与 Passkey 账户手册](#6-rta-cli-命令行与-passkey-账户手册)
 7. [持久化存储、监控运维与原型边界](#7-持久化存储监控运维与原型边界)
 8. [进阶治理、组织凭证与多机运维工作流](#8-进阶治理组织凭证与多机运维工作流)
@@ -56,7 +56,7 @@ QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 编译完成后将产出 5 个独立可执行文件：
 - `./target/ci/rta-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
 - `./target/ci/rta-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `StorageEngine`）
-- `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-vetKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`、`--driver`、`--replenish-vetkd`、`--inspect-vault` 及 HTTP 状态守护进程模式，通过 `--passphrase-file` / `--passphrase-stdin` 解锁）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
+- `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-TKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`、`--driver`、`--replenish-tkd`、`--inspect-vault` 及 HTTP 状态守护进程模式，通过 `--passphrase-file` / `--passphrase-stdin` 解锁）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
 - `./target/ci/rta-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
 - `./target/ci/rta-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
 
@@ -98,7 +98,7 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 
 按 `Ctrl+C` 停止节点后，**使用同一 `--data-dir ./my-rta-devnet` 重启**：根 CA、已注册账户、`pq_lock` 状态、物理墙钟槽时钟、已签发证书、双层 CRL、MTC 窗口编号、待结算系统操作日志以及每个副本的 WAL 防重放墓碑均完整恢复。
 
-关于 G0 分源质押、既有账本迁移、G1/G2/G3 治理仪式、组织（`OV`/`EV`）测试证书及多机 `PQ-vetKD` 订单工作流，请跳转至 [§8 进阶治理、组织凭证与多机运维工作流](#8-进阶治理组织凭证与多机运维工作流)。
+关于 G0 分源质押、既有账本迁移、G1/G2/G3 治理仪式、组织（`OV`/`EV`）测试证书及多机 `PQ-TKD` 订单工作流，请跳转至 [§8 进阶治理、组织凭证与多机运维工作流](#8-进阶治理组织凭证与多机运维工作流)。
 
 ---
 
@@ -130,7 +130,7 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 
 ### 2.4 区块、系统操作与可重放性
 
-- 在线区块携带可还原的用户交易，以及全部 **29 类强类型系统操作**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、高度-8 瓦片 MTC 日志追加/轮换/清理、证书注册表记录与归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、临时信标批次注册/种子提交/结算、多主钥 `PQ-vetKD` 生命周期/交接/争议操作、后量子 TSA 时间戳锚定、公共 UTC 时间锁密钥归档，以及 Simplex 门限命令与网关订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
+- 在线区块携带可还原的用户交易，以及全部 **29 类强类型系统操作**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、高度-8 瓦片 MTC 日志追加/轮换/清理、证书注册表记录与归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、临时信标批次注册/种子提交/结算、多主钥 `PQ-TKD` 生命周期/交接/争议操作、后量子 TSA 时间戳锚定、公共 UTC 时间锁密钥归档，以及 Simplex 门限命令与网关订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
 - 已认证 L1 验证者通过 `SubmitBeaconSeed` 签名交易补交种子需支付 `50 Gas`，提议者系统操作免费。任意账户对同一摘要重复提交经认证的 TSA 请求均可免费获取原始锚点。
 - `GET /chain/blocks` 的 `system_op_kinds` 字段列出每块包含的系统操作类型；`GET /chain/block/{h}` 在区块仍保留于内存时（最近 128 块）返回完整区块体。
 - `Chain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
@@ -141,7 +141,7 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 
 ### 3.1 `rta-core --serve` 参数一览
 
-单机模拟器强制要求**同时**传入 `--dev-single-host-direct-sign` 与 `--dev`（确认单机 Root/ICA 与 `PQ-vetKD` 测试密钥均由本地 `genesis_seed` 派生）。首次运行请使用空目录。多机部署（`--genesis`、`rta-signer` 仪式、驱动进程与补池维护）见[多进程说明](threshold-protocol-21.zh-CN.md)。
+单机模拟器强制要求**同时**传入 `--dev-single-host-direct-sign` 与 `--dev`（确认单机 Root/ICA 与 `PQ-TKD` 测试密钥均由本地 `genesis_seed` 派生）。首次运行请使用空目录。多机部署（`--genesis`、`rta-signer` 仪式、驱动进程与补池维护）见[多进程说明](threshold-protocol-21.zh-CN.md)。
 
 默认即为**安全配置**：公网 DNS HTTP-01（含 SSRF 屏蔽）、CAA 校验、无水龙头、无欢迎赠送、无 EAB 密钥。
 
@@ -260,7 +260,7 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 ---
 
-## 5. Track B 开发者实战（Agent 身份、mTLS、MTC、PQ-vetKD、轻客户端）
+## 5. Track B 开发者实战（Agent 身份、mTLS、MTC、PQ-TKD、轻客户端）
 
 ### 5.1 AI Agent `PQ-ICCSA` 身份凭证全生命周期
 
@@ -329,16 +329,16 @@ curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 
 ### 5.3 Module-MP12 门限身份加解密
 
-发送方使用已认证的主公钥及目标作用域离线加密。接收方申请提取，使用本地传输私钥恢复身份密钥，核对代数等式和范数后即可离线解密。提取前后的本地运算和在线等待分别计时。[性能实验](research/pq-vetkd/README.md)
+发送方使用已认证的主公钥及目标作用域离线加密。接收方申请提取，使用本地传输私钥恢复身份密钥，核对代数等式和范数后即可离线解密。提取前后的本地运算和在线等待分别计时。[性能实验](research/pq-tkd/README.md)
 
-**PQ-vetKD 选项**：使用已固定的主公钥文件，自定义链请指定 `--chain-id`。为 `vetkd encrypt` 和 `vetkd decrypt` 同时指定 `--envelope` 可启用带主钥标识的规范 CBOR 格式（加密须指定结构化作用域；只有显式选择 `--public-pulse` 才会将 UTC 时间锁向上对齐到主钥网格）。对 UTC 文件，`timelock-encrypt` 支持 `--envelope` 或 `--master-key-id <64个十六进制字符>`（`timelock-decrypt` 自动识别格式；信封必须使用已固定的本地 `--mpk`）。参见[PQ-vetKD 使用指南](pq-vetkd.zh-CN.md)。
+**PQ-TKD 选项**：使用已固定的主公钥文件，自定义链请指定 `--chain-id`。为 `tkd encrypt` 和 `tkd decrypt` 同时指定 `--envelope` 可启用带主钥标识的规范 CBOR 格式（加密须指定结构化作用域；只有显式选择 `--public-pulse` 才会将 UTC 时间锁向上对齐到主钥网格）。对 UTC 文件，`timelock-encrypt` 支持 `--envelope` 或 `--master-key-id <64个十六进制字符>`（`timelock-decrypt` 自动识别格式；信封必须使用已固定的本地 `--mpk`）。参见[PQ-TKD 使用指南](pq-tkd.zh-CN.md)。
 
 ```bash
 # 0. 保存一次网络 MPK，使 encrypt/decrypt/timelock-encrypt/timelock-decrypt 可 100% 离线运行（0 RPC）
-curl -fsS http://127.0.0.1:18880/pki/vetkd/mpk -o ./mpk.json
+curl -fsS http://127.0.0.1:18880/pki/tkd/mpk -o ./mpk.json
 
 # 1. 纯离线加密（0 STARK，0 RPC；支持 --scope-account / --scope-domain / --scope-timelock）
-./target/ci/rta-cli vetkd encrypt \
+./target/ci/rta-cli tkd encrypt \
   --mpk ./mpk.json \
   --key ./alice.json \
   --suffix "vault-2026" \
@@ -346,36 +346,36 @@ curl -fsS http://127.0.0.1:18880/pki/vetkd/mpk -o ./mpk.json
   --out ./vault.ct.json
 
 # 2a. 一次提取可复用身份私钥（0600 权限原子落盘），随后本地 0-RPC 无限次离线解密：
-./target/ci/rta-cli vetkd extract-key \
+./target/ci/rta-cli tkd extract-key \
   --key ./alice.json \
   --mpk ./mpk.json \
   --suffix "vault-2026" \
   --out ./alice_vault.sk.json
-./target/ci/rta-cli vetkd decrypt \
+./target/ci/rta-cli tkd decrypt \
   --mpk ./mpk.json \
   --sk-id ./alice_vault.sk.json \
   --ct ./vault.ct.json
 
 # 2b. 或使用单命令便捷一步派生解密：
-./target/ci/rta-cli vetkd derive \
+./target/ci/rta-cli tkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
 
 # 3. 公共 UTC 物理时间锁（离线指向 Unix 时间戳加密；经 --public-tpk 归档一次后全网可经 /chain/timelock/utc/{secs} 离线解密）：
 UNLOCK_UTC=$(($(date +%s) + 2))
-./target/ci/rta-cli vetkd timelock-encrypt \
+./target/ci/rta-cli tkd timelock-encrypt \
   --mpk ./mpk.json \
   --unlock-utc "$UNLOCK_UTC" \
   --message "embargoed-release-secret" \
   --out ./timelock.ct.json
 sleep 3
-./target/ci/rta-cli vetkd extract-key \
+./target/ci/rta-cli tkd extract-key \
   --key ./alice.json \
   --mpk ./mpk.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out ./timelock.sk.json
-./target/ci/rta-cli vetkd timelock-decrypt --mpk ./mpk.json --ct ./timelock.ct.json
+./target/ci/rta-cli tkd timelock-decrypt --mpk ./mpk.json --ct ./timelock.ct.json
 
 # 4. 后量子随机信标与可信时间戳服务（PQ TSA）：
 ./target/ci/rta-cli beacon get --out ./beacon_latest.json
@@ -430,18 +430,18 @@ sleep 3
 | `reserve-votes`       | 查询验证者储备底价投票                             | `[--url <url>]`                                                                                      |
 | `genesis`             | 生成或检视多机签名创世规范                         | 详见 [门限协议 21](threshold-protocol-21.zh-CN.md)                                                   |
 | `stake-audit`         | 核对 G0 分源质押快照与迁移联署票据                 | `--snapshot <f> --mapping <f> --height <H> [--genesis-digest <hex>] [--votes <list>] [--out <f>]`    |
-| `tx`                  | Passkey 交易：`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond-l2`、`unbond-l2`、`redelegate`、`claim`、`claim-rewards`、`replenish-vetkd`、`submit-vetkd-dispute` | `--key <f> ... [--format json\|cbor]`（`replenish-vetkd` / `submit-vetkd-dispute` 使用 `--file <f.json\|cbor>`） |
+| `tx`                  | Passkey 交易：`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond-l2`、`unbond-l2`、`redelegate`、`claim`、`claim-rewards`、`replenish-tkd`、`submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]`（`replenish-tkd` / `submit-tkd-dispute` 使用 `--file <f.json\|cbor>`） |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | 详见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                |
 | `mtc`                 | `tree-head`（`--cbor`）/ `ca` / `cosigners` / `checkpoint` / `landmarks` | 仅 `tree-head` 支持 `--cbor` / `--format cbor`；其余返回 PEM、JSON 或 C2SP `text/plain` |
 | `mtc-verify`          | 带时钟锚定的 12 步 IETF PLANTS 离线校验器          | `--cert <pem> --ca <pem> --cosigners <json>`（或显式 `--allow-unpinned`）                            |
-| `vetkd`               | `verify-key` / `keygen-tpk` / `register-tpk` / `reserve-use` / `encrypt` / `extract-key` / `request-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | 详见 [§5.3](#53-module-mp12-门限身份加解密)与 [PQ-vetKD 指南](pq-vetkd.zh-CN.md)（`--mpk` 离线、`--tpk-id <hex> --tsk <f>` 用于登记句柄） |
+| `tkd`               | `verify-key` / `keygen-tpk` / `register-tpk` / `reserve-use` / `encrypt` / `extract-key` / `request-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | 详见 [§5.3](#53-module-mp12-门限身份加解密)与 [PQ-TKD 指南](pq-tkd.zh-CN.md)（`--mpk` 离线、`--tpk-id <hex> --tsk <f>` 用于登记句柄） |
 | `beacon`              | `landmarks` / `get` / `verify` / `tsa` / `tsa-get` / `verify-tsa`（后量子随机信标与可信时间戳） | `landmarks --format cbor --trusted-pk validators.json [--out <f>]`、`get [--round R\|--height H] [--format cbor] [--known-landmark L]`、`verify --proof <f> [--landmarks <f>]`、`tsa --key <f> --file <f>`、`tsa-get --file <f> [--format cbor] [--known-landmark L]` |
 | `gov`                 | G1 团队投票、G2 协议治理与 G3 密封投票             | 详见 [§8](#8-进阶治理组织凭证与多机运维工作流)                                                       |
 | `ov-ev`               | 组织（`OV`/`EV`）声明创建、查验与证书签发订单      | 详见 [§8](#8-进阶治理组织凭证与多机运维工作流)                                                       |
-| `pq-ii`               | `pq-ii vectors` 公开互通向量核验                   | 切勿传入私密种子；详见 [§8](#8-进阶治理组织凭证与多机运维工作流)                                     |
+| `pq-auth`               | `pq-auth vectors` 公开互通向量核验                   | 切勿传入私密种子；详见 [§8](#8-进阶治理组织凭证与多机运维工作流)                                     |
 | `verify`              | 离线密码学校验：`cert` / `mtc` / `account-proof` / `timestamp-token` | `--cert`/`--issuer`、`--cert --ca --cosigners`、`--id`/`--proof` 或 `--token <f> [--file <f>] [--trusted-pk <f>]` |
 
-> **浏览器 WebAuthn / 平台级 Passkey 说明**：`POST /chain/tx` 直接校验包裹 `SignedPasskeyTx::signing_digest()` 的标准 RFC 9052 `COSE_Sign1`（`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`）。浏览器与设备端原生 WebAuthn 断言（`authenticatorData || SHA256(clientDataJSON)`）已通过 PQ-II SDK 层（`@rootance/pq-ii`）提供支持；链内核直接验签分支列入主网路线图。
+> **浏览器 WebAuthn / 平台级 Passkey 说明**：`POST /chain/tx` 直接校验包裹 `SignedPasskeyTx::signing_digest()` 的标准 RFC 9052 `COSE_Sign1`（`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`）。浏览器与设备端原生 WebAuthn 断言（`authenticatorData || SHA256(clientDataJSON)`）已通过 PQ-Auth SDK 层（`@rootance/pq-auth`）提供支持；链内核直接验签分支列入主网路线图。
 
 ---
 
@@ -458,12 +458,12 @@ sleep 3
 │   ├── ica/replica-*.cbor    # 独立隔离的 9-of-13 Issuing CA 副本密钥库与预签名槽分片
 │   └── mirrors/mirror-*.cbor # 独立隔离的外部 MtcMirrorCosignerDaemon 密钥库与已校验默克尔前沿
 └── wal/
-    ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<vetkd_session>）
+    ├── replica-1.wal     # 每副本独立 fsync 追加墓碑日志（B:<bundle_id> / V:<tkd_session>）
     ├── ...
     └── replica-13.wal
 ```
 
-- 重启时，节点先读取 `state.cbor`（启动时自动拒绝不兼容的存储格式头）并恢复双轨 IETF PLANTS 高度-8 瓦片日志与已签发检查点，校验 `ct_mmb_root`、凭证不变量与奖励池守恒；各 Root/ICA 副本及外部 Mirror Cosigner 各自加载独立隔离密钥库与 `wal/replica-*.wal`（`rta-signer` 使用 128 字节 `fixed::Journal`），**严格拒绝任何已消耗的 `bundle_id` 或 `vetkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
+- 重启时，节点先读取 `state.cbor`（启动时自动拒绝不兼容的存储格式头）并恢复双轨 IETF PLANTS 高度-8 瓦片日志与已签发检查点，校验 `ct_mmb_root`、凭证不变量与奖励池守恒；各 Root/ICA 副本及外部 Mirror Cosigner 各自加载独立隔离密钥库与 `wal/replica-*.wal`（`rta-signer` 使用 128 字节 `fixed::Journal`），**严格拒绝任何已消耗的 `bundle_id` 或 `tkd_session_id` 重放或覆盖**，随后从 `next_bundle_id` 起用 OS CSPRNG 自动补充新鲜预签名包。
 - 内存与磁盘均有上限：单机模拟器保留最近 128 个完整区块、65,536 个区块摘要、65,536 个系统调用回执与 256 个共识签名，RPC nonce 防重放窗口为 `2^16`。
 - `rta-cli` 当前内置轻量 HTTP 客户端仅支持明文 `http://`；生产反代 `https://` 下可使用 `curl` 或本地 TLS 隧道。
 
@@ -483,18 +483,18 @@ sleep 3
 | `qtn_ema_daily_burned_uqtn` / `qtn_gas_supply_total`                             | gauge           | 30 天 EMA 日销毁量（`uQTN`）/ 全网未消耗 `Gas` 总量  |
 | `qtn_gas_minted_total` / `qtn_gas_consumed_total`                                | counter         | 累计铸造 / 累计消耗 `Gas` 总量                     |
 | `qtn_accounts_total` / `qtn_http_requests_total`                                 | gauge / counter | 链上账户数 / HTTP 请求总数                         |
-| `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_vetkd_derived_total` | counter         | 签发 / 吊销 / `vetKD` 派生计数                     |
-| `qtn_vetkd_perturbation_slots_available`                                         | gauge           | 活跃副本中可用的最少 `PQ-vetKD` 扰动槽位数         |
+| `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_tkd_derived_total` | counter         | 签发 / 吊销 / `TKD` 派生计数                     |
+| `qtn_tkd_perturbation_slots_available`                                         | gauge           | 活跃副本中可用的最少 `PQ-TKD` 扰动槽位数         |
 
 ### 7.3 三级成熟度分层与主网路线图
 
 当前代码库明确区分以下**三级部署与安全成熟度边界**：
-1. **单机 ACME 模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`）**：强制要求 `--dev`，在单台开发机上通过按副本独立隔离的密钥库（`vaults/{root,ica,mirrors}/`，网关结构体零私钥驻留；全部测试密钥由 `genesis_seed` 确定性派生）及外部独立 HTTP `MtcMirrorCosignerDaemon` 运行 Root（`11-of-16`）、ICA（`9-of-13`）与 `PQ-vetKD`（`9-of-13`），用于本机快速 ACME / CLI 联调。
-2. **多进程分布式 BFT 与门限节点栈（`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `rta-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `StorageEngine`）、`rta-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密密钥库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-vetKD` 与争议按需触发 `VetKdExtractShareAir`）与无状态边缘代理 `rta-gateway`。
+1. **单机 ACME 模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`）**：强制要求 `--dev`，在单台开发机上通过按副本独立隔离的密钥库（`vaults/{root,ica,mirrors}/`，网关结构体零私钥驻留；全部测试密钥由 `genesis_seed` 确定性派生）及外部独立 HTTP `MtcMirrorCosignerDaemon` 运行 Root（`11-of-16`）、ICA（`9-of-13`）与 `PQ-TKD`（`9-of-13`），用于本机快速 ACME / CLI 联调。
+2. **多进程分布式 BFT 与门限节点栈（`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `rta-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `StorageEngine`）、`rta-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密密钥库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-TKD` 与争议按需触发 `TkdExtractShareAir`）与无状态边缘代理 `rta-gateway`。
 3. **尚未完成的主网上线前置门槛（严禁宣称已完成生产认证）**：
    - **外部独立第三方密码学审计**：对可追责 `rta-mpc` Profile P2 电路、Schur 补 Module-MP12 陷门 DKG/重分享及 `KoalaBear` 5 次扩域 Plonky3 AIR 进行正式第三方审计签字。
    - **认证 HSM、跨 ASN MPIC 与公共根库（Track A）**：集成 PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM**、多视点（跨 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`** 与 WebTrust / ETSI / CCADB 年度审计。
-   - **去特权 `SystemOp` 退役、守护人恢复与浏览器 WebAuthn**：将运维授权的网关 `SystemOp` 全面迁移为用户/验证者签名交易，补齐时间锁守护人多签恢复执行交易、原生浏览器 WebAuthn `authenticatorData || SHA256(clientDataJSON)` 验签以及自定义 Wasm/Move `PQ-vetKD` 访问控制策略合约。
+   - **去特权 `SystemOp` 退役、守护人恢复与浏览器 WebAuthn**：将运维授权的网关 `SystemOp` 全面迁移为用户/验证者签名交易，补齐时间锁守护人多签恢复执行交易、原生浏览器 WebAuthn `authenticatorData || SHA256(clientDataJSON)` 验签以及自定义 Wasm/Move `PQ-TKD` 访问控制策略合约。
 
 ---
 
@@ -621,18 +621,18 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 
 在已显式启用的隔离链上，RA 用 `rta-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单。详见[命令示例](../crates/rta-cli/README.md#organization-test-orders)和[授权要求](qvsp-reference.zh-CN.md#组织认证与证书签发)。
 
-### 测试链上的 PQ-II
+### 测试链上的 PQ-Auth
 
-运行 `rta-cli pq-ii vectors`，和[浏览器](../sdks/ts/README.md)、[Swift](../sdks/swift/README.md)、[Rust](../sdks/rust/README.md) SDK 比对公开向量。不要向命令传入私密种子。接入前先固定门户配置并验证正式发布。预留押金以及每份根载荷或独立站点的提取费用。另行备份链下密文。提前配置[PQ-II](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)守护方式和站点换绑策略。发现意外的换钥申请时，核对终局申请 ID 并在 48 小时内否决。
+运行 `rta-cli pq-auth vectors`，和[浏览器](../sdks/ts/README.md)、[Swift](../sdks/swift/README.md)、[Rust](../sdks/rust/README.md) SDK 比对公开向量。不要向命令传入私密种子。接入前先固定门户配置并验证正式发布。预留押金以及每份根载荷或独立站点的提取费用。另行备份链下密文。提前配置[PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)守护方式和站点换绑策略。发现意外的换钥申请时，核对终局申请 ID 并在 48 小时内否决。
 
-### 多主钥与 Simplex `PQ-vetKD` 提取
+### 多主钥与 Simplex `PQ-TKD` 提取
 
-申请 [QVSP 条件派生](qvsp-reference.zh-CN.md#条件密钥派生)时，先用 `vetkd verify-key --app-use encrypt` 核验目录和活跃主钥，将 `--out` 与 `--record-out` 保存到不同文件。加密时指定 `--chain-id --mpk --master-record --envelope --scope-app` 及各自参数。提取时以 `--app-use extract` 和原主钥标识重新核验，再用 `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>` 提交，按守卫的槽位顺序填写正式状态键。无依赖时省略列表。
+申请 [QVSP 条件派生](qvsp-reference.zh-CN.md#条件密钥派生)时，先用 `tkd verify-key --app-use encrypt` 核验目录和活跃主钥，将 `--out` 与 `--record-out` 保存到不同文件。加密时指定 `--chain-id --mpk --master-record --envelope --scope-app` 及各自参数。提取时以 `--app-use extract` 和原主钥标识重新核验，再用 `tkd request-key --app-envelope <file> --app-read-deps <hex,...>` 提交，按守卫的槽位顺序填写正式状态键。无依赖时省略列表。
 
-用 `threshold status --delivery-out delivery.json`（或 `--format cbor` 下的 `delivery.cbor`）保存已核验的交付证明。换届后，`vetkd recover-key --delivery delivery.json` 直接在 `rta-cli` 进程内按回执里的执行届次离线核验并恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
+用 `threshold status --delivery-out delivery.json`（或 `--format cbor` 下的 `delivery.cbor`）保存已核验的交付证明。换届后，`tkd recover-key --delivery delivery.json` 直接在 `rta-cli` 进程内按回执里的执行届次离线核验并恢复。两步都要提供 `--validator-keys`、`--chain-id` 和 `--call-id`。精确秒 UTC 加密也应传入 `--master-record`，以便在写盘前检查有效范围。
 
-使用加密时的原始认证主公钥。对私密作用域，妥善保存 `vetkd keygen-tpk` 生成的传输私钥，只提交对应公钥。启用相应策略后，也可先用 `vetkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]`（每期 30 天）把公钥登记上链。交易终局后，以输出的句柄 `--tpk-id <hex>` 发起提取（单机 `extract-key` 和 `derive` 还需结构化作用域及对应的 `--tsk <tsk.cbor>`）。`vetkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` 为该主钥下的下一次私密提取预留一个含 5 次尝试的槽位，限额见 [API 参考](api-reference.md)。
+使用加密时的原始认证主公钥。对私密作用域，妥善保存 `tkd keygen-tpk` 生成的传输私钥，只提交对应公钥。启用相应策略后，也可先用 `tkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]`（每期 30 天）把公钥登记上链。交易终局后，以输出的句柄 `--tpk-id <hex>` 发起提取（单机 `extract-key` 和 `derive` 还需结构化作用域及对应的 `--tsk <tsk.cbor>`）。`tkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` 为该主钥下的下一次私密提取预留一个含 5 次尝试的槽位，限额见 [API 参考](api-reference.md)。
 
-在 Simplex 上，`POST /pki/vetkd/derive` 同时接受 **JSON**（`rta-cli vetkd request-key` 的默认格式）与规范 **CBOR**（`--format cbor`）。独立服务器接受创世主钥的 ACME JWS 请求，尚未建立注册目录时会返回目录排除证明。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。详见 [PQ-vetKD 完整命令与证明校验](pq-vetkd.zh-CN.md) 与 [门限协议 21](threshold-protocol-21.zh-CN.md#issuer-driver) 中的驱动进程参数（`--issuer-jobs`、`tx replenish-vetkd`）。
+在 Simplex 上，`POST /pki/tkd/derive` 同时接受 **JSON**（`rta-cli tkd request-key` 的默认格式）与规范 **CBOR**（`--format cbor`）。独立服务器接受创世主钥的 ACME JWS 请求，尚未建立注册目录时会返回目录排除证明。公共 UTC 时间锁使用 `--scope-timelock-utc` 和 `--public-tpk`。交付后，`timelock-decrypt` 按信封中的主钥和 UTC 秒获取公开密钥。详见 [PQ-TKD 完整命令与证明校验](pq-tkd.zh-CN.md) 与 [门限协议 21](threshold-protocol-21.zh-CN.md#issuer-driver) 中的驱动进程参数（`--issuer-jobs`、`tx replenish-tkd`）。
 
 驱动器收到提交受理回执时，交易可能尚未终局。交接期间提取可能暂时延迟。请保留原始主钥标识，重试前先检查订单终局状态。运营方请参阅[恢复与托管说明](threshold-protocol-21.zh-CN.md)。

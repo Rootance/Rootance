@@ -1,6 +1,6 @@
 # Simplex 门限协议
 
-**[English](threshold-protocol-21.md) | [简体中文](threshold-protocol-21.zh-CN.md)** · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [API 与线格式](api-reference.md#6-simplex-threshold-protocol) · [存储](storage-architecture-rfc.zh-CN.md)
+**[English](threshold-protocol-21.md) | [简体中文](threshold-protocol-21.zh-CN.md)** · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [API 与线格式](api-reference.md#6-simplex-threshold-protocol) · [存储](storage-architecture-rfc.zh-CN.md)
 
 本文说明 Simplex 门限协议的当前开发实现。在测试网前活跃开发阶段，节点启动时会严格拒绝不兼容的旧盘格式（新建网络请使用独立链标识、新密钥与空存储分区，并将密钥与消费日志配对保管）。公开测试网正式启动时，线上协议、存储 Schema 与签名密钥库载荷的版本号将统一重置为 `1`。
 
@@ -8,15 +8,15 @@
 
 1. 提交 Passkey 交易，或提交携带签名请求的 `GatewayOrder`。代付账户另签消费上限、请求摘要和截止高度。ICA 叶证书 90 天收费 120 Gas，7 天收费 80 Gas。派生收费 50 Gas，撤销免费。
 2. 区块分配调用编号并设定 150 个区块的有效期。X.509 序列号绑定链、签发密钥、提议者随机熵和调用编号。DNS 服务器证书的每个 SAN 都须取得独立 dACME 注册表中的法定人数见证。签名创世网络的见证须绑定观察时间。CAA 检查在 8 小时后失效。`QTPR` 仅证明该订单已在所附的中间 SMT 根下预登记。验证当前效力还要核验成功回执和最新状态。
-3. Simplex 先执行普通交易，再按调用编号处理门限命令。每个旧订单每块至多执行一条命令。撤销优先于交付，截止槽可接受仍有效的成功回执。跳过截止槽时在下一块过期。失败或过期后，实际扣款账户一次性收回可退部分的 `received_gas`，不赎回 QTN。每个调用者最多有一笔在途 vetKD 订单。每次终局授权从预付额中消耗 10 Gas，启用额度策略后新入队的订单未授权退 45 Gas，旧订单仍退 50 Gas。授权一次后失败退 40 Gas，五次用尽不退。派生成功的总价仍为 50 Gas。
+3. Simplex 先执行普通交易，再按调用编号处理门限命令。每个旧订单每块至多执行一条命令。撤销优先于交付，截止槽可接受仍有效的成功回执。跳过截止槽时在下一块过期。失败或过期后，实际扣款账户一次性收回可退部分的 `received_gas`，不赎回 QTN。每个调用者最多有一笔在途 TKD 订单。每次终局授权从预付额中消耗 10 Gas，启用额度策略后新入队的订单未授权退 45 Gas，旧订单仍退 50 Gas。授权一次后失败退 40 Gas，五次用尽不退。派生成功的总价仍为 50 Gas。
 4. 持份者向固定的 64 个验证者取得至少 43 份互异的新鲜签名报告，核验终局完整载荷、祖先链和同根状态证明。开放胜出槽需要重新授权。截止槽停止新的秘密操作，交付时账本再次核验。
 5. 签名创世网络的 CRL 订单固定签发者、排序后的撤销列表、时间和编号。签名清单以入队高度为截止点。新撤销立即生效，当前清单完成后在同块安排下一份。未签发订单关闭时保留序列号和取消原因，不写入公开撤销列表。ICA 与根分开用钥。发布须有当前有效的锁和签名。
 
 对[QVSP 条件派生](qvsp-reference.zh-CN.md#条件密钥派生)，签名节点在批准、采样和生成份额时查询同根的应用和身份状态。收据见证改为核对终局尝试和本机持久化的输出绑定。交付后争议使用历史锚点与原纪元材料，无需恢复已删除的应用表。
 
-[PQ-II](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)首次同步时，发送者和独立代付人均按已激活的 Q4 设备配置认证。订单使用 `AccountPrivate`、原身份主钥和新的内联传输公钥，无需应用读取依赖。
+[PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)首次同步时，发送者和独立代付人均按已激活的 Q4 设备配置认证。订单使用 `AccountPrivate`、原身份主钥和新的内联传输公钥，无需应用读取依赖。
 
-启用[分源质押](qvsp-reference.zh-CN.md#分源质押)后，签名资格和临时 vetKD 交割保证金只看 L2 自绑及其对应的解绑槽，L1 与委托余额不能补足差额。委员会门限和签名流程不变。
+启用[分源质押](qvsp-reference.zh-CN.md#分源质押)后，签名资格和临时 TKD 交割保证金只看 L2 自绑及其对应的解绑槽，L1 与委托余额不能补足差额。委员会门限和签名流程不变。
 
 [团队投票](qvsp-reference.zh-CN.md#团队透明投票)不能授权门限密钥交付。共用的条件派生验证器拒绝模块表和投票名册引用。委员会注册、门限签名和签名者换钥沿用各自的授权路径。
 
@@ -32,7 +32,7 @@
 | --- | --- |
 | ICA 与根 | 门限分别为 9/13 和 11/16。每包 16 槽（`rta_zk::threshold::SLOTS = 16`，下标 `0..15`），账本校验签名清单、覆盖一致的投递回执与唯一执行锁。后续批次沿用锁定的发送者和 MPC 成员。 |
 | 私有拒绝采样 | 接收方核验发送者签名、消息摘要、密文路径及解密后的承诺。正常投递的 STARK 为 0 字节。位切片电路检查进位包络和 FIPS 204 条件。开放胜出槽需要全员签署 `OpenWinner`，独立验签成功后再收集至少门限份 `ReleaseAck`。 |
-| vetKD | 每次授权都消耗一次主密钥用量，中止不退。上限为 2²⁰。尝试号 0–4 占用会话编号的高字节。签名者核验扰动池容量界（`slot_id < capacity`）、运行主动安全不经意 `SampleG`（`mp12_mpc.rs`, `sample_g_draws = 1`）并投递稠密三元 Ring-LWE 传输盲化份额（乐观正常路径 `0` STARK，交付后挑战争议按需触发 `58` 查询 Proven Johnson-Bound `112 × 4,096` `VetKdExtractShareAir`，单帧上限 `<= 384 KiB`），见证者核验 36 对掩码并签发聚合回执。L1 核验见证签名与系数规范性。 |
+| TKD | 每次授权都消耗一次主密钥用量，中止不退。上限为 2²⁰。尝试号 0–4 占用会话编号的高字节。签名者核验扰动池容量界（`slot_id < capacity`）、运行主动安全不经意 `SampleG`（`mp12_mpc.rs`, `sample_g_draws = 1`）并投递稠密三元 Ring-LWE 传输盲化份额（乐观正常路径 `0` STARK，交付后挑战争议按需触发 `58` 查询 Proven Johnson-Bound `112 × 4,096` `TkdExtractShareAir`，单帧上限 `<= 384 KiB`），见证者核验 36 对掩码并签发聚合回执。L1 核验见证签名与系数规范性。 |
 | 归责 | 缺失消息、正常拒绝采样、超时均免罚。历史记录将签名头、投递重演、证明不匹配和成对争议绑定到事发届。成对争议只揭示该次会话种子及其派生证明。 |
 
 首次授权有 30 个区块。正常拒绝经全员联署并终局后，下一微批重新获得最多 30 个区块，受原订单和授权截止高度限制。签名者 WAL 使用 128 字节帧。写入或同步失败停用密钥库。重启将未完成的预留视为已消费。换届激活使旧尝试失效，沿用同一主公钥时继承累计用量。
@@ -40,7 +40,7 @@
 ## 评审后的执行规则
 
 - 每名 MPC 参与者均须签署 `LockSelection`，绑定发送者、成员及回执根。仅凭 `DeliveryReady` 无权改组。缺席时可由委员会法定人数提前关闭尝试，下轮必须重新授权并使用新材料。投递沉默、交点不一致和轮换超时不能单独证明欺诈。
-- 签名原文与历史输入均可复核时，成员签署的坏编码、错误证明形状、份额或 nonce 承诺不符可归责。`InvalidVetKdShareProof` 另验证订单输入摘要和输出。举报人换字节、错锚或验证器内部出错均不能处罚。成对版本与届次独立。
+- 签名原文与历史输入均可复核时，成员签署的坏编码、错误证明形状、份额或 nonce 承诺不符可归责。`InvalidTkdShareProof` 另验证订单输入摘要和输出。举报人换字节、错锚或验证器内部出错均不能处罚。成对版本与届次独立。
 - Track A 只允许 DNS 服务器证书。Track B 的客户端 TLS 可仅含 URI，双用途 mTLS 仍需 DNS。每个 DNS SAN、SPIFFE 或 did:web 主机均需独立的域名证明。rta:// 限本人，标识字节及路径保留大小写。签名端核对同根身份包含或排除证明，交付时条件更新并以原因 4 撤销原绑定。邮箱控制权未验证时拒绝签发。
 - 入池先取不可变快照，锁外验证，写回时复核快照。转发者不能替代签名。已验回执优先于待关闭命令。提案在字节上限内合并试算最多 32 条命令和 8 笔网关订单，冲突时有界拆分。每个订单每块仍最多一个决定。
 - 历史表与到期索引共享不可变树节点，按 `(until, id)` 增量清理。密钥库按槽和收件人加密，WAL 同步后方可消费。已预留包重启作废。争议种子仅响应有签名、路径匹配的投诉，随终局检查点到期或换届清理。磁盘旧副本和备份的物理擦除仍需验证。
@@ -49,7 +49,7 @@
 
 | 编号 | 结论 | 处理与边界 |
 | --- | --- | --- |
-| I-01 | 部分采纳 | 完整签名和历史输入能证明坏编码、承诺错位和 vetKD 坏份额。拒绝仅因未答复投诉而罚没。 |
+| I-01 | 部分采纳 | 完整签名和历史输入能证明坏编码、承诺错位和 TKD 坏份额。拒绝仅因未答复投诉而罚没。 |
 | I-02 | 部分采纳 | 补充确切名单联署，保留全员开放、拒绝确认与换届加入许可。VSS 交点冲突记录涉及的两方，不能单凭冲突认定发牌人。仍可能中止。 |
 | I-03 | 部分解决 | 按层合并开口并盲化 MAC 检查，成功路径有九方在线测试。未达到 45 轮目标，真实离线生产仍是限制。 |
 | I-04 | 已处理 | 按终局授权消耗预付额，限制同一调用者并发，保存成对版本。回放测试覆盖一次授权后退 40 Gas。 |
@@ -73,7 +73,7 @@
 | A2 主动 MPC | 工作进程用 `MaliciousBitslicedMpcEngine` 联合采样 16 槽、计算 HighBits 并执行在线检查。内存参考签名器只在测试或启用 `simulation` 时构建。 | 分布式预处理成本和跨主机签发耗时尚待测量。 |
 | A3 协议状态 | 订单、执行锁、回执、到期退款、CRL 与历史证据 | 异步签发覆盖服务器、客户端与双用途 TLS。邮箱控制权证明尚未接入 |
 | A4 存储 | 四支柱存储、持久化日志、双轨 PLANTS MTC 瓦片存储与检查点持久化、终局高水位、按条目存储的历史与冷启动 | 已测加密材料重启与过期，仍需逐步断电测试 |
-| A5 多进程 | 联署创世、独立签名进程、同根证明、链上自测、派生交付与重启 | 环回网络覆盖 4 个验证者和 13 名 vetKD 成员。未通过跨主机验收 |
+| A5 多进程 | 联署创世、独立签名进程、同根证明、链上自测、派生交付与重启 | 环回网络覆盖 4 个验证者和 13 名 TKD 成员。未通过跨主机验收 |
 | A6 发布 | 独立验签门槛、开发模式隔离和测试脚本 | 旧参考路径退役以替代流程通过验收为前提，外部复核尚未完成 |
 
 ### 工作进程的电路与传输
@@ -117,19 +117,19 @@
 - 分配和锁定各有历史锚点。广播冲突须绑定已终局的锁。`SignAndShareDefense` 将按需生成的证明签名绑定到原始头。空的乐观证明、进位告警、验证器内部错误或沉默均不足以定罪。重启后内存中的证明见证作废，仍可使用单独保留的收件人种子回复已认证投诉。
 - 拒绝之后，`Prepare` 核对已终局的后继批次、原参与组和剩余加密槽位。`Close` 只回收指定包。空闲持份者可用 `Sweep` 推进检查点，按当前签发密钥和届次的终局消费区间回收未选中时留下的库存。清理会保留本地分配、执行中的预约以及区间之间尚未使用的包。即使从未发送份额，已分配的包也会到期。重启会废弃中断的分配。
 - 用 `StageRotation` 输入本地加密的新届材料。按身份公钥匹配新名单，允许替补和编号变化。新加入的签名成员还需提供密封的委员会转录本。可用 `--successor-peers` 固定新届对端。用 `Candidate` 指定轮换并运行自测，普通任务仍使用现役届。启动时或收到 `ReconcileRotation` 后，根据终局状态切换或中止。分别保存两届的 nonce 和分配记录，先同步废弃包的消费日志，再删除对应材料。未过期的争议种子单独保存。 工作进程独立报告纪元就绪和待补齐的主钥。驱动逐个重试导入和争议期后清理。已指派的工作进程正在同步时，订单等待其返回。信标身份缓存按纪元和进程隔离。
-- 换届交易、证明与 KEM 附加认证数据绑定同一轮换标识。重演成功仅说明密文有效，无法证明投递。此时中止、使用新材料重试，接收者免罚。发牌者签署的错误开口可单独归责。vetKD 换届须保留规范的配对根和版本。
+- 换届交易、证明与 KEM 附加认证数据绑定同一轮换标识。重演成功仅说明密文有效，无法证明投递。此时中止、使用新材料重试，接收者免罚。发牌者签署的错误开口可单独归责。TKD 换届须保留规范的配对根和版本。
 - 法定人数只统计不低于持久化检查点且不高于已认证目标的报告。64 人中至少 43 人符合范围，至少 22 人完全匹配目标高度和摘要。并发抓取最多四个证明，失败来源在后续挑战中降序处理。
 - 创世与派生的候选投票不永久锁定。签名分配前先持久化包和授权的独占绑定，须取得清单成员中的门限份额票。按密钥槽、公钥标识和执行届记录已用包号，每组最多 4096 个相互分离的闭区间，允许补齐间隙和跨届复用编号。胜出开放和批次拒绝仍须全体 MPC 成员同意。
-- 后续批次参与者先完成 `Prepare` 再消费 nonce。`DeliveryReady` 只能追加一致的发送者。开放票不足保留胜出槽。成员失活时，其余有资格者可对当前尝试签署关闭票。vetKD 使用 `CloseVetKd`。投诉答复以历史批次为锚，在原订单截止槽前可跨批次、关闭或换届执行。对同一发送者同一派生决定的坏证明、错误掩码和双签合并计罚。
+- 后续批次参与者先完成 `Prepare` 再消费 nonce。`DeliveryReady` 只能追加一致的发送者。开放票不足保留胜出槽。成员失活时，其余有资格者可对当前尝试签署关闭票。TKD 使用 `CloseTkd`。投诉答复以历史批次为锚，在原订单截止槽前可跨批次、关闭或换届执行。对同一发送者同一派生决定的坏证明、错误掩码和双签合并计罚。
 - 跳过截止槽后先退款，再计费并处理交易。截止槽仍可交付，不能开启新尝试。签名创世的 Simplex 回放只接受门限命令与授权网关订单。每个密钥槽每块最多发起一笔自测。失败回执记录实际扣款人。
 
 ## 分布式仪式与签名进程
 
 1. 每个成员在自己的空目录执行 `rta-signer --init-vault --vault-dir DIR --node-id ID --slot SLOT --passphrase-file PASS`（或 `--passphrase-stdin`）。只交换节点编号、认证公钥、传输公钥和地址。所有成员核对同一份规范 CBOR `Network`。`Plan.width = 0` 要求届内全员参加 DKG，`key` 为新仪式标识。非零宽度要求已经装入对应签发密钥，`key` 为签发密钥标识，`number` 为递增包号。参考可运行示例 `crates/rta-node/examples/offline_ceremony.rs`。
-2. 在各自机器上执行 `--ceremony PLAN.cbor --vault-dir DIR --passphrase-file PASS`。双向 ML-KEM 随机量和 ML-DSA 身份签名绑定本次连接。帧按方向使用独立的 ChaCha20-Poly1305 密钥、递增轮号和转录本上下文。升次投递再按接收者加密。先完成双向认证，首轮 MPC 前同步启动日志，揭示联合挑战前同步冻结根。vetKD 双方先承诺各自贡献，再定向交换开口。所有参与者核对折叠、多项式关系和每份绑定证明。每个节点只把自己的份额和必要的委员会内部数据写入密钥库。
+2. 在各自机器上执行 `--ceremony PLAN.cbor --vault-dir DIR --passphrase-file PASS`。双向 ML-KEM 随机量和 ML-DSA 身份签名绑定本次连接。帧按方向使用独立的 ChaCha20-Poly1305 密钥、递增轮号和转录本上下文。升次投递再按接收者加密。先完成双向认证，首轮 MPC 前同步启动日志，揭示联合挑战前同步冻结根。TKD 双方先承诺各自贡献，再定向交换开口。所有参与者核对折叠、多项式关系和每份绑定证明。每个节点只把自己的份额和必要的委员会内部数据写入密钥库。
 3. 在独立核对创世摘要后执行 `--endorse-genesis FILE --expect-digest HEX --vault-dir DIR --passphrase-file PASS`。持份者匹配本地仪式、所有同槽密钥、承诺和配对根，持久化单一选择并输出 `GenesisMember` 票。验证者和在线工作进程仍须核验完整 `PublicGenesis` 和各角色联署。
 4. 使用 `--worker --vault-dir DIR --passphrase-file PASS --chain-id ID --genesis FILE --validators PK@IP:PORT,...`，签名 MPC 另需本地 `--mpc-peers PEERS.cbor`。仅明确指定 `--dev` 才允许 4–63 个环回验证者。通过[私有管道](api-reference.md#63-local-holder-interface)派发任务。每个节点独立向固定验证者请求签名报告并核验终局和同根证明。长时间证明生成后再次取证。调度端只能看到签署的结果和定向密文。
-5. 创世与换届均通过 `call_id = 0` 的 `AuthorizeCommitteeSelfTest` 入队，使用正常分配的正编号执行。测试固定链、槽、目标届、名单、挑战、轮换标识和序号。ML-DSA 签署专用上下文中的挑战，vetKD 使用一次性公开测试传输密钥并验证解密结果。测试不扣用户 Gas，每次 vetKD 授权照常计数。首测成功激活该槽，换届成功仅产生回执。激活交易还须复核冻结目标，消耗回执后切换。
+5. 创世与换届均通过 `call_id = 0` 的 `AuthorizeCommitteeSelfTest` 入队，使用正常分配的正编号执行。测试固定链、槽、目标届、名单、挑战、轮换标识和序号。ML-DSA 签署专用上下文中的挑战，TKD 使用一次性公开测试传输密钥并验证解密结果。测试不扣用户 Gas，每次 TKD 授权照常计数。首测成功激活该槽，换届成功仅产生回执。激活交易还须复核冻结目标，消耗回执后切换。
 6. `Allocate` 校验 16 个加密槽并持久化分配。驱动器核验全部选定成员的分配票后，可在提交收到 HTTP 2xx 到下一次轮询之间执行一次首批 `Prepare`，同步准备记录并生成易失掩码。2xx 只触发准备。分配终局后核对订单、尝试、授权、清单与原工作进程，缺少预备库存时走原有冷启动。已准备过但发生不一致、重启或失败时丢弃库存并走关闭流程，禁止重做该批。经工作进程独立核验终局后才执行 `Send`、`Receive`、`ApproveLock`。锁定终局后才能 `Evaluate`，集齐全体开放许可才能 `Release`。`Discard` 保留 WAL。
 
 DKG 仍用随机平方生成短秘密。预签名包联合采样 20,480 个符合 FIPS 204 区间的系数，计算 24,576 个系数的高位，不按低位预筛。各方按计划约定的波次生成证明，按认证长度分帧发送。`Network::presign` 默认选用提供的全体成员和四槽批宽。环回或共用 IP 时串行证明，各主机 IP 独立时并行证明。
@@ -138,10 +138,10 @@ DKG 仍用随机平方生成短秘密。预签名包联合采样 20,480 个符�
 
 ### 签发方与提取进程
 
-每个角色单独运行一个协调器。每份 JSON 配置列出本地 worker 的 `node_id`、`vault_dir`、`passphrase_file`、`genesis`、`chain_id`、`validators`，签名与 vetKD 直连均需 `mpc_peers`。各进程独占自己的密钥库。配置文件使用不同的可写路径，重启时保留旁边的 `.driver` 待提交目录。
+每个角色单独运行一个协调器。每份 JSON 配置列出本地 worker 的 `node_id`、`vault_dir`、`passphrase_file`、`genesis`、`chain_id`、`validators`，签名与 TKD 直连均需 `mpc_peers`。各进程独占自己的密钥库。配置文件使用不同的可写路径，重启时保留旁边的 `.driver` 待提交目录。
 
 ```sh
-rta-signer --driver --validator-rpc "$RPC" --worker-specs vetkd.json [--gateway "$GW"] [--poll-ms 1000]
+rta-signer --driver --validator-rpc "$RPC" --worker-specs tkd.json [--gateway "$GW"] [--poll-ms 1000]
 rta-signer --driver --validator-rpc "$RPC" --worker-specs ica.json --slot ica --issuer-jobs ica/ [--gateway "$GW"] [--poll-ms 1000]
 rta-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root --issuer-jobs root/ [--gateway "$GW"] [--poll-ms 1000]
 ```
@@ -152,13 +152,13 @@ rta-signer --driver --validator-rpc "$RPC" --worker-specs root.json --slot root 
 
 **注册、退役和交接操作**
 
-新委员会将完整的自测密钥映射与交接挑战一起签名。该见证依赖可信仪式，无法独立证明自测密钥出自哪个纪元。详见[离线保密限制](pq-vetkd.zh-CN.md)及[信标掩码校验](trusted-time-and-randomness-beacon.zh-CN.md)。
+新委员会将完整的自测密钥映射与交接挑战一起签名。该见证依赖可信仪式，无法独立证明自测密钥出自哪个纪元。详见[离线保密限制](pq-tkd.zh-CN.md)及[信标掩码校验](trusted-time-and-randomness-beacon.zh-CN.md)。
 
-1. 在独立仪式中准备份额并取得委员会签名。将签名完备的公开规范 CBOR 操作原子写入 `vetkd.driver/lifecycle/*.cbor`。驱动器每十秒检查一次，按需转发注册、状态变更和整批交接。确认终局后移走已完成的指令。
-2. 在每个工作节点的 `<vault-dir>/masters/` 下准备 `epoch-<纪元>-<64位小写十六进制主钥ID>.vault`。使用 `encrypt_vault_bytes`、该节点口令和该密钥库配置的 KDF 轮数 加密 `SignerVaultData`。其中 `vetkd_mp12_payload` 须包含该成员的完整槽位，身份、传输密钥和配对种子须匹配。同一节点在同一纪元的各主钥使用相同的本地传输凭据和成对种子，链上配对承诺按主钥隔离。加密候选文件只放在成员本机。
+1. 在独立仪式中准备份额并取得委员会签名。将签名完备的公开规范 CBOR 操作原子写入 `tkd.driver/lifecycle/*.cbor`。驱动器每十秒检查一次，按需转发注册、状态变更和整批交接。确认终局后移走已完成的指令。
+2. 在每个工作节点的 `<vault-dir>/masters/` 下准备 `epoch-<纪元>-<64位小写十六进制主钥ID>.vault`。使用 `encrypt_vault_bytes`、该节点口令和该密钥库配置的 KDF 轮数 加密 `SignerVaultData`。其中 `tkd_mp12_payload` 须包含该成员的完整槽位，身份、传输密钥和配对种子须匹配。同一节点在同一纪元的各主钥使用相同的本地传输凭据和成对种子，链上配对承诺按主钥隔离。加密候选文件只放在成员本机。
 3. 工作节点根据新鲜终局证明核验目录、锚点、池容量和配对根。轮换前须备齐全部在役主钥，并处理已收集种子的旧轮次。密钥库先归档争议证明再擦除旧份额，提交后再删除导入文件。留存期未结束时可能推迟退役。请使用新分区部署，旧密钥库和日志在证据留存期内配套保管。
 
-工作节点按本机已安装的密钥头盘点，即使从未服务过订单也能处理退役。缺少候选文件只会推迟对应导入，其他已安装的主钥可继续处理获授权的请求。候选文件解密后会重新获取终局证明。归档争议证据需要退役主钥时，节点用 vetKD 零号证明路由的 `masters` 查询参数分页补取，每页至多 16 把。每页独立核验终局，只跨页保留已退役主钥的不可变公钥。其余授权状态取自最后验证的区块。在役注册主钥集合为空时，请提供加密的 `epoch-<纪元>-transport.vault`，其中包含与终局名册匹配的新传输密钥对，主钥载荷为空。节点无法从公开名册推导新私钥。
+工作节点按本机已安装的密钥头盘点，即使从未服务过订单也能处理退役。缺少候选文件只会推迟对应导入，其他已安装的主钥可继续处理获授权的请求。候选文件解密后会重新获取终局证明。归档争议证据需要退役主钥时，节点用 TKD 零号证明路由的 `masters` 查询参数分页补取，每页至多 16 把。每页独立核验终局，只跨页保留已退役主钥的不可变公钥。其余授权状态取自最后验证的区块。在役注册主钥集合为空时，请提供加密的 `epoch-<纪元>-transport.vault`，其中包含与终局名册匹配的新传输密钥对，主钥载荷为空。节点无法从公开名册推导新私钥。
 
 补池先按终局锚点校验旧树，再将每个保留槽位的公开数据分别按旧树和新树的位置重新验算。遗漏未消费槽位会导致整批被拒。旧版槽位也只在验证后写盘。
 
@@ -170,32 +170,32 @@ MPC 中止后，驱动器要求 `f + 1` 名参与者提供一致的公开上下�
 
 驱动器尽力发送 `Discard`，根据本地固定公钥核验委员会任意法定人数的一致关闭票。终局关闭后，下一份任务须提供新包。本地发件箱只保留带签名的投诉重演、验签通过且存在矛盾的证明响应及广播冲突对。合法清白证明不落盘。举报人须签署 `ReportThresholdFraud` 交易，账本独立验据。
 
-订单 150 块和尝试 30 块的上限均按区块高度计。协调器每轮核对已终局订单，阶段未变时隔 5 秒重投同一份命令。HTTP 202 仅表示入队。vetKD 在 Begin 前持久化空标记，部分消耗后不得重跑。worker 失败时按订单和决策取消，关闭后使用新材料。QSSU 的元数据保存版本低 4 位和 16 位接收者编号，保留原有发布构建的承诺编码。
+订单 150 块和尝试 30 块的上限均按区块高度计。协调器每轮核对已终局订单，阶段未变时隔 5 秒重投同一份命令。HTTP 202 仅表示入队。TKD 在 Begin 前持久化空标记，部分消耗后不得重跑。worker 失败时按订单和决策取消，关闭后使用新材料。QSSU 的元数据保存版本低 4 位和 16 位接收者编号，保留原有发布构建的承诺编码。
 
-配置端点后，vetKD 驱动器优先选择已响应且持有目标槽位的成员，按 `max(1, 候选数 − 门限)` 跨步轮换。故障成员在本地冷却 20 秒。未响应或本地拒绝的成员直接进入冷却。连接超时时，即使多个对端同时失联，驱动器也会逐个统计，每名入选成员对同一对端的报告只计一次。超过 `floor((门限 − 1) / 2)` 名其他成员报告同一对端时，该对端进入冷却。人数不足时，优先重新尝试最早到期的成员。每次替换都须对新名单重新收集审批票。静默只影响调度，失败后关闭旧尝试并分配新的会话和槽位。
+配置端点后，TKD 驱动器优先选择已响应且持有目标槽位的成员，按 `max(1, 候选数 − 门限)` 跨步轮换。故障成员在本地冷却 20 秒。未响应或本地拒绝的成员直接进入冷却。连接超时时，即使多个对端同时失联，驱动器也会逐个统计，每名入选成员对同一对端的报告只计一次。超过 `floor((门限 − 1) / 2)` 名其他成员报告同一对端时，该对端进入冷却。人数不足时，优先重新尝试最早到期的成员。每次替换都须对新名单重新收集审批票。静默只影响调度，失败后关闭旧尝试并分配新的会话和槽位。
 
 <a id="pool-replenish"></a>
 
-### 为当前 vetKD 委员会补池
+### 为当前 TKD 委员会补池
 
 全员配置 `mpc_peers` 后，剩余槽位降到 32 个及以下时，驱动器会调度后台补池。补池与预计算共用一个 Mesh 端口，在线提取优先。各成员从加密密钥库读取本届 Schur 因子份额，分批生成新槽位。若任一成员缺少缓存，全员共同重算一次因子，并将各自的份额写入新的密钥库头部。在显式 `--dev` 模式下，直接配置且缺少 DKG 记录的首届密钥库可以在核对本地份额承诺后使用已签名的创世成员表。
 
-后台任务在新槽位入库前验证各成员的[锚点证明](pq-vetkd.zh-CN.md)。完成时每位成员重新核验终局用量。请为证明生成和传输预留时间，勿从旧协议恢复暂存的补池提案。若轮换耗时超过一分钟，驱动器记录日志并继续等待工作进程，断连后重建管道。
+后台任务在新槽位入库前验证各成员的[锚点证明](pq-tkd.zh-CN.md)。完成时每位成员重新核验终局用量。请为证明生成和传输预留时间，勿从旧协议恢复暂存的补池提案。若轮换耗时超过一分钟，驱动器记录日志并继续等待工作进程，断连后重建管道。
 
 仍需全员参与，失败时记录剩余量和退避时间。驱动器将一致的提案写入 `<配置名>.driver/pool-<届次>-<新总容量>.cbor`，由操作员按步骤 3 签名提交。驱动器不持有付费账户密钥。终局前继续使用原池。
 
 也可手动补池。
 
-1. 从 `GET /rpc/threshold/pending` 读取 `vetkd_epoch`、`vetkd_capacity`、`vetkd_epoch_remaining_slots`。在没有提取或换届进行的维护窗口内停止占用这组密钥库的驱动器。新容量填累计总数。
+1. 从 `GET /rpc/threshold/pending` 读取 `tkd_epoch`、`tkd_capacity`、`tkd_epoch_remaining_slots`。在没有提取或换届进行的维护窗口内停止占用这组密钥库的驱动器。新容量填累计总数。
 2. 全体在任成员分别使用各自的本地参数运行同一操作。示例把容量从 64 增至 68。
 
 ```sh
 rta-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
   --genesis "$GENESIS" --chain-id "$CHAIN" --validators "$PINS" \
-  --mpc-peers peers.cbor --replenish-vetkd 68 > pool.cbor
+  --mpc-peers peers.cbor --replenish-tkd 68 > pool.cbor
 ```
 
-3. 各节点重新解码快照、检查第一个新增槽、暂存加密候选密钥库，互相确认就绪后才对承诺表签名。中途失败时全员按相同参数重跑，完整的暂存结果可以继续使用。不要同时提交竞争提案。全部成功后选取一份输出，用 `rta-cli tx replenish-vetkd --key operator.json --file pool.cbor --url "$GATEWAY"` 签名提交（兼容 `--cbor-file` 别名；争议证据使用 `rta-cli tx submit-vetkd-dispute --key operator.json --file dispute.cbor --url "$GATEWAY"`）。
+3. 各节点重新解码快照、检查第一个新增槽、暂存加密候选密钥库，互相确认就绪后才对承诺表签名。中途失败时全员按相同参数重跑，完整的暂存结果可以继续使用。不要同时提交竞争提案。全部成功后选取一份输出，用 `rta-cli tx replenish-tkd --key operator.json --file pool.cbor --url "$GATEWAY"` 签名提交（兼容 `--cbor-file` 别名；争议证据使用 `rta-cli tx submit-tkd-dispute --key operator.json --file dispute.cbor --url "$GATEWAY"`）。
 4. 等待终局状态显示新容量，再重启驱动器，核对下一笔回执。worker 按已验证的链上状态比对本地和委员会承诺，一致后才提升暂存密钥库。此前旧库继续有效。每槽独立加密。主密钥库只保留静态材料和叶子摘要。当前锚定窗口最多容纳 4,096 个叶子，须为尚在争议期内的槽位预留空间。过期后在检查点清理槽位，下一次补池再压缩窗口。主密钥累计使用上限独立计算。
 
 ## 证明误差估算
@@ -216,9 +216,9 @@ rta-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 python3 -B scripts/accept_threshold_light.py
 ```
 
-[启动脚本](../scripts/accept_threshold_light.py) 只构建轻量示例 `crates/rta-node/examples/threshold_light.rs` 及其依赖。它使用单个 Cargo 任务、低调度优先级和独立临时目录，清除子进程继承的 `QTN_*` 环境变量。同一工作区只允许一个实例。编译限时 20 分钟，vetKD 与账本用例限时 15 分钟，其余各项限时 4 分钟。
+[启动脚本](../scripts/accept_threshold_light.py) 只构建轻量示例 `crates/rta-node/examples/threshold_light.rs` 及其依赖。它使用单个 Cargo 任务、低调度优先级和独立临时目录，清除子进程继承的 `QTN_*` 环境变量。同一工作区只允许一个实例。编译限时 20 分钟，TKD 与账本用例限时 15 分钟，其余各项限时 4 分钟。
 
-macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并让子进程使用节省内存的分配策略。Linux 默认使用 `--profile dev`，仅对部分依赖启用优化。vetKD 用例按需准备两个扰动槽，分别用独立会话验证争议与后续派生。两种配置均由 Cargo 确认实际可执行文件，执行相同的六项检查，使用相同的资源限制。报告记录构建配置。有缓存时的峰值不能代表冷构建。
+macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并让子进程使用节省内存的分配策略。Linux 默认使用 `--profile dev`，仅对部分依赖启用优化。TKD 用例按需准备两个扰动槽，分别用独立会话验证争议与后续派生。两种配置均由 Cargo 确认实际可执行文件，执行相同的六项检查，使用相同的资源限制。报告记录构建配置。有缓存时的峰值不能代表冷构建。
 
 脚本约每 150 毫秒采样本次进程组的 RSS 总和。开发机和自托管运行器的编译阶段超过 2,000 MiB 即停止。只有 [GitHub 托管运行器](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables)（同时满足 `GITHUB_ACTIONS=true` 和 `RUNNER_ENVIRONMENT=github-hosted`）的编译阈值为 3,072 MiB。所有环境的每项验收运行阈值均为 768 MiB。采样可能错过瞬时峰值，不能限制整机内存。
 
@@ -229,7 +229,7 @@ macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并�
 | 配对 | 生成并验证 `PairSeedDeriveAir` 证明，改动会话后验证失败 |
 | 网络 | 3 个环回子进程模拟 9 名持份者，建立 36 条双向认证连接。两个域均执行 VSS、三元组牺牲检查和带 MAC 校验的打开。核对九份签名、共同转录本与独立插值结果，拒绝篡改 |
 | 重启 | 空密钥库拒绝预留请求。导入带两个槽位的临时主钥分片、完成首次预留并重启后，WAL 拒绝重放相同记录，也拒绝在同一主钥下复用会话 ID、授权序号或同一届次内的物理槽位。三者均未使用过时才接受新记录 |
-| vetKD 与账本 | 门限成对争议证明绑定主密钥用量。参考实现从 2/3 重分享到 3/4，验证主密钥标识、密文 STARK、门槛与轮换前密文的客户端解密。独立的订单用例（`crates/rta-node/examples/threshold_light/ledger.rs`）复用公开密文，检查 3/4 终局证书、独立重放连续 153 个区块、单机状态证明、重复拒绝及到期只退一次 50 Gas |
+| TKD 与账本 | 门限成对争议证明绑定主密钥用量。参考实现从 2/3 重分享到 3/4，验证主密钥标识、密文 STARK、门槛与轮换前密文的客户端解密。独立的订单用例（`crates/rta-node/examples/threshold_light/ledger.rs`）复用公开密文，检查 3/4 终局证书、独立重放连续 153 个区块、单机状态证明、重复拒绝及到期只退一次 50 Gas |
 
 脚本按阶段原子更新 `target/threshold-light/report.json`，记录源码摘要、耗时、内存采样峰值和未覆盖项目。仅当命令退出码为 0 且报告为 `status = passed` 时认可本轮轻量结果。未完成、无法监控、输入中途变化或验证失败都不能记为通过。可单独运行 `python3 -B scripts/test_accept_threshold_light.py` 测试启动脚本的保护措施。
 
@@ -239,7 +239,7 @@ macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并�
 
 各项使用一次性测试材料，彼此独立。九方网络只处理小向量，不生成生产份额。账本模拟时钟推进，没有启动 Simplex 引擎、QMDB 或工作进程交付。报告始终保留 `full_acceptance = false`。生产签名开关、委员会门槛和验证逻辑保持不变。
 
-2026-12-16 在 arm64 macOS 开发机上六项全部通过。复用测试依赖并重新编译示例时，采样峰值为 911 MiB。随后复用示例二进制时，编译阶段峰值为 122 MiB，运行阶段峰值为 689 MiB（vetKD 与账本）。原 dev 配置编译核心库时超过了工作站上限。尚未验证 test 配置下的全新冷构建。
+2026-12-16 在 arm64 macOS 开发机上六项全部通过。复用测试依赖并重新编译示例时，采样峰值为 911 MiB。随后复用示例二进制时，编译阶段峰值为 122 MiB，运行阶段峰值为 689 MiB（TKD 与账本）。原 dev 配置编译核心库时超过了工作站上限。尚未验证 test 配置下的全新冷构建。
 
 ### 专用机器上的全量验证
 
@@ -252,12 +252,12 @@ cargo build --release -j 1 -p rta-node --example threshold_dev_order --example o
 python3 -B scripts/verify_lattice_security.py
 python3 -B scripts/e2e_acme_client.py
 python3 -B scripts/e2e_threshold_nodes.py
-cargo test --release -j 1 --workspace --lib -- --test-threads=1 --nocapture threshold::tests::bind_proofs threshold::tests::sign_and_share vetkd_air::pair::pair_seed vetkd_air::share::vetkd_share
+cargo test --release -j 1 --workspace --lib -- --test-threads=1 --nocapture threshold::tests::bind_proofs threshold::tests::sign_and_share tkd_air::pair::pair_seed tkd_air::share::tkd_share
 ```
 
 ### 专用机器上的多进程验收
 
-**不要在日常工作机上运行以下两项验收。** 旧版同时启动 13 个 vetKD 证明进程，叠加 release 编译时，16 GiB 的测试机发生 watchdog 重启。新版本将折叠矩阵按行摘要，环回仪式固定 `proving_parallelism = 1`，每轮证明后等待全员确认。该限制只控制同时生成证明的人数，无法保证整机内存峰值。`--dev` 每个工作进程同一包最多同时预备四个在线槽。请在独立机器上设置进程组内存预算，一次只运行一个场景，避免同时编译。常规测试默认跳过两个多进程用例。以下命令用于独立验收，修改后的资源峰值尚待实测。
+**不要在日常工作机上运行以下两项验收。** 旧版同时启动 13 个 TKD 证明进程，叠加 release 编译时，16 GiB 的测试机发生 watchdog 重启。新版本将折叠矩阵按行摘要，环回仪式固定 `proving_parallelism = 1`，每轮证明后等待全员确认。该限制只控制同时生成证明的人数，无法保证整机内存峰值。`--dev` 每个工作进程同一包最多同时预备四个在线槽。请在独立机器上设置进程组内存预算，一次只运行一个场景，避免同时编译。常规测试默认跳过两个多进程用例。以下命令用于独立验收，修改后的资源峰值尚待实测。
 
 ```sh
 cargo test --release -j 1 -p rta-node --test threshold_workers -- --ignored --test-threads=1 signed_genesis_self_test_then_real_derivation_and_restart
@@ -269,10 +269,10 @@ cargo test --release -j 1 -p rta-node --test threshold_workers -- --ignored --te
 cargo test --release -j 1 -p rta-node --test threshold_workers -- --ignored --test-threads=1 two_batch_ica_workers_reject_then_release
 ```
 
-停止其他测试后，单独运行密钥生成示例。每次只选一个槽位。下例的 `vetkd` 和可替换的 `ica` 各启动 13 个进程，`root` 启动 16 个。
+停止其他测试后，单独运行密钥生成示例。每次只选一个槽位。下例的 `tkd` 和可替换的 `ica` 各启动 13 个进程，`root` 启动 16 个。
 
 ```sh
-./target/release/examples/offline_ceremony --run-isolated vetkd
+./target/release/examples/offline_ceremony --run-isolated tkd
 ```
 
 `rta-core --serve --dev-single-host-direct-sign --dev` 运行独立的 ACME 模拟器。`rta-validator` 通过 `--genesis <file>` 加载规范编码并经联署的 `PublicGenesis`。`--dev` 仅允许环回地址，单独使用为确定性网络，配合 `--genesis` 可运行 4–63 个验证者的联署测试网。此时创世和新鲜度都使用 `bft_quorum(N)`。共享网络禁止使用模拟器密钥。
@@ -295,22 +295,22 @@ HTTP 状态端在未配置份额的密钥库上报告 `signing_ready: false`，�
 
 ### 主钥额度激活与兼容
 
-签名创世快照可在 `Accounting.vetkd_policy` 中配置 `VetKdPolicy::at_height(h)`。缺省保持旧协议。从 h 开始，每个块首先结算严格超过截止高度的订单，再按真实累计用量和有效订单的剩余尝试次数判断能否激活。截止块仍保留额度。若旧承诺超过余量，暂停新准入。额度足够时当块激活，信标记录也从该块起才带主钥标识。激活后每单占用五次额度，只有授权递增用量。K₀ 的委员会自检仍按原协议执行，维护储备也必须覆盖重试。空种子集合直接结算为弱轮且不占用提取序号，已提交的非空集合仍按原流程处理。
+签名创世快照可在 `Accounting.tkd_policy` 中配置 `TkdPolicy::at_height(h)`。缺省保持旧协议。从 h 开始，每个块首先结算严格超过截止高度的订单，再按真实累计用量和有效订单的剩余尝试次数判断能否激活。截止块仍保留额度。若旧承诺超过余量，暂停新准入。额度足够时当块激活，信标记录也从该块起才带主钥标识。激活后每单占用五次额度，只有授权递增用量。K₀ 的委员会自检仍按原协议执行，维护储备也必须覆盖重试。空种子集合直接结算为弱轮且不占用提取序号，已提交的非空集合仍按原流程处理。
 
-`GLOBAL` 中只新增可选的激活配置及在途、维护计数。独立的 `VK` 额度投影可按 K 验证，恢复时须与全局状态和订单队列相符。有界链上多主密钥目录管理（最多 16 把共享创世 `rho_a` 的在役主密钥）已在 `NS_VETKD_KEY`（`id = [0]` `VetKdDirectorySummary`、`id = [1, K]` `MasterBudget`、`id = [2, K]` `VetKdMasterRecord`）中实现，提供委员会门限签名的 `SystemOp::RegisterVetKdMaster`、`SystemOp::TransitionVetKdMasterStatus`（`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }`）与跨届原子批量交接 `SystemOp::CompleteVetKdBatchHandover`（对应签名端 `rotate_scoped_masters_batch`，在轮换 `kem_dk` 时完整保留 `retention_key` 封装的旧届 `BINDING` 争议凭证）。长周期 UTC 主密钥（`Purpose::UtcLong`，最长 30 年分层脉冲 + 共享重试预留池）按 `"TL2|"` 隔离归档于 `NS_BEACON`，而周期性 `StrongBeacon` 轮次可切至批量一次性门限 RLWE-PKE（`SystemOp::RegisterBeaconPkBatch` / `SubmitEphemeralBeaconSeed` / 1 轮 `SettleEphemeralBeaconRound`），消耗 `0` 次 MP12 陷门主密钥额度。默认仍完整兼容旧版 K₀；全多机自动跨届批量仪式与独立第三方密码学审计仍为主网上线前置门禁。离线研究与基线数据见[验收范围](research/pq-vetkd/README.md)。
+`GLOBAL` 中只新增可选的激活配置及在途、维护计数。独立的 `TKD` 额度投影可按 K 验证，恢复时须与全局状态和订单队列相符。有界链上多主密钥目录管理（最多 16 把共享创世 `rho_a` 的在役主密钥）已在 `NS_TKD_KEY`（`id = [0]` `TkdDirectorySummary`、`id = [1, K]` `MasterBudget`、`id = [2, K]` `TkdMasterRecord`）中实现，提供委员会门限签名的 `SystemOp::RegisterTkdMaster`、`SystemOp::TransitionTkdMasterStatus`（`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }`）与跨届原子批量交接 `SystemOp::CompleteTkdBatchHandover`（对应签名端 `rotate_scoped_masters_batch`，在轮换 `kem_dk` 时完整保留 `retention_key` 封装的旧届 `BINDING` 争议凭证）。长周期 UTC 主密钥（`Purpose::UtcLong`，最长 30 年分层脉冲 + 共享重试预留池）按 `"TL2|"` 隔离归档于 `NS_BEACON`，而周期性 `StrongBeacon` 轮次可切至批量一次性门限 RLWE-PKE（`SystemOp::RegisterBeaconPkBatch` / `SubmitEphemeralBeaconSeed` / 1 轮 `SettleEphemeralBeaconRound`），消耗 `0` 次 MP12 陷门主密钥额度。默认仍完整兼容旧版 K₀；全多机自动跨届批量仪式与独立第三方密码学审计仍为主网上线前置门禁。离线研究与基线数据见[验收范围](research/pq-tkd/README.md)。
 
-交接摘要使用 `QTN-VETKD-BATCH-HANDOVER-V3|`，签名同时覆盖锚点、配对根及各主密钥的新纪元容量。若在途订单释放预留后可满足本次申请，提议过滤会暂缓交易。
+交接摘要使用 `QTN-TKD-BATCH-HANDOVER-V3|`，签名同时覆盖锚点、配对根及各主密钥的新纪元容量。若在途订单释放预留后可满足本次申请，提议过滤会暂缓交易。
 
 ## 已注册主钥的提取订单
 
-Simplex 新交付的 `VetKdDerived` 回执及稳定编码在键 16 保存 K、执行届次、门限、成员数和名册根（子键 1–5）。该上下文进入回执摘要和状态证明。单机直接交付与旧回执省略此字段。变更会影响新交付的共识承诺，验证者应协调升级并保留旧回执对应的认证届次配置。在启用新版创世预算策略（`VetKdPolicy` 键 3 为真）的签名 Simplex 链上，信标优先选择一次性批次，其次选择覆盖当前轮的在役 Beacon 主钥，目录缺口使用 K₀。已有种子或未结提取订单时锁定本轮 MP12 路由。专用种子密文的可选键 7 携带 K，计划额度和届内槽均取自专用钥，可在 K₀ 耗尽后继续结算。批量交接每把在役钥消耗一个维护额度，终身授权数加一，不占用在途订单的预留。
+Simplex 新交付的 `TkdDerived` 回执及稳定编码在键 16 保存 K、执行届次、门限、成员数和名册根（子键 1–5）。该上下文进入回执摘要和状态证明。单机直接交付与旧回执省略此字段。变更会影响新交付的共识承诺，验证者应协调升级并保留旧回执对应的认证届次配置。在启用新版创世预算策略（`TkdPolicy` 键 3 为真）的签名 Simplex 链上，信标优先选择一次性批次，其次选择覆盖当前轮的在役 Beacon 主钥，目录缺口使用 K₀。已有种子或未结提取订单时锁定本轮 MP12 路由。专用种子密文的可选键 7 携带 K，计划额度和届内槽均取自专用钥，可在 K₀ 耗尽后继续结算。批量交接每把在役钥消耗一个维护额度，终身授权数加一，不占用在途订单的预留。
 
 显式签名请求将 K 绑定到订单。预留、授权、过期、交付和重放均使用该钥的认证预算和届内槽号。签名节点从同一终局根核验主钥记录与订单，并核对自己的份额锚点和按 K 分域的成对承诺。符合网格的公共 UTC 脉冲消耗计划额度，长期主钥的重试消耗共享重试池。驱动器按订单报告物理槽余量，终身授权序号跨届延续。旧目录记录可用于离线加密，持有人处理在线提取前须取得该钥的经认证成对承诺。多机创世策略须显式启用预留。
 
 交付后挑战仍在有效期内时，监督进程可向持有人发送 `Job::ProveRetainedDelivery`，并附上已认证的交付锚点、原始份额输入和差值。持有人在同一终局状态根下核验交付、派生决定及原届名册，核对输出摘要，并在回复前再次检查时效。换届后可以取回擦除旧份额前已密封的证明。
 
-冷启动恢复先核对保留的交付绑定，再删除失去引用的争议文件。绑定解码失败或与预留记录不符时，密钥库打开失败，证据文件保留。换届已提交后，`ROTATION_COMMITTED_CLEANUP_PENDING` 表示旧争议输入仍在持久化删除队列。清扫或换届重试先清空队列，再报告就绪。`VETKD_CHUNK_CLEANUP_PENDING` 是无引用槽位分块的日志提示，worker 可在该文件等待删除时完成已终局的换届或补池。`ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED` 表示操作员须重新打开已提交的新届密钥库后才能继续使用。
+冷启动恢复先核对保留的交付绑定，再删除失去引用的争议文件。绑定解码失败或与预留记录不符时，密钥库打开失败，证据文件保留。换届已提交后，`ROTATION_COMMITTED_CLEANUP_PENDING` 表示旧争议输入仍在持久化删除队列。清扫或换届重试先清空队列，再报告就绪。`TKD_CHUNK_CLEANUP_PENDING` 是无引用槽位分块的日志提示，worker 可在该文件等待删除时完成已终局的换届或补池。`ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED` 表示操作员须重新打开已提交的新届密钥库后才能继续使用。
 
-能确定旧绑定的归属时，密钥库将 32 字节的主钥标识写入元数据键 `(123, session_id)`。加载或安装某一代密钥库时，节点从经过认证的届头或密钥生成记录中缓存该标识。旧届头缺少标识时，公开写入接口和冷启动恢复都先根据届号、会话号和槽号匹配 WAL 预留记录，再核对决议。冷启动只需遍历一次回放索引即可处理全部待识别的绑定。其他主钥可以复用会话号，届号或槽号不同就能区分两条预留记录。同一组坐标仍有多个可能的主钥时，恢复返回 `VETKD_LEGACY_BINDING_OWNER_AMBIGUOUS` 并保留证据。
+能确定旧绑定的归属时，密钥库将 32 字节的主钥标识写入元数据键 `(123, session_id)`。加载或安装某一代密钥库时，节点从经过认证的届头或密钥生成记录中缓存该标识。旧届头缺少标识时，公开写入接口和冷启动恢复都先根据届号、会话号和槽号匹配 WAL 预留记录，再核对决议。冷启动只需遍历一次回放索引即可处理全部待识别的绑定。其他主钥可以复用会话号，届号或槽号不同就能区分两条预留记录。同一组坐标仍有多个可能的主钥时，恢复返回 `TKD_LEGACY_BINDING_OWNER_AMBIGUOUS` 并保留证据。
 
 没有按主钥记录 WAL 预留的旧绑定可以单独到期。到期时只删除该项元数据，保留物理槽位和有独立绑定的争议文件。同届争议文件的归属仍不明确时，密钥库会停止删除。

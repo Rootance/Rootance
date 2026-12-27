@@ -1,6 +1,6 @@
 # Rootance · 生态参与主体、治理边界与权责规范
 
-**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [用户指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [用户指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 > **当前状态**：公开测试网前活跃开发基线（基于 `rootance` 仓库实现；内部协议、存储与密钥库格式版本号将在公开测试网启动时统一重置为 `1`）
 > **适用范围**：`Rootance` 多方治理拓扑、链上密码学权责边界，以及接入公共浏览器根证书库（CCADB / Chrome CQRP / Mozilla / Apple）所需的链下法律契约映射。
@@ -12,7 +12,7 @@
 
 Rootance 在同一确定性账本之上衔接**两套截然不同的约束体系**：
 
-1. **链上密码学问责体系（代码刚性执行）**：由受检整数 Simplex BFT 共识（`43-of-64`）、门限格密码委员会（根 CA `11-of-16` / 签发 CA 与 `PQ-vetKD` `9-of-13`）、可归因零知识/主动安全 MPC 争议证明以及独立优先吊销通道确定性执行，无需人工自由裁量。
+1. **链上密码学问责体系（代码刚性执行）**：由受检整数 Simplex BFT 共识（`43-of-64`）、门限格密码委员会（根 CA `11-of-16` / 签发 CA 与 `PQ-TKD` `9-of-13`）、可归因零知识/主动安全 MPC 争议证明以及独立优先吊销通道确定性执行，无需人工自由裁量。
 2. **链下公共 WebPKI 法律与审计体系（法律与审计执行）**：公共浏览器根计划（CCADB / Chrome CQRP）**仅承认具备明确法律责任主体的运营机构（`O=Rootance Authority`）**，受 RFC 3647《证书策略与认证业务声明》（**CP/CPS**）、认证 `FIPS 140-3 Level 3 HSM` 托管及年度 WebTrust / ETSI 审计约束，不会与匿名节点集合建立法律信任关系。
 
 围绕 **Track A（公共 WebPKI 合规根）**与 **Track B（主权原生信任根，率先服务机器间零信任身份与机密密钥派生）**，生态由 **9 大核心参与主体**构成：
@@ -42,7 +42,7 @@ flowchart TB
   Guard -->|"社交恢复背书与透明日志一致性巡检"| OnChain
   Sub -->|"RFC 8555 ACME / EAB 或 COSE_Sign1 授权"| Sponsor
   Sponsor -->|"标准 EAB 批量接入 (无任何链上特权)"| OnChain
-  OnChain -->|"ACME v2 签发 / PQ-vetKD 派生 / 优先通道紧急吊销"| Sub
+  OnChain -->|"ACME v2 签发 / PQ-TKD 派生 / 优先通道紧急吊销"| Sub
   Sub -->|"出示证书与 <1 KB 默克尔证明"| RP
   Arc -->|"历史树证明与独立第三方镜像共签"| RP
 ```
@@ -54,7 +54,7 @@ flowchart TB
 | 参与主体 | 生态角色定位 | 核心权利与职责权限 | 运行与法律刚性义务 | 违约或作恶后果 |
 | :--- | :--- | :--- | :--- | :--- |
 | **1. 信任根基金会**（`Rootance Authority`） | Track A 法定 CA 主体与中立协议维护方 | 代表 `O=Rootance Authority` 对接 CCADB 与各大浏览器根计划 | 维护 RFC 3647 CP/CPS、执行年度 WebTrust/ETSI 审计、零后门私钥 | 浏览器根库撤信；承担合规与审计法律责任 |
-| **2. L2 门限 / HSM 签名节点** | 根/签发 CA 门限签名与 `PQ-vetKD` 份额托管 | 参与 `11-of-16` / `9-of-13` 门限签名与密钥派生 | 认证 HSM / Argon2id 隔离密钥库、WAL 防重放墓碑、28 天退出冷却期 | 可归因 ZK/MPC 故障清退 + Track A SLA 追责 |
+| **2. L2 门限 / HSM 签名节点** | 根/签发 CA 门限签名与 `PQ-TKD` 份额托管 | 参与 `11-of-16` / `9-of-13` 门限签名与密钥派生 | 认证 HSM / Argon2id 隔离密钥库、WAL 防重放墓碑、28 天退出冷却期 | 可归因 ZK/MPC 故障清退 + Track A SLA 追责 |
 | **3. L1 验证者与 dACME 节点** | 区块终局确认与多视角域名控制权核验 | 提议/敲定 Simplex 区块并协同验证 dACME 挑战 | 严守时钟边界（`<= 5 s`）、诚实投票、14 天退出冷却期 | 双签证据隔离清退与验证者集合移除 |
 | **4. MTC 归档与独立镜像共签方** | 全量透明日志归档与 CQRP 第三方见证共签 | 提供 `C2SP mtc-tlog` 瓦片服务与独立 `ML-DSA-44` 镜像共签 | 高可用存储带宽保障与只追加一致性核验 | 移出受信任第三方镜像共签名单 |
 | **5. 企业、EAB 接入方与注册机构（`RA`）** | 标准 RFC 8555 EAB 批量接入与组织（OV/EV）身份核验 | 签发受限 `HS256` EAB 凭据；经准入的 RA 核验组织身份声明 | 组织内部授权与声明审核合规（无任何链上共识特权） | 吊销滥用 EAB 绑定或暂停/撤销违规 RA |
@@ -76,10 +76,10 @@ flowchart TB
 
 ### 3.2 L2 门限密码学与 FIPS HSM 签名节点
 
-跨司法辖区独立运行的持份节点，分别保管根 CA（`11-of-16`）、签发 CA（`9-of-13`）与 `PQ-vetKD`（`9-of-13`）主密钥份额：
+跨司法辖区独立运行的持份节点，分别保管根 CA（`11-of-16`）、签发 CA（`9-of-13`）与 `PQ-TKD`（`9-of-13`）主密钥份额：
 
 - **拒绝盲签**：每个 `rta-signer` 副本均依据已终局的 L1 授权证明在本地独立重构 X.509 / CRL / MTC 待签结构（`local_tbs.rs`），并在发出份额前强制落盘单调 `fsync` WAL 防重放墓碑。
-- **可归因问责与跨届交接**：受 58 次查询 `KoalaBear` STARK 争议证明、28 天退出冷却期以及主网 Track A FIPS 140-3 Level 3 HSM 双人双控 SLA 约束。执行 `PQ-vetKD` 委员会跨届交接时，新旧两届法定人数须共同背书完整在役主密钥集合，并针对每把在役主密钥完成公开自测派生核验后方可退役旧届（签名域标签与解质押保留细则详见 [21 步门限协议规范](threshold-protocol-21.zh-CN.md)）。
+- **可归因问责与跨届交接**：受 58 次查询 `KoalaBear` STARK 争议证明、28 天退出冷却期以及主网 Track A FIPS 140-3 Level 3 HSM 双人双控 SLA 约束。执行 `PQ-TKD` 委员会跨届交接时，新旧两届法定人数须共同背书完整在役主密钥集合，并针对每把在役主密钥完成公开自测派生核验后方可退役旧届（签名域标签与解质押保留细则详见 [21 步门限协议规范](threshold-protocol-21.zh-CN.md)）。
 
 ### 3.3 L1 验证者与多视角 dACME 校验节点
 
@@ -99,11 +99,11 @@ flowchart TB
 
 ### 3.6 账户恢复守护人（`Guardians`）与独立瞭望节点
 
-- **可选社交恢复与外部监督**：账户可通过 `SetGuardianRecovery` 指定单一守护人 `AccountId`，或启用多方/策略保护的恢复机制（48 小时时间锁及高风险 7 天冻结期，详见 [QVSP 参考规范](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)），且不授予日常单方签名权；独立瞭望节点持续校验 `C2SP mtc-tlog` 一致性证明与双层 CRL 刷新状态。
+- **可选社交恢复与外部监督**：账户可通过 `SetGuardianRecovery` 指定单一守护人 `AccountId`，或启用多方/策略保护的恢复机制（48 小时时间锁及高风险 7 天冻结期，详见 [QVSP 参考规范](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)），且不授予日常单方签名权；独立瞭望节点持续校验 `C2SP mtc-tlog` 一致性证明与双层 CRL 刷新状态。
 
 ### 3.7 证书订户与机密原语调用方
 
-- **核心权利与安全义务**：申请符合标准的 X.509 / MTC 证书、开启不可逆后量子锁 `pq_lock`、提取 `PQ-vetKD` 身份密钥，并在私钥疑似泄露时第一时间通过**永不限流的独立优先通道**完成紧急吊销。
+- **核心权利与安全义务**：申请符合标准的 X.509 / MTC 证书、开启不可逆后量子锁 `pq_lock`、提取 `PQ-TKD` 身份密钥，并在私钥疑似泄露时第一时间通过**永不限流的独立优先通道**完成紧急吊销。
 
 ### 3.8 依赖方（`Relying Parties`）与浏览器根库监管方
 
@@ -128,13 +128,13 @@ Rootance 将质押问责与按需启用的治理机制划分为四个清晰层�
 
 1. **签发前门限授权 vs. 签发后透明见证**：L1 验证者先核验 CAA 与域名控制权并敲定区块；L2 门限签名节点在本地独立重构待签结构后方才释放份额；独立镜像共签方对 MTC 检查点完成多方见证后，Track A 客户端方才接受独立证书证明。
 2. **紧急吊销**由网关优先处理。订户通过 `/acme/revoke-cert` 吊销 X.509 证书或 MTC，身份所有者通过 `/pki/iccsa/revoke` 吊销智能体凭证。监控方应分别核对签发 CA 的 CRL、对应轨道的 MTC 吊销状态或身份记录。
-3. **法律合规与密码学去中心化互不越权**：`Rootance Authority` 承担 Track A CP/CPS 法定合规职责，而底层门限数学确保没有任何单一实体、单点故障或受损节点密钥库能够单方伪造根签名或解密 `PQ-vetKD` 密文。
+3. **法律合规与密码学去中心化互不越权**：`Rootance Authority` 承担 Track A CP/CPS 法定合规职责，而底层门限数学确保没有任何单一实体、单点故障或受损节点密钥库能够单方伪造根签名或解密 `PQ-TKD` 密文。
 
 ---
 
 ## 5. 仓库源码与规范核对索引
 
-- 核心共识、双轨 MTC、ACME v2 与 `PQ-vetKD`：[`crates/rta-core/`](../crates/rta-core/README.md)
+- 核心共识、双轨 MTC、ACME v2 与 `PQ-TKD`：[`crates/rta-core/`](../crates/rta-core/README.md)
 - 多机 Simplex BFT、四支柱存储与门限守护进程：[`crates/rta-node/`](../crates/rta-node/README.md)
 - 硬件加速主动安全门限 MPC：[`crates/rta-mpc/`](../crates/rta-mpc/README.md)
 - Plonky3 `KoalaBear` 争议与终局 STARK 证明：[`crates/rta-zk/`](../crates/rta-zk/README.md)

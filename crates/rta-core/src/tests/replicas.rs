@@ -132,10 +132,10 @@ fn test_ts07_poisoned_replica_is_quarantined_and_threshold_signing_recovers() {
     assert!(chain.p2p_cluster.take_faulty_signing_shares().is_empty());
 }
 
-/// vetKD derivation survives unreachable replicas on both paths: the gateway call and the
+/// TKD derivation survives unreachable replicas on both paths: the gateway call and the
 /// on-chain syscall retry under a fresh session id with live replacements.
 #[test]
-fn test_vetkd_derivation_routes_around_unreachable_replicas() {
+fn test_tkd_derivation_routes_around_unreachable_replicas() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x11FE_0002);
     let (mut chain, _) = boot_test_sovereign_chain();
     let proposer = AccountId::GATEWAY_PROPOSER;
@@ -143,26 +143,26 @@ fn test_vetkd_derivation_routes_around_unreachable_replicas() {
     chain
         .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
         .unwrap();
-    let scope = compute_kernel_vetkd_scope("dmsg-vault");
+    let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{}:inbox/1", alice);
-    let threshold = chain.vetkd_mpk.threshold;
+    let threshold = chain.tkd_mpk.threshold;
 
     // 1. Gateway-style derivation: replica 2 belongs to the default quorum.
     with_unreachable_replicas(&mut chain, &[2]);
-    let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"vault secret", &mut rng);
+    let ct = pq_tkd_encrypt(&chain.tkd_mpk, &scope, &identity, b"vault secret", &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
-    let session = crate::p2p_node::GATEWAY_VETKD_SESSION_NAMESPACE | 7;
+    let session = crate::p2p_node::GATEWAY_TKD_SESSION_NAMESPACE | 7;
     let agg = chain
         .p2p_cluster
-        .derive_vetkd_with_live_quorum(session, &scope, &identity, threshold, &ct, &tpk)
+        .derive_tkd_with_live_quorum(session, &scope, &identity, threshold, &ct, &tpk)
         .unwrap();
-    let opened = client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, &agg).unwrap();
+    let opened = client_decrypt_with_tkd_share(&chain.tkd_mpk, &tsk, &ct, &agg).unwrap();
     assert_eq!(opened.as_slice(), b"vault secret");
     assert!(chain.p2p_cluster.suspected_replicas().contains(&2));
 
     // 2. On-chain syscall: replica 4 goes down as well, unknown to the fresh coordinator view.
     with_unreachable_replicas(&mut chain, &[4]);
-    let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"inbox key", &mut rng);
+    let ct = pq_tkd_encrypt(&chain.tkd_mpk, &scope, &identity, b"inbox key", &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let tx = sign_passkey_tx(
         alice,
@@ -178,13 +178,13 @@ fn test_vetkd_derivation_routes_around_unreachable_replicas() {
     );
     chain.produce_and_finalize_block(proposer, vec![tx]).unwrap();
     let blk = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
-    let Some(ThresholdSyscallReceipt::VetKdDerived { aggregated_share, .. }) =
+    let Some(ThresholdSyscallReceipt::TkdDerived { aggregated_share, .. }) =
         blk.delivered_receipts.first()
     else {
-        panic!("expected a VetKdDerived receipt, got {:?}", blk.delivered_receipts);
+        panic!("expected a TkdDerived receipt, got {:?}", blk.delivered_receipts);
     };
     let opened =
-        client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, aggregated_share).unwrap();
+        client_decrypt_with_tkd_share(&chain.tkd_mpk, &tsk, &ct, aggregated_share).unwrap();
     assert_eq!(opened.as_slice(), b"inbox key");
     assert!(chain.p2p_cluster.suspected_replicas().is_superset(&[2, 4].into()));
 }
@@ -271,46 +271,46 @@ fn test_ica_signing_provisions_past_stale_partial_bundles_and_handles_missing_bu
     );
 }
 
-/// On-chain `allocate_call_id` stops strictly below `VETKD_BASE_SESSION_LIMIT` (`2^56`) so
-/// syscall IDs can never overlap `VETKD_RETRY_SHIFT` (`56..=62`), and
-/// `derive_vetkd_with_live_quorum` fast-fails once fewer than `threshold` replicas remain.
+/// On-chain `allocate_call_id` stops strictly below `TKD_BASE_SESSION_LIMIT` (`2^56`) so
+/// syscall IDs can never overlap `TKD_RETRY_SHIFT` (`56..=62`), and
+/// `derive_tkd_with_live_quorum` fast-fails once fewer than `threshold` replicas remain.
 #[test]
-fn test_vetkd_session_and_call_id_reject_retry_bit_overlap() {
+fn test_tkd_session_and_call_id_reject_retry_bit_overlap() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x5E55_0001);
     let (mut chain, _) = boot_test_sovereign_chain();
     let proposer = AccountId::GATEWAY_PROPOSER;
     let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
     chain.faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000).unwrap();
 
-    let scope = compute_kernel_vetkd_scope("dmsg-vault");
+    let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{}:inbox/1", alice);
-    let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"secret", &mut rng);
+    let ct = pq_tkd_encrypt(&chain.tkd_mpk, &scope, &identity, b"secret", &mut rng);
     let (tpk, _) = generate_transport_keypair(&mut rng);
 
-    // Retry-bit overlap rejected directly on `derive_vetkd_with_live_quorum`.
+    // Retry-bit overlap rejected directly on `derive_tkd_with_live_quorum`.
     for bad in [
-        crate::p2p_node::VETKD_BASE_SESSION_LIMIT,
-        crate::p2p_node::GATEWAY_VETKD_SESSION_NAMESPACE | crate::p2p_node::VETKD_BASE_SESSION_LIMIT,
+        crate::p2p_node::TKD_BASE_SESSION_LIMIT,
+        crate::p2p_node::GATEWAY_TKD_SESSION_NAMESPACE | crate::p2p_node::TKD_BASE_SESSION_LIMIT,
     ] {
         let err = chain
             .p2p_cluster
-            .derive_vetkd_with_live_quorum(bad, &scope, &identity, chain.vetkd_mpk.threshold, &ct, &tpk)
+            .derive_tkd_with_live_quorum(bad, &scope, &identity, chain.tkd_mpk.threshold, &ct, &tpk)
             .unwrap_err();
         assert!(err.contains("overlaps the retry bits"), "{err}");
     }
 
-    // With 5 of 13 replicas down in the initial quorum `1..=9`, `derive_vetkd_with_live_quorum`
+    // With 5 of 13 replicas down in the initial quorum `1..=9`, `derive_tkd_with_live_quorum`
     // fast-fails after 1 attempt rather than burning all 5 retry slots on known-dead nodes.
     with_unreachable_replicas(&mut chain, &[1, 2, 3, 4, 5]);
     let err = chain
         .p2p_cluster
-        .derive_vetkd_with_live_quorum(42, &scope, &identity, chain.vetkd_mpk.threshold, &ct, &tpk)
+        .derive_tkd_with_live_quorum(42, &scope, &identity, chain.tkd_mpk.threshold, &ct, &tpk)
         .unwrap_err();
-    assert!(err.contains("VETKD_QUORUM_UNREACHABLE") && err.contains("after 1 attempts"), "{err}");
+    assert!(err.contains("TKD_QUORUM_UNREACHABLE") && err.contains("after 1 attempts"), "{err}");
 
     // On-chain `CallAppVaultDerive` fails pre-finality at `next_call_id == 2^56`.
     let mut snap = chain.export_ledger_snapshot();
-    snap.next_call_id = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;
+    snap.next_call_id = crate::p2p_node::TKD_BASE_SESSION_LIMIT;
     chain.restore_ledger_snapshot(snap).unwrap();
     let tx = sign_passkey_tx(
         alice,

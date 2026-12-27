@@ -1,6 +1,6 @@
 # Merkle Tree Certificates (`MTC`): Sub-Kilobyte Post-Quantum TLS
 
-> **Language**: English | [简体中文](merkle-tree-certificates.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-vetKD Guide](pq-vetkd.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
+> **Language**: English | [简体中文](merkle-tree-certificates.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-TKD Guide](pq-tkd.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
 
 This guide explains **Merkle Tree Certificates (`MTC`)** — how Rootance implements the **IETF PLANTS** architecture (`draft-ietf-plants-merkle-tree-certs-09`) and **`C2SP tlog-tiles`** to shrink post-quantum HTTPS certificates from bulky `15–25 KB` signature chains down to **under `1 KB` of proof bytes** verified in **under `2 microseconds`**. It is written for web engineers, SREs, and general technical readers.
 

@@ -71,7 +71,7 @@ impl Network {
             epoch,
             number,
             roster_root: Self::root(&peers)?,
-            width: if slot == Slot::VetKd { 2 } else { 4 },
+            width: if slot == Slot::Tkd { 2 } else { 4 },
             proving_parallelism: if parallel {
                 participants.len() as u8
             } else {
@@ -127,11 +127,11 @@ impl Network {
                 if p.participants.len() < required || p.participants.len() > full_n {
                     return Err("ceremony participants below committee threshold".into());
                 }
-                if p.slot == rta_core::committee::ThresholdKeySlot::VetKd {
+                if p.slot == rta_core::committee::ThresholdKeySlot::Tkd {
                     let max_len = if p.width == 2 {
                         rta_core::committee::MAX_COMMITTEE_MEMBERS
                     } else {
-                        rta_core::pq_vetkd::MAX_VETKD_THRESHOLD
+                        rta_core::pq_tkd::MAX_TKD_THRESHOLD
                     };
                     if p.participants.len() > max_len
                         || p.participants[0] == 0
@@ -401,7 +401,7 @@ type SessionInboxMap = std::sync::Mutex<BTreeMap<Hash, SessionInboxEntry>>;
 
 /// Process-local session multiplexer sharing a single `TcpListener` per `SocketAddr`, routing
 /// incoming MPC connections by 68-byte `[session (32B) || peer_id (4B) || nonce (32B)]` hello so
-/// background perturbation-pool refills, `PrepareSampleG`, and live `RunVetKdSampleG` execute
+/// background perturbation-pool refills, `PrepareSampleG`, and live `RunTkdSampleG` execute
 /// concurrently on the pinned endpoint without port conflicts or session cross-talk.
 pub(crate) struct SharedSessionAcceptor {
     addr: SocketAddr,
@@ -636,7 +636,7 @@ impl Mesh {
                 Ok((
                     id,
                     hash(
-                        "VetKdPrepareSeed",
+                        "TkdPrepareSeed",
                         &(
                             Id::new(self.session),
                             self.id.min(id),
@@ -1096,7 +1096,7 @@ impl Drop for StoredKey {
 impl StoredKey {
     /// Local testnet fixtures install the epoch-one openings directly. Use
     /// the already verified genesis roster and its actual transcript pin.
-    pub(crate) fn dev_vetkd(
+    pub(crate) fn dev_tkd(
         genesis: &crate::consensus_node::GenesisTemplate,
         transcript_root: Id,
     ) -> Result<Self, String> {
@@ -1104,12 +1104,12 @@ impl StoredKey {
         let (_, state) = snapshot
             .committee_epochs
             .iter()
-            .find(|(slot, _)| *slot == Slot::VetKd)
-            .ok_or("missing genesis vetKD roster")?;
+            .find(|(slot, _)| *slot == Slot::Tkd)
+            .ok_or("missing genesis TKD roster")?;
         let regs: BTreeMap<_, _> = snapshot.l2_signers.iter().map(|(id, r)| (*id, r)).collect();
         let mut roster = BTreeMap::new();
         for (&id, account) in &state.members {
-            let reg = regs.get(account).ok_or("unregistered genesis vetKD peer")?;
+            let reg = regs.get(account).ok_or("unregistered genesis TKD peer")?;
             let transport = state.transport_keys.get(&id).unwrap_or(&reg.kem_ek);
             roster.insert(
                 id,
@@ -1118,10 +1118,10 @@ impl StoredKey {
         }
         Ok(Self {
             chain: genesis.chain_id.clone(),
-            key_id: Id::new(genesis.vetkd_mpk.master_key_id()?),
+            key_id: Id::new(genesis.tkd_mpk.master_key_id()?),
             transcript_root,
             roster,
-            rho: genesis.vetkd_mpk.rho_a,
+            rho: genesis.tkd_mpk.rho_a,
             full: Vec::new(),
             output: Id::new(hash(
                 "CommitteeKeys",
@@ -1196,7 +1196,7 @@ impl StoredKey {
         slot: Slot,
         epoch: u64,
     ) -> Result<Box<PqKeyTranscript>, String> {
-        if slot == Slot::VetKd
+        if slot == Slot::Tkd
             || self.full.len() != K * 256
             || self.full.iter().any(|&x| x >= rta_core::ring::Q as u32)
         {
@@ -1346,8 +1346,8 @@ impl Network {
         // No round, private input or plan vote precedes the durable start.
         v.record_authorized(start).await?;
         let keys = self.peers.iter().map(|(&i, p)| (i, *p.auth)).collect();
-        let actor = if plan.slot == Slot::VetKd {
-            LocalMpcParticipant::new_vetkd(
+        let actor = if plan.slot == Slot::Tkd {
+            LocalMpcParticipant::new_tkd(
                 node,
                 required,
                 session,
@@ -1404,7 +1404,7 @@ impl Network {
                     let id = Id::new(hash("IssuerKey", &public)?);
                     (public, id, Id::new(tr.rho), full)
                 }
-                KeyOutput::VetKd(m) => (
+                KeyOutput::Tkd(m) => (
                     ByteBuf::from(cbor2::to_canonical_vec(&m).map_err(|e| e.to_string())?),
                     Id::new(m.master_key_id()?),
                     m.rho_a,
@@ -1413,9 +1413,9 @@ impl Network {
             };
             let mut data = v.data.clone();
             data.share_coeffs = std::mem::take(&mut result.share.coeffs);
-            if !result.vetkd_vault_bytes.is_empty() {
-                data.vetkd_mp12_payload =
-                    Some(ByteBuf::from(std::mem::take(&mut *result.vetkd_vault_bytes)));
+            if !result.tkd_vault_bytes.is_empty() {
+                data.tkd_mp12_payload =
+                    Some(ByteBuf::from(std::mem::take(&mut *result.tkd_vault_bytes)));
             }
             data.share_salt = Id::new(result.share.salt);
             data.pairwise_seeds = result
@@ -1496,7 +1496,7 @@ impl<E: Context> IsolatedSignerVault<E> {
             registrations: &regs,
         }
         .root()?;
-        if slot == Slot::VetKd {
+        if slot == Slot::Tkd {
             rta_core::threshold::Roster {
                 state,
                 registrations: &regs,
@@ -1515,8 +1515,8 @@ impl<E: Context> IsolatedSignerVault<E> {
             || state.threshold != local.threshold()
             || state.pending_reshare.is_some()
             || state.members.len() != local.roster.len()
-            || slot == Slot::VetKd
-                && (g.anchor.vetkd_mpk.master_key_id()? != *local.key_id
+            || slot == Slot::Tkd
+                && (g.anchor.tkd_mpk.master_key_id()? != *local.key_id
                     || state.pair_versions.len()
                         != state
                             .members
@@ -1874,7 +1874,7 @@ mod tests {
             let socket = TcpListener::bind("127.0.0.1:0").unwrap();
             let v = SignerVaultData::generate_fresh(
                 node,
-                Slot::VetKd,
+                Slot::Tkd,
                 1,
                 vec![],
                 vec![],
@@ -1893,10 +1893,10 @@ mod tests {
             vaults.push(v);
         }
         let net_a =
-            Network::presign("mux-test".into(), Slot::VetKd, Id::new([0xA1; 32]), 1, 1, peers.clone())
+            Network::presign("mux-test".into(), Slot::Tkd, Id::new([0xA1; 32]), 1, 1, peers.clone())
                 .unwrap();
         let net_b =
-            Network::presign("mux-test".into(), Slot::VetKd, Id::new([0xB2; 32]), 1, 2, peers)
+            Network::presign("mux-test".into(), Slot::Tkd, Id::new([0xB2; 32]), 1, 2, peers)
                 .unwrap();
         let sess_a = [0x11; 32];
         let sess_b = [0x22; 32];

@@ -21,15 +21,15 @@
 //!    into `prev_transcript_digest`. Authenticated Mesh connections bind this
 //!    digest as associated data. The relayed transport signs each message.
 //! 3. **Exact Quorum Enforcement (`R2-VK-04`)**:
-//!    `sample_g_draws = 1` at `VETKD_SIGMA_G = 150` (`> 148`-bit rounding smoothing via `BQ_MATRIX`),
+//!    `sample_g_draws = 1` at `TKD_SIGMA_G = 150` (`> 148`-bit rounding smoothing via `BQ_MATRIX`),
 //!    and every session enforces `|S| == mpk.threshold`.
 
-use crate::pq_vetkd::{
-    add_mp12, box_array, canonicalize_sample_g_signers, compute_vetkd_delta_z_digest,
+use crate::pq_tkd::{
+    add_mp12, box_array, canonicalize_sample_g_signers, compute_tkd_delta_z_digest,
     hash_identity_to_syndrome_mp12, mul_fast_mp12, pack_poly_slice_mp12_30,
-    unpack_poly_vec_mp12_30, Mp12ReplicaPerturbationSlot, PolyMp12, ReplicaVetKdShare, MP12_N,
-    Q_MP12, VETKD_DELTA_Z_PACKED_BYTES, VETKD_GADGET_DIGITS, VETKD_K_MP12, VETKD_M1_MP12,
-    VETKD_RESHARE_SELFTEST_SLOT_ID,
+    unpack_poly_vec_mp12_30, Mp12ReplicaPerturbationSlot, PolyMp12, ReplicaTkdShare, MP12_N,
+    Q_MP12, TKD_DELTA_Z_PACKED_BYTES, TKD_GADGET_DIGITS, TKD_K_MP12, TKD_M1_MP12,
+    TKD_RESHARE_SELFTEST_SLOT_ID,
 };
 use crate::ring::{os_seeded_rng, PK_BYTES};
 use crate::shamir::NodeId;
@@ -96,23 +96,23 @@ const FOLD_INV_1024: u32 = 1_072_431_361;
 const FOLD_INV_2048: u32 = 1_072_955_521;
 
 /// Number of `w` syndrome scalars (`6 * 256 = 1,536`).
-const NUM_W: usize = VETKD_K_MP12 * MP12_N;
+const NUM_W: usize = TKD_K_MP12 * MP12_N;
 /// Oversampled uniform mask candidates for `w` (`1,536 + 48`, failure prob `< 2^{-250}`).
 const NUM_M_CAND: usize = NUM_W + 48;
 /// Number of `y` rounding scalars (`30 * 256 = 7,680`).
-const NUM_Y: usize = VETKD_M1_MP12 * MP12_N;
+const NUM_Y: usize = TKD_M1_MP12 * MP12_N;
 /// Oversampled uniform mask candidates for `y` (`7,680 + 96`, failure prob `< 2^{-300}`).
 const NUM_S_CAND: usize = NUM_Y + 96;
 const TOTAL_MASK_CANDS: usize = NUM_M_CAND + NUM_S_CAND;
 
-const SAMPLEG_ROUND_SIG_CTX: &[u8] = b"QTN-VETKD-OBLIVIOUS-SAMPLEG-ROUND-V5";
+const SAMPLEG_ROUND_SIG_CTX: &[u8] = b"QTN-TKD-OBLIVIOUS-SAMPLEG-ROUND-V5";
 
 #[inline]
 pub fn signed_to_mp12_i64(v: i64) -> u32 {
     v.rem_euclid(Q_MP12 as i64) as u32
 }
 
-pub const MAX_VETKD_MPC_PACKET_SCALARS: usize = 262_144;
+pub const MAX_TKD_MPC_PACKET_SCALARS: usize = 262_144;
 
 // Budget 16 MiB for all parties' scalar data, leaving 2 MiB for the
 // envelopes, signatures and CBOR in an 18 MiB worker frame. A double-random
@@ -125,7 +125,7 @@ fn round_scalar_limit(t: usize, f: usize) -> usize {
 
 #[test]
 fn sample_g_round_budget_covers_all_quorums() {
-    for t in 2..=crate::pq_vetkd::MAX_VETKD_THRESHOLD {
+    for t in 2..=crate::pq_tkd::MAX_TKD_THRESHOLD {
         let f = (t - 1) / 2;
         let limit = round_scalar_limit(t, f);
         assert!(limit > 0);
@@ -413,9 +413,9 @@ pub fn sqrt_canonical_mp12(a: u32) -> Option<u32> {
 
 /// Samples one slot's oblivious Q12 Gaussian `r_g ∈ R^{30}` (`30 x 256` signed scalars in mod `Q_MP12`)
 /// using `CBD_8 + 6-bit uniform dither` (`sample_g_draws = 1`) and [`OBLIVIOUS_RG_L_Q12`] (`R2-VK-01`).
-pub fn sample_oblivious_rg_q12_polys<R: Rng>(rng: &mut R) -> Box<[[u32; MP12_N]; VETKD_M1_MP12]> {
-    let mut out: Box<[[u32; MP12_N]; VETKD_M1_MP12]> = box_array([0u32; MP12_N]);
-    for row in 0..VETKD_K_MP12 {
+pub fn sample_oblivious_rg_q12_polys<R: Rng>(rng: &mut R) -> Box<[[u32; MP12_N]; TKD_M1_MP12]> {
+    let mut out: Box<[[u32; MP12_N]; TKD_M1_MP12]> = box_array([0u32; MP12_N]);
+    for row in 0..TKD_K_MP12 {
         for m in 0..MP12_N {
             let mut xi = [0i32; 5];
             for k in 0..5 {
@@ -424,12 +424,12 @@ pub fn sample_oblivious_rg_q12_polys<R: Rng>(rng: &mut R) -> Box<[[u32; MP12_N];
                 let cbd8 = (r16.count_ones() as i32) - 8;
                 xi[k] = 128 * cbd8 + (2 * (r6 as i32) - 63);
             }
-            for d in 0..VETKD_GADGET_DIGITS {
+            for d in 0..TKD_GADGET_DIGITS {
                 let mut acc = 0i64;
                 for k in 0..=d {
                     acc += (OBLIVIOUS_RG_L_Q12[d][k] as i64) * (xi[k] as i64);
                 }
-                out[row * VETKD_GADGET_DIGITS + d][m] = signed_to_mp12_i64(acc);
+                out[row * TKD_GADGET_DIGITS + d][m] = signed_to_mp12_i64(acc);
             }
         }
     }
@@ -481,7 +481,7 @@ pub struct SampleGEnvelope {
 
 /// Authenticated round message for Oblivious Active-Secure `SampleG` (`R2-VK-01`, `V03`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdSampleGRoundMsg {
+pub struct TkdSampleGRoundMsg {
     #[cbor(key = 1)]
     pub sender_id: NodeId,
     #[cbor(key = 2)]
@@ -502,7 +502,7 @@ pub struct VetKdSampleGRoundMsg {
     pub auth_sig: ByteBuf,
 }
 
-impl VetKdSampleGRoundMsg {
+impl TkdSampleGRoundMsg {
     /// All recipients see the same commitments. Only the addressed envelope
     /// carries ciphertext, including in the local loopback packet.
     pub fn for_recipient(&self, recipient: NodeId) -> Self {
@@ -541,7 +541,7 @@ impl VetKdSampleGRoundMsg {
 
     pub fn canonical_body_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-VETKD-OBL-SAMPLEG-MSG-V5|");
+        h.update(b"QTN-TKD-OBL-SAMPLEG-MSG-V5|");
         h.update(self.sender_id.to_be_bytes());
         h.update(self.round.to_be_bytes());
         h.update(self.epoch.to_be_bytes());
@@ -579,7 +579,7 @@ impl VetKdSampleGRoundMsg {
         let digest = self.canonical_body_digest();
         if !pk.verify(&digest, &sig, SAMPLEG_ROUND_SIG_CTX) {
             return Err(format!(
-                "VETKD_SAMPLEG_ROUND_SIG_INVALID: sender={} round={}",
+                "TKD_SAMPLEG_ROUND_SIG_INVALID: sender={} round={}",
                 self.sender_id, self.round
             ));
         }
@@ -592,13 +592,13 @@ pub fn chain_sample_g_round_transcript(
     prev: &[u8; 32],
     round: u16,
     sorted_signers: &[NodeId],
-    msgs: &BTreeMap<NodeId, &VetKdSampleGRoundMsg>,
+    msgs: &BTreeMap<NodeId, &TkdSampleGRoundMsg>,
 ) -> Result<[u8; 32], String> {
     if msgs.len() != sorted_signers.len() {
         return Err("SAMPLEG_ROUND_MSG_COUNT_MISMATCH".into());
     }
     let mut h = Sha3_256::new();
-    h.update(b"QTN-VETKD-OBL-SAMPLEG-CHAIN-V5|");
+    h.update(b"QTN-TKD-OBL-SAMPLEG-CHAIN-V5|");
     h.update(prev);
     h.update(round.to_be_bytes());
     for &id in sorted_signers {
@@ -620,7 +620,7 @@ pub fn chain_sample_g_round_transcript(
 #[derive(Clone, Debug)]
 pub enum ObliviousSampleGStepOut {
     /// Protocol requires another round; send this message to all peers (with private envelopes routed).
-    NextRound(VetKdSampleGRoundMsg),
+    NextRound(TkdSampleGRoundMsg),
     /// Active check passed and `Delta = z - b_slot mod Q_MP12` (`28,800 B`) is verified & complete!
     Done {
         delta_z_packed: Vec<u8>,
@@ -870,7 +870,7 @@ where
 
     fn next_round(&mut self) -> Result<u16, String> {
         let r = self.round;
-        self.round = r.checked_add(1).ok_or("VETKD_MPC_ROUND_OVERFLOW")?;
+        self.round = r.checked_add(1).ok_or("TKD_MPC_ROUND_OVERFLOW")?;
         Ok(r)
     }
 
@@ -885,7 +885,7 @@ where
         let t = self.signers.len();
         let f = self.f;
         let limit = if self.direct {
-            (MAX_VETKD_MPC_PACKET_SCALARS / 2) * (t - f)
+            (MAX_TKD_MPC_PACKET_SCALARS / 2) * (t - f)
         } else {
             round_scalar_limit(t, f)
         };
@@ -1127,7 +1127,7 @@ where
             return Ok(Zeroizing::new(Vec::new()));
         }
         let limit = if self.direct {
-            MAX_VETKD_MPC_PACKET_SCALARS
+            MAX_TKD_MPC_PACKET_SCALARS
         } else {
             self.scalar_limit
         };
@@ -1142,9 +1142,9 @@ where
         let t = self.signers.len();
         let in_basis = self.my_pos < self.basis_len;
 
-        // Over direct authenticated Mesh links (`n <= MAX_VETKD_MPC_PACKET_SCALARS`), broadcast
+        // Over direct authenticated Mesh links (`n <= MAX_TKD_MPC_PACKET_SCALARS`), broadcast
         // the masked DN07 residuals in 1 single round without a 2-hop multi-king relay.
-        if self.direct && n <= MAX_VETKD_MPC_PACKET_SCALARS {
+        if self.direct && n <= MAX_TKD_MPC_PACKET_SCALARS {
             // An even quorum has one extra recipient beyond the 2f+1
             // interpolation basis. It participates but sends no evaluation.
             let payload = if in_basis {
@@ -1660,7 +1660,7 @@ where
             if fold_step == 0 {
                 drop(core::mem::take(&mut shared_y));
             }
-            fold_step = fold_step.checked_add(1).ok_or("VETKD_MPC_FOLD_OVERFLOW")?;
+            fold_step = fold_step.checked_add(1).ok_or("TKD_MPC_FOLD_OVERFLOW")?;
         }
 
         let mut final_ab = Vec::with_capacity(2 * MP12_ACTIVE_CHECK_LANES);
@@ -1919,11 +1919,11 @@ where
             let rg_bits_slice =
                 &rg_all_slice[slot_idx * rg_bits_per_slot..(slot_idx + 1) * rg_bits_per_slot];
             let mut rg_q12_share = Zeroizing::new(vec![0u32; NUM_Y]);
-            for r in 0..VETKD_K_MP12 {
+            for r in 0..TKD_K_MP12 {
                 for coeff in 0..MP12_N {
                     let mut xi = [0u32; 5];
                     for k in 0..5 {
-                        let y_idx = (r * VETKD_GADGET_DIGITS + k) * MP12_N + coeff;
+                        let y_idx = (r * TKD_GADGET_DIGITS + k) * MP12_N + coeff;
                         let b_off = y_idx * RG_OBLIVIOUS_BITS_PER_COORD;
                         let mut pop16 = 0u32;
                         for j in 0..16 {
@@ -1939,8 +1939,8 @@ where
                         let term = add_mp12(mul_fast_mp12(128, pop16), add_mp12(u6, u6));
                         xi[k] = add_mp12(term, neg_1087);
                     }
-                    for d in 0..VETKD_GADGET_DIGITS {
-                        let y_idx = (r * VETKD_GADGET_DIGITS + d) * MP12_N + coeff;
+                    for d in 0..TKD_GADGET_DIGITS {
+                        let y_idx = (r * TKD_GADGET_DIGITS + d) * MP12_N + coeff;
                         let mut rg_val = 0u32;
                         for k in 0..=d {
                             let l_dk = OBLIVIOUS_RG_L_Q12[d][k];
@@ -2028,7 +2028,7 @@ where
     pub fn execute_oblivious_sample_g(
         &mut self,
         slot: &Mp12ReplicaPerturbationSlot,
-        u_id: &[PolyMp12; VETKD_K_MP12],
+        u_id: &[PolyMp12; TKD_K_MP12],
     ) -> Result<(Vec<u8>, [u8; 32]), String> {
         self.execute_prepared(slot, u_id, None)
     }
@@ -2036,15 +2036,15 @@ where
     fn execute_prepared(
         &mut self,
         slot: &Mp12ReplicaPerturbationSlot,
-        u_id: &[PolyMp12; VETKD_K_MP12],
+        u_id: &[PolyMp12; TKD_K_MP12],
         prepared: Option<PreparedSampleG>,
     ) -> Result<(Vec<u8>, [u8; 32]), String> {
         let v_off_share_vec = Zeroizing::new(unpack_poly_vec_mp12_30(
             &slot.v_off_share_packed,
-            VETKD_K_MP12,
+            TKD_K_MP12,
         )?);
         let mut w_share = Zeroizing::new(Vec::with_capacity(NUM_W));
-        for r in 0..VETKD_K_MP12 {
+        for r in 0..TKD_K_MP12 {
             for m in 0..MP12_N {
                 w_share.push(sub_mp12(u_id[r].0[m], v_off_share_vec[r].0[m]));
             }
@@ -2088,7 +2088,7 @@ where
         let mut v_share = Zeroizing::new(vec![0u32; NUM_Y]);
         let mut m_val_share = Zeroizing::new(vec![0u32; NUM_Y]);
         let offset_const = 2048u32 + (1u32 << 17);
-        for r in 0..VETKD_K_MP12 {
+        for r in 0..TKD_K_MP12 {
             for coeff in 0..MP12_N {
                 let w_idx = r * MP12_N + coeff;
                 let vs: [u32; 5] = core::array::from_fn(|d| w_digits[d * NUM_W + w_idx]);
@@ -2101,8 +2101,8 @@ where
                 let c4 = pair(v3, v4);
                 let cs = [c0, c1, c2, c3, c4];
 
-                for d in 0..VETKD_GADGET_DIGITS {
-                    let col = r * VETKD_GADGET_DIGITS + d;
+                for d in 0..TKD_GADGET_DIGITS {
+                    let col = r * TKD_GADGET_DIGITS + d;
                     let y_idx = col * MP12_N + coeff;
                     v_share[y_idx] = vs[d];
                     let rg_val = rg_q12_share[y_idx];
@@ -2125,13 +2125,13 @@ where
 
         // 6. Compute `[z] = [v] + B_q * [y]` and `[\Delta] = [z] - [b_slot] mod Q_MP12` (0 muls!):
         let mut delta_share = Zeroizing::new(vec![0u32; NUM_Y]);
-        for r in 0..VETKD_K_MP12 {
+        for r in 0..TKD_K_MP12 {
             for coeff in 0..MP12_N {
                 let ys: [u32; 5] = core::array::from_fn(|k| {
-                    y_share[(r * VETKD_GADGET_DIGITS + k) * MP12_N + coeff]
+                    y_share[(r * TKD_GADGET_DIGITS + k) * MP12_N + coeff]
                 });
-                for d in 0..VETKD_GADGET_DIGITS {
-                    let col = r * VETKD_GADGET_DIGITS + d;
+                for d in 0..TKD_GADGET_DIGITS {
+                    let col = r * TKD_GADGET_DIGITS + d;
                     let idx = col * MP12_N + coeff;
                     let mut z_val = v_share[idx];
                     for k in 0..5 {
@@ -2152,17 +2152,17 @@ where
 
         // G * Delta should already be public. Open only the zero residual
         // against the slot's public masked offset, never z or its shares.
-        let offsets = unpack_poly_vec_mp12_30(&slot.v_off_packed, 2 * VETKD_K_MP12)?;
+        let offsets = unpack_poly_vec_mp12_30(&slot.v_off_packed, 2 * TKD_K_MP12)?;
         let mut residual = Zeroizing::new(Vec::with_capacity(NUM_W));
-        for r in 0..VETKD_K_MP12 {
+        for r in 0..TKD_K_MP12 {
             for m in 0..MP12_N {
                 let mut value = sub_mp12(offsets[r].0[m], u_id[r].0[m]);
-                for j in 0..VETKD_GADGET_DIGITS {
+                for j in 0..TKD_GADGET_DIGITS {
                     value = add_mp12(
                         value,
                         mul_fast_mp12(
                             1 << (6 * j),
-                            delta_share[(r * VETKD_GADGET_DIGITS + j) * MP12_N + m],
+                            delta_share[(r * TKD_GADGET_DIGITS + j) * MP12_N + m],
                         ),
                     );
                 }
@@ -2171,28 +2171,28 @@ where
         }
         let z_ok = self.open_degree_f(&residual)?.into_iter().all(|v| v == 0);
         if !z_ok {
-            return Err("VETKD_DELTA_Z_SYNDROME_MISMATCH".into());
+            return Err("TKD_DELTA_Z_SYNDROME_MISMATCH".into());
         }
 
         // 8. Open `\Delta = (z - b_slot) mod Q_MP12` with full degree-`f` RS verification across all `t` signers!
         let delta_opened = self.open_degree_f(&delta_share)?;
-        let mut delta_polys = Vec::with_capacity(VETKD_M1_MP12);
-        for col in 0..VETKD_M1_MP12 {
+        let mut delta_polys = Vec::with_capacity(TKD_M1_MP12);
+        for col in 0..TKD_M1_MP12 {
             let mut arr = [0u32; MP12_N];
             arr.copy_from_slice(&delta_opened[col * MP12_N..(col + 1) * MP12_N]);
             delta_polys.push(PolyMp12(arr));
         }
         let packed = pack_poly_slice_mp12_30(&delta_polys);
-        debug_assert_eq!(packed.len(), VETKD_DELTA_Z_PACKED_BYTES);
-        let digest = compute_vetkd_delta_z_digest(&packed);
+        debug_assert_eq!(packed.len(), TKD_DELTA_Z_PACKED_BYTES);
+        let digest = compute_tkd_delta_z_digest(&packed);
         Ok((packed, digest))
     }
 }
 
-/// Encrypts per-peer payloads into pairwise AEAD envelopes and wraps them into a [`VetKdSampleGRoundMsg`].
+/// Encrypts per-peer payloads into pairwise AEAD envelopes and wraps them into a [`TkdSampleGRoundMsg`].
 #[allow(clippy::too_many_arguments)]
 fn seal_sample_g_round_msg(
-    rep: &ReplicaVetKdShare,
+    rep: &ReplicaTkdShare,
     self_seed: &[u8; 32],
     session_id: u64,
     slot_id: u64,
@@ -2201,7 +2201,7 @@ fn seal_sample_g_round_msg(
     broadcast_payload: Vec<u8>,
     private_plaintexts: BTreeMap<NodeId, Vec<u8>>,
     auth_sk_bytes: Option<&ml_dsa_65::PrivateKey>,
-) -> Result<VetKdSampleGRoundMsg, String> {
+) -> Result<TkdSampleGRoundMsg, String> {
     let mut private_envelopes = BTreeMap::new();
     for (rid, mut pt) in private_plaintexts {
         let pair_seed = if rid == rep.node_id {
@@ -2237,7 +2237,7 @@ fn seal_sample_g_round_msg(
             },
         );
     }
-    let mut msg = VetKdSampleGRoundMsg {
+    let mut msg = TkdSampleGRoundMsg {
         sender_id: rep.node_id,
         round,
         epoch: rep.epoch,
@@ -2258,17 +2258,17 @@ fn seal_sample_g_round_msg(
 /// envelopes addressed to `rep.node_id` from a completed round's incoming messages.
 #[allow(clippy::too_many_arguments)]
 fn open_sample_g_round_msgs(
-    rep: &ReplicaVetKdShare,
+    rep: &ReplicaTkdShare,
     self_seed: &[u8; 32],
     sorted_signers: &[NodeId],
     session_id: u64,
     slot_id: u64,
     round: u16,
     prev_transcript_digest: &[u8; 32],
-    incoming: &[VetKdSampleGRoundMsg],
+    incoming: &[TkdSampleGRoundMsg],
     peer_auth_pks: Option<&BTreeMap<NodeId, ml_dsa_65::PublicKey>>,
 ) -> Result<(Vec<(NodeId, Vec<u8>)>, BTreeMap<NodeId, Vec<u8>>, [u8; 32]), String> {
-    let mut by_sender: BTreeMap<NodeId, &VetKdSampleGRoundMsg> = BTreeMap::new();
+    let mut by_sender: BTreeMap<NodeId, &TkdSampleGRoundMsg> = BTreeMap::new();
     for msg in incoming {
         if msg.epoch != rep.epoch
             || msg.session_id != session_id
@@ -2347,7 +2347,7 @@ fn open_sample_g_round_msgs(
 
 /// Runs Oblivious Active-Secure `SampleG` across all `t = mpk.threshold` replicas in-memory (`R2-VK-01`, `R2-VK-04`).
 pub fn run_quorum_oblivious_sample_g<R: Rng>(
-    reps: &BTreeMap<NodeId, ReplicaVetKdShare>,
+    reps: &BTreeMap<NodeId, ReplicaTkdShare>,
     signer_set: &[NodeId],
     session_id: u64,
     slot_id: u64,
@@ -2369,7 +2369,7 @@ pub fn run_quorum_oblivious_sample_g<R: Rng>(
 
 #[allow(clippy::too_many_arguments)]
 fn run_quorum_from_round<R: Rng>(
-    reps: &BTreeMap<NodeId, ReplicaVetKdShare>,
+    reps: &BTreeMap<NodeId, ReplicaTkdShare>,
     signer_set: &[NodeId],
     session_id: u64,
     slot_id: u64,
@@ -2379,19 +2379,19 @@ fn run_quorum_from_round<R: Rng>(
     first_round: u16,
 ) -> Result<(Vec<u8>, [u8; 32]), String> {
     if enforced_scope.is_empty() || enforced_identity.is_empty() {
-        return Err("EMPTY_VETKD_SCOPE_OR_IDENTITY".into());
+        return Err("EMPTY_TKD_SCOPE_OR_IDENTITY".into());
     }
-    if slot_id == VETKD_RESHARE_SELFTEST_SLOT_ID {
-        return Err("VETKD_RESERVED_SELFTEST_SLOT_FORBIDDEN".into());
+    if slot_id == TKD_RESHARE_SELFTEST_SLOT_ID {
+        return Err("TKD_RESERVED_SELFTEST_SLOT_FORBIDDEN".into());
     }
     let sorted_s = canonicalize_sample_g_signers(signer_set)?;
     let first = reps
         .get(&sorted_s[0])
-        .ok_or_else(|| format!("UNKNOWN_VETKD_REPLICA: {}", sorted_s[0]))?;
+        .ok_or_else(|| format!("UNKNOWN_TKD_REPLICA: {}", sorted_s[0]))?;
     // `R2-VK-04`: Enforce exact `|S| == mpk.threshold`!
     if sorted_s.len() != first.mpk.threshold {
         return Err(format!(
-            "VETKD_SIGNER_SET_THRESHOLD_MISMATCH: got {}, expected threshold {}",
+            "TKD_SIGNER_SET_THRESHOLD_MISMATCH: got {}, expected threshold {}",
             sorted_s.len(),
             first.mpk.threshold
         ));
@@ -2400,7 +2400,7 @@ fn run_quorum_from_round<R: Rng>(
     let mpk_digest = *first.mpk.mpk_digest;
     for &id in &sorted_s {
         reps.get(&id)
-            .ok_or_else(|| format!("UNKNOWN_VETKD_REPLICA: {id}"))?
+            .ok_or_else(|| format!("UNKNOWN_TKD_REPLICA: {id}"))?
             .ensure_slot_unconsumed_for_session(slot_id, session_id)?;
     }
     let u_id = hash_identity_to_syndrome_mp12(&mpk_digest, enforced_scope, enforced_identity);
@@ -2408,7 +2408,7 @@ fn run_quorum_from_round<R: Rng>(
 
     // Initial domain-separated transcript anchor binding `(mpk, epoch, session, slot, S, scope, identity)`:
     let mut init_h = Sha3_256::new();
-    init_h.update(b"QTN-VETKD-OBL-SAMPLEG-INIT-V5|");
+    init_h.update(b"QTN-TKD-OBL-SAMPLEG-INIT-V5|");
     init_h.update(mpk_digest);
     init_h.update(epoch.to_be_bytes());
     init_h.update(session_id.to_be_bytes());
@@ -2438,8 +2438,8 @@ fn run_quorum_from_round<R: Rng>(
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
-    let mut txs: BTreeMap<NodeId, mpsc::Sender<VetKdSampleGRoundMsg>> = BTreeMap::new();
-    let mut rxs: BTreeMap<NodeId, mpsc::Receiver<VetKdSampleGRoundMsg>> = BTreeMap::new();
+    let mut txs: BTreeMap<NodeId, mpsc::Sender<TkdSampleGRoundMsg>> = BTreeMap::new();
+    let mut rxs: BTreeMap<NodeId, mpsc::Receiver<TkdSampleGRoundMsg>> = BTreeMap::new();
     for &id in &sorted_s {
         let (tx, rx) = mpsc::channel();
         txs.insert(id, tx);
@@ -2464,7 +2464,7 @@ fn run_quorum_from_round<R: Rng>(
                 let run_party = || -> Result<(Vec<u8>, [u8; 32]), String> {
                     let slot = slot_res?;
                     let mut cur_tr = init_tr;
-                    let mut inbox_by_round: BTreeMap<u16, Vec<VetKdSampleGRoundMsg>> =
+                    let mut inbox_by_round: BTreeMap<u16, Vec<TkdSampleGRoundMsg>> =
                         BTreeMap::new();
                     let mut ctx = Mp12ActiveMpcContext::new(
                         id,
@@ -2541,7 +2541,7 @@ fn run_quorum_from_round<R: Rng>(
         let pair = res?;
         if let Some(ref prev) = agreed {
             if prev.1 != pair.1 || prev.0 != pair.0 {
-                return Err("VETKD_OBLIVIOUS_SAMPLEG_DELTA_DISAGREEMENT".into());
+                return Err("TKD_OBLIVIOUS_SAMPLEG_DELTA_DISAGREEMENT".into());
             }
         } else {
             agreed = Some(pair);
@@ -2561,7 +2561,7 @@ pub struct InteractiveObliviousSampleG {
     pub signer_set: Vec<NodeId>,
     pub enforced_scope: String,
     pub enforced_identity: String,
-    in_tx: Option<std::sync::mpsc::SyncSender<Vec<VetKdSampleGRoundMsg>>>,
+    in_tx: Option<std::sync::mpsc::SyncSender<Vec<TkdSampleGRoundMsg>>>,
     out_rx: std::sync::mpsc::Receiver<Result<ObliviousSampleGStepOut, String>>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -2580,7 +2580,7 @@ impl InteractiveObliviousSampleG {
     /// `(session_handle, round_0_msg)`.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
-        rep: &ReplicaVetKdShare,
+        rep: &ReplicaTkdShare,
         signer_set: &[NodeId],
         session_id: u64,
         slot_id: u64,
@@ -2588,7 +2588,7 @@ impl InteractiveObliviousSampleG {
         enforced_identity: &str,
         auth_sk_bytes: Option<[u8; ml_dsa_65::SK_LEN]>,
         peer_auth_pks: Option<BTreeMap<NodeId, [u8; PK_BYTES]>>,
-    ) -> Result<(Self, VetKdSampleGRoundMsg), String> {
+    ) -> Result<(Self, TkdSampleGRoundMsg), String> {
         Self::start_prepared(
             rep,
             signer_set,
@@ -2604,7 +2604,7 @@ impl InteractiveObliviousSampleG {
 
     #[allow(clippy::too_many_arguments)]
     pub fn start_prepared(
-        rep: &ReplicaVetKdShare,
+        rep: &ReplicaTkdShare,
         signer_set: &[NodeId],
         session_id: u64,
         slot_id: u64,
@@ -2613,17 +2613,17 @@ impl InteractiveObliviousSampleG {
         auth_sk_bytes: Option<[u8; ml_dsa_65::SK_LEN]>,
         peer_auth_pks: Option<BTreeMap<NodeId, [u8; PK_BYTES]>>,
         prepared: Option<PreparedSampleG>,
-    ) -> Result<(Self, VetKdSampleGRoundMsg), String> {
+    ) -> Result<(Self, TkdSampleGRoundMsg), String> {
         if enforced_scope.is_empty() || enforced_identity.is_empty() {
-            return Err("EMPTY_VETKD_SCOPE_OR_IDENTITY".into());
+            return Err("EMPTY_TKD_SCOPE_OR_IDENTITY".into());
         }
-        if slot_id == VETKD_RESHARE_SELFTEST_SLOT_ID {
-            return Err("VETKD_RESERVED_SELFTEST_SLOT_FORBIDDEN".into());
+        if slot_id == TKD_RESHARE_SELFTEST_SLOT_ID {
+            return Err("TKD_RESERVED_SELFTEST_SLOT_FORBIDDEN".into());
         }
         let sorted_s = canonicalize_sample_g_signers(signer_set)?;
         if sorted_s.len() != rep.mpk.threshold {
             return Err(format!(
-                "VETKD_SIGNER_SET_THRESHOLD_MISMATCH: got {}, expected threshold {}",
+                "TKD_SIGNER_SET_THRESHOLD_MISMATCH: got {}, expected threshold {}",
                 sorted_s.len(),
                 rep.mpk.threshold
             ));
@@ -2643,7 +2643,7 @@ impl InteractiveObliviousSampleG {
         let f = (sorted_s.len() - 1) / 2;
 
         let mut init_h = Sha3_256::new();
-        init_h.update(b"QTN-VETKD-OBL-SAMPLEG-INIT-V5|");
+        init_h.update(b"QTN-TKD-OBL-SAMPLEG-INIT-V5|");
         init_h.update(mpk_digest);
         init_h.update(epoch.to_be_bytes());
         init_h.update(session_id.to_be_bytes());
@@ -2661,7 +2661,7 @@ impl InteractiveObliviousSampleG {
         }
         let init_tr: [u8; 32] = init_h.finalize().into();
 
-        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<VetKdSampleGRoundMsg>>(1);
+        let (in_tx, in_rx) = std::sync::mpsc::sync_channel::<Vec<TkdSampleGRoundMsg>>(1);
         let (out_tx, out_rx) =
             std::sync::mpsc::sync_channel::<Result<ObliviousSampleGStepOut, String>>(1);
 
@@ -2691,7 +2691,7 @@ impl InteractiveObliviousSampleG {
         let rep_clone = rep.clone_lightweight_for_sample_g();
         let sorted_c = sorted_s.clone();
         let worker_thread = std::thread::Builder::new()
-            .name(format!("vetkd-sampleg-n{node_id}-s{session_id}"))
+            .name(format!("tkd-sampleg-n{node_id}-s{session_id}"))
             .spawn(move || {
                 let auth_sk_owned = sk;
                 let mut prng = os_seeded_rng();
@@ -2745,7 +2745,7 @@ impl InteractiveObliviousSampleG {
                     ctx.last_transcript = init_tr;
                     if auth_sk_owned.is_none() {
                         ctx.direct = true;
-                        ctx.scalar_limit = MAX_VETKD_MPC_PACKET_SCALARS;
+                        ctx.scalar_limit = MAX_TKD_MPC_PACKET_SCALARS;
                     }
                     let (delta_z_packed, delta_z_digest) =
                         ctx.execute_prepared(&slot, &u_id, prepared)?;
@@ -2786,7 +2786,7 @@ impl InteractiveObliviousSampleG {
     /// Feeds the peer messages for the current round and returns either the next round message or `Done`.
     pub fn step(
         &mut self,
-        incoming: Vec<VetKdSampleGRoundMsg>,
+        incoming: Vec<TkdSampleGRoundMsg>,
     ) -> Result<ObliviousSampleGStepOut, String> {
         let tx = self
             .in_tx
@@ -2831,7 +2831,7 @@ fn prepared_three_of_five_and_four_of_six_recover_identity_keys() {
 
 #[cfg(test)]
 fn check_prepared_orders(members: &[NodeId], threshold: usize, delays: &[u64]) {
-    use crate::pq_vetkd::*;
+    use crate::pq_tkd::*;
     use crate::shamir::setup_pairwise_prf_network_for_ids;
     use fips204::traits::KeyGen;
     use std::time::{Duration, Instant};
@@ -2839,7 +2839,7 @@ fn check_prepared_orders(members: &[NodeId], threshold: usize, delays: &[u64]) {
     let mut rng = ChaCha20Rng::seed_from_u64(7710);
     let books = setup_pairwise_prf_network_for_ids(members, &mut rng);
     let (master, reps) =
-        run_pq_vetkd_dkg_with_ids(1, threshold, members, delays.len(), &books, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, threshold, members, delays.len(), &books, &mut rng).unwrap();
     let ids = &members[..threshold];
     let mut auth = BTreeMap::new();
     let mut keys = BTreeMap::new();
@@ -2854,7 +2854,7 @@ fn check_prepared_orders(members: &[NodeId], threshold: usize, delays: &[u64]) {
         );
     }
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
-    let ct = pq_vetkd_encrypt(&master, "test", "acct", b"sealed", &mut rng);
+    let ct = pq_tkd_encrypt(&master, "test", "acct", b"sealed", &mut rng);
     for (slot, &rtt) in delays.iter().enumerate() {
         let sid = slot as u64 + 1;
         let session = protocol::Session {
@@ -2978,7 +2978,7 @@ fn check_prepared_orders(members: &[NodeId], threshold: usize, delays: &[u64]) {
         let agg = session.aggregate(&shares, &auth, &roots).unwrap();
         let aggregated = start.elapsed();
         assert_eq!(
-            client_decrypt_with_vetkd_share(&master, &tsk, &ct, &agg).unwrap(),
+            client_decrypt_with_tkd_share(&master, &tsk, &ct, &agg).unwrap(),
             b"sealed"
         );
         let total = start.elapsed();

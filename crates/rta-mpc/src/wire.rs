@@ -171,9 +171,9 @@ pub const FRAGMENT_BYTES: usize = 240 * 1024;
 pub enum FoldedDeal {
     Root,
     Ica,
-    VetKd,
+    Tkd,
     DynamicMlDsa { slot_tag: u8, degree: u8 },
-    DynamicVetKd { degree: u8 },
+    DynamicTkd { degree: u8 },
 }
 impl FoldedDeal {
     pub fn for_slot_degree(
@@ -188,8 +188,8 @@ impl FoldedDeal {
         Ok(match (slot, d_u8) {
             (ThresholdKeySlot::Root, 10) => Self::Root,
             (ThresholdKeySlot::Ica, 8) => Self::Ica,
-            (ThresholdKeySlot::VetKd, 8) => Self::VetKd,
-            (ThresholdKeySlot::VetKd, d) => Self::DynamicVetKd { degree: d },
+            (ThresholdKeySlot::Tkd, 8) => Self::Tkd,
+            (ThresholdKeySlot::Tkd, d) => Self::DynamicTkd { degree: d },
             (s, d) => Self::DynamicMlDsa {
                 slot_tag: s.tag_byte(),
                 degree: d,
@@ -201,19 +201,19 @@ impl FoldedDeal {
         match self {
             Self::Root => 1,
             Self::Ica => 2,
-            Self::VetKd => 3,
+            Self::Tkd => 3,
             Self::DynamicMlDsa { slot_tag, degree } => (slot_tag << 6) | (degree & 0x3F),
-            Self::DynamicVetKd { degree } => (3u8 << 6) | (degree & 0x3F),
+            Self::DynamicTkd { degree } => (3u8 << 6) | (degree & 0x3F),
         }
     }
 
-    fn is_vetkd(self) -> bool {
-        matches!(self, Self::VetKd | Self::DynamicVetKd { .. })
+    fn is_tkd(self) -> bool {
+        matches!(self, Self::Tkd | Self::DynamicTkd { .. })
     }
 
     pub fn pack(self, coeffs: &[u64]) -> Result<Vec<u8>, String> {
-        let (bits, modulus) = if self.is_vetkd() {
-            (52, rta_zk::Q_VETKD)
+        let (bits, modulus) = if self.is_tkd() {
+            (52, rta_zk::Q_TKD)
         } else {
             (23, rta_zk::Q_MLDSA)
         };
@@ -240,8 +240,8 @@ impl FoldedDeal {
         if data.len() != self.bytes() {
             return Err("wrong folded length".into());
         }
-        let (bits, modulus) = if self.is_vetkd() {
-            (52, rta_zk::Q_VETKD)
+        let (bits, modulus) = if self.is_tkd() {
+            (52, rta_zk::Q_TKD)
         } else {
             (23, rta_zk::Q_MLDSA)
         };
@@ -267,11 +267,11 @@ impl FoldedDeal {
         match self {
             Self::Ica => 176_640,
             Self::Root => 220_800,
-            Self::VetKd => 1_597_440,
+            Self::Tkd => 1_597_440,
             // `MASKS(6) * degree * 1280 * 23 / 8 = degree * 22_080`.
             Self::DynamicMlDsa { degree, .. } => (degree as usize) * 22_080,
             // `MASKS(6) * degree * 5120 * 52 / 8 = degree * 199_680`.
-            Self::DynamicVetKd { degree } => (degree as usize) * 199_680,
+            Self::DynamicTkd { degree } => (degree as usize) * 199_680,
         }
     }
 }
@@ -465,7 +465,7 @@ fn fragments_are_bounded_order_independent_and_never_zero_filled() {
     };
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[2; 32]);
     let key = pk.into_bytes();
-    let kind = FoldedDeal::VetKd;
+    let kind = FoldedDeal::Tkd;
     let bytes = vec![29; kind.bytes()];
     let parts = Fragment::split([7; 32], 5, 2, kind, &bytes, &sk.into_bytes()).unwrap();
     assert_eq!(parts.len(), 7);
@@ -526,8 +526,8 @@ fn wire_enforces_canonical_endpoints() {
 
 #[test]
 fn folds_are_exactly_packed_and_canonical() {
-    for kind in [FoldedDeal::Root, FoldedDeal::Ica, FoldedDeal::VetKd] {
-        let bits = if kind == FoldedDeal::VetKd { 52 } else { 23 };
+    for kind in [FoldedDeal::Root, FoldedDeal::Ica, FoldedDeal::Tkd] {
+        let bits = if kind == FoldedDeal::Tkd { 52 } else { 23 };
         let xs = (0..kind.bytes() * 8 / bits)
             .map(|i| (i as u64 * 17) % rta_zk::Q_MLDSA)
             .collect::<Vec<_>>();

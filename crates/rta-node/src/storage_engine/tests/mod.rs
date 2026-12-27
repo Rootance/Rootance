@@ -14,7 +14,7 @@ use rta_core::{
         CertRegistryLedger, CtCertRecord, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65,
     },
     p2p_node::{spawn_replica_tcp_daemon, NetworkedP2pCluster},
-    pq_vetkd::run_pq_vetkd_dkg_with_ids,
+    pq_tkd::run_pq_tkd_dkg_with_ids,
     shamir::setup_pairwise_prf_network,
     system_ops::SystemOp,
 };
@@ -28,8 +28,8 @@ fn make_small_chain(seed: u64) -> Chain {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let (tr, reps) = run_distributed_keygen("qmdb-test-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(3, &mut rng);
-    let (vetkd_mpk, vetkd_reps) =
-        run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &prf, &mut rng).unwrap();
+    let (tkd_mpk, tkd_reps) =
+        run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &prf, &mut rng).unwrap();
     let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5A; 32]);
     let coord_pk_bytes = coord_pk.into_bytes();
     let mut addrs = BTreeMap::new();
@@ -38,7 +38,7 @@ fn make_small_chain(seed: u64) -> Chain {
         let (addr, pk) = spawn_replica_tcp_daemon(
             tr.clone(),
             reps[&id].clone(),
-            Some(vetkd_reps[&id].clone()),
+            Some(tkd_reps[&id].clone()),
             coord_pk_bytes,
             None,
         );
@@ -64,7 +64,7 @@ fn make_small_chain(seed: u64) -> Chain {
         [0x11; 20],
         Vec::new(),
         Vec::new(),
-        vetkd_mpk,
+        tkd_mpk,
         std::collections::VecDeque::new(),
     );
     chain.chain_id = rta_core::chain_kernel::DEFAULT_CHAIN_ID.into();

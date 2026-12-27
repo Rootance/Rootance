@@ -162,10 +162,10 @@ impl ConsensusState {
                 };
                 // Wait for the new route to finalize before encrypting for it.
                 let changing_route = beacon_seed_ops.iter().any(|op| match op {
-                    SystemOp::RegisterVetKdMaster { master_record, .. } => master_record.purpose
-                        .check_scope(&rta_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: active_round })
+                    SystemOp::RegisterTkdMaster { master_record, .. } => master_record.purpose
+                        .check_scope(&rta_core::pq_tkd::TkdIdentityScope::BeaconRound { round: active_round })
                         .is_ok(),
-                    SystemOp::TransitionVetKdMasterStatus { target_master_key_id, .. } => chain
+                    SystemOp::TransitionTkdMasterStatus { target_master_key_id, .. } => chain
                         .beacon_master_for_round(active_round).is_some_and(|r| r.master_key_id == *target_master_key_id),
                     _ => false,
                 });
@@ -495,13 +495,13 @@ impl ConsensusState {
                     | SystemOp::SubmitEphemeralBeaconSeed { .. }
                     | SystemOp::RegisterBeaconPkBatch { .. }
                     | SystemOp::SettleEphemeralBeaconRound { .. }
-                    | SystemOp::RegisterVetKdMaster { .. }
-                    | SystemOp::TransitionVetKdMasterStatus { .. }
-                    | SystemOp::CompleteVetKdBatchHandover { .. }
-                    | SystemOp::ReplenishVetKdMasterPool { .. }
-                    | SystemOp::PlanVetKdMaster { .. }
-                    | SystemOp::ReplenishLegacyVetKdPool { .. }
-                    | SystemOp::SubmitVetKdDisputeProof { .. }
+                    | SystemOp::RegisterTkdMaster { .. }
+                    | SystemOp::TransitionTkdMasterStatus { .. }
+                    | SystemOp::CompleteTkdBatchHandover { .. }
+                    | SystemOp::ReplenishTkdMasterPool { .. }
+                    | SystemOp::PlanTkdMaster { .. }
+                    | SystemOp::ReplenishLegacyTkdPool { .. }
+                    | SystemOp::SubmitTkdDisputeProof { .. }
             )
         }) {
             return Err("unauthorized standalone operation in Simplex proposal".into());

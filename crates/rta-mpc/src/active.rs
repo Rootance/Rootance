@@ -7,7 +7,7 @@ use rta_core::{threshold::Id, threshold_history::BroadcastFrame};
 use rta_zk::{
     field_ext::{add_qc, mul_qc, pow_mod, sub_qc, Fq6},
     threshold::{hash, Hash},
-    Q_MLDSA, Q_VETKD,
+    Q_MLDSA, Q_TKD,
 };
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -195,7 +195,7 @@ impl Scalar for Qc3 {
         Self(self.0.map(|x| mul_qc(x, b.0[0])))
     }
     fn sample(r: &mut ChaCha20Rng) -> Self {
-        Self(std::array::from_fn(|_| r.random_range(0..Q_VETKD)))
+        Self(std::array::from_fn(|_| r.random_range(0..Q_TKD)))
     }
     fn write(self, out: &mut Vec<u8>) {
         for x in self.0 {
@@ -203,14 +203,14 @@ impl Scalar for Qc3 {
         }
     }
     fn read(b: &[u8]) -> Result<Self, String> {
-        Ok(Self(read_limbs(b, Q_VETKD)?))
+        Ok(Self(read_limbs(b, Q_TKD)?))
     }
     fn inv_public(self) -> Self {
         if self.0[1..] == [0; 2] {
             assert_ne!(self.0[0], 0, "inverse of zero");
-            Self([pow_mod(self.0[0], Q_VETKD - 2, Q_VETKD), 0, 0])
+            Self([pow_mod(self.0[0], Q_TKD - 2, Q_TKD), 0, 0])
         } else {
-            extension_inverse(self, Q_VETKD, 3)
+            extension_inverse(self, Q_TKD, 3)
         }
     }
 }
@@ -284,10 +284,10 @@ pub fn check_roster(ids: &[u32], f: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a `Slot::VetKd` (`Module-MP12`) offline MPC roster using the exact
+/// Validates a `Slot::Tkd` (`Module-MP12`) offline MPC roster using the exact
 /// `mp12_offline_privacy` rule enforced by L1 committee validation (`4 <= n <= 31`,
-/// `2 <= threshold < n`, `threshold <= MAX_VETKD_THRESHOLD`, `f = (n - 1) / 3`).
-pub fn check_vetkd_roster(ids: &[u32], threshold: usize) -> Result<usize, String> {
+/// `2 <= threshold < n`, `threshold <= MAX_TKD_THRESHOLD`, `f = (n - 1) / 3`).
+pub fn check_tkd_roster(ids: &[u32], threshold: usize) -> Result<usize, String> {
     let f = rta_core::committee::mp12_offline_privacy(ids.len(), threshold)?;
     if ids[0] == 0 || ids.windows(2).any(|w| w[0] >= w[1]) {
         return Err("invalid active MPC roster".into());
@@ -351,7 +351,7 @@ pub trait MpcTransport {
     fn exchange(&mut self, out: Vec<Packet>) -> Result<Vec<Packet>, String>;
 }
 
-impl<T: MpcTransport> crate::vetkd_trapdoor_dkg::TrapdoorMpcChannel for LocalMpcParticipant<T> {
+impl<T: MpcTransport> crate::tkd_trapdoor_dkg::TrapdoorMpcChannel for LocalMpcParticipant<T> {
     fn local_id(&self) -> u32 {
         self.id
     }
@@ -424,10 +424,10 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         Self::new_checked(id, ids, f, session, keys, sk, transport)
     }
 
-    /// Constructs a participant for a `Slot::VetKd` (`Module-MP12`) DKG or pool-refill
+    /// Constructs a participant for a `Slot::Tkd` (`Module-MP12`) DKG or pool-refill
     /// ceremony, validating `(n, threshold)` with the exact L1 `mp12_offline_privacy` rule
     /// (including `n ≡ 2 (mod 3)` and `n ≡ 0 (mod 3)` committees where `n > 3f + 1`).
-    pub fn new_vetkd(
+    pub fn new_tkd(
         id: u32,
         threshold: usize,
         session: Hash,
@@ -436,15 +436,15 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
         transport: T,
     ) -> Result<Self, String> {
         let ids: Vec<_> = keys.keys().copied().collect();
-        let f = check_vetkd_roster(&ids, threshold)?;
+        let f = check_tkd_roster(&ids, threshold)?;
         Self::new_checked(id, ids, f, session, keys, sk, transport)
     }
 
     /// Constructs a participant for an `m-of-n` (`threshold <= m <= full_n`) fault-tolerant
-    /// `Slot::VetKd` perturbation-pool refill ceremony, preserving the full committee's
+    /// `Slot::Tkd` perturbation-pool refill ceremony, preserving the full committee's
     /// `f_bft = mp12_offline_privacy(full_n, threshold)` privacy degree even when up to
     /// `full_n - threshold` peers are offline.
-    pub fn new_vetkd_refill(
+    pub fn new_tkd_refill(
         id: u32,
         full_n: usize,
         threshold: usize,
@@ -460,7 +460,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             || ids[0] == 0
             || ids.windows(2).any(|w| w[0] >= w[1])
         {
-            return Err("invalid vetKD refill participant subset".into());
+            return Err("invalid TKD refill participant subset".into());
         }
         Self::new_checked(id, ids, f, session, keys, sk, transport)
     }

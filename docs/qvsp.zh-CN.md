@@ -246,5 +246,5 @@ if view.height < min_height {
 
 - 通过成员记录和[条件密钥派生](qvsp-reference.zh-CN.md#条件密钥派生)控制加密文件的访问。撤权无法收回已交付的密钥。
 - 在支持该能力的测试网上，[核验组织声明并申请证书](qvsp-reference.zh-CN.md#组织认证与证书签发)。
-- 使用 Rust、浏览器和移动端示例接入[设备登录与账户恢复](qvsp-reference.zh-CN.md#pq-ii-设备登录与恢复)。
+- 使用 Rust、浏览器和移动端示例接入[设备登录与账户恢复](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)。
 - 让[团队表决配置变更](qvsp-reference.zh-CN.md#团队透明投票)，或用[密封投票](qvsp-reference.zh-CN.md#密封投票)推迟公开选项。全网决策另见[协议治理](qvsp-reference.zh-CN.md#协议治理)。

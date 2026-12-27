@@ -1,6 +1,6 @@
 # On-Chain Trusted Time & Post-Quantum Randomness Beacon
 
-> **Language**: English | [简体中文](trusted-time-and-randomness-beacon.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-vetKD Guide](pq-vetkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
+> **Language**: English | [简体中文](trusted-time-and-randomness-beacon.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-TKD Guide](pq-tkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
 
 This guide explains how Rootance provides **BFT-trusted physical wall-clock time**, a **two-layer post-quantum public randomness beacon** (`FastBeacon` + round-finalized `StrongBeacon`), **post-quantum UTC time-lock encryption (`tlock`)**, and a **post-quantum Trusted Timestamp Authority (`PQ TSA`)** — all without trusting any single server, NTP operator, or classical elliptic-curve assumption. It is written for application developers, security engineers, and general technical readers.
 
@@ -93,7 +93,7 @@ sequenceDiagram
 
     Note over C,S: "Slot Boundary Reached: Freeze Window & Auto-Enqueue (Automatic)"
     C->>S: "Freeze collection (reject late/delivery-block seeds), commit seed_set_root + public tpk_pub"
-    S->>C: "Deliver AggregatedEncryptedVetKdShare (optimistic 0-STARK; 58-Q STARK on dispute)"
+    S->>C: "Deliver AggregatedEncryptedTkdShare (optimistic 0-STARK; 58-Q STARK on dispute)"
 
     Note over C: "Resolution Block: On-Chain Unblind, Verify seed_set_root & Prune"
     C->>C: "1. Unblind sk_beacon with public tsk_pub & verify [A_0|B] sk == u_id (mod Q)"
@@ -111,7 +111,7 @@ Rootance uses **stateless-seed forward commitments**:
 
 ### 3.2 Finalized Seed Sets & Ephemeral Threshold Opening
 
-On signed Simplex networks with the registered-Beacon genesis policy, publishers read `mp12_master_key_id` from `/rpc/beacon/status`. A covering **ephemeral threshold RLWE-PKE batch** has priority so `StrongBeacon` rounds consume zero `PQ-vetKD` master-key authorizations; when no ephemeral batch covers a round, publishers fall back to the active registered beacon master (or `K₀` in a directory gap). Accepted seeds and any pending extraction lock the route for that round.
+On signed Simplex networks with the registered-Beacon genesis policy, publishers read `mp12_master_key_id` from `/rpc/beacon/status`. A covering **ephemeral threshold RLWE-PKE batch** has priority so `StrongBeacon` rounds consume zero `PQ-TKD` master-key authorizations; when no ephemeral batch covers a round, publishers fall back to the active registered beacon master (or `K₀` in a directory gap). Accepted seeds and any pending extraction lock the route for that round.
 
 Before settlement, validators verify every ciphertext against its frozen commitment, then fold valid seeds in canonical account order (marking weak rounds without overwriting the last strong output). Signers independently verify the frozen seed-set root and their local share commitment against a fresh finalized head before returning a reveal share—discarding late shares from other rounds before counting. Low-level batch-dealing manifest keys, dealer verification proofs, per-round file cleanup journals, and decoding-margin details are specified in [Threshold Protocol 21](threshold-protocol-21.md).
 
@@ -129,7 +129,7 @@ Before settlement, validators verify every ciphertext against its frozen commitm
 
 For a roster of `n` dACME attestors the sample size is `min(n, max(13, bft_quorum(n) + 4))`. If the sample is smaller than the roster, every attestation for a name must use the same signed `issued_at_height`. Validators reproduce the draw using the beacons and candidate IDs from the 32-height checkpoint interval containing the issuance height. Checkpoints cover the full 14,400-block lifetime. Current keys and the full current roster still determine the quorum. Both 13- and 14-member pools use the full roster, with quorums of 9 and 10 respectively.
 
-If vetKD cannot enqueue a round with buffered seeds for `max(4 × window, TTL)` slots (heights on a clockless chain), the chain records a weak round, clears the buffer and releases the seed hold without slashing. Normal unbonding deadlines still apply. An enqueued order follows its own expiry.
+If TKD cannot enqueue a round with buffered seeds for `max(4 × window, TTL)` slots (heights on a clockless chain), the chain records a weak round, clears the buffer and releases the seed hold without slashing. Normal unbonding deadlines still apply. An enqueued order follows its own expiry.
 
 ### 4.2 Post-Quantum Public UTC Time-Lock Encryption (`TimeLockUnixSec` / PQ `tlock`)
 
@@ -138,10 +138,10 @@ A frozen empty round records a weak result. A delivered public UTC key is archiv
 Need to publish an encrypted vulnerability advisory, sealed auction bid, governance ballot, or press release today that becomes readable by the public at **`2027-01-01 00:00:00 UTC`** — even if the author goes completely offline?
 
 1. **Offline Zero-RPC Encryption (`51.64 µs`)**: Anyone with `MPK` encrypts offline to `TimeLockUnixSec` (canonical scope `"chain:<chain_id>|timelock-utc:<secs>"`, default sub-identity `"public"`). No account and no network connection required!
-2. **BFT Clock Enforcement (`HTTP 425 Too Early`)**: On both single-host and multi-host deployments, before finalized BFT time (`last_block_timestamp_ms`) reaches `unlock_unix_secs * 1000`, `GET /chain/timelock/utc/{secs}` and `POST /pki/vetkd/derive` strictly refuse extraction with `425 Too Early` and a `Retry-After` countdown header.
+2. **BFT Clock Enforcement (`HTTP 425 Too Early`)**: On both single-host and multi-host deployments, before finalized BFT time (`last_block_timestamp_ms`) reaches `unlock_unix_secs * 1000`, `GET /chain/timelock/utc/{secs}` and `POST /pki/tkd/derive` strictly refuse extraction with `425 Too Early` and a `Retry-After` countdown header.
 3. **Extract Once, Cache Forever on CDN (`26,880 B` Lattice Payload)**: Once unlocked, the first caller to extract with `--public-tpk` (concurrent/duplicate derivations are deduplicated) triggers write-once on-chain archival of `PublicTimelockKeyRecord` (`26,880 B` 20-bit offset-binary lattice payload + compact CBOR metadata). Every subsequent reader worldwide fetches `GET /chain/timelock/utc/{secs}` (`200 OK`; both JSON and CBOR include the `StateProofEnvelope` — standalone marks CBOR `immutable` and JSON `max-age=60` + `Vary: Accept`, while multi-host gateways mark both `immutable`) and decrypts unlimited ciphertexts offline in **`59.36 µs`**!
 
-Offline encryption and decryption timings are the medians of 15 batch means for a 64-byte message with a warm validated MPK, using the repository test profile on one M1 Pro. [Method and data](research/pq-vetkd/README.md)
+Offline encryption and decryption timings are the medians of 15 batch means for a 64-byte message with a warm validated MPK, using the repository test profile on one M1 Pro. [Method and data](research/pq-tkd/README.md)
 
 ### 4.3 Post-Quantum Trusted Timestamp Authority (`AnchorTimestampDigest` / `POST /pki/tsa/timestamp`)
 
@@ -163,7 +163,7 @@ Monitor `clock_jump_events_total`, `last_clock_drift_ms` (absolute drift at the 
 
 Start a local development node and test all three primitives end-to-end with `rta-cli` (which has **zero `commonware-*` or OpenSSL runtime dependencies**):
 
-For UTC files, `vetkd timelock-encrypt --envelope` writes canonical CBOR. The alternative `--master-key-id <64hex>` selects the same format and checks the ID against the local MPK. Pass an independently authenticated `--mpk` and the expected `--chain-id`. `timelock-decrypt` detects the envelope, checks the chain, master and UTC scope, then queries `/chain/timelock/utc/{secs}?key_id={K}` for the public identity. Supply `--key` for offline opening or a custom suffix. An explicit envelope flag or ID rejects legacy input. Without either flag, encryption still uses the legacy format and decryption also accepts legacy JSON and CBOR.
+For UTC files, `tkd timelock-encrypt --envelope` writes canonical CBOR. The alternative `--master-key-id <64hex>` selects the same format and checks the ID against the local MPK. Pass an independently authenticated `--mpk` and the expected `--chain-id`. `timelock-decrypt` detects the envelope, checks the chain, master and UTC scope, then queries `/chain/timelock/utc/{secs}?key_id={K}` for the public identity. Supply `--key` for offline opening or a custom suffix. An explicit envelope flag or ID rejects legacy input. Without either flag, encryption still uses the legacy format and decryption also accepts legacy JSON and CBOR.
 
 ```bash
 # 0. Build fast CI-profile binaries (16 GB RAM-safe)
@@ -182,7 +182,7 @@ cargo build --profile ci -p rta-core -p rta-cli
 # BEACON_PROOF_UNPINNED or TSA_TOKEN_UNPINNED, Simplex proofs report SIMPLEX_PROOF_UNPINNED.
 # For cross-epoch ancestry, pin the validator set of the directly certified descendant.
 PK_PIN=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
-curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
+curl -s http://127.0.0.1:18880/pki/tkd/mpk -o /tmp/mpk.json
 
 # 3. Fetch & verify the post-quantum randomness beacon offline (plus derive app-scoped randomness)
 ./target/ci/rta-cli beacon get --out /tmp/beacon.json
@@ -194,20 +194,20 @@ curl -s http://127.0.0.1:18880/pki/vetkd/mpk -o /tmp/mpk.json
 
 # 4. Post-quantum UTC time-lock encryption (encrypt 100% offline -> wait for UTC unlock -> archive & decrypt offline in pure JSON)
 UNLOCK_UTC=$(($(date +%s) + 3))
-./target/ci/rta-cli vetkd timelock-encrypt \
+./target/ci/rta-cli tkd timelock-encrypt \
   --mpk /tmp/mpk.json \
   --chain-id qtn-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "Embargoed until $UNLOCK_UTC UTC!" \
   --out /tmp/sealed.ct.json
 sleep 4
-./target/ci/rta-cli vetkd extract-key \
+./target/ci/rta-cli tkd extract-key \
   --key /tmp/alice.json \
   --mpk /tmp/mpk.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out /tmp/timelock.sk.json
-./target/ci/rta-cli vetkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
+./target/ci/rta-cli tkd timelock-decrypt --mpk /tmp/mpk.json --ct /tmp/sealed.ct.json
 
 # 5. Post-quantum Trusted Timestamp Authority (use `--multi-host` on Simplex clusters, `tsa-get` to fetch existing tokens)
 ./target/ci/rta-cli beacon tsa \
@@ -236,9 +236,9 @@ sleep 4
 | [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT monotonic wall-clock proposal pacing, live `+5 s` voter skew gate, stateless-seed `RANDAO`, and automatic `StrongBeacon` seed submission |
 | [`crates/rta-node/src/bin/signer/beacon.rs`](../crates/rta-node/src/bin/signer/beacon.rs), [`crates/rta-node/src/signer_beacon.rs`](../crates/rta-node/src/signer_beacon.rs) | `rta-signer --driver` ephemeral batch scheduler (per-worker dealing, sealed share relay, manifest signatures, reveal / reconstruct / settle) and the worker-side encrypted share store |
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | Batch ephemeral RLWE-PKE with 4,720-byte ciphertexts, a single reveal round, committed share verification and a conditional honest-decoding bound |
-| [`crates/rta-core/src/pq_vetkd.rs`](../crates/rta-core/src/pq_vetkd.rs) | `derive_public_transport_keypair` (`tpk_pub`), `VetKdIdentityScope::{TimeLockUnixSec, BeaconRound}`, `Purpose::UtcLong` 30-year tiered pulses, and `26,880 B` 20-bit `PackedVetKdIdentityKeyV3` |
+| [`crates/rta-core/src/pq_tkd.rs`](../crates/rta-core/src/pq_tkd.rs) | `derive_public_transport_keypair` (`tpk_pub`), `TkdIdentityScope::{TimeLockUnixSec, BeaconRound}`, `Purpose::UtcLong` 30-year tiered pulses, and `26,880 B` 20-bit `PackedTkdIdentityKeyV3` |
 | [`crates/rta-core/src/state_delta.rs`](../crates/rta-core/src/state_delta.rs) | Beacon buffer, settled beacon records, public timelock archives, timestamp anchors, and multi-master key directory namespaces (see [Storage Architecture RFC-002](storage-architecture-rfc.md)) |
-| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | Standalone dual-format (`WireFormat::Json` / `WireFormat::Cbor`) offline verifiers `verify_randomness_beacon_proof_wire`, `verify_timestamp_token_wire`, `verify_vetkd_master_wire`, and `verify_app_master_wire` |
+| [`crates/rta-core/src/light_client.rs`](../crates/rta-core/src/light_client.rs) | Standalone dual-format (`WireFormat::Json` / `WireFormat::Cbor`) offline verifiers `verify_randomness_beacon_proof_wire`, `verify_timestamp_token_wire`, `verify_tkd_master_wire`, and `verify_app_master_wire` |
 
 ---
 
@@ -246,6 +246,6 @@ sleep 4
 
 In keeping with Rootance's engineering transparency (internal wire-protocol, storage-schema, and signer-vault version headers will reset to `1` at public testnet launch):
 
-1. **Deployment and batch operation.** The single-host simulator derives test keys from its genesis seed. The batch driver currently needs joint custody of local worker pipes during dealing and assembles batches normally covering 64 rounds (maximum 128). Active ephemeral batches consume zero `PQ-vetKD` authorizations per covered round, while uncovered rounds fall back to the active beacon master. Once a round receives its first seed, outgoing committee members defer retirement until L1 settles or times out the round, and every worker independently verifies the finalized frozen seed-set proof before revealing. A missing witness pauses settlement until recovered. See [Threshold Protocol 21](threshold-protocol-21.md#pool-replenish) for key provisioning, batch-dealing wire rules, and replenishment procedures.
-2. **Liveness & Downtime Recovery**: If the L2 `PQ-vetKD` committee is temporarily unreachable or perturbation pool slots are exhausted, `FastBeacon` continues advancing every block with zero consensus stall. Under-threshold rounds (`< min_contributors`) settle cleanly with `weak = true` without overwriting `latest_strong_beacon`, and wall-slot cadence (`W = 30` slots) advances window origins cleanly without replaying backlogged empty rounds once `9-of-13` signers resume.
+1. **Deployment and batch operation.** The single-host simulator derives test keys from its genesis seed. The batch driver currently needs joint custody of local worker pipes during dealing and assembles batches normally covering 64 rounds (maximum 128). Active ephemeral batches consume zero `PQ-TKD` authorizations per covered round, while uncovered rounds fall back to the active beacon master. Once a round receives its first seed, outgoing committee members defer retirement until L1 settles or times out the round, and every worker independently verifies the finalized frozen seed-set proof before revealing. A missing witness pauses settlement until recovered. See [Threshold Protocol 21](threshold-protocol-21.md#pool-replenish) for key provisioning, batch-dealing wire rules, and replenishment procedures.
+2. **Liveness & Downtime Recovery**: If the L2 `PQ-TKD` committee is temporarily unreachable or perturbation pool slots are exhausted, `FastBeacon` continues advancing every block with zero consensus stall. Under-threshold rounds (`< min_contributors`) settle cleanly with `weak = true` without overwriting `latest_strong_beacon`, and wall-slot cadence (`W = 30` slots) advances window origins cleanly without replaying backlogged empty rounds once `9-of-13` signers resume.
 3. **External Audit Gate**: Independent third-party cryptographic review of the `RANDAO` + `Module-MP12` `StrongBeacon` composition (including universal all-preimages FO-IBE decryption equivalence and active-adversary multi-query bounds), WAN clock-skew soak testing, and FIPS 140-3 Level 3 HSM / CCADB compliance remain mandatory prerequisites before mainnet launch.

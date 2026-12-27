@@ -54,7 +54,7 @@ pub struct IdentityRegistration {
 pub type IdentityRegistry = BTreeMap<String, IdentityRegistration>;
 
 /// `rta://` uses a case-sensitive Base64URL authority. Keep the spelling
-/// intact because the complete URI is a registry key and a vetKD scope.
+/// intact because the complete URI is a registry key and a TKD scope.
 pub(crate) fn is_account_scheme(scheme: &str) -> bool {
     scheme == "rta"
 }
@@ -203,7 +203,7 @@ pub fn uri_authority_within(uri: &str, validated_dns_names: &[String]) -> bool {
     matches!(classify_identity_uri(uri), Ok(IdentityAuthority::Dns(host)) if validated_dns_names.contains(&host))
 }
 
-/// Authorizes `PQ-vetKD` key extraction under [`crate::pq_vetkd::VetKdIdentityScope::VerifiedDomain`]
+/// Authorizes `PQ-TKD` key extraction under [`crate::pq_tkd::TkdIdentityScope::VerifiedDomain`]
 /// identically across both on-chain transactions (`chain_kernel`) and HTTP gateway requests (`acme_server`) (`V02`).
 ///
 /// Unlike [`authorize_identity_claim`] (which checks eligibility to *register* a new binding),
@@ -216,9 +216,9 @@ pub fn uri_authority_within(uri: &str, validated_dns_names: &[String]) -> bool {
 /// - `IdentityAuthority::Dns(host)` (`scheme://<dns>/...`, `did:web:<dns>`): allowed either when
 ///   `identities` holds an `Active`, non-expired (`current_height <= rec.expires_at_height`) binding
 ///   owned by `requester` (with `!has_extra_dns_evidence`), OR when `prove_fresh_dns(host)` succeeds.
-/// Height-only wrapper delegating to [`authorize_vetkd_verified_domain_extraction_at_time`]
+/// Height-only wrapper delegating to [`authorize_tkd_verified_domain_extraction_at_time`]
 /// with `current_unix_secs = 0` (used by clockless unit tests).
-pub fn authorize_vetkd_verified_domain_extraction<RI, RC>(
+pub fn authorize_tkd_verified_domain_extraction<RI, RC>(
     identities: &RI,
     cert_records: &RC,
     uri: &str,
@@ -231,7 +231,7 @@ where
     RI: MapRead<String, IdentityRegistration>,
     RC: MapRead<Hash256, CtCertRecord>,
 {
-    authorize_vetkd_verified_domain_extraction_at_time(
+    authorize_tkd_verified_domain_extraction_at_time(
         identities,
         cert_records,
         uri,
@@ -248,7 +248,7 @@ where
 /// finalized BFT wall-clock time (`current_unix_secs <= rec.expires_at_unix_secs`) so slow-block
 /// stalls cannot extend expired bindings and burst blocks cannot expire active bindings early.
 #[allow(clippy::too_many_arguments)]
-pub fn authorize_vetkd_verified_domain_extraction_at_time<RI, RC>(
+pub fn authorize_tkd_verified_domain_extraction_at_time<RI, RC>(
     identities: &RI,
     cert_records: &RC,
     uri: &str,
@@ -281,7 +281,7 @@ where
         IdentityAuthority::Account(owner) => {
             if has_extra_dns_evidence {
                 return Err(
-                    "VETKD_UNEXPECTED_DACME_EVIDENCE: account-scoped URI does not accept DNS attestations"
+                    "TKD_UNEXPECTED_DACME_EVIDENCE: account-scoped URI does not accept DNS attestations"
                         .into(),
                 );
             }
@@ -295,13 +295,13 @@ where
         IdentityAuthority::Opaque => {
             if has_extra_dns_evidence {
                 return Err(
-                    "VETKD_UNEXPECTED_DACME_EVIDENCE: opaque URI does not accept DNS attestations"
+                    "TKD_UNEXPECTED_DACME_EVIDENCE: opaque URI does not accept DNS attestations"
                         .into(),
                 );
             }
             let Some(reg) = identities.map_get(uri) else {
                 return Err(format!(
-                    "VETKD_UNREGISTERED_IDENTITY: '{}' has no active on-chain identity binding",
+                    "TKD_UNREGISTERED_IDENTITY: '{}' has no active on-chain identity binding",
                     uri
                 ));
             };
@@ -313,7 +313,7 @@ where
             }
             if !active_unexpired_owned {
                 return Err(format!(
-                    "VETKD_INACTIVE_OR_EXPIRED_IDENTITY: '{}' binding is revoked or expired at height {}",
+                    "TKD_INACTIVE_OR_EXPIRED_IDENTITY: '{}' binding is revoked or expired at height {}",
                     uri, current_height
                 ));
             }
@@ -424,7 +424,7 @@ mod tests {
                 .contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH")
         );
         let extract = |who| {
-            authorize_vetkd_verified_domain_extraction(
+            authorize_tkd_verified_domain_extraction(
                 &reg,
                 &certs,
                 &scoped,
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[test]
-    fn vetkd_verified_domain_extraction_rejects_unregistered_expired_revoked_and_foreign_bindings() {
+    fn tkd_verified_domain_extraction_rejects_unregistered_expired_revoked_and_foreign_bindings() {
         use serde_bytes::ByteBuf;
 
         let alice = AccountId::from_bytes([10u8; 16]);
@@ -459,7 +459,7 @@ mod tests {
 
         // 1. Unregistered `urn:` and non-web `did:` MUST be rejected (`V02`)!
         for uri in ["urn:qtn:service:vault", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"] {
-            let err = authorize_vetkd_verified_domain_extraction(
+            let err = authorize_tkd_verified_domain_extraction(
                 &reg,
                 &certs,
                 uri,
@@ -469,7 +469,7 @@ mod tests {
                 |_| Ok(()),
             )
             .unwrap_err();
-            assert!(err.contains("VETKD_UNREGISTERED_IDENTITY"), "{err}");
+            assert!(err.contains("TKD_UNREGISTERED_IDENTITY"), "{err}");
         }
 
         // 2. Active unexpired `urn:` binding succeeds for owner, fails for other account, fails after expiry or revocation!
@@ -496,7 +496,7 @@ mod tests {
                 expires_at_unix_secs: 0,
             },
         );
-        assert!(authorize_vetkd_verified_domain_extraction(
+        assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
             "urn:qtn:service:vault",
@@ -507,7 +507,7 @@ mod tests {
         )
         .is_ok());
         // Foreign caller rejected:
-        assert!(authorize_vetkd_verified_domain_extraction(
+        assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
             "urn:qtn:service:vault",
@@ -519,7 +519,7 @@ mod tests {
         .unwrap_err()
         .contains("IDENTITY_OWNED_BY_ANOTHER_ACCOUNT"));
         // Expired at height 201 rejected!
-        assert!(authorize_vetkd_verified_domain_extraction(
+        assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
             "urn:qtn:service:vault",
@@ -529,10 +529,10 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap_err()
-        .contains("VETKD_INACTIVE_OR_EXPIRED_IDENTITY"));
+        .contains("TKD_INACTIVE_OR_EXPIRED_IDENTITY"));
         // Revoked record rejected even before height 200!
         certs.get_mut(&k_urn).unwrap().status = CertLifecycleStatus::Revoked { reason_code: 4 };
-        assert!(authorize_vetkd_verified_domain_extraction(
+        assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
             "urn:qtn:service:vault",
@@ -542,7 +542,7 @@ mod tests {
             |_| Ok(()),
         )
         .unwrap_err()
-        .contains("VETKD_INACTIVE_OR_EXPIRED_IDENTITY"));
+        .contains("TKD_INACTIVE_OR_EXPIRED_IDENTITY"));
 
         // 3. DNS URI: active unexpired binding succeeds without fresh DNS; once expired or re-bound to mallory, requires fresh DNS!
         let k_dns = [0x22u8; 32];
@@ -568,7 +568,7 @@ mod tests {
                 expires_at_unix_secs: 0,
             },
         );
-        assert!(authorize_vetkd_verified_domain_extraction(
+        assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
             "https://api.bank.example/v1",
@@ -579,7 +579,7 @@ mod tests {
         )
         .is_ok());
         // Expired at 301 without fresh DNS -> rejected!
-        assert!(authorize_vetkd_verified_domain_extraction(
+        assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
             "https://api.bank.example/v1",
@@ -591,7 +591,7 @@ mod tests {
         .unwrap_err()
         .contains("IDENTITY_DNS_PROOF_REQUIRED"));
         // Fresh DNS proof succeeds even after expiry or domain transfer to mallory:
-        assert!(authorize_vetkd_verified_domain_extraction(
+        assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
             "https://api.bank.example/v1",

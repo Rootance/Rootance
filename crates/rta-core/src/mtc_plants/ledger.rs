@@ -71,7 +71,7 @@ pub struct CtCertRecord {
     #[cbor(key = 7)]
     pub status: CertLifecycleStatus,
     /// Protocol-committed physical BFT wall-clock expiry timestamp in UTC seconds (`V06`).
-    /// When non-zero, `authorize_vetkd_verified_domain_extraction_at_time` checks physical UTC
+    /// When non-zero, `authorize_tkd_verified_domain_extraction_at_time` checks physical UTC
     /// time (`current_unix_secs <= expires_at_unix_secs`) instead of block height!
     #[cbor(key = 8)]
     #[serde(default)]

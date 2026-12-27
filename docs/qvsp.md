@@ -246,5 +246,5 @@ Creation costs 5 Gas per collection plus storage. A put or stage costs `2 + ceil
 
 - [Control access to encrypted files](qvsp-reference.md#guarded-key-extraction) using a membership record and a guarded key request. Revocation cannot recall a key already delivered.
 - [Verify an organization claim](qvsp-reference.md#organization-claims-and-issuance) before requesting a certificate on a supported test network.
-- [Add device login and account recovery](qvsp-reference.md#pq-ii-device-login-and-recovery) using the Rust, browser and mobile examples.
+- [Add device login and account recovery](qvsp-reference.md#pq-auth-device-login-and-recovery) using the Rust, browser and mobile examples.
 - [Let a team vote on changes](qvsp-reference.md#transparent-team-governance) or [delay public disclosure of votes](qvsp-reference.md#sealed-voting). Network-wide decisions use [protocol governance](qvsp-reference.md#protocol-governance).

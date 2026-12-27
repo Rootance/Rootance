@@ -8,10 +8,10 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
     };
     use crate::chain_kernel::{QueuedThresholdSyscall, SignedPasskeyTx};
     use crate::p2p_node::SignedNodeAcmeAttestation;
-    use crate::pq_vetkd::AggregatedEncryptedVetKdShare;
+    use crate::pq_tkd::AggregatedEncryptedTkdShare;
     use crate::stable_codec::{
         from_compact_slice, to_canonical_compact_vec, AccountStateRepr,
-        AggregatedVetKdShareRepr, GatewaySnapshotRepr, QueuedThresholdSyscallRepr,
+        AggregatedTkdShareRepr, GatewaySnapshotRepr, QueuedThresholdSyscallRepr,
         StableCodec, ThresholdSyscallReceiptRepr,
     };
     use crate::storage::{DevnetKeystoreFile, STORAGE_SCHEMA_VERSION};
@@ -135,35 +135,35 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
             if tbs_der.len() == 128 && pub_bundle.slots_w1_encoded.len() == 2
     ));
 
-    // 4. AggregatedEncryptedVetKdShare 52-bit packing (1,664 B * 11 = 18,304 B) + non-canonical fallback
+    // 4. AggregatedEncryptedTkdShare 52-bit packing (1,664 B * 11 = 18,304 B) + non-canonical fallback
     let prf = setup_pairwise_prf_network(4, &mut rng);
     let (mpk, shares_map) =
-        run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 2, &prf, &mut rng).unwrap();
-    let ct = pq_vetkd_encrypt(&mpk, "sys:vetkd::test", "id-1", b"secret-msg", &mut rng);
+        run_pq_tkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 2, &prf, &mut rng).unwrap();
+    let ct = pq_tkd_encrypt(&mpk, "sys:tkd::test", "id-1", b"secret-msg", &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let q_set = vec![1u32, 2, 3];
-    let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
+    let (enc_shares, _) = derive_quorum_encrypted_tkd_shares(
         &shares_map,
         &q_set,
         1,
         0,
-        "sys:vetkd::test",
+        "sys:tkd::test",
         "id-1",
         Some(&ct),
         &tpk,
         &mut rng,
     )
     .unwrap();
-    let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
+    let agg = aggregate_encrypted_tkd_shares(&enc_shares, 3).unwrap();
     let agg_repr = agg.to_repr().unwrap();
-    assert_eq!(agg_repr.u_sum_packed.len(), VETKD_SHARE_U_PACKED_BYTES);
-    assert_eq!(agg_repr.v_sum_packed.len(), VETKD_SHARE_V_PACKED_BYTES);
+    assert_eq!(agg_repr.u_sum_packed.len(), TKD_SHARE_U_PACKED_BYTES);
+    assert_eq!(agg_repr.v_sum_packed.len(), TKD_SHARE_V_PACKED_BYTES);
     assert_eq!(agg_repr.share_count, 3);
     let agg_cbor = to_canonical_compact_vec(&agg).unwrap();
-    let agg_back: AggregatedEncryptedVetKdShare = from_compact_slice(&agg_cbor).unwrap();
+    let agg_back: AggregatedEncryptedTkdShare = from_compact_slice(&agg_cbor).unwrap();
     assert_eq!(agg_back, agg);
     assert_eq!(
-        client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg_back).unwrap(),
+        client_decrypt_with_tkd_share(&mpk, &tsk, &ct, &agg_back).unwrap(),
         b"secret-msg"
     );
 
@@ -182,13 +182,13 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
         .unwrap();
     chain
         .pending_syscalls
-        .push(QueuedThresholdSyscall::VetKdDerive {
+        .push(QueuedThresholdSyscall::TkdDerive {
             app_guard_deps: vec![],
             call_id: 77,
             execution: None,
             enqueued_height: chain.height,
             caller_account: sender_id,
-            enforced_scope: "sys:vetkd::test".into(),
+            enforced_scope: "sys:tkd::test".into(),
             identity: "id-1".into(),
             ciphertext: Some(ct.clone()),
             tpk: tpk.clone(),
@@ -208,10 +208,10 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
         });
     chain.completed_receipts.insert(
         75,
-        ThresholdSyscallReceipt::VetKdDerived {
+        ThresholdSyscallReceipt::TkdDerived {
             call_id: 75,
             completed_height: chain.height,
-            enforced_scope: "sys:vetkd::test".into(),
+            enforced_scope: "sys:tkd::test".into(),
             identity: "id-1".into(),
             delivery_epoch: None,
             aggregated_share: agg.clone(),
@@ -240,7 +240,7 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
         ica_cert_der: ByteBuf::from(chain.ica_cert_der.clone()),
         latest_crl_der: ByteBuf::from(vec![0x30, 0x05, 0x02, 0x01, 0x01]),
         mtc_window_id: 3,
-        next_vetkd_session: 9,
+        next_tkd_session: 9,
         last_crl_number: 1_765_000_042,
         crl_this_update_unix: 1_765_000_000,
         sponsor_accounts: vec![("sp-1".into(), sender_id)],
@@ -396,12 +396,12 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
     };
     assert!(QueuedThresholdSyscall::from_repr(bad_syscall).is_err());
 
-    let bad_vetkd = AggregatedVetKdShareRepr {
+    let bad_tkd = AggregatedTkdShareRepr {
         u_sum_packed: ByteBuf::new(),
         v_sum_packed: ByteBuf::new(),
         share_count: 0,
     };
-    assert!(AggregatedEncryptedVetKdShare::from_repr(bad_vetkd).is_err());
+    assert!(AggregatedEncryptedTkdShare::from_repr(bad_tkd).is_err());
 
     let bad_acct = AccountStateRepr {
         stake_sheet: None,

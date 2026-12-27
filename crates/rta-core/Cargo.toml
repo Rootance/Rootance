@@ -5,7 +5,7 @@ edition.workspace = true
 homepage.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "Rootance (rta-core): Post-Quantum Threshold PKI, Dual-Track IETF PLANTS MTC, Offline Module-MP12 PQ-vetKD, Trusted Time & ACME v2 Engine"
+description = "Rootance (rta-core): Post-Quantum Threshold PKI, Dual-Track IETF PLANTS MTC, Offline Module-MP12 PQ-TKD, Trusted Time & ACME v2 Engine"
 
 [[bin]]
 name = "rta-core"

@@ -3,7 +3,7 @@ use super::*;
 pub fn spawn_replica_tcp_daemon(
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
-    vetkd_share: Option<ReplicaVetKdShare>,
+    tkd_share: Option<ReplicaTkdShare>,
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
 ) -> (SocketAddr, [u8; PK_BYTES]) {
@@ -11,7 +11,7 @@ pub fn spawn_replica_tcp_daemon(
         "127.0.0.1:0",
         transcript,
         replica_state,
-        vetkd_share,
+        tkd_share,
         coordinator_pk_bytes,
         tombstone_wal_path,
     )
@@ -21,7 +21,7 @@ pub fn spawn_replica_tcp_daemon_on(
     bind_addr: &str,
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
-    vetkd_share: Option<ReplicaVetKdShare>,
+    tkd_share: Option<ReplicaTkdShare>,
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
 ) -> (SocketAddr, [u8; PK_BYTES]) {
@@ -29,7 +29,7 @@ pub fn spawn_replica_tcp_daemon_on(
         bind_addr,
         transcript,
         replica_state,
-        vetkd_share,
+        tkd_share,
         coordinator_pk_bytes,
         tombstone_wal_path,
     )
@@ -42,7 +42,7 @@ pub fn try_spawn_replica_tcp_daemon_on(
     bind_addr: &str,
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
-    vetkd_share: Option<ReplicaVetKdShare>,
+    tkd_share: Option<ReplicaTkdShare>,
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
 ) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
@@ -56,7 +56,7 @@ pub fn try_spawn_replica_tcp_daemon_on(
         bind_addr,
         transcript,
         replica_state,
-        vetkd_share,
+        tkd_share,
         identity,
         coordinator_pk_bytes,
         tombstone_wal_path,
@@ -69,7 +69,7 @@ pub fn try_spawn_replica_tcp_daemon_with_identity_on(
     bind_addr: &str,
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
-    vetkd_share: Option<ReplicaVetKdShare>,
+    tkd_share: Option<ReplicaTkdShare>,
     identity: ReplicaTransportIdentity,
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
@@ -78,7 +78,7 @@ pub fn try_spawn_replica_tcp_daemon_with_identity_on(
         bind_addr,
         transcript,
         replica_state,
-        vetkd_share,
+        tkd_share,
         identity,
         coordinator_pk_bytes,
         BTreeMap::new(),
@@ -93,7 +93,7 @@ pub fn try_spawn_replica_tcp_daemon_with_pinned_peers_on(
     bind_addr: &str,
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
-    vetkd_share: Option<ReplicaVetKdShare>,
+    tkd_share: Option<ReplicaTkdShare>,
     identity: ReplicaTransportIdentity,
     coordinator_pk_bytes: [u8; PK_BYTES],
     pinned_peer_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
@@ -103,7 +103,7 @@ pub fn try_spawn_replica_tcp_daemon_with_pinned_peers_on(
         bind_addr,
         transcript,
         replica_state,
-        vetkd_share,
+        tkd_share,
         identity,
         coordinator_pk_bytes,
         pinned_peer_auth_pks,
@@ -219,14 +219,14 @@ fn try_spawn_replica_tcp_daemon_inner(
     bind_addr: &str,
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
-    vetkd_share: Option<ReplicaVetKdShare>,
+    tkd_share: Option<ReplicaTkdShare>,
     identity: ReplicaTransportIdentity,
     coordinator_pk_bytes: [u8; PK_BYTES],
     mut pinned_peer_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     tombstone_wal_path: Option<PathBuf>,
     allow_legacy_direct_share_rpc: bool,
 ) -> Result<(SocketAddr, [u8; PK_BYTES]), String> {
-    let (consumed_bundle_ids, consumed_vetkd_sessions, consumed_vetkd_slots) =
+    let (consumed_bundle_ids, consumed_tkd_sessions, consumed_tkd_slots) =
         match tombstone_wal_path.as_ref() {
             Some(p) => load_wal_tombstones(p)?,
             None => (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
@@ -277,12 +277,12 @@ fn try_spawn_replica_tcp_daemon_inner(
         });
     }
 
-    let initial_derivations = consumed_vetkd_sessions.len().max(consumed_vetkd_slots.len()) as u64;
+    let initial_derivations = consumed_tkd_sessions.len().max(consumed_tkd_slots.len()) as u64;
     let vault = Arc::new(Mutex::new(ReplicaVault {
         transcript,
         replica_state,
-        vetkd_share,
-        vetkd_derivations: initial_derivations,
+        tkd_share,
+        tkd_derivations: initial_derivations,
         coordinator_pk_bytes,
         node_auth_sk_bytes: auth_sk_bytes,
         node_kem_dk_bytes: kem_dk_bytes,
@@ -296,8 +296,8 @@ fn try_spawn_replica_tcp_daemon_inner(
         active_sample_g_sessions: BTreeMap::new(),
         completed_sample_g_sessions: BTreeMap::new(),
         consumed_bundle_ids,
-        consumed_vetkd_sessions,
-        consumed_vetkd_slots,
+        consumed_tkd_sessions,
+        consumed_tkd_slots,
         wal_appends_since_compact: 0,
         rpc_nonces: RpcNonceWindow::default(),
         tombstone_wal_path,
@@ -930,7 +930,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                             }
                         }
                     }
-                    P2pRpcRequest::VetKdSampleGBegin {
+                    P2pRpcRequest::TkdSampleGBegin {
                         session_id,
                         slot_id,
                         enforced_scope,
@@ -938,30 +938,30 @@ fn try_spawn_replica_tcp_daemon_inner(
                         signer_set,
                     } => {
                         let mut v = vault_ref.lock().unwrap();
-                        if v.consumed_vetkd_sessions.contains(&session_id)
+                        if v.consumed_tkd_sessions.contains(&session_id)
                             || v.active_sample_g_sessions.contains_key(&session_id)
                         {
                             P2pRpcResponse::Error(format!(
-                                "SECURITY_ABORT: duplicate vetKD session_id {} rejected",
+                                "SECURITY_ABORT: duplicate TKD session_id {} rejected",
                                 session_id
                             ))
                         } else if v.active_sample_g_sessions.len() >= 8 {
                             // `V10`: Reject busy BEFORE writing WAL tombstones or evicting live sessions!
-                            P2pRpcResponse::Error("WORKER_VETKD_BUSY: active SampleG cap reached".into())
-                        } else if v.consumed_vetkd_sessions.len() >= MAX_VETKD_DERIVATIONS_PER_KEY {
+                            P2pRpcResponse::Error("WORKER_TKD_BUSY: active SampleG cap reached".into())
+                        } else if v.consumed_tkd_sessions.len() >= MAX_TKD_DERIVATIONS_PER_KEY {
                             P2pRpcResponse::Error(format!(
-                                "VETKD_QUERY_CAP_REACHED: {} derivations served under this vetKD key share; rotate the master key",
-                                MAX_VETKD_DERIVATIONS_PER_KEY
+                                "TKD_QUERY_CAP_REACHED: {} derivations served under this TKD key share; rotate the master key",
+                                MAX_TKD_DERIVATIONS_PER_KEY
                             ))
-                        } else if let Some(vet_sh) = v.vetkd_share.clone() {
-                            if v.consumed_vetkd_slots.contains(&(vet_sh.epoch, slot_id)) {
+                        } else if let Some(vet_sh) = v.tkd_share.clone() {
+                            if v.consumed_tkd_slots.contains(&(vet_sh.epoch, slot_id)) {
                                 P2pRpcResponse::Error(format!(
-                                    "SECURITY_ABORT: duplicate vetKD physical perturbation slot ({}, {}) rejected",
+                                    "SECURITY_ABORT: duplicate TKD physical perturbation slot ({}, {}) rejected",
                                     vet_sh.epoch, slot_id
                                 ))
                             } else if !vet_sh.has_available_slot(slot_id) {
                                 P2pRpcResponse::Error(format!(
-                                    "VETKD_PERTURBATION_POOL_EXHAUSTED: slot_id={} unavailable",
+                                    "TKD_PERTURBATION_POOL_EXHAUSTED: slot_id={} unavailable",
                                     slot_id
                                 ))
                             } else {
@@ -977,8 +977,8 @@ fn try_spawn_replica_tcp_daemon_inner(
                                         return;
                                     }
                                 }
-                                v.consumed_vetkd_slots.insert((vet_sh.epoch, slot_id));
-                                v.consumed_vetkd_sessions.insert(session_id);
+                                v.consumed_tkd_slots.insert((vet_sh.epoch, slot_id));
+                                v.consumed_tkd_sessions.insert(session_id);
                                 let peer_pks = if signer_set
                                     .iter()
                                     .all(|id| v.pinned_peer_auth_pks.contains_key(id))
@@ -999,7 +999,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                                 ) {
                                     Ok((st, round0_msg)) => {
                                         v.active_sample_g_sessions.insert(session_id, (slot_id, st));
-                                        P2pRpcResponse::VetKdSampleGRound {
+                                        P2pRpcResponse::TkdSampleGRound {
                                             mpk_digest: vet_sh.mpk.mpk_digest,
                                             epoch: vet_sh.epoch,
                                             msg: round0_msg,
@@ -1009,19 +1009,19 @@ fn try_spawn_replica_tcp_daemon_inner(
                                 }
                             }
                         } else {
-                            P2pRpcResponse::Error("PQ-vetKD share not provisioned on replica".into())
+                            P2pRpcResponse::Error("PQ-TKD share not provisioned on replica".into())
                         }
                     }
-                    P2pRpcRequest::VetKdSampleGStep {
+                    P2pRpcRequest::TkdSampleGStep {
                         session_id,
                         incoming,
                     } => {
                         let mut v = vault_ref.lock().unwrap();
-                        let Some(vet_sh) = v.vetkd_share.clone() else {
+                        let Some(vet_sh) = v.tkd_share.clone() else {
                             let _ = send_frame(
                                 &mut stream,
                                 &P2pRpcResponse::Error(
-                                    "PQ-vetKD share not provisioned on replica".into(),
+                                    "PQ-TKD share not provisioned on replica".into(),
                                 ),
                             );
                             return;
@@ -1038,7 +1038,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                         let bound_slot_id = *bound_slot_id;
                         match st.step(incoming) {
                             Ok(ObliviousSampleGStepOut::NextRound(msg)) => {
-                                P2pRpcResponse::VetKdSampleGRound {
+                                P2pRpcResponse::TkdSampleGRound {
                                     mpk_digest: vet_sh.mpk.mpk_digest,
                                     epoch: vet_sh.epoch,
                                     msg,
@@ -1059,7 +1059,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                                 }
                                 v.completed_sample_g_sessions
                                     .insert(session_id, (bound_slot_id, delta_z_digest));
-                                P2pRpcResponse::VetKdSampleGDone {
+                                P2pRpcResponse::TkdSampleGDone {
                                     delta_z_packed: ByteBuf::from(delta_z_packed),
                                     delta_z_digest: ByteArray::new(delta_z_digest),
                                     final_transcript_digest: ByteArray::new(final_transcript_digest),
@@ -1071,7 +1071,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                             }
                         }
                     }
-                    P2pRpcRequest::DeriveEncryptedVetKdShare {
+                    P2pRpcRequest::DeriveEncryptedTkdShare {
                         session_id,
                         enforced_scope,
                         enforced_identity,
@@ -1084,25 +1084,25 @@ fn try_spawn_replica_tcp_daemon_inner(
                     } => {
                         let mut v = vault_ref.lock().unwrap();
                         let expected_delta_digest =
-                            crate::pq_vetkd::compute_vetkd_delta_z_digest(&delta_z_packed);
-                        if !v.consumed_vetkd_sessions.contains(&session_id)
+                            crate::pq_tkd::compute_tkd_delta_z_digest(&delta_z_packed);
+                        if !v.consumed_tkd_sessions.contains(&session_id)
                             || v.completed_sample_g_sessions.get(&session_id).copied()
                                 != Some((slot_id, expected_delta_digest))
                         {
                             P2pRpcResponse::Error(
-                                "VETKD_SAMPLEG_NOT_COMPLETED_FOR_SESSION".into(),
+                                "TKD_SAMPLEG_NOT_COMPLETED_FOR_SESSION".into(),
                             )
-                        } else if let Some(vet_sh) = v.vetkd_share.clone() {
-                            if !v.consumed_vetkd_slots.contains(&(vet_sh.epoch, slot_id)) {
+                        } else if let Some(vet_sh) = v.tkd_share.clone() {
+                            if !v.consumed_tkd_slots.contains(&(vet_sh.epoch, slot_id)) {
                                 P2pRpcResponse::Error(
-                                    "VETKD_SAMPLEG_SLOT_MISMATCH_FOR_SESSION".into(),
+                                    "TKD_SAMPLEG_SLOT_MISMATCH_FOR_SESSION".into(),
                                 )
                             } else {
                                 if !prove_dispute_stark {
-                                    v.vetkd_derivations += 1;
+                                    v.tkd_derivations += 1;
                                 }
                                 let derive_res = if prove_dispute_stark {
-                                    replica_prove_standalone_vetkd_share_with_delta(
+                                    replica_prove_standalone_tkd_share_with_delta(
                                         &vet_sh,
                                         &signer_set,
                                         session_id,
@@ -1115,7 +1115,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                                         &mut v.rng,
                                     )
                                 } else {
-                                    replica_derive_encrypted_vetkd_share_with_delta(
+                                    replica_derive_encrypted_tkd_share_with_delta(
                                         &vet_sh,
                                         &signer_set,
                                         session_id,
@@ -1141,16 +1141,16 @@ fn try_spawn_replica_tcp_daemon_inner(
                                         let s_bytes = enc_sh
                                             .signing_bytes(&enforced_scope, &enforced_identity);
                                         let sig = sk
-                                            .try_sign(&s_bytes, VETKD_SHARE_SIG_CTX)
-                                            .expect("sign vetKD share");
+                                            .try_sign(&s_bytes, TKD_SHARE_SIG_CTX)
+                                            .expect("sign TKD share");
                                         enc_sh.replica_sig = ByteBuf::from(sig.to_vec());
-                                        P2pRpcResponse::VetKdEncryptedShare(enc_sh)
+                                        P2pRpcResponse::TkdEncryptedShare(enc_sh)
                                     }
                                     Err(e) => P2pRpcResponse::Error(e),
                                 }
                             }
                         } else {
-                            P2pRpcResponse::Error("PQ-vetKD share not provisioned on replica".into())
+                            P2pRpcResponse::Error("PQ-TKD share not provisioned on replica".into())
                         }
                     }
                     P2pRpcRequest::GetPeerMpcEndpoint => {
@@ -1389,8 +1389,8 @@ fn try_spawn_replica_tcp_daemon_inner(
                                     let _ = compact_wal_tombstones_atomic(
                                         wal,
                                         &v.consumed_bundle_ids,
-                                        &v.consumed_vetkd_sessions,
-                                        &v.consumed_vetkd_slots,
+                                        &v.consumed_tkd_sessions,
+                                        &v.consumed_tkd_slots,
                                     );
                                 }
                                 v.wal_appends_since_compact = 0;
@@ -1503,10 +1503,10 @@ fn try_spawn_replica_tcp_daemon_inner(
                             consumed_bundles: v.consumed_bundle_ids.len(),
                             persistent_tombstone_wal: v.tombstone_wal_path.is_some(),
                             rpc_auth_enforced: true,
-                            vetkd_enabled: v.vetkd_share.is_some(),
-                            vetkd_derivations: v.vetkd_derivations,
-                            available_vetkd_slots: v
-                                .vetkd_share
+                            tkd_enabled: v.tkd_share.is_some(),
+                            tkd_derivations: v.tkd_derivations,
+                            available_tkd_slots: v
+                                .tkd_share
                                 .as_ref()
                                 .map_or(0, |s| s.available_perturbation_slots()),
                         })

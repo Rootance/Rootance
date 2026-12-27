@@ -118,18 +118,18 @@ fn test_fast_plane_43_of_64_128bit_pq_ntt_and_tamper_resistance() {
 }
 
 #[test]
-fn test_pq_vetkd_zk_rejects_cross_scope_replay_transplanted_proofs_and_tampering() {
+fn test_pq_tkd_zk_rejects_cross_scope_replay_transplanted_proofs_and_tampering() {
     let mut rng = ChaCha20Rng::seed_from_u64(888_999_2026);
     let prf_books = setup_pairwise_prf_network(13, &mut rng);
     let ids_13: Vec<NodeId> = (1..=13).collect();
     let (mpk, rep_shares) =
-        run_pq_vetkd_dkg_with_ids(1, 9, &ids_13, 4, &prf_books, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, 9, &ids_13, 4, &prf_books, &mut rng).unwrap();
     assert_eq!(mpk.dealer_count, 5);
 
     let secret_vault_key = b"dMsg-PQ-Recovery-Seed-2026-SGT!!";
-    let ct = pq_vetkd_encrypt(
+    let ct = pq_tkd_encrypt(
         &mpk,
-        "sys:vetkd::timelock-seal",
+        "sys:tkd::timelock-seal",
         "unlock_height:100",
         secret_vault_key,
         &mut rng,
@@ -139,32 +139,32 @@ fn test_pq_vetkd_zk_rejects_cross_scope_replay_transplanted_proofs_and_tampering
 
     // 1. Regression (v0.2.1 2-query cross-contract check):
     // Replaying ciphertext under mismatched scope MUST be rejected BEFORE share release!
-    let cross_err = derive_quorum_encrypted_vetkd_shares(
+    let cross_err = derive_quorum_encrypted_tkd_shares(
         &rep_shares,
         &signer_set,
         10,
         0,
-        "sys:vetkd::dmsg-vault",
+        "sys:tkd::dmsg-vault",
         "attacker:a",
         Some(&ct),
         &tpk,
         &mut rng,
     )
     .unwrap_err();
-    assert!(cross_err.contains("VETKD_SCOPE_MISMATCH"));
+    assert!(cross_err.contains("TKD_SCOPE_MISMATCH"));
 
     // 2. Truncated or malformed KEM header is rejected before share derivation:
     let mut bad_kem_ct = ct.clone();
     bad_kem_ct.kem_packed = serde_bytes::ByteBuf::from(vec![0u8; 64]);
     assert!(bad_kem_ct
-        .validate_structure("sys:vetkd::timelock-seal", "unlock_height:100")
+        .validate_structure("sys:tkd::timelock-seal", "unlock_height:100")
         .is_err());
-    assert!(derive_quorum_encrypted_vetkd_shares(
+    assert!(derive_quorum_encrypted_tkd_shares(
         &rep_shares,
         &signer_set,
         11,
         0,
-        "sys:vetkd::timelock-seal",
+        "sys:tkd::timelock-seal",
         "unlock_height:100",
         Some(&bad_kem_ct),
         &tpk,
@@ -177,20 +177,20 @@ fn test_pq_vetkd_zk_rejects_cross_scope_replay_transplanted_proofs_and_tampering
     tampered_ct.encrypted_payload.as_mut()[0] ^= 0xFF;
 
     // 4. Legitimate 9-of-13 decryption via 3-step Distributed Secret `SampleG` succeeds with 0% error!
-    let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
+    let (enc_shares, _) = derive_quorum_encrypted_tkd_shares(
         &rep_shares,
         &signer_set,
         12,
         0,
-        "sys:vetkd::timelock-seal",
+        "sys:tkd::timelock-seal",
         "unlock_height:100",
         Some(&ct),
         &tpk,
         &mut rng,
     )
     .unwrap();
-    let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 9).unwrap();
-    assert!(client_decrypt_with_vetkd_share(&mpk, &tsk, &tampered_ct, &agg).is_err());
-    let recovered = client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg).unwrap();
+    let agg = aggregate_encrypted_tkd_shares(&enc_shares, 9).unwrap();
+    assert!(client_decrypt_with_tkd_share(&mpk, &tsk, &tampered_ct, &agg).is_err());
+    let recovered = client_decrypt_with_tkd_share(&mpk, &tsk, &ct, &agg).unwrap();
     assert_eq!(recovered.as_slice(), secret_vault_key);
 }

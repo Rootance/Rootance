@@ -79,7 +79,7 @@ use rta_core::{
     dkg::{run_distributed_keygen, PqKeyTranscript},
     fast_plane::FastConsensusPlane,
     p2p_node::NetworkedP2pCluster,
-    pq_vetkd::{run_pq_vetkd_dkg_with_ids, PqVetKdMasterPublicKey},
+    pq_tkd::{run_pq_tkd_dkg_with_ids, PqTkdMasterPublicKey},
     ring::{os_seeded_rng, PK_BYTES},
     shamir::setup_pairwise_prf_network,
     system_ops::SystemOp,
@@ -153,13 +153,13 @@ pub(crate) fn beacon_op_rank(op: &SystemOp) -> Option<u8> {
     match op {
         SystemOp::SettleEphemeralBeaconRound { .. } => Some(0),
         SystemOp::RegisterBeaconPkBatch { .. } => Some(1),
-        SystemOp::CompleteVetKdBatchHandover { .. }
-        | SystemOp::SubmitVetKdDisputeProof { .. } => Some(2),
-        SystemOp::RegisterVetKdMaster { .. }
-        | SystemOp::TransitionVetKdMasterStatus { .. }
-        | SystemOp::ReplenishVetKdMasterPool { .. }
-        | SystemOp::PlanVetKdMaster { .. }
-        | SystemOp::ReplenishLegacyVetKdPool { .. } => Some(3),
+        SystemOp::CompleteTkdBatchHandover { .. }
+        | SystemOp::SubmitTkdDisputeProof { .. } => Some(2),
+        SystemOp::RegisterTkdMaster { .. }
+        | SystemOp::TransitionTkdMasterStatus { .. }
+        | SystemOp::ReplenishTkdMasterPool { .. }
+        | SystemOp::PlanTkdMaster { .. }
+        | SystemOp::ReplenishLegacyTkdPool { .. } => Some(3),
         _ => None,
     }
 }
@@ -170,24 +170,24 @@ fn beacon_op_key(op: &SystemOp) -> Result<(u8, Vec<u8>), String> {
     let key = match op {
         SystemOp::SettleEphemeralBeaconRound { round, .. } => round.to_be_bytes().to_vec(),
         SystemOp::RegisterBeaconPkBatch { batch } => batch.manifest.batch_id.to_be_bytes().to_vec(),
-        SystemOp::CompleteVetKdBatchHandover { target_epoch, .. } => {
+        SystemOp::CompleteTkdBatchHandover { target_epoch, .. } => {
             cbor2::to_canonical_vec(&("handover", target_epoch)).map_err(|e| e.to_string())?
         }
-        SystemOp::SubmitVetKdDisputeProof {
+        SystemOp::SubmitTkdDisputeProof {
             delivery_anchor,
             contribution,
             ..
         } => cbor2::to_canonical_vec(&("dispute", delivery_anchor, contribution.node))
             .map_err(|e| e.to_string())?,
-        SystemOp::RegisterVetKdMaster { master_record, .. } => master_record.master_key_id.to_vec(),
-        SystemOp::TransitionVetKdMasterStatus {
+        SystemOp::RegisterTkdMaster { master_record, .. } => master_record.master_key_id.to_vec(),
+        SystemOp::TransitionTkdMasterStatus {
             target_master_key_id,
             new_status,
             height,
             ..
         } => cbor2::to_canonical_vec(&("status", target_master_key_id, new_status, height))
             .map_err(|e| e.to_string())?,
-        SystemOp::ReplenishVetKdMasterPool {
+        SystemOp::ReplenishTkdMasterPool {
             target_master_key_id,
             target_epoch,
             new_pool_slots,
@@ -196,13 +196,13 @@ fn beacon_op_key(op: &SystemOp) -> Result<(u8, Vec<u8>), String> {
             cbor2::to_canonical_vec(&("refill", target_master_key_id, target_epoch, new_pool_slots))
                 .map_err(|e| e.to_string())?
         }
-        SystemOp::PlanVetKdMaster {
+        SystemOp::PlanTkdMaster {
             purpose,
             target_generation,
             ..
         } => cbor2::to_canonical_vec(&("plan", purpose, target_generation))
             .map_err(|e| e.to_string())?,
-        SystemOp::ReplenishLegacyVetKdPool {
+        SystemOp::ReplenishLegacyTkdPool {
             target_epoch,
             new_pool_slots,
             ..
@@ -249,8 +249,8 @@ fn transient_beacon_op_error(err: &str) -> bool {
             err,
             "BEACON_BATCH_SWITCH_TOO_EARLY"
                 | "LEGACY_BEACON_PENDING"
-                | "VETKD_PREVIOUS_HANDOVER_INCOMPLETE"
-                | "DEFER_VETKD_DISPUTE_CONFLICT"
+                | "TKD_PREVIOUS_HANDOVER_INCOMPLETE"
+                | "DEFER_TKD_DISPUTE_CONFLICT"
         )
         || err.starts_with("BEACON_ROUND_WINDOW_NOT_MATURED")
         || err.starts_with("BEACON_SEED_IN_DELIVERY_BLOCK_FORBIDDEN")
@@ -373,7 +373,7 @@ pub struct GenesisTemplate {
     pub chain_id: String,
     pub genesis_unix_ms: u64,
     pub ica_transcript: Arc<PqKeyTranscript>,
-    pub vetkd_mpk: Arc<PqVetKdMasterPublicKey>,
+    pub tkd_mpk: Arc<PqTkdMasterPublicKey>,
     pub genesis_snapshot: ChainLedgerSnapshot,
     pub validator_accounts: BTreeMap<MlDsa65PublicKey, AccountId>,
 }
@@ -391,15 +391,15 @@ impl GenesisTemplate {
         let (ica_transcript, _) = run_distributed_keygen("qtn-simplex-ica", 2, 3, &mut rng);
         let ica_transcript = Arc::new(ica_transcript);
         let prf = setup_pairwise_prf_network(3, &mut rng);
-        let (vetkd_mpk, _) = run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng)
-            .expect("valid deterministic genesis PQ-vetKD DKG parameters");
-        let vetkd_mpk = Arc::new(vetkd_mpk);
+        let (tkd_mpk, _) = run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng)
+            .expect("valid deterministic genesis PQ-TKD DKG parameters");
+        let tkd_mpk = Arc::new(tkd_mpk);
         let chain_id = chain_id.into();
         let chain = Self::build_empty_chain(
             &chain_id,
             genesis_unix_ms,
             Arc::clone(&ica_transcript),
-            Arc::clone(&vetkd_mpk),
+            Arc::clone(&tkd_mpk),
         );
         let genesis_snapshot = chain.export_ledger_snapshot();
         Self {
@@ -407,7 +407,7 @@ impl GenesisTemplate {
             chain_id,
             genesis_unix_ms,
             ica_transcript,
-            vetkd_mpk,
+            tkd_mpk,
             genesis_snapshot,
             validator_accounts,
         }
@@ -431,7 +431,7 @@ impl GenesisTemplate {
             &self.chain_id,
             self.genesis_unix_ms,
             Arc::clone(&self.ica_transcript),
-            Arc::clone(&self.vetkd_mpk),
+            Arc::clone(&self.tkd_mpk),
         );
         if let Some(trust) = &self.trust {
             if snapshot.chain_id != self.chain_id || !snapshot.threshold_accounting.signed_genesis {
@@ -454,7 +454,7 @@ impl GenesisTemplate {
         chain_id: &str,
         genesis_unix_ms: u64,
         ica_transcript: Arc<PqKeyTranscript>,
-        vetkd_mpk: Arc<PqVetKdMasterPublicKey>,
+        tkd_mpk: Arc<PqTkdMasterPublicKey>,
     ) -> Box<Chain> {
         let mut rng = ChaCha20Rng::seed_from_u64(0x97A0_C0DE);
         let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
@@ -472,7 +472,7 @@ impl GenesisTemplate {
             [0x51; 20],
             Vec::new(),
             Vec::new(),
-            (*vetkd_mpk).clone(),
+            (*tkd_mpk).clone(),
             VecDeque::new(),
         ));
         chain.chain_id = chain_id.to_string();
@@ -1152,7 +1152,7 @@ pub struct ConsensusState {
     order_revision: u64,
     beacon_op_revision: u64,
     idle_wakeup: Option<futures::channel::oneshot::Sender<()>>,
-    beacon_mpk: Option<Arc<rta_core::pq_vetkd::ValidatedVetKdMpk>>,
+    beacon_mpk: Option<Arc<rta_core::pq_tkd::ValidatedTkdMpk>>,
     cached_local_beacon_seed: Option<Arc<SystemOp>>,
     /// Committee-signed ephemeral beacon / multi-master `SystemOp`s from `POST /rpc/beacon/op`
     /// with the height they arrived at, kept in inclusion order (settle, register, multi-master).
@@ -1273,17 +1273,17 @@ fn transient_proposal_error(err: &str) -> bool {
         "BLOCK_RATE_LIMITED",
         "SIGNING_DISPUTE_STILL_OPEN",
         "UNBOND_COOLDOWN_ACTIVE",
-        "VETKD_HANDOVER_BOND_LOCKED",
+        "TKD_HANDOVER_BOND_LOCKED",
         "threshold backlog full",
-        "vetKD order already pending for caller",
+        "TKD order already pending for caller",
         "TIMELOCK_LOCKED",
         "RESHARE_PHASE_NOT_DUE",
-        "VETKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN",
-        "VETKD_MASTER_COMMITTEE_NOT_READY",
-        "VETKD_MASTER_CAPACITY_BUSY",
+        "TKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN",
+        "TKD_MASTER_COMMITTEE_NOT_READY",
+        "TKD_MASTER_CAPACITY_BUSY",
         "TIMELOCK_DERIVATION_ALREADY_PENDING",
-        "VETKD_MIGRATION_DRAINING",
-        "VETKD_PREVIOUS_HANDOVER_INCOMPLETE",
+        "TKD_MIGRATION_DRAINING",
+        "TKD_PREVIOUS_HANDOVER_INCOMPLETE",
     ]
     .iter()
     .any(|e| err.contains(e))
@@ -1358,8 +1358,8 @@ impl ConsensusState {
             order_revision: 0,
             beacon_op_revision: 0,
             idle_wakeup: None,
-            beacon_mpk: rta_core::pq_vetkd::ValidatedVetKdMpk::try_new(
-                canonical_chain.vetkd_mpk.clone(),
+            beacon_mpk: rta_core::pq_tkd::ValidatedTkdMpk::try_new(
+                canonical_chain.tkd_mpk.clone(),
             )
             .ok()
             .map(Arc::new),
@@ -1566,13 +1566,13 @@ impl ConsensusState {
                 SystemOp::RegisterBeaconPkBatch { batch } => {
                     !has_buffered && batch.manifest.start_round <= next_round
                 }
-                SystemOp::RegisterVetKdMaster { .. }
-                | SystemOp::TransitionVetKdMasterStatus { .. }
-                | SystemOp::CompleteVetKdBatchHandover { .. }
-                | SystemOp::ReplenishVetKdMasterPool { .. }
-                | SystemOp::PlanVetKdMaster { .. }
-                | SystemOp::ReplenishLegacyVetKdPool { .. }
-                | SystemOp::SubmitVetKdDisputeProof { .. } => true,
+                SystemOp::RegisterTkdMaster { .. }
+                | SystemOp::TransitionTkdMasterStatus { .. }
+                | SystemOp::CompleteTkdBatchHandover { .. }
+                | SystemOp::ReplenishTkdMasterPool { .. }
+                | SystemOp::PlanTkdMaster { .. }
+                | SystemOp::ReplenishLegacyTkdPool { .. }
+                | SystemOp::SubmitTkdDisputeProof { .. } => true,
                 _ => false,
             }
         })
@@ -1609,15 +1609,15 @@ impl ConsensusState {
         Ok(true)
     }
 
-    /// Returns the legacy genesis `K_0` master key ID and public key for `/pki/vetkd/keys*`.
-    pub fn legacy_vetkd_mpk(&self) -> ([u8; 32], rta_core::pq_vetkd::PqVetKdMasterPublicKey) {
+    /// Returns the legacy genesis `K_0` master key ID and public key for `/pki/tkd/keys*`.
+    pub fn legacy_tkd_mpk(&self) -> ([u8; 32], rta_core::pq_tkd::PqTkdMasterPublicKey) {
         (
             *self
                 .canonical_chain
                 .threshold_accounting
                 .master
                 .master_key_id,
-            self.canonical_chain.vetkd_mpk.clone(),
+            self.canonical_chain.tkd_mpk.clone(),
         )
     }
 

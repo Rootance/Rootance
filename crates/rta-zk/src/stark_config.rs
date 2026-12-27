@@ -15,7 +15,7 @@
 //! 2. **Conjectured Proximity-Gap Profile** ([`prover_stark_config`] / [`verifier_stark_config`]:
 //!    `log_blowup = 4`, `num_queries = 30`, `16`-bit query PoW -> `134.51` bits under Plonky3's
 //!    conjectured random-words proximity gap, `76.0` bits under the unconditional Johnson bound):
-//!    used for worker ceremony bindings (`Bind`, `SignAndShare`) and `VetKdExtractShareAir`.
+//!    used for worker ceremony bindings (`Bind`, `SignAndShare`) and `TkdExtractShareAir`.
 
 use cbor2::Cbor;
 use p3_challenger::DuplexChallenger;
@@ -110,14 +110,14 @@ pub const JOHNSON_FRI_BATCH_POW_BITS: usize = 8;
 pub const AIR_ID_DKG_BIND: u8 = 1;
 pub const AIR_ID_NONCE_BIND: u8 = 2;
 pub const AIR_ID_SIGN_AND_SHARE: u8 = 3;
-pub const AIR_ID_VETKD_EXTRACT_SHARE: u8 = 4;
+pub const AIR_ID_TKD_EXTRACT_SHARE: u8 = 4;
 pub const AIR_ID_RESHARE_DEAL: u8 = 5;
 pub const AIR_ID_RESHARE_ACC: u8 = 6;
 pub const AIR_ID_SIGN_DISPUTE: u8 = 7;
 pub const AIR_ID_PAIR_SEED_DERIVE: u8 = 8;
 pub const AIR_ID_FINALITY_AGGREGATE: u8 = 9;
 pub const AIR_ID_BEACON_SHORTNESS: u8 = 10;
-pub const AIR_ID_VETKD_ANCHOR_CHECK: u8 = 11;
+pub const AIR_ID_TKD_ANCHOR_CHECK: u8 = 11;
 
 /// Unified V3 KoalaBear STARK proof envelope (RFC 8949 §4.2 deterministic CBOR, zero nested
 /// double-`postcard` wrapping).

@@ -22,8 +22,8 @@ impl FeePlan {
         } = *block;
         let gas_cost = match payload {
             SystemPrimitivePayload::Qvsp { .. } => qvsp_gas.ok_or("missing QVSP plan")?,
-            SystemPrimitivePayload::DeriveVetKdByKey { .. } => {
-                return Err("unresolved vetKD input".into())
+            SystemPrimitivePayload::DeriveTkdByKey { .. } => {
+                return Err("unresolved TKD input".into())
             }
             SystemPrimitivePayload::ReportThresholdFraud { .. } => GAS_COST_LIGHT_STATE,
             SystemPrimitivePayload::AuthorizeThresholdFee { .. } => {
@@ -61,22 +61,22 @@ impl FeePlan {
             | SystemPrimitivePayload::OpenSigningDispute { .. }
             | SystemPrimitivePayload::RespondSigningDispute { .. }
             | SystemPrimitivePayload::FinalizeSigningDispute { .. }
-            | SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
-            | SystemPrimitivePayload::ChallengeDeliveredVetKd { .. }
-            | SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
-            | SystemPrimitivePayload::FinalizeVetKdChallenge { .. }
+            | SystemPrimitivePayload::ReplenishTkdPerturbationPool { .. }
+            | SystemPrimitivePayload::ChallengeDeliveredTkd { .. }
+            | SystemPrimitivePayload::SubmitTkdDisputeProof { .. }
+            | SystemPrimitivePayload::FinalizeTkdChallenge { .. }
             | SystemPrimitivePayload::AnchorTimestampDigest { .. } => GAS_COST_LIGHT_STATE,
-            SystemPrimitivePayload::RegisterVetKdTransportKey { periods, .. } => {
-                if !(1..=crate::pq_vetkd::lifecycle::MAX_TPK_PERIODS).contains(periods) {
-                    return Err("INVALID_VETKD_TPK_PERIODS".into());
+            SystemPrimitivePayload::RegisterTkdTransportKey { periods, .. } => {
+                if !(1..=crate::pq_tkd::lifecycle::MAX_TPK_PERIODS).contains(periods) {
+                    return Err("INVALID_TKD_TPK_PERIODS".into());
                 }
-                crate::pq_vetkd::lifecycle::GAS_PER_TPK_PERIOD * u64::from(*periods)
+                crate::pq_tkd::lifecycle::GAS_PER_TPK_PERIOD * u64::from(*periods)
             }
-            SystemPrimitivePayload::ReserveVetKdUse { periods, .. } => {
-                if !(1..=crate::pq_vetkd::lifecycle::MAX_RESERVATION_PERIODS).contains(periods) {
-                    return Err("INVALID_VETKD_RESERVATION_PERIODS".into());
+            SystemPrimitivePayload::ReserveTkdUse { periods, .. } => {
+                if !(1..=crate::pq_tkd::lifecycle::MAX_RESERVATION_PERIODS).contains(periods) {
+                    return Err("INVALID_TKD_RESERVATION_PERIODS".into());
                 }
-                crate::pq_vetkd::lifecycle::GAS_PER_RESERVATION_PERIOD * u64::from(*periods)
+                crate::pq_tkd::lifecycle::GAS_PER_RESERVATION_PERIOD * u64::from(*periods)
             }
             SystemPrimitivePayload::SubmitBeaconSeed { .. } => GAS_COST_BEACON_SEED,
             SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {
@@ -89,7 +89,7 @@ impl FeePlan {
             SystemPrimitivePayload::RevokeCert { .. } => GAS_COST_REVOCATION,
             SystemPrimitivePayload::CallAppVaultDerive { .. }
             | SystemPrimitivePayload::CallTimelockDerive { .. }
-            | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => GAS_COST_PQ_VETKD,
+            | SystemPrimitivePayload::DeriveTkdIdentityKey { .. } => GAS_COST_PQ_TKD,
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 shortlived,
                 validity_days_override,

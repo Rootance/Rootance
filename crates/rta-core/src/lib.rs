@@ -17,7 +17,7 @@ pub mod mtc_plants;
 pub mod orders;
 pub mod p2p_node;
 pub mod pki_chain;
-pub mod pq_vetkd;
+pub mod pq_tkd;
 pub mod qvsp;
 pub mod rewards;
 pub mod ring;

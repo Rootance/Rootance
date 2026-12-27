@@ -5,7 +5,7 @@
 use crate::field_ext::split_qc_26;
 use crate::lookup_range::{ab_assert_zero, ab_assert_zero_tr, eval_poseidon2_koala16_air};
 use crate::poseidon::{
-    bytes_to_digest, digest_to_bytes, salt_bytes_to_u16_limbs, P2_RATE, P2_WIDTH, Q_VETKD,
+    bytes_to_digest, digest_to_bytes, salt_bytes_to_u16_limbs, P2_RATE, P2_WIDTH, Q_TKD,
 };
 use crate::secret_trace::{
     permutation_rows_koala16, wipe, SecretVec, ZeroizingFlatMatrix, P2_KOALA16_NUM_COLS,
@@ -56,9 +56,9 @@ pub fn derive(context: &Hash, key: &Hash) -> Hash {
     result
 }
 
-/// Computes the legacy pairwise 52-bit `Q_VETKD` polynomial mask commitment over `(context, mask, salt)`.
+/// Computes the legacy pairwise 52-bit `Q_TKD` polynomial mask commitment over `(context, mask, salt)`.
 pub fn mask_commitment(context: &Hash, mask: &[u64], salt: &Hash) -> Result<Hash, String> {
-    if mask.len() != 256 || mask.iter().any(|&x| x >= Q_VETKD) {
+    if mask.len() != 256 || mask.iter().any(|&x| x >= Q_TKD) {
         return Err("invalid pair mask".into());
     }
     let mut state = [KoalaBear::ZERO; P2_WIDTH];

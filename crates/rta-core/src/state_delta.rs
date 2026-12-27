@@ -18,7 +18,7 @@ use crate::chain_kernel::{
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
 use crate::mtc_plants::{CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry};
-use crate::pq_vetkd::{PqVetKdCiphertext, PqVetKdMasterPublicKey};
+use crate::pq_tkd::{PqTkdCiphertext, PqTkdMasterPublicKey};
 use crate::rewards::StakingRewardBalance;
 use crate::stake::{G0Header, StakeKey, StakeRow, TAG_STAKE_CHECKPOINT, TAG_STAKE_EDGE};
 pub use crate::stake::NS_STAKE_CHECKPOINT;
@@ -55,33 +55,33 @@ pub const NS_BEACON_BUF: &str = "BBUF";
 pub const NS_BEACON: &str = "BEACON";
 pub const NS_APP_COLLECTION: &str = "APPC";
 pub const NS_APP_RECORD: &str = "APPR";
-pub const NS_VETKD_KEY: &str = "VK";
+pub const NS_TKD_KEY: &str = "TKD";
 pub const NS_TPK: &str = "TPK";
 
-/// Authenticated directory summary key under `NS_VETKD_KEY` (`id = [0]`).
-pub fn vetkd_directory_state_key() -> Hash256 {
-    state_db_key(NS_VETKD_KEY, &[0])
+/// Authenticated directory summary key under `NS_TKD_KEY` (`id = [0]`).
+pub fn tkd_directory_state_key() -> Hash256 {
+    state_db_key(NS_TKD_KEY, &[0])
 }
 
 /// Budget projection, independent of static MPK material (`id = [1, key_id..]`).
-pub fn vetkd_budget_state_key(key_id: &Hash256) -> Hash256 {
+pub fn tkd_budget_state_key(key_id: &Hash256) -> Hash256 {
     let mut id = [0; 33];
     id[0] = 1;
     id[1..].copy_from_slice(key_id);
-    state_db_key(NS_VETKD_KEY, &id)
+    state_db_key(NS_TKD_KEY, &id)
 }
 
 /// On-chain authenticated multi-master registry record (`id = [2, key_id..]`).
-pub fn vetkd_master_state_key(key_id: &Hash256) -> Hash256 {
+pub fn tkd_master_state_key(key_id: &Hash256) -> Hash256 {
     let mut id = [0; 33];
     id[0] = 2;
     id[1..].copy_from_slice(key_id);
-    state_db_key(NS_VETKD_KEY, &id)
+    state_db_key(NS_TKD_KEY, &id)
 }
 
-/// Hard cap on live (`Active` + `ExtractOnly`) on-chain multi-master `PQ-vetKD` keys
+/// Hard cap on live (`Active` + `ExtractOnly`) on-chain multi-master `PQ-TKD` keys
 /// so cross-epoch batch resharing stays strictly bounded (`<= 16` masters).
-pub const MAX_ACTIVE_VETKD_MASTERS: usize = 16;
+pub const MAX_ACTIVE_TKD_MASTERS: usize = 16;
 
 // Value-prefix discriminants so `StateDb::stream_range(..)` can losslessly reconstruct
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
@@ -102,9 +102,9 @@ const TAG_THRESHOLD_HISTORY: u8 = 0x0F;
 const TAG_SYSOP: u8 = 0x0E;
 const TAG_BEACON_BUF: u8 = 0x10;
 const TAG_BEACON: u8 = 0x11;
-const TAG_VETKD_BUDGET: u8 = 0x12;
-const TAG_VETKD_MASTER: u8 = 0x13;
-const TAG_VETKD_DIRECTORY: u8 = 0x14;
+const TAG_TKD_BUDGET: u8 = 0x12;
+const TAG_TKD_MASTER: u8 = 0x13;
+const TAG_TKD_DIRECTORY: u8 = 0x14;
 pub const TAG_APP_COLLECTION: u8 = 0x15;
 pub const TAG_APP_RECORD: u8 = 0x16;
 pub const TAG_DACME_ROSTER: u8 = 0x19;
@@ -236,7 +236,7 @@ pub fn timelock_utc_state_key(unlock_unix_secs: u64) -> Hash256 {
 }
 
 /// Key-scoped public UTC timelock archive key (`"TL2|" || master_key_id || unlock_unix_secs_be8`),
-/// preventing collisions when distinct `PQ-vetKD` masters archive keys for the same UTC second.
+/// preventing collisions when distinct `PQ-TKD` masters archive keys for the same UTC second.
 #[inline]
 pub fn timelock_utc_key_scoped_state_key(
     master_key_id: &Hash256,
@@ -281,28 +281,28 @@ pub fn registered_tpk_state_key(tpk_id: &Hash256) -> Hash256 {
     state_db_key(NS_TPK, tpk_id)
 }
 
-/// Per-account targeted `PQ-vetKD` attempt reservation record (`"VKR|" || master_key_id || account_16B`).
+/// Per-account targeted `PQ-TKD` attempt reservation record (`"VKR|" || master_key_id || account_16B`).
 #[inline]
-pub fn vetkd_reservation_state_key(master_key_id: &Hash256, owner: &AccountId) -> Hash256 {
+pub fn tkd_reservation_state_key(master_key_id: &Hash256, owner: &AccountId) -> Hash256 {
     let mut id = [0u8; 52];
-    id[..4].copy_from_slice(b"VKR|");
+    id[..4].copy_from_slice(b"TKR|");
     id[4..36].copy_from_slice(master_key_id);
     id[36..].copy_from_slice(owner.as_bytes());
     state_db_key(NS_BEACON, &id)
 }
 
-/// Committee-planned successor `PQ-vetKD` master DKG intent (`"VKP|" || purpose_tag || generation_be8`).
+/// Committee-planned successor `PQ-TKD` master DKG intent (`"VKP|" || purpose_tag || generation_be8`).
 #[inline]
-pub fn vetkd_plan_state_key(purpose: crate::pq_vetkd::lifecycle::Purpose, target_generation: u64) -> Hash256 {
+pub fn tkd_plan_state_key(purpose: crate::pq_tkd::lifecycle::Purpose, target_generation: u64) -> Hash256 {
     let tag: u8 = match purpose {
-        crate::pq_vetkd::lifecycle::Purpose::Beacon { .. } => 1,
-        crate::pq_vetkd::lifecycle::Purpose::Utc { .. } => 2,
-        crate::pq_vetkd::lifecycle::Purpose::Height { .. } => 3,
-        crate::pq_vetkd::lifecycle::Purpose::Identity => 4,
-        crate::pq_vetkd::lifecycle::Purpose::UtcLong { .. } => 5,
+        crate::pq_tkd::lifecycle::Purpose::Beacon { .. } => 1,
+        crate::pq_tkd::lifecycle::Purpose::Utc { .. } => 2,
+        crate::pq_tkd::lifecycle::Purpose::Height { .. } => 3,
+        crate::pq_tkd::lifecycle::Purpose::Identity => 4,
+        crate::pq_tkd::lifecycle::Purpose::UtcLong { .. } => 5,
     };
     let mut id = [0u8; 13];
-    id[..4].copy_from_slice(b"VKP|");
+    id[..4].copy_from_slice(b"TKP|");
     id[4] = tag;
     id[5..].copy_from_slice(&target_generation.to_be_bytes());
     state_db_key(NS_BEACON, &id)
@@ -323,7 +323,7 @@ fn slot_from_tag_byte(b: u8) -> Result<ThresholdKeySlot, String> {
     match b {
         1 => Ok(ThresholdKeySlot::Root),
         2 => Ok(ThresholdKeySlot::Ica),
-        3 => Ok(ThresholdKeySlot::VetKd),
+        3 => Ok(ThresholdKeySlot::Tkd),
         other => Err(format!("invalid ThresholdKeySlot tag byte: {other}")),
     }
 }
@@ -356,7 +356,7 @@ pub struct GenesisStaticAnchor {
     #[cbor(key = 12)]
     pub ica_cert_der: ByteBuf,
     #[cbor(key = 13)]
-    pub vetkd_mpk: PqVetKdMasterPublicKey,
+    pub tkd_mpk: PqTkdMasterPublicKey,
     /// SHA-256 digest of `ica_transcript.pk_bytes` so cold-boot restore detects key mismatches.
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,7 +436,7 @@ pub struct GlobalEconomicsState {
     pub active_beacon_round_start_height: u64,
     pub active_beacon_round_start_slot: u64,
     /// Active ephemeral threshold RLWE-PKE batch ID covering `StrongBeacon` rounds without
-    /// consuming any Module-MP12 `PQ-vetKD` master key derivations (Phase 4 Scheme A).
+    /// consuming any Module-MP12 `PQ-TKD` master key derivations (Phase 4 Scheme A).
     pub active_beacon_batch_id: Option<u64>,
     /// Nonempty frozen ephemeral round (batch, round, committed seed set).
     pub frozen_beacon: Option<(u64, u64, ByteArray<32>)>,
@@ -447,19 +447,19 @@ pub struct GlobalEconomicsState {
 }
 
 /// Certified per-pair PRF commitments in one master and epoch.
-pub type VetKdPairRoots = BTreeMap<(u32, u32), ByteArray<32>>;
+pub type TkdPairRoots = BTreeMap<(u32, u32), ByteArray<32>>;
 
-/// Authenticated per-master `PQ-vetKD` registry record stored under `NS_VETKD_KEY` (`id = [2, K]`).
+/// Authenticated per-master `PQ-TKD` registry record stored under `NS_TKD_KEY` (`id = [2, K]`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdMasterRecord {
+pub struct TkdMasterRecord {
     #[cbor(key = 1)]
     pub master_key_id: ByteArray<32>,
     #[cbor(key = 2)]
     pub generation: u64,
     #[cbor(key = 3)]
-    pub purpose: crate::pq_vetkd::lifecycle::Purpose,
+    pub purpose: crate::pq_tkd::lifecycle::Purpose,
     #[cbor(key = 4)]
-    pub status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+    pub status: crate::pq_tkd::lifecycle::MasterLifecycleStatus,
     #[cbor(key = 5)]
     pub plan_id: ByteArray<32>,
     #[cbor(key = 6)]
@@ -467,11 +467,11 @@ pub struct VetKdMasterRecord {
     #[cbor(key = 7)]
     pub activated_epoch: u64,
     #[cbor(key = 8)]
-    pub mpk: PqVetKdMasterPublicKey,
+    pub mpk: PqTkdMasterPublicKey,
     #[cbor(key = 9)]
     pub anchor_commitments: BTreeMap<crate::shamir::NodeId, ByteArray<32>>,
     #[cbor(key = 10)]
-    pub budget: crate::pq_vetkd::lifecycle::MasterBudget,
+    pub budget: crate::pq_tkd::lifecycle::MasterBudget,
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub epoch_slots_used: BTreeMap<u64, u64>,
@@ -481,14 +481,14 @@ pub struct VetKdMasterRecord {
     /// Pair roots are domain-separated by K. Legacy offline-only records omit this map.
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pair_commitments: VetKdPairRoots,
+    pub pair_commitments: TkdPairRoots,
     /// Intra-epoch historical `(end_slot_exclusive, anchor_commitments)` snapshots retained while
     /// earlier authorized attempts (`slot_id < end_slot`) are still in flight (`P1-5`).
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prior_anchor_generations:
         BTreeMap<u64, BTreeMap<crate::shamir::NodeId, ByteArray<32>>>,
-    /// Exact block height at which `TransitionVetKdMasterStatus(Retired)` took effect on chain,
+    /// Exact block height at which `TransitionTkdMasterStatus(Retired)` took effect on chain,
     /// distinguishing `retired_height` (`signed_height`) from execution height (`P2-12`).
     #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -496,37 +496,37 @@ pub struct VetKdMasterRecord {
     /// Installed by L1 at registration and after each successful handover.
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub authority: Option<VetKdHandoverAuthority>,
+    pub authority: Option<TkdHandoverAuthority>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdHandoverAuthority {
+pub struct TkdHandoverAuthority {
     #[cbor(key = 1)]
     pub threshold: u32,
     #[cbor(key = 2)]
     pub members: BTreeMap<crate::shamir::NodeId, (AccountId, ByteArray<32>)>,
 }
 
-/// Compact summary row inside [`VetKdDirectorySummary`] (`id = [0]` under `NS_VETKD_KEY`).
+/// Compact summary row inside [`TkdDirectorySummary`] (`id = [0]` under `NS_TKD_KEY`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdDirectoryEntry {
+pub struct TkdDirectoryEntry {
     #[cbor(key = 1)]
     pub master_key_id: ByteArray<32>,
     #[cbor(key = 2)]
     pub generation: u64,
     #[cbor(key = 3)]
-    pub purpose: crate::pq_vetkd::lifecycle::Purpose,
+    pub purpose: crate::pq_tkd::lifecycle::Purpose,
     #[cbor(key = 4)]
-    pub status: crate::pq_vetkd::lifecycle::MasterLifecycleStatus,
+    pub status: crate::pq_tkd::lifecycle::MasterLifecycleStatus,
     #[cbor(key = 5)]
     pub mpk_digest: ByteArray<32>,
     #[cbor(key = 6)]
     pub activated_epoch: u64,
 }
 
-/// Authenticated on-chain multi-master `PQ-vetKD` directory root (`<= 16` live masters).
+/// Authenticated on-chain multi-master `PQ-TKD` directory root (`<= 16` live masters).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
-pub struct VetKdDirectorySummary {
+pub struct TkdDirectorySummary {
     #[cbor(key = 1)]
     pub version: u64,
     #[cbor(key = 2)]
@@ -535,9 +535,9 @@ pub struct VetKdDirectorySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_identity_key: Option<ByteArray<32>>,
     #[cbor(key = 4)]
-    pub entries: Vec<VetKdDirectoryEntry>,
+    pub entries: Vec<TkdDirectoryEntry>,
     /// Set automatically once the active `Purpose::Identity` master reaches the 60% capacity
-    /// planning threshold (`MasterBudget::plan_identity_successor`) or via `SystemOp::PlanVetKdMaster`.
+    /// planning threshold (`MasterBudget::plan_identity_successor`) or via `SystemOp::PlanTkdMaster`.
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_identity_generation: Option<u64>,
@@ -575,7 +575,7 @@ pub struct BeaconSeedCommitmentRecord {
     /// digest and recovers outstanding payloads from the hot witness archive.
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ciphertext: Option<std::sync::Arc<PqVetKdCiphertext>>,
+    pub ciphertext: Option<std::sync::Arc<PqTkdCiphertext>>,
     #[cbor(key = 5)]
     pub ciphertext_digest: ByteArray<32>,
     /// Optional compact ephemeral RLWE-PKE ciphertext (`4.7 KiB`) used when an active
@@ -590,7 +590,7 @@ impl BeaconSeedCommitmentRecord {
         round: u64,
         contributor: AccountId,
         committed_height: u64,
-        ct: PqVetKdCiphertext,
+        ct: PqTkdCiphertext,
     ) -> Self {
         let ciphertext_digest = ct.beacon_digest();
         Self {
@@ -620,7 +620,7 @@ impl BeaconSeedCommitmentRecord {
         }
     }
 
-    pub fn restore_witness(&mut self, ct: &PqVetKdCiphertext) -> Result<(), String> {
+    pub fn restore_witness(&mut self, ct: &PqTkdCiphertext) -> Result<(), String> {
         if ct.is_pruned_seed() || ct.beacon_digest() != self.ciphertext_digest {
             return Err("BEACON_SEED_WITNESS_MISMATCH".into());
         }
@@ -739,9 +739,9 @@ fn is_false_bool(b: &bool) -> bool {
     !*b
 }
 
-/// Single per-account attempt reservation slot (`0..8`) on a registered `PQ-vetKD` master key.
+/// Single per-account attempt reservation slot (`0..8`) on a registered `PQ-TKD` master key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdReservationSlot {
+pub struct TkdReservationSlot {
     #[cbor(key = 1)]
     pub slot_id: u8,
     #[cbor(key = 2)]
@@ -793,19 +793,19 @@ pub enum BeaconNamespaceEntry {
         #[cbor(key = 15)]
         expires_at_unix_ms: u64,
         #[cbor(key = 11)]
-        tpk: std::sync::Arc<crate::pq_vetkd::PqTransportPublicKey>,
+        tpk: std::sync::Arc<crate::pq_tkd::PqTransportPublicKey>,
     },
-    VetKdUseReservation {
+    TkdUseReservation {
         #[cbor(key = 6)]
         master_key_id: ByteArray<32>,
         #[cbor(key = 9)]
         owner: AccountId,
         #[cbor(key = 16)]
-        slots: Vec<VetKdReservationSlot>,
+        slots: Vec<TkdReservationSlot>,
     },
-    PlannedVetKdMaster {
+    PlannedTkdMaster {
         #[cbor(key = 13)]
-        purpose: crate::pq_vetkd::lifecycle::Purpose,
+        purpose: crate::pq_tkd::lifecycle::Purpose,
         #[cbor(key = 14)]
         target_generation: u64,
         #[cbor(key = 10)]
@@ -831,16 +831,16 @@ impl BeaconNamespaceEntry {
             }
             Self::EphemeralBatch { batch } => beacon_batch_state_key(batch.manifest.batch_id),
             Self::RegisteredTransportKey { tpk_id, .. } => registered_tpk_state_key(tpk_id),
-            Self::VetKdUseReservation {
+            Self::TkdUseReservation {
                 master_key_id,
                 owner,
                 ..
-            } => vetkd_reservation_state_key(master_key_id, owner),
-            Self::PlannedVetKdMaster {
+            } => tkd_reservation_state_key(master_key_id, owner),
+            Self::PlannedTkdMaster {
                 purpose,
                 target_generation,
                 ..
-            } => vetkd_plan_state_key(*purpose, *target_generation),
+            } => tkd_plan_state_key(*purpose, *target_generation),
         }
     }
 }
@@ -1275,40 +1275,40 @@ pub fn beacon_entry_wire_len(entry: &BeaconNamespaceEntry) -> Result<usize, Stri
     Ok(1 + cbor2::serialized_size(entry).map_err(|e| format!("size BEACON record: {e}"))? as usize)
 }
 
-pub fn encode_vetkd_budget_value(
-    b: &crate::pq_vetkd::lifecycle::MasterBudget,
+pub fn encode_tkd_budget_value(
+    b: &crate::pq_tkd::lifecycle::MasterBudget,
 ) -> Result<Vec<u8>, String> {
-    let mut out = vec![TAG_VETKD_BUDGET];
+    let mut out = vec![TAG_TKD_BUDGET];
     cbor2::to_canonical_vec_into(b, &mut out)
         .map_err(|e| format!("encode VK budget record: {e}"))?;
     Ok(out)
 }
 
-pub fn vetkd_budget_wire_len(
-    b: &crate::pq_vetkd::lifecycle::MasterBudget,
+pub fn tkd_budget_wire_len(
+    b: &crate::pq_tkd::lifecycle::MasterBudget,
 ) -> Result<usize, String> {
     Ok(1 + cbor2::serialized_size(b).map_err(|e| format!("size VK budget record: {e}"))? as usize)
 }
 
-pub fn encode_vetkd_master_value(rec: &VetKdMasterRecord) -> Result<Vec<u8>, String> {
-    let mut out = vec![TAG_VETKD_MASTER];
+pub fn encode_tkd_master_value(rec: &TkdMasterRecord) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_TKD_MASTER];
     cbor2::to_canonical_vec_into(rec, &mut out)
         .map_err(|e| format!("encode VK master record: {e}"))?;
     Ok(out)
 }
 
-pub fn vetkd_master_wire_len(rec: &VetKdMasterRecord) -> Result<usize, String> {
+pub fn tkd_master_wire_len(rec: &TkdMasterRecord) -> Result<usize, String> {
     Ok(1 + cbor2::serialized_size(rec).map_err(|e| format!("size VK master record: {e}"))? as usize)
 }
 
-pub fn encode_vetkd_directory_value(dir: &VetKdDirectorySummary) -> Result<Vec<u8>, String> {
-    let mut out = vec![TAG_VETKD_DIRECTORY];
+pub fn encode_tkd_directory_value(dir: &TkdDirectorySummary) -> Result<Vec<u8>, String> {
+    let mut out = vec![TAG_TKD_DIRECTORY];
     cbor2::to_canonical_vec_into(dir, &mut out)
         .map_err(|e| format!("encode VK directory record: {e}"))?;
     Ok(out)
 }
 
-pub fn vetkd_directory_wire_len(dir: &VetKdDirectorySummary) -> Result<usize, String> {
+pub fn tkd_directory_wire_len(dir: &TkdDirectorySummary) -> Result<usize, String> {
     Ok(1 + cbor2::serialized_size(dir)
         .map_err(|e| format!("size VK directory record: {e}"))? as usize)
 }
@@ -1320,9 +1320,9 @@ pub enum DecodedStateEntry {
     Global(GlobalEconomicsState),
     GovernedDacme(crate::qvsp::DacmeRoster),
     App(crate::qvsp::AppValue),
-    VetKdBudget(crate::pq_vetkd::lifecycle::MasterBudget),
-    VetKdMaster(VetKdMasterRecord),
-    VetKdDirectory(VetKdDirectorySummary),
+    TkdBudget(crate::pq_tkd::lifecycle::MasterBudget),
+    TkdMaster(TkdMasterRecord),
+    TkdDirectory(TkdDirectorySummary),
     Account(PasskeyAccountState),
     Delegation {
         delegator: AccountId,
@@ -1391,24 +1391,24 @@ pub fn decode_state_db_entry(
             }
             Ok(DecodedStateEntry::App(value))
         }
-        TAG_VETKD_BUDGET => {
-            let b: crate::pq_vetkd::lifecycle::MasterBudget =
+        TAG_TKD_BUDGET => {
+            let b: crate::pq_tkd::lifecycle::MasterBudget =
                 cbor2::from_slice(body).map_err(|e| format!("decode VK budget: {e}"))?;
             b.free()?;
-            if &vetkd_budget_state_key(&b.key_id) != expected_key
+            if &tkd_budget_state_key(&b.key_id) != expected_key
                 || cbor2::to_canonical_vec(&b).map_err(|e| e.to_string())? != body
             {
                 return Err("corrupt StateDb VK budget".into());
             }
-            Ok(DecodedStateEntry::VetKdBudget(b))
+            Ok(DecodedStateEntry::TkdBudget(b))
         }
-        TAG_VETKD_MASTER => {
-            let rec: VetKdMasterRecord =
+        TAG_TKD_MASTER => {
+            let rec: TkdMasterRecord =
                 cbor2::from_slice(body).map_err(|e| format!("decode VK master: {e}"))?;
             rec.budget.free()?;
             let is_retired = matches!(
                 rec.status,
-                crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                crate::pq_tkd::lifecycle::MasterLifecycleStatus::Retired { .. }
             );
             let mpk_valid = if is_retired && rec.mpk.b_packed.is_empty() {
                 rec.anchor_commitments.is_empty()
@@ -1430,30 +1430,30 @@ pub fn decode_state_db_entry(
                                         .values()
                                         .all(|c| rta_zk::poseidon::bytes_to_digest(c).is_ok())
                             })
-                            && VetKdMasterRecord::validate_pair_roots(
+                            && TkdMasterRecord::validate_pair_roots(
                                 &rec.pair_commitments,
                                 &rec.anchor_commitments,
                             )
                             .is_ok()))
             };
-            if &vetkd_master_state_key(&rec.master_key_id) != expected_key
+            if &tkd_master_state_key(&rec.master_key_id) != expected_key
                 || !mpk_valid
                 || rec.invalid_epoch_capacities()
                 || rec.budget.key_id != rec.master_key_id
             {
                 return Err("corrupt StateDb VK master".into());
             }
-            Ok(DecodedStateEntry::VetKdMaster(rec))
+            Ok(DecodedStateEntry::TkdMaster(rec))
         }
-        TAG_VETKD_DIRECTORY => {
-            let dir: VetKdDirectorySummary =
+        TAG_TKD_DIRECTORY => {
+            let dir: TkdDirectorySummary =
                 cbor2::from_slice(body).map_err(|e| format!("decode VK directory: {e}"))?;
-            if &vetkd_directory_state_key() != expected_key
-                || dir.entries.len() > MAX_ACTIVE_VETKD_MASTERS
+            if &tkd_directory_state_key() != expected_key
+                || dir.entries.len() > MAX_ACTIVE_TKD_MASTERS
             {
                 return Err("corrupt StateDb VK directory".into());
             }
-            Ok(DecodedStateEntry::VetKdDirectory(dir))
+            Ok(DecodedStateEntry::TkdDirectory(dir))
         }
         TAG_GLOBAL => {
             if &global_state_key() != expected_key {
@@ -1712,10 +1712,10 @@ pub struct StateDelta {
     pub beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
     /// Permanent beacon records and expiring dACME checkpoints keyed by `entry.state_key()`.
     pub beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
-    /// Multi-master `PQ-vetKD` registry updates (`NS_VETKD_KEY`, `id = [2, K]`).
-    pub vetkd_masters: BTreeMap<Hash256, Option<VetKdMasterRecord>>,
-    /// Optional multi-master `PQ-vetKD` directory summary update (`NS_VETKD_KEY`, `id = [0]`).
-    pub vetkd_directory: Option<VetKdDirectorySummary>,
+    /// Multi-master `PQ-TKD` registry updates (`NS_TKD_KEY`, `id = [2, K]`).
+    pub tkd_masters: BTreeMap<Hash256, Option<TkdMasterRecord>>,
+    /// Optional multi-master `PQ-TKD` directory summary update (`NS_TKD_KEY`, `id = [0]`).
+    pub tkd_directory: Option<TkdDirectorySummary>,
     pub appended_ct_records: Vec<CtCertRecord>,
     /// Ordered dual-track IETF PLANTS `MtcLogEntry` leaves appended in this block (`W4.2`).
     pub appended_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
@@ -1747,8 +1747,8 @@ impl StateDelta {
             pending_system_ops: BTreeMap::new(),
             beacon_buffer: BTreeMap::new(),
             beacon_entries: BTreeMap::new(),
-            vetkd_masters: BTreeMap::new(),
-            vetkd_directory: None,
+            tkd_masters: BTreeMap::new(),
+            tkd_directory: None,
             appended_ct_records: Vec::new(),
             appended_mtc_entries: Vec::new(),
             mtc_lifecycle_ops: Vec::new(),
@@ -1844,10 +1844,10 @@ impl StateDelta {
             global_state_key(),
             Some(encode_global_value(&self.global_economics)?),
         );
-        if let Some(b) = self.global_economics.threshold_accounting.vetkd_budget()? {
-            let mut value = vec![TAG_VETKD_BUDGET];
+        if let Some(b) = self.global_economics.threshold_accounting.tkd_budget()? {
+            let mut value = vec![TAG_TKD_BUDGET];
             cbor2::to_canonical_vec_into(&b, &mut value).map_err(|e| e.to_string())?;
-            writes.insert(vetkd_budget_state_key(&b.key_id), Some(value));
+            writes.insert(tkd_budget_state_key(&b.key_id), Some(value));
         }
         for (id, opt) in &self.accounts {
             let val = match opt {
@@ -1961,28 +1961,28 @@ impl StateDelta {
             };
             writes.insert(*state_key, val);
         }
-        for (master_key_id, opt) in &self.vetkd_masters {
+        for (master_key_id, opt) in &self.tkd_masters {
             let val = match opt {
-                Some(rec) => Some(encode_vetkd_master_value(rec)?),
+                Some(rec) => Some(encode_tkd_master_value(rec)?),
                 None => None,
             };
-            writes.insert(vetkd_master_state_key(master_key_id), val);
+            writes.insert(tkd_master_state_key(master_key_id), val);
             match opt {
                 Some(rec) => {
                     writes.insert(
-                        vetkd_budget_state_key(master_key_id),
-                        Some(encode_vetkd_budget_value(&rec.budget)?),
+                        tkd_budget_state_key(master_key_id),
+                        Some(encode_tkd_budget_value(&rec.budget)?),
                     );
                 }
                 None => {
-                    writes.insert(vetkd_budget_state_key(master_key_id), None);
+                    writes.insert(tkd_budget_state_key(master_key_id), None);
                 }
             }
         }
-        if let Some(dir) = &self.vetkd_directory {
+        if let Some(dir) = &self.tkd_directory {
             writes.insert(
-                vetkd_directory_state_key(),
-                Some(encode_vetkd_directory_value(dir)?),
+                tkd_directory_state_key(),
+                Some(encode_tkd_directory_value(dir)?),
             );
         }
         if let Some(ref roster_opt) = self.governed_dacme {
@@ -2047,7 +2047,7 @@ fn qvsp_state_registry_has_unique_namespaces_and_tags() {
         NS_APP_COLLECTION,
         NS_APP_RECORD,
         NS_STAKE_CHECKPOINT,
-        NS_VETKD_KEY,
+        NS_TKD_KEY,
     ];
     let tags = [
         TAG_GLOBAL,
@@ -2067,9 +2067,9 @@ fn qvsp_state_registry_has_unique_namespaces_and_tags() {
         TAG_SYSOP,
         TAG_BEACON_BUF,
         TAG_BEACON,
-        TAG_VETKD_BUDGET,
-        TAG_VETKD_MASTER,
-        TAG_VETKD_DIRECTORY,
+        TAG_TKD_BUDGET,
+        TAG_TKD_MASTER,
+        TAG_TKD_DIRECTORY,
         TAG_APP_COLLECTION,
         TAG_APP_RECORD,
         TAG_STAKE_EDGE,

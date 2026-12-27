@@ -272,16 +272,16 @@ impl PublicGenesis {
             || !snapshot.threshold_accounting.ceremonies.is_empty()
             || !snapshot.threshold_accounting.rotation_seq.is_empty()
             || snapshot.committee_epochs.len() != 3
-            || !(2..=rta_core::pq_vetkd::MAX_VETKD_THRESHOLD)
-                .contains(&g.anchor.vetkd_mpk.threshold)
-            || g.anchor.vetkd_mpk.threshold > g.anchor.vetkd_mpk.num_parties
-            || g.anchor.vetkd_mpk.num_parties > 31
+            || !(2..=rta_core::pq_tkd::MAX_TKD_THRESHOLD)
+                .contains(&g.anchor.tkd_mpk.threshold)
+            || g.anchor.tkd_mpk.threshold > g.anchor.tkd_mpk.num_parties
+            || g.anchor.tkd_mpk.num_parties > 31
         {
             return Err("invalid fresh genesis state".into());
         }
         snapshot
             .threshold_accounting
-            .validate(g.anchor.vetkd_mpk.master_key_id()?)?;
+            .validate(g.anchor.tkd_mpk.master_key_id()?)?;
         let mut roles: BTreeSet<_> = g.validators.iter().copied().collect();
         for pk in g.attestors.values() {
             if !roles.insert(*pk) {
@@ -322,14 +322,14 @@ impl PublicGenesis {
         if regs.len() != snapshot.l2_signers.len() {
             return Err("duplicate registration".into());
         }
-        for slot in [Slot::Root, Slot::Ica, Slot::VetKd] {
+        for slot in [Slot::Root, Slot::Ica, Slot::Tkd] {
             let state = *committees.get(&slot).ok_or("missing committee")?;
             if state.key_slot != slot
                 || state.epoch != 1
                 || state.pending_reshare.is_some()
                 || (!state.transport_keys.is_empty()
                     && !state.transport_keys.keys().eq(state.members.keys()))
-                || (slot != Slot::VetKd
+                || (slot != Slot::Tkd
                     && (!state.pairwise_seed_commitments.is_empty()
                         || !state.pair_versions.is_empty()))
                 || !state.active_signing_disputes.is_empty()
@@ -342,10 +342,10 @@ impl PublicGenesis {
                 registrations: &regs,
             };
             roster.root()?;
-            if slot == Slot::VetKd {
+            if slot == Slot::Tkd {
                 roster.pair_root()?;
                 if state.public_key_bytes.as_slice()
-                    != cbor2::to_canonical_vec(&g.anchor.vetkd_mpk).map_err(|e| e.to_string())?
+                    != cbor2::to_canonical_vec(&g.anchor.tkd_mpk).map_err(|e| e.to_string())?
                 {
                     return Err("unexpected master key".into());
                 }
@@ -433,7 +433,7 @@ impl PublicGenesis {
             chain_id: chain_id.into(),
             genesis_unix_ms: snapshot.last_block_timestamp_ms,
             ica_transcript: Arc::new(transcript),
-            vetkd_mpk: Arc::new(g.anchor.vetkd_mpk),
+            tkd_mpk: Arc::new(g.anchor.tkd_mpk),
             genesis_snapshot: snapshot,
             validator_accounts: validators,
             trust: Some(Arc::new(trust)),
@@ -497,7 +497,7 @@ mod tests {
         chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, Chain},
         committee::{CommitteeEpochState, L2SignerRegistration},
         p2p_node::sign_threshold_vote,
-        pq_vetkd::run_pq_vetkd_dkg_with_ids,
+        pq_tkd::run_pq_tkd_dkg_with_ids,
         shamir::setup_pairwise_prf_network,
         system_ops::SystemOp,
         threshold::Accounting,
@@ -551,16 +551,16 @@ mod tests {
         let mut chain = t.instantiate_chain(&t.genesis_snapshot).unwrap();
         let prf = setup_pairwise_prf_network(13, &mut rng);
         let ids_13: Vec<u32> = (1..=13).collect();
-        let (vetkd_mpk, vetkd_replicas) =
-            run_pq_vetkd_dkg_with_ids(1, 9, &ids_13, 4, &prf, &mut rng).unwrap();
-        chain.vetkd_mpk = vetkd_mpk;
+        let (tkd_mpk, tkd_replicas) =
+            run_pq_tkd_dkg_with_ids(1, 9, &ids_13, 4, &prf, &mut rng).unwrap();
+        chain.tkd_mpk = tkd_mpk;
         let (root_tr, root_reps) =
             rta_core::dkg::run_distributed_keygen("qtn-root-genesis", 11, 16, &mut rng);
         let (ica_tr, ica_reps) =
             rta_core::dkg::run_distributed_keygen("qtn-ica-genesis", 9, 13, &mut rng);
         chain.ica_transcript = ica_tr;
         chain.ica_ski = compute_ski_20(&chain.ica_transcript.pk_bytes);
-        chain.threshold_accounting = Accounting::genesis(chain.vetkd_mpk.master_key_id().unwrap());
+        chain.threshold_accounting = Accounting::genesis(chain.tkd_mpk.master_key_id().unwrap());
         chain.threshold_accounting.signed_genesis = true;
         let mut validators = BTreeMap::new();
         let mut keys = BTreeMap::new();
@@ -575,7 +575,7 @@ mod tests {
         }
         let mut transcripts = BTreeMap::new();
         let mut seed = 100;
-        for slot in [Slot::Ica, Slot::Root, Slot::VetKd] {
+        for slot in [Slot::Ica, Slot::Root, Slot::Tkd] {
             let n = if slot == Slot::Root { 16 } else { 13 };
             let mut members = BTreeMap::new();
             let mut commitments = BTreeMap::new();
@@ -617,15 +617,15 @@ mod tests {
                         &[seed; 32],
                     )
                     .unwrap(),
-                    Slot::VetKd => rta_core::committee::compute_vetkd_share_commitment(
+                    Slot::Tkd => rta_core::committee::compute_tkd_share_commitment(
                         1,
                         node,
-                        &vetkd_replicas[&node],
+                        &tkd_replicas[&node],
                     )
                     .unwrap(),
                 };
                 commitments.insert(node, Id::new(share_com));
-                if slot == Slot::VetKd {
+                if slot == Slot::Tkd {
                     for j in 1..node {
                         let domain = hash(
                             "PairRoot",
@@ -633,7 +633,7 @@ mod tests {
                                 21u8,
                                 id,
                                 3u8,
-                                chain.vetkd_mpk.master_key_id().unwrap(),
+                                chain.tkd_mpk.master_key_id().unwrap(),
                                 1u64,
                                 j,
                                 node,
@@ -644,7 +644,7 @@ mod tests {
                         let pair_seed = prf[&j].peer_seeds[&node];
                         pairs.insert(
                             (j, node),
-                            Id::new(rta_zk::vetkd_air::pair::derive(&domain, &pair_seed)),
+                            Id::new(rta_zk::tkd_air::pair::derive(&domain, &pair_seed)),
                         );
                     }
                 }
@@ -653,7 +653,7 @@ mod tests {
             let pk = match slot {
                 Slot::Ica => chain.ica_transcript.pk_bytes.to_vec(),
                 Slot::Root => root_tr.pk_bytes.to_vec(),
-                Slot::VetKd => cbor2::to_canonical_vec(&chain.vetkd_mpk).unwrap(),
+                Slot::Tkd => cbor2::to_canonical_vec(&chain.tkd_mpk).unwrap(),
             };
             transcripts.insert(slot, Id::new([slot.tag_byte(); 32]));
             chain

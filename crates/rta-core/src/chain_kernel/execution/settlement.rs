@@ -54,7 +54,7 @@ impl Chain {
                     let Some(number) = old.map_or(0, |v| v.number).checked_add(1) else {
                         continue;
                     };
-                    if staged.next_call_id >= VETKD_BASE_SESSION_LIMIT
+                    if staged.next_call_id >= TKD_BASE_SESSION_LIMIT
                         || new_height.checked_add(TTL).is_none()
                     {
                         continue;
@@ -100,28 +100,28 @@ impl Chain {
             let round_master = if ephemeral_batch_covers_next {
                 None
             } else {
-                beacon_key.or_else(|| staged.accounting.active_vetkd_master())
+                beacon_key.or_else(|| staged.accounting.active_tkd_master())
             };
             let budget_ready = if beacon_key.is_some() {
                 true
-            } else if staged.accounting.vetkd_due(new_height) {
+            } else if staged.accounting.tkd_due(new_height) {
                 staged
                     .accounting
-                    .vetkd_budget()?
+                    .tkd_budget()?
                     .map(|b| b.free())
                     .transpose()?
-                    .is_some_and(|f| f >= crate::pq_vetkd::lifecycle::ATTEMPTS)
+                    .is_some_and(|f| f >= crate::pq_tkd::lifecycle::ATTEMPTS)
             } else {
                 true
             };
-            let vetkd_ready = budget_ready
+            let tkd_ready = budget_ready
                 && staged
                     .maps
                     .committee_epochs
-                    .get(&ThresholdKeySlot::VetKd)
+                    .get(&ThresholdKeySlot::Tkd)
                     .is_some_and(|st| {
                         (!staged.accounting.signed_genesis
-                            || staged.accounting.active(ThresholdKeySlot::VetKd, st.epoch))
+                            || staged.accounting.active(ThresholdKeySlot::Tkd, st.epoch))
                             && match beacon_key {
                                 Some(key) => staged
                                     .maps
@@ -132,7 +132,7 @@ impl Chain {
                                     !staged.accounting.master.retired
                                         && staged.accounting.master.used
                                             < staged.accounting.master.limit
-                                        && staged.accounting.vetkd_epoch_remaining_slots(st.epoch)
+                                        && staged.accounting.tkd_epoch_remaining_slots(st.epoch)
                                             > 0
                                 }
                             }
@@ -141,16 +141,16 @@ impl Chain {
                 q.execution().is_some_and(|e| e.beacon_round.is_some())
                     || matches!(
                         q,
-                        QueuedThresholdSyscall::VetKdDerive {
+                        QueuedThresholdSyscall::TkdDerive {
                             enforced_scope,
                             identity,
                             ..
-                        } if identity == crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY
+                        } if identity == crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY
                             && parse_chain_beacon_round_scope(&self.chain_id, enforced_scope)
                                 .is_some()
                     )
             });
-            // `B04` & `R2-TB-03`: While `vetkd_ready` is false (e.g. L2 offline or perturbation
+            // `B04` & `R2-TB-03`: While `tkd_ready` is false (e.g. L2 offline or perturbation
             // pool exhausted) and no seeds are buffered yet, keep sliding the collection window
             // origin forward so the moment L2 recovers, `next_round` gets a full fresh window.
             let buffered_for_next: Vec<(&AccountId, &BeaconSeedCommitmentRecord)> = staged
@@ -160,10 +160,10 @@ impl Chain {
                 .filter(|((r, _), _)| *r == next_round)
                 .map(|((_, acct), rec)| (acct, rec))
                 .collect();
-            let empty_fast_path = (beacon_key.is_some() || staged.accounting.vetkd_active())
+            let empty_fast_path = (beacon_key.is_some() || staged.accounting.tkd_active())
                 && buffered_for_next.is_empty();
             if !empty_fast_path
-                && !vetkd_ready
+                && !tkd_ready
                 && !ephemeral_batch_covers_next
                 && !already_pending
                 && buffered_for_next.is_empty()
@@ -219,7 +219,7 @@ impl Chain {
                     &mut beacon.start_height,
                     &mut beacon.start_slot,
                 );
-            } else if (!vetkd_ready && !buffered_for_next.is_empty() || ephemeral_batch_covers_next)
+            } else if (!tkd_ready && !buffered_for_next.is_empty() || ephemeral_batch_covers_next)
                 && !already_pending
                 && elapsed >= window.saturating_mul(4).max(crate::threshold::TTL)
             {
@@ -241,10 +241,10 @@ impl Chain {
                     &mut beacon.start_slot,
                 );
             } else if !ephemeral_batch_covers_next
-                && vetkd_ready
+                && tkd_ready
                 && !already_pending
                 && window_reached
-                && staged.next_call_id < VETKD_BASE_SESSION_LIMIT
+                && staged.next_call_id < TKD_BASE_SESSION_LIMIT
                 && new_height.checked_add(crate::threshold::TTL).is_some()
             {
                 let seed_set_root = compute_beacon_seed_set_root(next_round, &buffered_for_next);
@@ -254,7 +254,7 @@ impl Chain {
                         .maps
                         .masters
                         .get_mut(&*key)
-                        .ok_or("UNKNOWN_VETKD_MASTER")?;
+                        .ok_or("UNKNOWN_TKD_MASTER")?;
                     let hold = crate::threshold::RegisteredHold::Scheduled;
                     hold.hold(&mut master.budget)?;
                     let mut call = QueuedThresholdSyscall::enqueue_strong_beacon(
@@ -269,10 +269,10 @@ impl Chain {
                         .as_mut()
                         .ok_or("missing beacon execution")?
                         .registered_hold = Some(hold);
-                    tx_dirty.vetkd_masters.insert(*key);
+                    tx_dirty.tkd_masters.insert(*key);
                     call
                 } else if simplex {
-                    staged.accounting.hold_vetkd(new_height, false)?;
+                    staged.accounting.hold_tkd(new_height, false)?;
                     QueuedThresholdSyscall::enqueue_strong_beacon(
                         &self.chain_id,
                         id,
@@ -282,15 +282,15 @@ impl Chain {
                         &staged.accounting,
                     )?
                 } else {
-                    let enforced_scope = VetKdIdentityScope::BeaconRound { round: next_round }
+                    let enforced_scope = TkdIdentityScope::BeaconRound { round: next_round }
                         .canonical_scope_for_chain(&self.chain_id);
-                    let identity = crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY.to_string();
-                    let (tpk, _) = crate::pq_vetkd::derive_public_transport_keypair(
+                    let identity = crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY.to_string();
+                    let (tpk, _) = crate::pq_tkd::derive_public_transport_keypair(
                         &self.chain_id,
                         &enforced_scope,
                         &identity,
                     );
-                    QueuedThresholdSyscall::VetKdDerive {
+                    QueuedThresholdSyscall::TkdDerive {
                         app_guard_deps: vec![],
                         call_id: id,
                         enqueued_height: new_height,
@@ -310,10 +310,10 @@ impl Chain {
         if simplex {
             staged
                 .accounting
-                .verify_vetkd_queue(new_height, &staged.queued)?;
-            let mut keys = tx_dirty.vetkd_masters.clone();
+                .verify_tkd_queue(new_height, &staged.queued)?;
+            let mut keys = tx_dirty.tkd_masters.clone();
             if let Some(pre) = dirty_out {
-                keys.extend(pre.vetkd_masters.iter().copied());
+                keys.extend(pre.tkd_masters.iter().copied());
             }
             keys.extend(
                 staged
@@ -338,11 +338,11 @@ impl Chain {
             // records the execution roster, and a present context must match exactly.
             for (recorded, actual) in block.delivered_receipts.iter().zip(&mut staged.delivered) {
                 if let (
-                    ThresholdSyscallReceipt::VetKdDerived {
+                    ThresholdSyscallReceipt::TkdDerived {
                         delivery_epoch: None,
                         ..
                     },
-                    ThresholdSyscallReceipt::VetKdDerived { delivery_epoch, .. },
+                    ThresholdSyscallReceipt::TkdDerived { delivery_epoch, .. },
                 ) = (recorded, actual)
                 {
                     *delivery_epoch = None;

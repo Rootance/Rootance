@@ -1,6 +1,6 @@
 # `MTC` 默克尔树证书技术指南：不到 `1 KB` 的抗量子 HTTPS 证书（通俗读本）
 
-> **语言**: [English](merkle-tree-certificates.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-vetKD 指南](pq-vetkd.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](merkle-tree-certificates.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-TKD 指南](pq-tkd.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向前端/后端工程师、运维架构师与普通技术读者，通俗讲解 **MTC（Merkle Tree Certificates，默克尔树证书）**：为什么传统 X.509 证书一旦换成抗量子算法就会让网页握手体积暴涨数倍，以及 Rootance 如何遵循 **IETF PLANTS 标准**（`draft-ietf-plants-merkle-tree-certs-09`）与 **`C2SP tlog-tiles`**，把抗量子证书证明压缩到 **不足 `1 KB`**、验签耗时压到 **不足 `2 微秒`**。
 

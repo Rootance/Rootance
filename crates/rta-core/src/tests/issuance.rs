@@ -10,10 +10,10 @@ fn keygen_ml_dsa_44(
 }
 
 #[test]
-fn test_wave4_vetkd_identity_scopes_and_block_replay() {
-    use crate::pq_vetkd::{
-        client_recover_scoped_identity_key, vetkd_ibe_decrypt, vetkd_ibe_encrypt_scoped,
-        VetKdIdentityScope,
+fn test_wave4_tkd_identity_scopes_and_block_replay() {
+    use crate::pq_tkd::{
+        client_recover_scoped_identity_key, tkd_ibe_decrypt, tkd_ibe_encrypt_scoped,
+        TkdIdentityScope,
     };
     let mut rng = ChaCha20Rng::seed_from_u64(0x5741_5645_3401);
     let (mut chain, attestor_sks) = boot_test_sovereign_chain();
@@ -45,9 +45,9 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
 
     let (tpk_a, tsk_a) = generate_transport_keypair(&mut rng);
     // Sender encrypts 100% offline BEFORE any on-chain extraction transaction!
-    let scope_priv = VetKdIdentityScope::AccountPrivate { owner: alice };
-    let ct_priv = vetkd_ibe_encrypt_scoped(
-        &chain.vetkd_mpk,
+    let scope_priv = TkdIdentityScope::AccountPrivate { owner: alice };
+    let ct_priv = tkd_ibe_encrypt_scoped(
+        &chain.tkd_mpk,
         &scope_priv,
         "inbox/2026-Q4",
         b"Offline-Module-MP12-Secret-1",
@@ -59,7 +59,7 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
         bob,
         "bob-w4",
         1,
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             app_read_deps: vec![],
             scope: scope_priv.clone(),
             sub_identity: "inbox/2026-Q4".into(),
@@ -72,14 +72,14 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
     assert!(chain
         .produce_and_finalize_block(proposer, vec![bad_priv_tx])
         .unwrap_err()
-        .contains("VETKD_UNAUTHORIZED_ACCOUNT_SCOPE"));
+        .contains("TKD_UNAUTHORIZED_ACCOUNT_SCOPE"));
 
     // Alice extracts her AccountPrivate key with ZERO ciphertext on-chain!
     let ok_priv_tx = sign_passkey_tx(
         alice,
         "alice-w4",
         1,
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             app_read_deps: vec![],
             scope: scope_priv.clone(),
             sub_identity: "inbox/2026-Q4".into(),
@@ -91,15 +91,15 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
     );
     blocks.push(chain.produce_and_finalize_block(proposer, vec![ok_priv_tx]).unwrap());
     let b_priv_rcpt = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
-    let ThresholdSyscallReceipt::VetKdDerived {
+    let ThresholdSyscallReceipt::TkdDerived {
         aggregated_share: agg_priv,
         ..
     } = &b_priv_rcpt.delivered_receipts[0]
     else {
-        panic!("expected AccountPrivate VetKdDerived receipt");
+        panic!("expected AccountPrivate TkdDerived receipt");
     };
     let sk_priv = client_recover_scoped_identity_key(
-        &chain.vetkd_mpk,
+        &chain.tkd_mpk,
         &tsk_a,
         &scope_priv,
         "inbox/2026-Q4",
@@ -108,16 +108,16 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
     .unwrap();
     blocks.push(b_priv_rcpt);
     assert_eq!(
-        vetkd_ibe_decrypt(&chain.vetkd_mpk, &sk_priv, &ct_priv).unwrap(),
+        tkd_ibe_decrypt(&chain.tkd_mpk, &sk_priv, &ct_priv).unwrap(),
         b"Offline-Module-MP12-Secret-1"
     );
 
     // VerifiedDomain scope: unauthorized domain claim rejected; tpk-bound dACME quorum accepted!
-    let scope_dom = VetKdIdentityScope::VerifiedDomain {
+    let scope_dom = TkdIdentityScope::VerifiedDomain {
         identity_uri: "https://vault.qtn.example/api".into(),
     };
-    let ct_dom = vetkd_ibe_encrypt_scoped(
-        &chain.vetkd_mpk,
+    let ct_dom = tkd_ibe_encrypt_scoped(
+        &chain.tkd_mpk,
         &scope_dom,
         "v1",
         b"Domain-Bound-Offline-Secret",
@@ -127,7 +127,7 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
         alice,
         "alice-w4",
         2,
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             app_read_deps: vec![],
             scope: scope_dom.clone(),
             sub_identity: "v1".into(),
@@ -164,7 +164,7 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
         alice,
         "alice-w4",
         2,
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             app_read_deps: vec![],
             scope: scope_dom.clone(),
             sub_identity: "v1".into(),
@@ -176,29 +176,29 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
     );
     blocks.push(chain.produce_and_finalize_block(proposer, vec![ok_dom_tx]).unwrap());
     let b_dom_rcpt = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
-    let ThresholdSyscallReceipt::VetKdDerived {
+    let ThresholdSyscallReceipt::TkdDerived {
         aggregated_share: agg_dom,
         ..
     } = &b_dom_rcpt.delivered_receipts[0]
     else {
-        panic!("expected VerifiedDomain VetKdDerived receipt");
+        panic!("expected VerifiedDomain TkdDerived receipt");
     };
     let sk_dom =
-        client_recover_scoped_identity_key(&chain.vetkd_mpk, &tsk_a, &scope_dom, "v1", agg_dom)
+        client_recover_scoped_identity_key(&chain.tkd_mpk, &tsk_a, &scope_dom, "v1", agg_dom)
             .unwrap();
     blocks.push(b_dom_rcpt);
     assert_eq!(
-        vetkd_ibe_decrypt(&chain.vetkd_mpk, &sk_dom, &ct_dom).unwrap(),
+        tkd_ibe_decrypt(&chain.tkd_mpk, &sk_dom, &ct_dom).unwrap(),
         b"Domain-Bound-Offline-Secret"
     );
 
     // TimeLock scope: rejected before unlock_height, succeeds at unlock_height!
     let unlock_h = chain.height + 2;
-    let scope_tl = VetKdIdentityScope::TimeLock {
+    let scope_tl = TkdIdentityScope::TimeLock {
         unlock_height: unlock_h,
     };
-    let ct_tl = vetkd_ibe_encrypt_scoped(
-        &chain.vetkd_mpk,
+    let ct_tl = tkd_ibe_encrypt_scoped(
+        &chain.tkd_mpk,
         &scope_tl,
         "auction-lot-7",
         b"Timelock-Sealed-Bid-Winner",
@@ -208,7 +208,7 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
         bob,
         "bob-w4",
         1,
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             app_read_deps: vec![],
             scope: scope_tl.clone(),
             sub_identity: "auction-lot-7".into(),
@@ -225,15 +225,15 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
     blocks.push(chain.produce_and_finalize_block(proposer, vec![]).unwrap());
     blocks.push(chain.produce_and_finalize_block(proposer, vec![early_tl_tx]).unwrap());
     let b_tl_rcpt = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
-    let ThresholdSyscallReceipt::VetKdDerived {
+    let ThresholdSyscallReceipt::TkdDerived {
         aggregated_share: agg_tl,
         ..
     } = &b_tl_rcpt.delivered_receipts[0]
     else {
-        panic!("expected TimeLock VetKdDerived receipt");
+        panic!("expected TimeLock TkdDerived receipt");
     };
     let sk_tl = client_recover_scoped_identity_key(
-        &chain.vetkd_mpk,
+        &chain.tkd_mpk,
         &tsk_a,
         &scope_tl,
         "auction-lot-7",
@@ -242,7 +242,7 @@ fn test_wave4_vetkd_identity_scopes_and_block_replay() {
     .unwrap();
     blocks.push(b_tl_rcpt);
     assert_eq!(
-        vetkd_ibe_decrypt(&chain.vetkd_mpk, &sk_tl, &ct_tl).unwrap(),
+        tkd_ibe_decrypt(&chain.tkd_mpk, &sk_tl, &ct_tl).unwrap(),
         b"Timelock-Sealed-Bid-Winner"
     );
 

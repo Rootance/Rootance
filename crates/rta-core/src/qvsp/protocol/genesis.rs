@@ -48,7 +48,7 @@ impl G2Schedule {
             write_guard: VerifyGuard::owner(self.sponsor),
             revoke_or_delete_guard: None,
             veto_guard: None,
-            vetkd_read_guard: None,
+            tkd_read_guard: None,
             spec_locked_bond_gas: 0,
             active_record_count: 0,
             instance_id: target.expected_instance_id,
@@ -410,7 +410,7 @@ impl G2Schedule {
                     if m.config_instance != self.first_instance
                         || m.proposal_id == 0
                         || r.record_key.as_slice() != [m.slot.tag_byte()]
-                        || m.slot != Slot::VetKd && !m.endorsed
+                        || m.slot != Slot::Tkd && !m.endorsed
                         || m.consumed && *m.rotation == [0; 32]
                     {
                         return Err("invalid persisted mandate".into());

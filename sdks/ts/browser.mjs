@@ -21,7 +21,7 @@ export function authorize(request, { popup = false, timeoutMs = 300000 } = {}) {
     if (
       e.origin !== u.origin ||
       e.source !== child ||
-      e.data?.kind !== "pqii-code" ||
+      e.data?.kind !== "pq-auth-code" ||
       e.data.state !== state ||
       typeof e.data.code !== "string" ||
       !/^[\w-]{43}$/.test(e.data.code)
@@ -51,7 +51,7 @@ export function deliver(callback, registeredRedirect) {
     return location.replace(callback);
   if (!window.opener || window.opener.closed) return window.close();
   window.opener.postMessage(
-    { kind: "pqii-code", state: u.searchParams.get("state"), code: u.searchParams.get("code") },
+    { kind: "pq-auth-code", state: u.searchParams.get("state"), code: u.searchParams.get("code") },
     u.origin,
   );
 }

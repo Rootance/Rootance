@@ -3,16 +3,16 @@
 use super::*;
 use crate::{
     committee::CommitteeEpochPhase,
-    pq_vetkd::{
-        client_decrypt_with_vetkd_share, generate_transport_keypair, PqTransportPublicKey,
-        PqTransportSecretKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
+    pq_tkd::{
+        client_decrypt_with_tkd_share, generate_transport_keypair, PqTransportPublicKey,
+        PqTransportSecretKey, PqTkdCiphertext, PqTkdMasterPublicKey,
     },
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
 pub const SELF_TEST_CTX: &[u8] = b"qtn-committee-self-test-21";
-pub const SELF_TEST_SCOPE: &str = "sys:vetkd::committee-self-test-21";
+pub const SELF_TEST_SCOPE: &str = "sys:tkd::committee-self-test-21";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct CeremonyState {
@@ -55,7 +55,7 @@ pub struct TestGrant {
     #[cbor(key = 1)]
     pub target: TestTarget,
     #[cbor(key = 2)]
-    pub ciphertext: Option<PqVetKdCiphertext>,
+    pub ciphertext: Option<PqTkdCiphertext>,
     #[cbor(key = 3)]
     pub votes: Votes,
 }
@@ -175,7 +175,7 @@ impl TestTarget {
         };
         let root = r.root()?;
         r.group(&target.members.keys().copied().collect::<Vec<_>>(), false)?;
-        let (key_id, pairs) = if slot == Slot::VetKd {
+        let (key_id, pairs) = if slot == Slot::Tkd {
             if usage.master.retired {
                 return Err("retired master".into());
             }
@@ -263,10 +263,10 @@ impl TestGrant {
             &(&self.target, &self.ciphertext),
         )
     }
-    pub fn verify_inputs(&self, master: &PqVetKdMasterPublicKey) -> Result<(), String> {
+    pub fn verify_inputs(&self, master: &PqTkdMasterPublicKey) -> Result<(), String> {
         let t = &self.target;
         match (&self.ciphertext, t.slot) {
-            (Some(ct), Slot::VetKd)
+            (Some(ct), Slot::Tkd)
                 if ct.canister_scope == SELF_TEST_SCOPE
                     && ct.identity == t.identity()
                     && ct.encrypted_payload.len() == 32
@@ -286,7 +286,7 @@ impl TestGrant {
         usage: &Accounting,
         state: &CommitteeEpochState,
         regs: &BTreeMap<AccountId, L2SignerRegistration>,
-        master: &PqVetKdMasterPublicKey,
+        master: &PqTkdMasterPublicKey,
     ) -> Result<(), String> {
         self.verify_with_mode(chain, h, usage, state, regs, master, false)
     }
@@ -299,7 +299,7 @@ impl TestGrant {
         usage: &Accounting,
         state: &CommitteeEpochState,
         regs: &BTreeMap<AccountId, L2SignerRegistration>,
-        master: &PqVetKdMasterPublicKey,
+        master: &PqTkdMasterPublicKey,
         witness_free: bool,
     ) -> Result<(), String> {
         if self.target != TestTarget::next(chain, usage, state, regs, h)? {
@@ -318,7 +318,7 @@ impl TestGrant {
             false,
             witness_free,
         )?;
-        if self.target.slot == Slot::VetKd && usage.master.used >= usage.master.limit {
+        if self.target.slot == Slot::Tkd && usage.master.used >= usage.master.limit {
             return Err("MASTER_EXHAUSTED".into());
         }
         self.verify_inputs(master)
@@ -334,7 +334,7 @@ impl TestGrant {
         let t = &self.target;
         let payer = AccountId::GATEWAY_PROPOSER;
         let mut call = if let Some(ct) = &self.ciphertext {
-            Call::VetKdDerive {
+            Call::TkdDerive {
                 app_guard_deps: vec![],
                 call_id,
                 enqueued_height: h,
@@ -386,10 +386,10 @@ impl TestGrant {
             beacon_round: None,
             beacon_seed_set_root: None,
             registered_hold: None,
-            vetkd_base_fee: None,
+            tkd_base_fee: None,
         });
-        if t.slot == Slot::VetKd {
-            usage.hold_vetkd(h, true)?;
+        if t.slot == Slot::Tkd {
+            usage.hold_tkd(h, true)?;
         }
         let s = usage.ceremonies.entry(t.slot).or_default();
         s.sequence = t.sequence;
@@ -419,7 +419,7 @@ impl Call {
             || c.version != VERSION
             || c.call_id != self.call_id()
             || c.call_id == 0
-            || c.call_id >= VETKD_BASE_SESSION_LIMIT
+            || c.call_id >= TKD_BASE_SESSION_LIMIT
             || c.enqueued_height != self.enqueued_height()
             || c.enqueued_height.checked_add(TTL) != Some(c.expires_at_height)
             || e.valid_through != c.expires_at_height
@@ -450,13 +450,13 @@ impl Call {
             return Err("invalid self-test order".into());
         }
         match self {
-            Call::VetKdDerive {
+            Call::TkdDerive {
                 enforced_scope,
                 identity,
                 ciphertext,
                 tpk,
                 ..
-            } if t.slot == Slot::VetKd
+            } if t.slot == Slot::Tkd
                 && e.signing.is_none()
                 && e.next_attempt <= 5
                 && t.key_id == usage.master.master_key_id
@@ -479,7 +479,7 @@ impl Call {
                 tbs_der,
                 signer_quorum,
                 ..
-            } if t.slot != Slot::VetKd
+            } if t.slot != Slot::Tkd
                 && e.derivation.is_none()
                 && e.next_attempt <= 12
                 && serial_be.is_empty()
@@ -502,27 +502,27 @@ impl Call {
         &self,
         t: &TestTarget,
         usage: &mut Accounting,
-        master: &PqVetKdMasterPublicKey,
+        master: &PqTkdMasterPublicKey,
         h: u64,
         action: &Action,
     ) -> Result<Receipt, String> {
         match (self, action) {
             (
-                Call::VetKdDerive {
+                Call::TkdDerive {
                     ciphertext: Some(ciphertext),
                     ..
                 },
-                Action::DeliverVetKdReceipt { derivation },
+                Action::DeliverTkdReceipt { derivation },
             ) => {
                 let (_, secret) = t.transport()?;
-                let actual = client_decrypt_with_vetkd_share(
+                let actual = client_decrypt_with_tkd_share(
                     master,
                     &secret,
                     ciphertext,
                     &derivation.aggregate,
                 )?;
                 if actual != t.challenge.as_slice() {
-                    return Err("vetKD self-test decryption failed".into());
+                    return Err("TKD self-test decryption failed".into());
                 }
             }
             (Call::ThresholdX509Sign { .. }, Action::DeliverSigningReceipt { .. }) => {}

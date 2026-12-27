@@ -1,32 +1,32 @@
 use super::*;
 
 impl ConsensusState {
-    /// Returns a read-only summary of all currently pending threshold syscalls and active vetKD
+    /// Returns a read-only summary of all currently pending threshold syscalls and active TKD
     /// perturbation-pool headroom for autonomous restartable order drivers (`B12`).
     pub fn pending_threshold_orders_summary(&self) -> serde_json::Value {
-        let vetkd_epoch = self
+        let tkd_epoch = self
             .canonical_chain
             .committee_epochs
-            .get(&rta_core::committee::ThresholdKeySlot::VetKd)
+            .get(&rta_core::committee::ThresholdKeySlot::Tkd)
             .map(|s| s.epoch)
             .unwrap_or(1);
-        let vetkd_threshold = self
+        let tkd_threshold = self
             .canonical_chain
             .committee_epochs
-            .get(&rta_core::committee::ThresholdKeySlot::VetKd)
+            .get(&rta_core::committee::ThresholdKeySlot::Tkd)
             .map(|s| s.threshold)
-            .unwrap_or(self.canonical_chain.vetkd_mpk.threshold);
+            .unwrap_or(self.canonical_chain.tkd_mpk.threshold);
         let remaining_slots = self
             .canonical_chain
             .threshold_accounting
-            .vetkd_epoch_remaining_slots(vetkd_epoch);
+            .tkd_epoch_remaining_slots(tkd_epoch);
         let usage = &self.canonical_chain.threshold_accounting;
-        let budget = usage.vetkd_budget().ok().flatten().map(|b| {
+        let budget = usage.tkd_budget().ok().flatten().map(|b| {
             serde_json::json!({
                 "master_key_id": hex::encode(*b.key_id), "used": b.used, "scheduled": b.scheduled,
                 "targeted": b.targeted, "pending": b.pending, "maintenance": b.maintenance,
                 "recovery": b.recovery, "free": b.free().ok(), "used_new": b.used_new,
-                "state_key": hex::encode(rta_core::state_delta::vetkd_budget_state_key(&b.key_id)),
+                "state_key": hex::encode(rta_core::state_delta::tkd_budget_state_key(&b.key_id)),
             })
         });
         let orders: Vec<serde_json::Value> = self
@@ -36,11 +36,11 @@ impl ConsensusState {
             .map(|call| {
                 let exec = call.execution();
                 let (kind, scope, identity) = match call {
-                    rta_core::chain_kernel::QueuedThresholdSyscall::VetKdDerive {
+                    rta_core::chain_kernel::QueuedThresholdSyscall::TkdDerive {
                         enforced_scope,
                         identity,
                         ..
-                    } => ("vetkd_derive", Some(enforced_scope.as_str()), Some(identity.as_str())),
+                    } => ("tkd_derive", Some(enforced_scope.as_str()), Some(identity.as_str())),
                     rta_core::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign { .. } => {
                         ("x509_sign", None, None)
                     }
@@ -74,14 +74,14 @@ impl ConsensusState {
                     "key_slot": exec.map(|e| e.context.key_slot.tag_byte()),
                     "key_id": exec.map(|e| hex::encode(*e.context.key_id)),
                     "pool_capacity": exec.filter(|e| e.registered_hold.is_some())
-                        .and_then(|e| self.canonical_chain.vetkd_masters.get(&*e.context.key_id))
+                        .and_then(|e| self.canonical_chain.tkd_masters.get(&*e.context.key_id))
                         .map_or(
-                            self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
+                            self.canonical_chain.threshold_accounting.tkd_epoch_pool_capacity(tkd_epoch),
                             |rec| rec.pool_capacity(),
                         ),
                     "remaining_slots": exec.filter(|e| e.registered_hold.is_some())
-                        .and_then(|e| self.canonical_chain.vetkd_masters.get(&*e.context.key_id))
-                        .map_or(remaining_slots, |rec| rec.pool_capacity().saturating_sub(rec.epoch_slots_used.get(&vetkd_epoch).copied().unwrap_or(0))),
+                        .and_then(|e| self.canonical_chain.tkd_masters.get(&*e.context.key_id))
+                        .map_or(remaining_slots, |rec| rec.pool_capacity().saturating_sub(rec.epoch_slots_used.get(&tkd_epoch).copied().unwrap_or(0))),
                     "issuer_threshold": exec.filter(|_| kind == "x509_sign")
                         .and_then(|e| self.canonical_chain.committee_epochs.get(&e.context.key_slot)).map(|s| s.threshold),
                     "signing_batch": exec.and_then(|e| e.signing.as_ref()).map(|s| serde_json::json!({
@@ -99,7 +99,7 @@ impl ConsensusState {
                     "attempt_deadline": attempt_deadline,
                     "active_authorization_id_hex": active_authorization_id_hex,
                     "active_decision_hex": exec.and_then(|e| e.derivation.as_ref())
-                        .and_then(|d| rta_zk::threshold::hash("VetKdDecision", d).ok()).map(hex::encode),
+                        .and_then(|d| rta_zk::threshold::hash("TkdDecision", d).ok()).map(hex::encode),
                     "active_signers": active_signers,
                 })
             })
@@ -108,13 +108,13 @@ impl ConsensusState {
         let open_challenges: Vec<serde_json::Value> = self
             .canonical_chain
             .threshold_history
-            .open_vetkd_challenge_ids()
+            .open_tkd_challenge_ids()
             .filter_map(|anchor_id| {
                 let rec = self.canonical_chain.threshold_history.get(anchor_id)?;
                 if cur_h > rec.until {
                     return None;
                 }
-                let rta_core::threshold_history::EvidenceRecord::VetKdDelivery {
+                let rta_core::threshold_history::EvidenceRecord::TkdDelivery {
                     derivation_anchor,
                     response_deadline_height,
                     proven_signers,
@@ -149,20 +149,20 @@ impl ConsensusState {
                 }))
             })
             .collect();
-        let vetkd_masters: Vec<serde_json::Value> = self
+        let tkd_masters: Vec<serde_json::Value> = self
             .canonical_chain
-            .vetkd_masters
+            .tkd_masters
             .values()
             .map(|rec| {
                 let cap = rec.pool_capacity();
                 let used = rec
                     .epoch_slots_used
-                    .get(&vetkd_epoch)
+                    .get(&tkd_epoch)
                     .copied()
                     .unwrap_or(0);
                 let is_retired = matches!(
                     rec.status,
-                    rta_core::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                    rta_core::pq_tkd::lifecycle::MasterLifecycleStatus::Retired { .. }
                 );
                 serde_json::json!({
                     "key_id": hex::encode(*rec.master_key_id),
@@ -177,18 +177,18 @@ impl ConsensusState {
         serde_json::json!({
             "chain_id": self.canonical_chain.chain_id,
             "height": self.canonical_chain.height,
-            "vetkd_epoch": vetkd_epoch,
-            "vetkd_master_retired": self.canonical_chain.threshold_accounting.master.retired,
-            "vetkd_budget": budget,
-            "vetkd_capacity": self.canonical_chain.threshold_accounting.vetkd_epoch_pool_capacity(vetkd_epoch),
-            "vetkd_threshold": vetkd_threshold,
-            "vetkd_members": self.canonical_chain.committee_epochs
-                .get(&rta_core::committee::ThresholdKeySlot::VetKd)
+            "tkd_epoch": tkd_epoch,
+            "tkd_master_retired": self.canonical_chain.threshold_accounting.master.retired,
+            "tkd_budget": budget,
+            "tkd_capacity": self.canonical_chain.threshold_accounting.tkd_epoch_pool_capacity(tkd_epoch),
+            "tkd_threshold": tkd_threshold,
+            "tkd_members": self.canonical_chain.committee_epochs
+                .get(&rta_core::committee::ThresholdKeySlot::Tkd)
                 .map(|st| st.members.keys().copied().collect::<Vec<_>>()),
-            "vetkd_epoch_remaining_slots": remaining_slots,
-            "vetkd_masters": vetkd_masters,
+            "tkd_epoch_remaining_slots": remaining_slots,
+            "tkd_masters": tkd_masters,
             "pending_orders": orders,
-            "open_vetkd_challenges": open_challenges,
+            "open_tkd_challenges": open_challenges,
         })
     }
 
@@ -212,7 +212,7 @@ impl ConsensusState {
                 committee: rta_core::committee::CommitteeEpochState,
                 registrations: BTreeMap<AccountId, rta_core::committee::L2SignerRegistration>,
                 accounting: rta_core::threshold::Accounting,
-                order_master: Option<rta_core::pq_vetkd::PqVetKdMasterPublicKey>,
+                order_master: Option<rta_core::pq_tkd::PqTkdMasterPublicKey>,
                 tbs: Option<Vec<u8>>,
             },
         }
@@ -284,9 +284,9 @@ impl ConsensusState {
                 let registered = e
                     .registered_hold
                     .map(|_| {
-                        c.vetkd_masters
+                        c.tkd_masters
                             .get(&*e.context.key_id)
-                            .ok_or("UNKNOWN_VETKD_MASTER")
+                            .ok_or("UNKNOWN_TKD_MASTER")
                     })
                     .transpose()?;
                 let committee = match registered {
@@ -328,7 +328,7 @@ impl ConsensusState {
             };
             (
                 st.tip_digest,
-                Arc::clone(&st.template.vetkd_mpk),
+                Arc::clone(&st.template.tkd_mpk),
                 ctx,
             )
         };

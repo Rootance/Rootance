@@ -1,9 +1,9 @@
 //! Batch Ephemeral Threshold RLWE-PKE for `StrongBeacon` (Phase 4 — Scheme A).
 //!
 //! Decouples periodic `StrongBeacon` seed-decryption completely from the `2^20`-budgeted
-//! Module-MP12 `PQ-vetKD` trapdoor master key:
+//! Module-MP12 `PQ-TKD` trapdoor master key:
 //! - **Zero MP12 trapdoor usage**: `StrongBeacon` can run indefinitely (decades / millions of
-//!   rounds) without consuming a single `PQ-vetKD` master derivation slot.
+//!   rounds) without consuming a single `PQ-TKD` master derivation slot.
 //! - **1-round online reveal**: instead of 25-round `SampleG` MPC, any `t` L2 members reveal
 //!   their Shamir shares `(S_{r,i}, E_{r,i}) mod Q_MLDSA` for the frozen round `r`.
 //! - **Instant 0-STARK verification & slashing**: every reveal share is checked against a binding

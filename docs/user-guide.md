@@ -1,9 +1,9 @@
 # Rootance User & Developer Guide
 
-**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-vetKD](pq-vetkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
+**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 > **Development Prototype & Security Boundary**
-> This repository ships both the **single-host persistent ACME simulator** (`rta-core --serve --dev-single-host-direct-sign --dev`) and the **multi-process Commonware BFT & threshold stack** (`rta-validator`, `rta-signer`, `rta-gateway`), alongside the zero-runtime-dependency `rta-cli` tool covering unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`), dual-track IETF PLANTS Merkle Tree Certificates (`MTC`), Track B `PQ-ICCSA` / `mTLS`, Module-MP12 offline `PQ-vetKD`, and light-client state proofs.
+> This repository ships both the **single-host persistent ACME simulator** (`rta-core --serve --dev-single-host-direct-sign --dev`) and the **multi-process Commonware BFT & threshold stack** (`rta-validator`, `rta-signer`, `rta-gateway`), alongside the zero-runtime-dependency `rta-cli` tool covering unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`), dual-track IETF PLANTS Merkle Tree Certificates (`MTC`), Track B `PQ-ICCSA` / `mTLS`, Module-MP12 offline `PQ-TKD`, and light-client state proofs.
 > **It is an unaudited development prototype: never use it as a production TLS trust anchor or to hold real funds.** In single-host simulator mode, all devnet keys derive deterministically from `genesis_seed`; internal storage/wire/vault version headers evolve during development and will reset to `1` at public testnet launch. See [§7.3 Three-Tier Maturity Status & Mainnet Roadmap](#73-three-tier-maturity-status--mainnet-roadmap).
 
 ---
@@ -14,7 +14,7 @@
 2. [Core Concepts & Security Model](#2-core-concepts--security-model)
 3. [Running a Node & HTTPS Reverse Proxy](#3-running-a-node--https-reverse-proxy)
 4. [ACME v2 Certificate Automation](#4-acme-v2-certificate-automation)
-5. [Track B Developer Workflows (Agents, mTLS, MTC, PQ-vetKD, Light Clients)](#5-track-b-developer-workflows-agents-mtls-mtc-pq-vetkd-light-clients)
+5. [Track B Developer Workflows (Agents, mTLS, MTC, PQ-TKD, Light Clients)](#5-track-b-developer-workflows-agents-mtls-mtc-pq-tkd-light-clients)
 6. [`rta-cli` & Passkey Account Reference](#6-rta-cli--passkey-account-reference)
 7. [Persistence, Monitoring & Prototype Boundaries](#7-persistence-monitoring--prototype-boundaries)
 8. [Advanced Governance, Organization & Multi-Host Workflows](#8-advanced-governance-organization--multi-host-workflows)
@@ -56,7 +56,7 @@ QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 The build produces five standalone executables:
 - `./target/ci/rta-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
 - `./target/ci/rta-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `StorageEngine`
-- `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-vetKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`, `--driver`, `--replenish-vetkd`, `--inspect-vault`, plus HTTP status daemon mode, unlocked via `--passphrase-file` / `--passphrase-stdin`). Reprovision prior development vaults and state snapshots on upgrade; never transplant an old WAL into a new vault.
+- `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-TKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`, `--driver`, `--replenish-tkd`, `--inspect-vault`, plus HTTP status daemon mode, unlocked via `--passphrase-file` / `--passphrase-stdin`). Reprovision prior development vaults and state snapshots on upgrade; never transplant an old WAL into a new vault.
 - `./target/ci/rta-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
 - `./target/ci/rta-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
 
@@ -98,7 +98,7 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 
 Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-rta-devnet`**: the Root CA, registered accounts, `pq_lock` state, wall-clock slot clock, issued certificates, CRLs, MTC window id, pending system-op journal, and per-replica WAL anti-replay tombstones are all restored.
 
-For G0 stake accounting, existing-ledger cutovers, G1/G2/G3 governance ceremonies, organization (`OV`/`EV`) test certificates, and multi-host `PQ-vetKD` order workflows, jump to [§8 Advanced Governance, Organization & Multi-Host Workflows](#8-advanced-governance-organization--multi-host-workflows).
+For G0 stake accounting, existing-ledger cutovers, G1/G2/G3 governance ceremonies, organization (`OV`/`EV`) test certificates, and multi-host `PQ-TKD` order workflows, jump to [§8 Advanced Governance, Organization & Multi-Host Workflows](#8-advanced-governance-organization--multi-host-workflows).
 
 ---
 
@@ -130,7 +130,7 @@ For G0 stake accounting, existing-ledger cutovers, G1/G2/G3 governance ceremonie
 
 ### 2.4 Blocks, System Ops & Replayability
 
-- Each live block carries reconstructible user transactions plus **29 typed consensus system operations** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, height-8 tiled MTC log appends/rotation/pruning, certificate registry records and ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, ephemeral beacon batch registration/seed submission/settlement, multi-master `PQ-vetKD` lifecycle/handover/dispute operations, PQ TSA anchors, public UTC timelock archival, plus Simplex threshold commands and gateway orders). All are committed under the block state root (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
+- Each live block carries reconstructible user transactions plus **29 typed consensus system operations** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, height-8 tiled MTC log appends/rotation/pruning, certificate registry records and ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, ephemeral beacon batch registration/seed submission/settlement, multi-master `PQ-TKD` lifecycle/handover/dispute operations, PQ TSA anchors, public UTC timelock archival, plus Simplex threshold commands and gateway orders). All are committed under the block state root (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
 - A certified validator pays `50 Gas` for a signed `SubmitBeaconSeed` fallback. Proposer system operations are free. Any authenticated account can repeat a TSA POST to retrieve the first anchor at no extra cost.
 - `GET /chain/blocks` lists each block's system-op kinds in `system_op_kinds`; `GET /chain/block/{h}` returns the full block body while the block is still retained in memory (the latest 128 blocks).
 - `Chain::replay_block` re-executes blocks from the parent state and requires identical results. System ops are still authorized by the operator (they are not user-signed), and the replaying party needs the same genesis configuration.
@@ -141,7 +141,7 @@ For G0 stake accounting, existing-ledger cutovers, G1/G2/G3 governance ceremonie
 
 ### 3.1 `rta-core --serve` Flags
 
-The single-host simulator requires **both** `--dev-single-host-direct-sign` and `--dev` (acknowledging that all single-host Root/ICA & `PQ-vetKD` keys derive from `genesis_seed`). Start with an empty directory. Multi-host deployment (`--genesis`, `rta-signer` ceremonies, drivers, and pool maintenance) is documented in the [multi-process guide](threshold-protocol-21.md).
+The single-host simulator requires **both** `--dev-single-host-direct-sign` and `--dev` (acknowledging that all single-host Root/ICA & `PQ-TKD` keys derive from `genesis_seed`). Start with an empty directory. Multi-host deployment (`--genesis`, `rta-signer` ceremonies, drivers, and pool maintenance) is documented in the [multi-process guide](threshold-protocol-21.md).
 
 The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blocking), CAA checking, no faucet, no welcome grant and no EAB keys.
 
@@ -260,7 +260,7 @@ Each CRL has a seven-day validity period. When serving a CRL, the gateway refres
 
 ---
 
-## 5. Track B Developer Workflows (Agents, mTLS, MTC, PQ-vetKD, Light Clients)
+## 5. Track B Developer Workflows (Agents, mTLS, MTC, PQ-TKD, Light Clients)
 
 ### 5.1 AI Agent `PQ-ICCSA` Credential Lifecycle
 
@@ -329,16 +329,16 @@ Multi-host validators can pin [checkpoint trust files](merkle-tree-certificates.
 
 ### 5.3 Module-MP12 threshold identity encryption
 
-Senders encrypt offline with the authenticated master public key and target scope. Receivers request extraction, recover the identity key with their local transport secret, and check its algebraic relation and norm bounds before offline decryption. The study measures local computation separately from online extraction. [Performance study](research/pq-vetkd/README.md)
+Senders encrypt offline with the authenticated master public key and target scope. Receivers request extraction, recover the identity key with their local transport secret, and check its algebraic relation and norm bounds before offline decryption. The study measures local computation separately from online extraction. [Performance study](research/pq-tkd/README.md)
 
-**PQ-vetKD options**: Use a pinned MPK file and `--chain-id` for custom chains. Pass `--envelope` on both `vetkd encrypt` and `vetkd decrypt` for explicit-key canonical CBOR (encryption requires a typed scope; only `--public-pulse` opts in to rounding a UTC lock up to the master's grid). For UTC files, use `timelock-encrypt` with `--envelope` or `--master-key-id <64hex>` (`timelock-decrypt` detects the format automatically; envelopes require a pinned local `--mpk`). See [PQ-vetKD workflows](pq-vetkd.md).
+**PQ-TKD options**: Use a pinned MPK file and `--chain-id` for custom chains. Pass `--envelope` on both `tkd encrypt` and `tkd decrypt` for explicit-key canonical CBOR (encryption requires a typed scope; only `--public-pulse` opts in to rounding a UTC lock up to the master's grid). For UTC files, use `timelock-encrypt` with `--envelope` or `--master-key-id <64hex>` (`timelock-decrypt` detects the format automatically; envelopes require a pinned local `--mpk`). See [PQ-TKD workflows](pq-tkd.md).
 
 ```bash
 # 0. Save the network's MPK once so encrypt/decrypt/timelock-encrypt/timelock-decrypt run 100% offline (0 RPC)
-curl -fsS http://127.0.0.1:18880/pki/vetkd/mpk -o ./mpk.json
+curl -fsS http://127.0.0.1:18880/pki/tkd/mpk -o ./mpk.json
 
 # 1. Pure offline encryption (0 STARK, 0 RPC; supports --scope-account / --scope-domain / --scope-timelock)
-./target/ci/rta-cli vetkd encrypt \
+./target/ci/rta-cli tkd encrypt \
   --mpk ./mpk.json \
   --key ./alice.json \
   --suffix "vault-2026" \
@@ -346,36 +346,36 @@ curl -fsS http://127.0.0.1:18880/pki/vetkd/mpk -o ./mpk.json
   --out ./vault.ct.json
 
 # 2a. Extract reusable identity secret key ONCE (saved with 0600 permissions), then decrypt unlimited ciphertexts offline (0 RPC):
-./target/ci/rta-cli vetkd extract-key \
+./target/ci/rta-cli tkd extract-key \
   --key ./alice.json \
   --mpk ./mpk.json \
   --suffix "vault-2026" \
   --out ./alice_vault.sk.json
-./target/ci/rta-cli vetkd decrypt \
+./target/ci/rta-cli tkd decrypt \
   --mpk ./mpk.json \
   --sk-id ./alice_vault.sk.json \
   --ct ./vault.ct.json
 
 # 2b. Or single-command convenience roundtrip:
-./target/ci/rta-cli vetkd derive \
+./target/ci/rta-cli tkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
 
 # 3. Public UTC Timelock (encrypt offline to a Unix timestamp; archive once via --public-tpk; anyone decrypts via /chain/timelock/utc/{secs}):
 UNLOCK_UTC=$(($(date +%s) + 2))
-./target/ci/rta-cli vetkd timelock-encrypt \
+./target/ci/rta-cli tkd timelock-encrypt \
   --mpk ./mpk.json \
   --unlock-utc "$UNLOCK_UTC" \
   --message "embargoed-release-secret" \
   --out ./timelock.ct.json
 sleep 3
-./target/ci/rta-cli vetkd extract-key \
+./target/ci/rta-cli tkd extract-key \
   --key ./alice.json \
   --mpk ./mpk.json \
   --scope-timelock-utc "$UNLOCK_UTC" \
   --public-tpk \
   --out ./timelock.sk.json
-./target/ci/rta-cli vetkd timelock-decrypt --mpk ./mpk.json --ct ./timelock.ct.json
+./target/ci/rta-cli tkd timelock-decrypt --mpk ./mpk.json --ct ./timelock.ct.json
 
 # 4. PQ Randomness Beacon & Trusted Timestamp Authority (TSA):
 ./target/ci/rta-cli beacon get --out ./beacon_latest.json
@@ -430,18 +430,18 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 | `reserve-votes`       | Inspect validator reserve-rate votes               | `[--url <url>]`                                                                                      |
 | `genesis`             | Generate/inspect multi-host signed genesis specs   | See [Threshold Protocol 21](threshold-protocol-21.md)                                                |
 | `stake-audit`         | Reconcile G0 per-source stake snapshot & cutover votes | `--snapshot <f> --mapping <f> --height <H> [--genesis-digest <hex>] [--votes <list>] [--out <f>]` |
-| `tx`                  | Passkey txs: `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond-l2`, `unbond-l2`, `redelegate`, `claim`, `claim-rewards`, `replenish-vetkd`, `submit-vetkd-dispute` | `--key <f> ... [--format json\|cbor]` (`replenish-vetkd` / `submit-vetkd-dispute` take `--file <f.json\|cbor>`) |
+| `tx`                  | Passkey txs: `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond-l2`, `unbond-l2`, `redelegate`, `claim`, `claim-rewards`, `replenish-tkd`, `submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]` (`replenish-tkd` / `submit-tkd-dispute` take `--file <f.json\|cbor>`) |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | See [§5.1](#51-ai-agent-pq-iccsa-credential-lifecycle)                                               |
 | `mtc`                 | `tree-head` (`--cbor`) / `ca` / `cosigners` / `checkpoint` / `landmarks` | Only `tree-head` supports `--cbor` / `--format cbor`; the others return PEM, JSON, or C2SP `text/plain` |
 | `mtc-verify`          | Clock-anchored 12-step IETF PLANTS verifier        | `--cert <pem> --ca <pem> --cosigners <json>` (or explicit `--allow-unpinned`)                         |
-| `vetkd`               | `verify-key` / `keygen-tpk` / `register-tpk` / `reserve-use` / `encrypt` / `extract-key` / `request-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | See [§5.3](#53-module-mp12-threshold-identity-encryption) and [PQ-vetKD Guide](pq-vetkd.md) (`--mpk` offline, `--tpk-id <hex> --tsk <f>` for registered handles) |
+| `tkd`               | `verify-key` / `keygen-tpk` / `register-tpk` / `reserve-use` / `encrypt` / `extract-key` / `request-key` / `recover-key` / `decrypt` / `derive` / `timelock-encrypt` / `timelock-decrypt` | See [§5.3](#53-module-mp12-threshold-identity-encryption) and [PQ-TKD Guide](pq-tkd.md) (`--mpk` offline, `--tpk-id <hex> --tsk <f>` for registered handles) |
 | `beacon`              | `landmarks` / `get` / `verify` / `tsa` / `tsa-get` / `verify-tsa` (PQ randomness beacon & TSA) | `landmarks --format cbor --trusted-pk validators.json [--out <f>]`, `get [--round R\|--height H] [--format cbor] [--known-landmark L]`, `verify --proof <f> [--landmarks <f>]`, `tsa --key <f> --file <f>`, `tsa-get --file <f> [--format cbor] [--known-landmark L]` |
 | `gov`                 | G1 team voting, G2 protocol governance & G3 sealed voting | See [§8](#8-advanced-governance-organization--multi-host-workflows)                               |
 | `ov-ev`               | Organization (`OV`/`EV`) claim creation, inspection & cert ordering | See [§8](#8-advanced-governance-organization--multi-host-workflows)                        |
-| `pq-ii`               | `pq-ii vectors` public interoperability vector check | Never pass a private seed; see [§8](#8-advanced-governance-organization--multi-host-workflows)      |
+| `pq-auth`               | `pq-auth vectors` public interoperability vector check | Never pass a private seed; see [§8](#8-advanced-governance-organization--multi-host-workflows)      |
 | `verify`              | Offline cryptographic checks: `cert` / `mtc` / `account-proof` / `timestamp-token` | `--cert`/`--issuer`, `--cert --ca --cosigners`, `--id`/`--proof`, or `--token <f> [--file <f>] [--trusted-pk <f>]` |
 
-> **Browser WebAuthn / platform Passkeys note**: `POST /chain/tx` verifies a standard RFC 9052 `COSE_Sign1` that directly wraps `SignedPasskeyTx::signing_digest()` (`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`). Native browser/platform WebAuthn assertions (`authenticatorData || SHA256(clientDataJSON)`) are supported through the PQ-II SDK layer (`@rootance/pq-ii`); direct chain-kernel WebAuthn assertion wrapping remains on the mainnet roadmap.
+> **Browser WebAuthn / platform Passkeys note**: `POST /chain/tx` verifies a standard RFC 9052 `COSE_Sign1` that directly wraps `SignedPasskeyTx::signing_digest()` (`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`). Native browser/platform WebAuthn assertions (`authenticatorData || SHA256(clientDataJSON)`) are supported through the PQ-Auth SDK layer (`@rootance/pq-auth`); direct chain-kernel WebAuthn assertion wrapping remains on the mainnet roadmap.
 
 ---
 
@@ -458,12 +458,12 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 │   ├── ica/replica-*.cbor    # isolated 9-of-13 Issuing CA replica vaults + presignature slot shares
 │   └── mirrors/mirror-*.cbor # isolated external MtcMirrorCosignerDaemon vaults + verified frontiers
 └── wal/
-    ├── replica-1.wal     # per-replica fsync'ed append-only tombstones (B:<bundle_id> / V:<vetkd_session>)
+    ├── replica-1.wal     # per-replica fsync'ed append-only tombstones (B:<bundle_id> / V:<tkd_session>)
     ├── ...
     └── replica-13.wal
 ```
 
-- On restart the node reads `state.cbor` (strictly rejecting incompatible schema headers cleanly), restores the dual-track IETF PLANTS height-8 tiled logs and checkpoints, and validates `ct_mmb_root`, credential invariants and reward-pool conservation. Each Root/ICA replica and external Mirror Cosigner loads its isolated vault + `wal/replica-*.wal` (or 128-byte `fixed::Journal` in `rta-signer`) and **strictly rejects any replay or overwrite of a consumed `bundle_id` or `vetkd_session_id`**, then refills fresh presignature bundles from `next_bundle_id` with the OS CSPRNG.
+- On restart the node reads `state.cbor` (strictly rejecting incompatible schema headers cleanly), restores the dual-track IETF PLANTS height-8 tiled logs and checkpoints, and validates `ct_mmb_root`, credential invariants and reward-pool conservation. Each Root/ICA replica and external Mirror Cosigner loads its isolated vault + `wal/replica-*.wal` (or 128-byte `fixed::Journal` in `rta-signer`) and **strictly rejects any replay or overwrite of a consumed `bundle_id` or `tkd_session_id`**, then refills fresh presignature bundles from `next_bundle_id` with the OS CSPRNG.
 - Memory and disk are bounded: the latest 128 full blocks, 65,536 block summaries, 65,536 syscall receipts and 256 consensus signatures are kept in the single-host simulator, and the RPC anti-replay nonce window is `2^16`.
 - The built-in HTTP client of `rta-cli` speaks plain `http://` only; behind a production `https://` reverse proxy use `curl` or a local TLS tunnel.
 
@@ -483,18 +483,18 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 | `qtn_ema_daily_burned_uqtn` / `qtn_gas_supply_total`                             | gauge           | 30-day EMA of daily burns (`uQTN`) / unconsumed network `Gas` |
 | `qtn_gas_minted_total` / `qtn_gas_consumed_total`                                | counter         | Cumulative minted / consumed `Gas`                 |
 | `qtn_accounts_total` / `qtn_http_requests_total`                                 | gauge / counter | On-chain accounts / HTTP requests                  |
-| `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_vetkd_derived_total` | counter         | Issuance / revocation / `vetKD` derivation counts  |
-| `qtn_vetkd_perturbation_slots_available`                                         | gauge           | Minimum available `PQ-vetKD` perturbation slots across active replicas |
+| `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_tkd_derived_total` | counter         | Issuance / revocation / `TKD` derivation counts  |
+| `qtn_tkd_perturbation_slots_available`                                         | gauge           | Minimum available `PQ-TKD` perturbation slots across active replicas |
 
 ### 7.3 Three-Tier Maturity Status & Mainnet Roadmap
 
 The current codebase cleanly distinguishes **three deployment & security tiers**:
-1. **Single-host ACME simulator (`rta-core --serve --dev-single-host-direct-sign --dev`)**: requires `--dev` and runs Root (`11-of-16`), ICA (`9-of-13`), `PQ-vetKD` (`9-of-13`) and external HTTP `MtcMirrorCosignerDaemon` services over isolated per-replica vaults (`vaults/{root,ica,mirrors}/`, zero private shares in gateway structs; all simulator keys derive from `genesis_seed`) on one machine for rapid local ACME / CLI integration testing.
-2. **Multi-process BFT & Threshold stack (`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`)**: runs independent `rta-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `StorageEngine`), `rta-signer` (`--ceremony` dealerless MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` encrypted vault unlocked via `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + optimistic `PQ-vetKD` with dispute-only `VetKdExtractShareAir`) and stateless `rta-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
+1. **Single-host ACME simulator (`rta-core --serve --dev-single-host-direct-sign --dev`)**: requires `--dev` and runs Root (`11-of-16`), ICA (`9-of-13`), `PQ-TKD` (`9-of-13`) and external HTTP `MtcMirrorCosignerDaemon` services over isolated per-replica vaults (`vaults/{root,ica,mirrors}/`, zero private shares in gateway structs; all simulator keys derive from `genesis_seed`) on one machine for rapid local ACME / CLI integration testing.
+2. **Multi-process BFT & Threshold stack (`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`)**: runs independent `rta-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `StorageEngine`), `rta-signer` (`--ceremony` dealerless MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` encrypted vault unlocked via `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + optimistic `PQ-TKD` with dispute-only `TkdExtractShareAir`) and stateless `rta-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
 3. **Remaining Mainnet Launch Gates (Not Yet Production-Certified)**:
    - **External third-party cryptographic audit**: formal external review of the accountable `rta-mpc` Profile P2 circuit, Schur-complement Module-MP12 trapdoor DKG/reshare, and `KoalaBear` quintic-extension Plonky3 AIRs.
    - **HSMs, Multi-ASN MPIC & Public Root Stores (Track A)**: PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM** ceremonies, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (single resolver today), **`TLS-ALPN-01`**, and WebTrust / ETSI / CCADB audits.
-   - **Operator-free `SystemOp` retirement, Guardian recovery & browser WebAuthn**: replacing operator-authorized gateway `SystemOp`s with signed validator/user transactions everywhere, adding time-locked guardian multisig recovery execution, native WebAuthn `authenticatorData || SHA256(clientDataJSON)` verification, and programmable Wasm/Move `PQ-vetKD` access policies.
+   - **Operator-free `SystemOp` retirement, Guardian recovery & browser WebAuthn**: replacing operator-authorized gateway `SystemOp`s with signed validator/user transactions everywhere, adding time-locked guardian multisig recovery execution, native WebAuthn `authenticatorData || SHA256(clientDataJSON)` verification, and programmable Wasm/Move `PQ-TKD` access policies.
 
 ---
 
@@ -621,18 +621,18 @@ Run `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator
 
 On an explicitly configured chain, the RA uses `rta-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/rta-cli/README.md#organization-test-orders) and [authorization requirements](qvsp-reference.md#organization-claims-and-issuance).
 
-### PQ-II on a test chain
+### PQ-Auth on a test chain
 
-Run `rta-cli pq-ii vectors` to compare public test outputs with the [browser](../sdks/ts/README.md), [Swift](../sdks/swift/README.md) and [Rust](../sdks/rust/README.md) SDKs. Never supply a private seed to this command. Before enrolling, pin the portal schedule and verify the current release. Budget for storage bonds and one extraction per new root or independent site. Keep a backup of off-chain ciphertext. Set up [PQ-II](qvsp-reference.md#pq-ii-device-login-and-recovery) guardians and site recovery before losing a device. Check the finalized request ID and veto an unexpected replacement within 48 hours.
+Run `rta-cli pq-auth vectors` to compare public test outputs with the [browser](../sdks/ts/README.md), [Swift](../sdks/swift/README.md) and [Rust](../sdks/rust/README.md) SDKs. Never supply a private seed to this command. Before enrolling, pin the portal schedule and verify the current release. Budget for storage bonds and one extraction per new root or independent site. Keep a backup of off-chain ciphertext. Set up [PQ-Auth](qvsp-reference.md#pq-auth-device-login-and-recovery) guardians and site recovery before losing a device. Check the finalized request ID and veto an unexpected replacement within 48 hours.
 
-### Multi-master & Simplex `PQ-vetKD` extraction
+### Multi-master & Simplex `PQ-TKD` extraction
 
-For [guarded QVSP extraction](qvsp-reference.md#guarded-key-extraction), use `vetkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `vetkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
+For [guarded QVSP extraction](qvsp-reference.md#guarded-key-extraction), use `tkd verify-key --app-use encrypt` to authenticate the active identity master and directory. Save `--out` and `--record-out` to distinct files. Encrypt with `--chain-id`, `--mpk`, `--master-record`, `--envelope` and `--scope-app`. Recheck the original master ID with `--app-use extract` before submitting `tkd request-key --app-envelope <file> --app-read-deps <hex,...>`. Supply formal state keys in guard slot order and omit the list when empty.
 
-Use `threshold status --delivery-out delivery.json` (or `delivery.cbor` with `--format cbor`) to save the verified delivery proof. After rotation, `vetkd recover-key --delivery delivery.json` uses the original execution epoch directly in `rta-cli`. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
+Use `threshold status --delivery-out delivery.json` (or `delivery.cbor` with `--format cbor`) to save the verified delivery proof. After rotation, `tkd recover-key --delivery delivery.json` uses the original execution epoch directly in `rta-cli`. Supply `--validator-keys`, `--chain-id` and `--call-id` for both steps. Supply `--master-record` even for exact-second UTC encryption to check coverage before writing the ciphertext.
 
-For a private scope, retain the secret half of the transport keypair created by `vetkd keygen-tpk` and send only the public half. Under the activated policy you can register the public half once with `vetkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]` (30-day periods). After finalization, pass the printed handle as `--tpk-id <hex>` to `request-key` (on standalone `extract-key` / `derive`, pairing `--tpk-id` also requires a typed scope and the matching `--tsk <tsk.cbor>`). `vetkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` reserves a five-attempt slot for your next private extraction under that master. See the [API reference](api-reference.md) for limits.
+For a private scope, retain the secret half of the transport keypair created by `tkd keygen-tpk` and send only the public half. Under the activated policy you can register the public half once with `tkd register-tpk --key <f> --tpk <tpk.cbor> [--periods 1..12]` (30-day periods). After finalization, pass the printed handle as `--tpk-id <hex>` to `request-key` (on standalone `extract-key` / `derive`, pairing `--tpk-id` also requires a typed scope and the matching `--tsk <tsk.cbor>`). `tkd reserve-use --key <f> --master-key-id <hex> [--periods 1..36] [--from-recovery]` reserves a five-attempt slot for your next private extraction under that master. See the [API reference](api-reference.md) for limits.
 
-On Simplex, `POST /pki/vetkd/derive` accepts **both** JSON (the `rta-cli vetkd request-key` default) and canonical CBOR (`--format cbor`). The standalone server accepts ACME JWS for the genesis key and returns a directory exclusion proof if there are no registered keys. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`; after delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. See [PQ-vetKD commands and proof verification](pq-vetkd.md) and [Threshold Protocol 21](threshold-protocol-21.md#issuer-driver) for operator driver flags (`--issuer-jobs`, `tx replenish-vetkd`).
+On Simplex, `POST /pki/tkd/derive` accepts **both** JSON (the `rta-cli tkd request-key` default) and canonical CBOR (`--format cbor`). The standalone server accepts ACME JWS for the genesis key and returns a directory exclusion proof if there are no registered keys. For a public UTC lock, supply `--scope-timelock-utc` and `--public-tpk`; after delivery, `timelock-decrypt` uses the envelope's master and second to retrieve the public key. See [PQ-TKD commands and proof verification](pq-tkd.md) and [Threshold Protocol 21](threshold-protocol-21.md#issuer-driver) for operator driver flags (`--issuer-jobs`, `tx replenish-tkd`).
 
 The driver reports accepted submissions before finality. A pending handover can temporarily delay extraction. Keep the original key ID and check the finalized order before retrying. Operators should follow the [recovery and custody instructions](threshold-protocol-21.md).

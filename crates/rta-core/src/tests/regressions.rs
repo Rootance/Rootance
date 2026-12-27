@@ -553,7 +553,7 @@ fn test_audit_fixes_gateway_genesis_tamper_and_crl_persistence() {
         default_http01_port: 19997,
         data_dir: Some(dir.clone()),
         initial_presig_bundles,
-        vetkd_pool_slots: 4,
+        tkd_pool_slots: 4,
         ..GatewayConfig::devnet_local()
     };
 

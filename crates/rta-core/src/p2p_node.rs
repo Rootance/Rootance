@@ -1,4 +1,4 @@
-//! Networked P2P / TCP Replica Nodes (`1..=13` Signer + `dACME` + `PQ-vetKD` Daemons) — v0.3.0.
+//! Networked P2P / TCP Replica Nodes (`1..=13` Signer + `dACME` + `PQ-TKD` Daemons) — v0.3.0.
 //!
 //! Security upgrades over v0.2.1:
 //! 1. **Authenticated RPC Envelopes (`ML-DSA-65`)**: Every RPC request is wrapped in
@@ -8,10 +8,10 @@
 //! 2. **Anti-Overwrite Nonce Provisioning**: `ProvisionNonceShare` rejects BOTH consumed IDs AND
 //!    already-provisioned `bundle_id`s so an attacker cannot overwrite an honest nonce share.
 //! 3. **Optional Persistent WAL Tombstones**: Supports append-only `fsync`ed disk tombstones
-//!    (`tombstone_wal_path`) so consumed `bundle_id`s and `vetkd_session_id`s survive restarts.
-//! 4. **Replica-Side `PQ-vetKD` ZK Verification + Signed Shares + Session Anti-Replay**:
+//!    (`tombstone_wal_path`) so consumed `bundle_id`s and `tkd_session_id`s survive restarts.
+//! 4. **Replica-Side `PQ-TKD` ZK Verification + Signed Shares + Session Anti-Replay**:
 //!    Replicas verify `ct.zk_proof` before decryption, reject duplicate `session_id`s, and sign
-//!    every `ReplicaEncryptedVetKdShare` with their `ML-DSA-65` identity key.
+//!    every `ReplicaEncryptedTkdShare` with their `ML-DSA-65` identity key.
 //! 5. **Ephemeral Disputed-Slot Mask Opening (`OpenDisputedSlotMask`)**: Exposes ONLY the single
 //!    disputed `(bundle_id, slot_idx)` zero-sum mask vectors — NEVER long-term pairwise PRF seeds.
 //! 6. **Zero-panic wire deserialization**, OS CSPRNG (`os_seeded_rng()`), HTTP-01 CRLF/path
@@ -19,7 +19,7 @@
 //! 7. **Live quorum selection**: transport failures mark a replica suspected for
 //!    [`REPLICA_SUSPECT_TTL`]; signers are picked among live holders ([`choose_live_signers`]),
 //!    and a round that hits an unreachable replica is retried with a fresh pre-signature bundle
-//!    or vetKD session id ([`VETKD_RETRY_SHIFT`]), never by re-sending a spent one elsewhere.
+//!    or TKD session id ([`TKD_RETRY_SHIFT`]), never by re-sending a spent one elsewhere.
 //! 8. **Non-Repudiable Replica Responses (`COSE_Sign1`, `ML-DSA-65`)**: Both
 //!    [`WireSigShareBundle`] and [`WireSlotMaskOpening`] carry mandatory `COSE_Sign1` signatures
 //!    from the replica's persistent identity key bound to `(node_id, bundle_id, signer_set, tbs)` /
@@ -43,16 +43,16 @@ use crate::bitsliced_mpc::{
 use std::fs;
 use std::path::Path;
 use crate::mp12_mpc::{
-    InteractiveObliviousSampleG, ObliviousSampleGStepOut, VetKdSampleGRoundMsg,
+    InteractiveObliviousSampleG, ObliviousSampleGStepOut, TkdSampleGRoundMsg,
 };
-use crate::pq_vetkd::{
-    aggregate_encrypted_vetkd_shares, client_recover_and_verify_identity_key,
-    hash_identity_to_syndrome_mp12, replica_derive_encrypted_vetkd_share_with_delta,
-    replica_prove_standalone_vetkd_share_with_delta, unpack_poly_vec_mp12_30,
-    verify_replica_vetkd_share_proof_with_delta, AggregatedEncryptedVetKdShare,
-    PqTransportPublicKey, PqTransportSecretKey, PqVetKdCiphertext, ReplicaEncryptedVetKdShare,
-    ReplicaVetKdShare, VetKdIbeMasterPublicKeyV3, MP12_N, VETKD_DELTA_Z_PACKED_BYTES,
-    VETKD_GADGET_DIGITS, VETKD_K_MP12, VETKD_M1_MP12,
+use crate::pq_tkd::{
+    aggregate_encrypted_tkd_shares, client_recover_and_verify_identity_key,
+    hash_identity_to_syndrome_mp12, replica_derive_encrypted_tkd_share_with_delta,
+    replica_prove_standalone_tkd_share_with_delta, unpack_poly_vec_mp12_30,
+    verify_replica_tkd_share_proof_with_delta, AggregatedEncryptedTkdShare,
+    PqTransportPublicKey, PqTransportSecretKey, PqTkdCiphertext, ReplicaEncryptedTkdShare,
+    ReplicaTkdShare, TkdIbeMasterPublicKeyV3, MP12_N, TKD_DELTA_Z_PACKED_BYTES,
+    TKD_GADGET_DIGITS, TKD_K_MP12, TKD_M1_MP12,
 };
 use crate::ring::{os_seeded_rng, w1_decode, Poly, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
 use crate::shamir::{signer_set_digest, validate_signer_set, NodeId};
@@ -86,10 +86,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
-/// Gateway-originated `PQ-vetKD` session IDs live in the upper half of the `u64` space
-/// (`GATEWAY_VETKD_SESSION_NAMESPACE | n`), on-chain syscall `call_id`s in the lower half, so the
+/// Gateway-originated `PQ-TKD` session IDs live in the upper half of the `u64` space
+/// (`GATEWAY_TKD_SESSION_NAMESPACE | n`), on-chain syscall `call_id`s in the lower half, so the
 /// replicas' shared session tombstone set can never see a cross-origin collision.
-pub const GATEWAY_VETKD_SESSION_NAMESPACE: u64 = 1u64 << 63;
+pub const GATEWAY_TKD_SESSION_NAMESPACE: u64 = 1u64 << 63;
 
 mod attestation;
 mod daemon;
@@ -104,7 +104,7 @@ mod wire;
 pub use wire::*;
 
 const RPC_AUTH_CTX: &[u8] = b"qtn-p2p-rpc-auth-v3";
-const VETKD_SHARE_SIG_CTX: &[u8] = b"qtn-vetkd-share-auth-v3";
+const TKD_SHARE_SIG_CTX: &[u8] = b"qtn-tkd-share-auth-v3";
 const THRESHOLD_SIG_SHARE_COSE_CTX: &[u8] = b"qtn-threshold-sig-share-v1";
 const DISPUTED_SLOT_MASK_COSE_CTX: &[u8] = b"qtn-disputed-slot-mask-v1";
 const PAIRWISE_SLOT_MASK_COSE_CTX: &[u8] = b"qtn-pairwise-slot-mask-v1";
@@ -148,12 +148,12 @@ pub struct NodeHealthInfo {
     #[cbor(key = 7)]
     pub rpc_auth_enforced: bool,
     #[cbor(key = 8)]
-    pub vetkd_enabled: bool,
+    pub tkd_enabled: bool,
     #[cbor(key = 9)]
-    pub vetkd_derivations: u64,
+    pub tkd_derivations: u64,
     #[cbor(key = 10)]
     #[serde(default)]
-    pub available_vetkd_slots: usize,
+    pub available_tkd_slots: usize,
 }
 
 struct MlDsa65CoseSigner<'a> {
@@ -326,7 +326,7 @@ pub enum P2pRpcRequest {
         #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
     },
-    VetKdSampleGBegin {
+    TkdSampleGBegin {
         #[cbor(key = 14)]
         session_id: u64,
         #[cbor(key = 19)]
@@ -339,13 +339,13 @@ pub enum P2pRpcRequest {
         signer_set: Vec<NodeId>,
     },
     /// Advances an active Oblivious Active-Secure `SampleG` session by one round (`R2-VK-01`, `V03`).
-    VetKdSampleGStep {
+    TkdSampleGStep {
         #[cbor(key = 14)]
         session_id: u64,
         #[cbor(key = 31)]
-        incoming: Vec<VetKdSampleGRoundMsg>,
+        incoming: Vec<TkdSampleGRoundMsg>,
     },
-    DeriveEncryptedVetKdShare {
+    DeriveEncryptedTkdShare {
         #[cbor(key = 14)]
         session_id: u64,
         #[cbor(key = 15)]
@@ -356,7 +356,7 @@ pub enum P2pRpcRequest {
         signer_set: Vec<NodeId>,
         #[cbor(key = 17)]
         #[serde(default)]
-        ciphertext: Option<PqVetKdCiphertext>,
+        ciphertext: Option<PqTkdCiphertext>,
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
         #[cbor(key = 19)]
@@ -417,17 +417,17 @@ pub enum P2pRpcResponse {
     ThresholdSigShare(WireSigShareBundle),
     DisputedSlotMask(WireSlotMaskOpening),
     PairwiseSlotMasks(WirePairwiseMaskOpening),
-    VetKdSampleGRound {
+    TkdSampleGRound {
         mpk_digest: ByteArray<32>,
         epoch: u64,
-        msg: VetKdSampleGRoundMsg,
+        msg: TkdSampleGRoundMsg,
     },
-    VetKdSampleGDone {
+    TkdSampleGDone {
         delta_z_packed: ByteBuf,
         delta_z_digest: ByteArray<32>,
         final_transcript_digest: ByteArray<32>,
     },
-    VetKdEncryptedShare(ReplicaEncryptedVetKdShare),
+    TkdEncryptedShare(ReplicaEncryptedTkdShare),
     PeerMpcEndpointInfo(PeerMpcEndpoint),
     PresigBundlePublicReady(WirePublicBundle),
     OnlineSignPrepared(PeerMpcEndpoint),
@@ -724,8 +724,8 @@ struct PersistedTransportIdentity {
 struct ReplicaVault {
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
-    vetkd_share: Option<ReplicaVetKdShare>,
-    vetkd_derivations: u64,
+    tkd_share: Option<ReplicaTkdShare>,
+    tkd_derivations: u64,
     coordinator_pk_bytes: [u8; PK_BYTES],
     node_auth_sk_bytes: [u8; ml_dsa_65::SK_LEN],
     node_kem_dk_bytes: [u8; ML_KEM_768_DK_BYTES],
@@ -739,8 +739,8 @@ struct ReplicaVault {
     active_sample_g_sessions: BTreeMap<u64, (u64, InteractiveObliviousSampleG)>,
     completed_sample_g_sessions: BTreeMap<u64, (u64, [u8; 32])>,
     consumed_bundle_ids: BTreeSet<u64>,
-    consumed_vetkd_sessions: BTreeSet<u64>,
-    consumed_vetkd_slots: BTreeSet<(u64, u64)>,
+    consumed_tkd_sessions: BTreeSet<u64>,
+    consumed_tkd_slots: BTreeSet<(u64, u64)>,
     wal_appends_since_compact: usize,
     rpc_nonces: RpcNonceWindow,
     tombstone_wal_path: Option<PathBuf>,
@@ -779,16 +779,16 @@ pub fn dacme_statement_bytes(
 /// per-call exclusion set and never re-pick a replica that already failed within the same call.
 pub const REPLICA_SUSPECT_TTL: Duration = Duration::from_secs(120);
 
-/// A retried `PQ-vetKD` derivation carries its attempt number in bits `56..=62` of the session id,
+/// A retried `PQ-TKD` derivation carries its attempt number in bits `56..=62` of the session id,
 /// so it never reuses an id that answering replicas have already tombstoned. The origin bit `63`
-/// ([`GATEWAY_VETKD_SESSION_NAMESPACE`]) and the low 56 bits of the original id are kept.
-pub const VETKD_RETRY_SHIFT: u32 = 56;
-/// Exclusive upper bound on un-namespaced base `PQ-vetKD` session IDs and on-chain syscall
+/// ([`GATEWAY_TKD_SESSION_NAMESPACE`]) and the low 56 bits of the original id are kept.
+pub const TKD_RETRY_SHIFT: u32 = 56;
+/// Exclusive upper bound on un-namespaced base `PQ-TKD` session IDs and on-chain syscall
 /// `call_id`s so neither overlaps the retry bits (`56..=62`) nor the gateway namespace bit (`63`).
-pub const VETKD_BASE_SESSION_LIMIT: u64 = 1u64 << VETKD_RETRY_SHIFT;
-const VETKD_RETRY_MASK: u64 = 0x7f << VETKD_RETRY_SHIFT;
-const _: () = assert!(VETKD_RETRY_MASK & GATEWAY_VETKD_SESSION_NAMESPACE == 0);
-const _: () = assert!((VETKD_BASE_SESSION_LIMIT - 1) & (VETKD_RETRY_MASK | GATEWAY_VETKD_SESSION_NAMESPACE) == 0);
+pub const TKD_BASE_SESSION_LIMIT: u64 = 1u64 << TKD_RETRY_SHIFT;
+const TKD_RETRY_MASK: u64 = 0x7f << TKD_RETRY_SHIFT;
+const _: () = assert!(TKD_RETRY_MASK & GATEWAY_TKD_SESSION_NAMESPACE == 0);
+const _: () = assert!((TKD_BASE_SESSION_LIMIT - 1) & (TKD_RETRY_MASK | GATEWAY_TKD_SESSION_NAMESPACE) == 0);
 
 /// Endpoint symptoms are local scheduling hints. They never identify a slashable party.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -902,13 +902,13 @@ pub struct NetworkedP2pCluster {
     pub node_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     pub coordinator_sk_bytes: [u8; ml_dsa_65::SK_LEN],
     pub next_rpc_nonce: AtomicU64,
-    /// Monotonically advancing physical one-time `PQ-vetKD` perturbation `slot_id` (`V01`),
+    /// Monotonically advancing physical one-time `PQ-TKD` perturbation `slot_id` (`V01`),
     /// allocated fresh on EVERY attempt and retry so no two sessions or retries ever share a slot.
-    pub next_vetkd_perturb_slot: AtomicU64,
+    pub next_tkd_perturb_slot: AtomicU64,
     #[allow(clippy::type_complexity)]
-    vetkd_verifier_anchor:
-        Mutex<Option<(VetKdIbeMasterPublicKeyV3, u64, BTreeMap<NodeId, [u8; 32]>)>>,
-    faulty_vetkd_shares: Mutex<Vec<(NodeId, String)>>,
+    tkd_verifier_anchor:
+        Mutex<Option<(TkdIbeMasterPublicKeyV3, u64, BTreeMap<NodeId, [u8; 32]>)>>,
+    faulty_tkd_shares: Mutex<Vec<(NodeId, String)>>,
     /// Permanently quarantined Byzantine threshold signers attributed by `ZkSignDisputeProofV4` (`TS-07`).
     quarantined_byzantine_replicas: Mutex<BTreeSet<NodeId>>,
     /// Recorded `(culprit_id, bundle_id, disputed_slot)` evidence tuples for slashing / audit (`TS-07`).
@@ -948,9 +948,9 @@ impl NetworkedP2pCluster {
             node_auth_pks,
             coordinator_sk_bytes,
             next_rpc_nonce: AtomicU64::new(1),
-            next_vetkd_perturb_slot: AtomicU64::new(0),
-            vetkd_verifier_anchor: Mutex::new(None),
-            faulty_vetkd_shares: Mutex::new(Vec::new()),
+            next_tkd_perturb_slot: AtomicU64::new(0),
+            tkd_verifier_anchor: Mutex::new(None),
+            faulty_tkd_shares: Mutex::new(Vec::new()),
             quarantined_byzantine_replicas: Mutex::new(BTreeSet::new()),
             faulty_signing_shares: Mutex::new(Vec::new()),
             unattributed_dispute_count: AtomicU64::new(0),
@@ -962,7 +962,7 @@ impl NetworkedP2pCluster {
     }
 
     /// Overrides [`REPLICA_SUSPECT_TTL`] for this coordinator view. Outage simulations use a long
-    /// TTL so a single slow quorum round on a starved host (one vetKD retry took over two minutes
+    /// TTL so a single slow quorum round on a starved host (one TKD retry took over two minutes
     /// on a 2-vCPU CI runner) cannot silently expire the suspicion they assert on.
     pub fn set_replica_suspect_ttl(&mut self, ttl: Duration) {
         self.suspect_ttl = ttl;
@@ -982,21 +982,21 @@ impl NetworkedP2pCluster {
         }
     }
 
-    pub fn configure_vetkd_verifier(
+    pub fn configure_tkd_verifier(
         &self,
-        mpk: VetKdIbeMasterPublicKeyV3,
+        mpk: TkdIbeMasterPublicKeyV3,
         epoch: u64,
         anchor_commitments: BTreeMap<NodeId, [u8; 32]>,
         initial_next_slot: u64,
     ) {
-        *self.vetkd_verifier_anchor.lock().unwrap() = Some((mpk, epoch, anchor_commitments));
-        self.advance_min_vetkd_perturb_slot(initial_next_slot);
+        *self.tkd_verifier_anchor.lock().unwrap() = Some((mpk, epoch, anchor_commitments));
+        self.advance_min_tkd_perturb_slot(initial_next_slot);
     }
 
-    pub fn advance_min_vetkd_perturb_slot(&self, min_next_slot: u64) {
-        let mut cur = self.next_vetkd_perturb_slot.load(Ordering::Acquire);
+    pub fn advance_min_tkd_perturb_slot(&self, min_next_slot: u64) {
+        let mut cur = self.next_tkd_perturb_slot.load(Ordering::Acquire);
         while cur < min_next_slot {
-            match self.next_vetkd_perturb_slot.compare_exchange_weak(
+            match self.next_tkd_perturb_slot.compare_exchange_weak(
                 cur,
                 min_next_slot,
                 Ordering::AcqRel,
@@ -1008,10 +1008,10 @@ impl NetworkedP2pCluster {
         }
     }
 
-    pub fn clone_vetkd_verifier_from(&self, other: &Self) {
-        let snap = other.vetkd_verifier_anchor.lock().unwrap().clone();
-        *self.vetkd_verifier_anchor.lock().unwrap() = snap;
-        self.advance_min_vetkd_perturb_slot(other.next_vetkd_perturb_slot.load(Ordering::Acquire));
+    pub fn clone_tkd_verifier_from(&self, other: &Self) {
+        let snap = other.tkd_verifier_anchor.lock().unwrap().clone();
+        *self.tkd_verifier_anchor.lock().unwrap() = snap;
+        self.advance_min_tkd_perturb_slot(other.next_tkd_perturb_slot.load(Ordering::Acquire));
         let q = other.quarantined_replicas();
         self.quarantined_byzantine_replicas
             .lock()
@@ -1019,8 +1019,8 @@ impl NetworkedP2pCluster {
             .extend(q);
     }
 
-    pub fn take_faulty_vetkd_shares(&self) -> Vec<(NodeId, String)> {
-        core::mem::take(&mut *self.faulty_vetkd_shares.lock().unwrap())
+    pub fn take_faulty_tkd_shares(&self) -> Vec<(NodeId, String)> {
+        core::mem::take(&mut *self.faulty_tkd_shares.lock().unwrap())
     }
 
     /// Permanently quarantined Byzantine threshold signers (`TS-07`).
@@ -1125,8 +1125,8 @@ impl NetworkedP2pCluster {
         }
     }
 
-    fn alloc_vetkd_perturb_slot(&self) -> u64 {
-        self.next_vetkd_perturb_slot.fetch_add(1, Ordering::AcqRel)
+    fn alloc_tkd_perturb_slot(&self) -> u64 {
+        self.next_tkd_perturb_slot.fetch_add(1, Ordering::AcqRel)
     }
 
     fn alloc_nonce(&self) -> u64 {
@@ -1197,7 +1197,7 @@ impl NetworkedP2pCluster {
                 RpcOutcome::MissingBundle => ReplicaFailure::MissingBundle,
                 RpcOutcome::Refused(msg) => {
                     // Remote refusal text is untrusted and may echo request material: keep only
-                    // its leading machine-readable error code (e.g. `VETKD_PERTURB_SLOT_ALREADY_CONSUMED`).
+                    // its leading machine-readable error code (e.g. `TKD_PERTURB_SLOT_ALREADY_CONSUMED`).
                     if let Some(code) = remote_error_code(&msg) {
                         errors.detail.get_or_insert_with(|| format!("replica #{id}: {code}"));
                     }
@@ -1396,8 +1396,8 @@ mod tests {
     #[test]
     fn remote_refusal_detail_keeps_only_the_error_code() {
         assert_eq!(
-            remote_error_code("VETKD_PERTURB_SLOT_ALREADY_CONSUMED: slot_id=7 secret"),
-            Some("VETKD_PERTURB_SLOT_ALREADY_CONSUMED")
+            remote_error_code("TKD_PERTURB_SLOT_ALREADY_CONSUMED: slot_id=7 secret"),
+            Some("TKD_PERTURB_SLOT_ALREADY_CONSUMED")
         );
         assert_eq!(remote_error_code("secret remote data"), None);
         assert_eq!(remote_error_code("OK"), None);
@@ -1562,7 +1562,7 @@ mod tests {
     #[test]
     fn wal_recovery_fails_closed_on_truncation_corruption_and_permissions_and_enforces_single_use_slots() {
         use crate::dkg::run_distributed_keygen;
-        use crate::pq_vetkd::{generate_transport_keypair, run_pq_vetkd_dkg_with_ids};
+        use crate::pq_tkd::{generate_transport_keypair, run_pq_tkd_dkg_with_ids};
         use crate::shamir::setup_pairwise_prf_network_for_ids;
         use rand::SeedableRng;
 
@@ -1639,10 +1639,10 @@ mod tests {
 
         // 5. Physical perturbation slot single-use across retries & exhaustion (`V01` + `V06`):
         //    Pool has ONLY 2 slots (`0` and `1`). After 2 derivations, the 3rd MUST fail closed
-        //    with `VETKD_PERTURBATION_POOL_EXHAUSTED` instead of wrapping modulo 2!
+        //    with `TKD_PERTURBATION_POOL_EXHAUSTED` instead of wrapping modulo 2!
         let ids = [1u32, 2, 3];
         let prf = setup_pairwise_prf_network_for_ids(&ids, &mut rng);
-        let (mpk, mut vet_reps) = run_pq_vetkd_dkg_with_ids(1, 2, &ids, 2, &prf, &mut rng).unwrap();
+        let (mpk, mut vet_reps) = run_pq_tkd_dkg_with_ids(1, 2, &ids, 2, &prf, &mut rng).unwrap();
         let mut addrs = BTreeMap::new();
         let mut pks = BTreeMap::new();
         let mut anchors = BTreeMap::new();
@@ -1664,21 +1664,21 @@ mod tests {
             pks.insert(id, apk);
         }
         let cluster = NetworkedP2pCluster::new(addrs, pks, coord_sk_bytes);
-        cluster.configure_vetkd_verifier(mpk.clone(), 1, anchors, 0);
+        cluster.configure_tkd_verifier(mpk.clone(), 1, anchors, 0);
         let (tpk, _tsk) = generate_transport_keypair(&mut rng);
         assert!(cluster
-            .derive_vetkd_with_live_quorum_optional_ct(1, "chain:qtn|s", "id1", 2, None, &tpk)
+            .derive_tkd_with_live_quorum_optional_ct(1, "chain:qtn|s", "id1", 2, None, &tpk)
             .is_ok());
         assert!(cluster
-            .derive_vetkd_with_live_quorum_optional_ct(2, "chain:qtn|s", "id2", 2, None, &tpk)
+            .derive_tkd_with_live_quorum_optional_ct(2, "chain:qtn|s", "id2", 2, None, &tpk)
             .is_ok());
         // 3rd call (slot_id = 2 >= pool_slots = 2) MUST fail closed with zero modulo wrap-around!
         let exhausted = cluster
-            .derive_vetkd_with_live_quorum_optional_ct(3, "chain:qtn|s", "id3", 2, None, &tpk)
+            .derive_tkd_with_live_quorum_optional_ct(3, "chain:qtn|s", "id3", 2, None, &tpk)
             .unwrap_err();
         assert!(
-            exhausted.contains("VETKD_QUORUM_UNREACHABLE")
-                || exhausted.contains("VETKD_PERTURBATION_POOL_EXHAUSTED"),
+            exhausted.contains("TKD_QUORUM_UNREACHABLE")
+                || exhausted.contains("TKD_PERTURBATION_POOL_EXHAUSTED"),
             "expected exhaustion refusal, got: {exhausted}"
         );
         // Verify WAL recorded distinct physical slots `VS:1:0` and `VS:1:1`:
@@ -1690,11 +1690,11 @@ mod tests {
         );
 
         // 6. Pre-settlement STARK verification (`V06`): a Byzantine replica (#1) returning a
-        //    VALIDLY `ML-DSA-65`-signed `ReplicaEncryptedVetKdShare` with an invalid share/proof
-        //    is caught before aggregation, attributed in `take_faulty_vetkd_shares()`, excluded,
+        //    VALIDLY `ML-DSA-65`-signed `ReplicaEncryptedTkdShare` with an invalid share/proof
+        //    is caught before aggregation, attributed in `take_faulty_tkd_shares()`, excluded,
         //    and retried on a fresh physical `slot_id` across honest replicas `{2, 3}`!
         let (mpk_b, mut vet_reps_b) =
-            run_pq_vetkd_dkg_with_ids(1, 2, &ids, 4, &prf, &mut rng).unwrap();
+            run_pq_tkd_dkg_with_ids(1, 2, &ids, 4, &prf, &mut rng).unwrap();
         let (tr_b, mut dsa_reps_b) = run_distributed_keygen("wal-v06", 2, 3, &mut rng);
         let mut addrs_b = BTreeMap::new();
         let mut pks_b = BTreeMap::new();
@@ -1736,7 +1736,7 @@ mod tests {
                 let env: AuthenticatedP2pRpcEnvelope = recv_frame(&mut stream).unwrap();
                 let req = env.verify(&coord_pk_bytes).unwrap();
                 match req {
-                    P2pRpcRequest::VetKdSampleGBegin {
+                    P2pRpcRequest::TkdSampleGBegin {
                         session_id,
                         slot_id,
                         enforced_scope,
@@ -1757,20 +1757,20 @@ mod tests {
                         st_opt = Some(st);
                         let _ = send_frame(
                             &mut stream,
-                            &P2pRpcResponse::VetKdSampleGRound {
+                            &P2pRpcResponse::TkdSampleGRound {
                                 mpk_digest: vs1.mpk.mpk_digest,
                                 epoch: vs1.epoch,
                                 msg,
                             },
                         );
                     }
-                    P2pRpcRequest::VetKdSampleGStep { incoming, .. } => {
+                    P2pRpcRequest::TkdSampleGStep { incoming, .. } => {
                         let out = st_opt.as_mut().unwrap().step(incoming).unwrap();
                         match out {
                             ObliviousSampleGStepOut::NextRound(msg) => {
                                 let _ = send_frame(
                                     &mut stream,
-                                    &P2pRpcResponse::VetKdSampleGRound {
+                                    &P2pRpcResponse::TkdSampleGRound {
                                         mpk_digest: vs1.mpk.mpk_digest,
                                         epoch: vs1.epoch,
                                         msg,
@@ -1785,7 +1785,7 @@ mod tests {
                                 st_opt = None;
                                 let _ = send_frame(
                                     &mut stream,
-                                    &P2pRpcResponse::VetKdSampleGDone {
+                                    &P2pRpcResponse::TkdSampleGDone {
                                         delta_z_packed: ByteBuf::from(delta_z_packed),
                                         delta_z_digest: ByteArray::new(delta_z_digest),
                                         final_transcript_digest: ByteArray::new(
@@ -1796,7 +1796,7 @@ mod tests {
                             }
                         }
                     }
-                    P2pRpcRequest::DeriveEncryptedVetKdShare {
+                    P2pRpcRequest::DeriveEncryptedTkdShare {
                         session_id,
                         enforced_scope,
                         enforced_identity,
@@ -1806,7 +1806,7 @@ mod tests {
                         delta_z_packed,
                         ..
                     } => {
-                        let mut forged = replica_derive_encrypted_vetkd_share_with_delta(
+                        let mut forged = replica_derive_encrypted_tkd_share_with_delta(
                             &vs1,
                             &signer_set,
                             session_id,
@@ -1824,12 +1824,12 @@ mod tests {
                         let sig = sk
                             .try_sign(
                                 &forged.signing_bytes(&enforced_scope, &enforced_identity),
-                                VETKD_SHARE_SIG_CTX,
+                                TKD_SHARE_SIG_CTX,
                             )
                             .unwrap();
                         forged.replica_sig = ByteBuf::from(sig.to_vec());
                         let _ =
-                            send_frame(&mut stream, &P2pRpcResponse::VetKdEncryptedShare(forged));
+                            send_frame(&mut stream, &P2pRpcResponse::TkdEncryptedShare(forged));
                         break;
                     }
                     _ => {}
@@ -1837,10 +1837,10 @@ mod tests {
             }
         });
         let cluster_b = NetworkedP2pCluster::new(addrs_b, pks_b, coord_sk_bytes);
-        cluster_b.configure_vetkd_verifier(mpk_b.clone(), 1, anchors_b, 0);
+        cluster_b.configure_tkd_verifier(mpk_b.clone(), 1, anchors_b, 0);
         let (tpk_b, tsk_b) = generate_transport_keypair(&mut rng);
         let agg_b = cluster_b
-            .derive_vetkd_with_live_quorum_optional_ct(
+            .derive_tkd_with_live_quorum_optional_ct(
                 10,
                 "chain:qtn|v06",
                 "alice",
@@ -1849,20 +1849,20 @@ mod tests {
                 &tpk_b,
             )
             .expect("must reject validly-signed forged share from #1 and retry on fresh slot with {2, 3}");
-        let faulty = cluster_b.take_faulty_vetkd_shares();
+        let faulty = cluster_b.take_faulty_tkd_shares();
         assert_eq!(faulty.len(), 1);
         assert_eq!(faulty[0].0, 1, "attributable culprit must be replica #1");
         assert!(
-            faulty[0].1.contains("failed VetKdExtractShareAir proof"),
+            faulty[0].1.contains("failed TkdExtractShareAir proof"),
             "{faulty:?}"
         );
         // Attempt 0 consumed slot 0 (aborted on #1), retry attempt 1 consumed fresh slot 1 (`next == 2`):
         assert_eq!(
-            cluster_b.next_vetkd_perturb_slot.load(Ordering::Acquire),
+            cluster_b.next_tkd_perturb_slot.load(Ordering::Acquire),
             2,
             "retry after bad share must advance to a fresh physical perturbation slot"
         );
-        let sk_recovered = crate::pq_vetkd::client_recover_and_verify_identity_key(
+        let sk_recovered = crate::pq_tkd::client_recover_and_verify_identity_key(
             &mpk_b,
             &tsk_b,
             "chain:qtn|v06",
@@ -1871,9 +1871,9 @@ mod tests {
         )
         .expect("retried honest quorum {2, 3} must produce a valid identity key");
         let ct_v06 =
-            crate::pq_vetkd::vetkd_ibe_encrypt(&mpk_b, "chain:qtn|v06", "alice", b"v06-ok", &mut rng);
+            crate::pq_tkd::tkd_ibe_encrypt(&mpk_b, "chain:qtn|v06", "alice", b"v06-ok", &mut rng);
         assert_eq!(
-            crate::pq_vetkd::vetkd_ibe_decrypt(&mpk_b, &sk_recovered, &ct_v06).unwrap(),
+            crate::pq_tkd::tkd_ibe_decrypt(&mpk_b, &sk_recovered, &ct_v06).unwrap(),
             b"v06-ok"
         );
 

@@ -65,18 +65,18 @@ async function material(root, c, independent) {
   const site = checked(c);
   const short = bytes(c.origin, "|", be(c.persona, 4));
   const long = bytes(short, "|", be(c.siteEpoch, 8));
-  const blind = await hmac(root.subarray(32, 64), bytes("QTN-PQII-BLIND-V1|", long));
-  const sub = await hmac(root.subarray(64), bytes("QTN-PQII-SUB-V2|", short));
+  const blind = await hmac(root.subarray(32, 64), bytes("QTN-PQAUTH-BLIND-V1|", long));
+  const sub = await hmac(root.subarray(64), bytes("QTN-PQAUTH-SUB-V2|", short));
   const seed = independent
     ? await derive(
         independent,
-        bytes("QTN-PQII-L2-SALT-V1|", c.chain),
-        bytes("QTN-PQII-SITE-L2-V1|", c.origin),
+        bytes("QTN-PQAUTH-L2-SALT-V1|", c.chain),
+        bytes("QTN-PQAUTH-SITE-L2-V1|", c.origin),
       )
     : await derive(
         root.subarray(0, 32),
-        bytes("QTN-PQII-L1-SALT-V1|", site),
-        bytes("QTN-PQII-SITE-L1-V1|", long),
+        bytes("QTN-PQAUTH-L1-SALT-V1|", site),
+        bytes("QTN-PQAUTH-SITE-L1-V1|", long),
       );
   return { blind: hex(blind), sub: base64(sub), seed };
 }
@@ -84,7 +84,7 @@ async function wrappingKey(prf, aad) {
   if (!(prf instanceof Uint8Array) || prf.length !== 32) throw new Error("PRF required");
   const base = await crypto.subtle.importKey("raw", prf, "HKDF", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: aad, info: utf8("QTN-PQII-LOCAL-V1") },
+    { name: "HKDF", hash: "SHA-256", salt: aad, info: utf8("QTN-PQAUTH-LOCAL-V1") },
     base,
     { name: "AES-GCM", length: 256 },
     false,
@@ -139,7 +139,7 @@ async function device(data) {
   )
     throw new Error("invalid device");
   const rp = await sha(utf8(rpId));
-  const aad = bytes("QTN-PQII-DEVICE-V1|", rp, sec1, credId);
+  const aad = bytes("QTN-PQAUTH-DEVICE-V1|", rp, sec1, credId);
   const key = await wrappingKey(prf, aad);
   const creating = action === "device-new";
   const iv = creating ? crypto.getRandomValues(new Uint8Array(12)) : wrapped.iv;
@@ -183,7 +183,7 @@ async function handle(data) {
   let root, seed, keys;
   try {
     if (action === "device-new" || action === "device-sign") return await device(data);
-    const additionalData = bytes("QTN-PQII-CACHE-V1|", checked(ctx));
+    const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(ctx));
     const key = await wrappingKey(prf, additionalData);
     if (action === "wrap") {
       if (!(secret instanceof Uint8Array) || secret.length !== 96) throw new Error("expected root");
@@ -215,7 +215,7 @@ async function handle(data) {
     if (data.delegation) {
       const body = delegation(ctx, result, data.delegation);
       const signature = ml_dsa65.sign(body, keys.secretKey, {
-        context: utf8("QTN-PQII-SESSION-V1"),
+        context: utf8("QTN-PQAUTH-SESSION-V1"),
       });
       result.signed = signedDelegation(body, signature);
     }
@@ -233,7 +233,7 @@ if (
     try {
       self.postMessage({ id: data.id, result: await handle(data) });
     } catch {
-      self.postMessage({ id: data.id, error: "PQ-II operation failed" });
+      self.postMessage({ id: data.id, error: "PQ-Auth operation failed" });
     }
   };
 }

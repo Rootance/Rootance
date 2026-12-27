@@ -13,9 +13,9 @@ use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod pqii;
+mod pq_auth;
 pub use execution::{quote_owner_inserts, quote_owner_inserts_at_rate, CreationQuote, RowPrice};
-pub use pqii::*;
+pub use pq_auth::*;
 mod portal;
 mod recovery;
 mod webauthn;

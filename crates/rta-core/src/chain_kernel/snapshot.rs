@@ -137,10 +137,10 @@ pub struct ChainLedgerSnapshot {
     pub active_beacon_batch_id: Option<u64>,
     #[cbor(key = 48)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vetkd_masters: Vec<VetKdMasterRecord>,
+    pub tkd_masters: Vec<TkdMasterRecord>,
     #[cbor(key = 49)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vetkd_directory: Option<VetKdDirectorySummary>,
+    pub tkd_directory: Option<TkdDirectorySummary>,
     #[cbor(key = 50)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qvsp: Option<crate::qvsp::QvspEconomics>,
@@ -245,8 +245,8 @@ impl ChainLedgerSnapshot {
             header_log_peaks: Vec::new(),
             header_log_tree_size: 0,
             active_beacon_batch_id: None,
-            vetkd_masters: Vec::new(),
-            vetkd_directory: None,
+            tkd_masters: Vec::new(),
+            tkd_directory: None,
             qvsp: None,
             app_rows: Vec::new(),
             g0_cutover: None,
@@ -373,8 +373,8 @@ impl Chain {
             },
             header_log_tree_size: self.header_log_frontier.tree_size,
             active_beacon_batch_id: self.active_beacon_batch_id,
-            vetkd_masters: self.vetkd_masters.values().cloned().collect(),
-            vetkd_directory: self.vetkd_directory.clone(),
+            tkd_masters: self.tkd_masters.values().cloned().collect(),
+            tkd_directory: self.tkd_directory.clone(),
         })
     }
 
@@ -435,13 +435,13 @@ impl Chain {
         skip_paged_rows_validation: bool,
     ) -> Result<(), String> {
         snap.threshold_accounting
-            .validate(self.vetkd_mpk.master_key_id()?)?;
+            .validate(self.tkd_mpk.master_key_id()?)?;
         snap.threshold_accounting
-            .verify_vetkd_queue(snap.height, &snap.pending_syscalls)?;
-        for rec in &snap.vetkd_masters {
+            .verify_tkd_queue(snap.height, &snap.pending_syscalls)?;
+        for rec in &snap.tkd_masters {
             let is_retired = matches!(
                 rec.status,
-                crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Retired { .. }
+                crate::pq_tkd::lifecycle::MasterLifecycleStatus::Retired { .. }
             );
             let mpk_id_ok = if is_retired && rec.mpk.b_packed.is_empty() {
                 rec.anchor_commitments.is_empty()
@@ -453,27 +453,27 @@ impl Chain {
             };
             if rec.master_key_id == snap.threshold_accounting.master.master_key_id
                 || !mpk_id_ok
-                || rec.mpk.rho_a != self.vetkd_mpk.rho_a
+                || rec.mpk.rho_a != self.tkd_mpk.rho_a
                 || rec.generation == 0
                 || rec.activated_epoch == 0
             {
-                return Err("INVALID_VETKD_REGISTRY_SNAPSHOT".into());
+                return Err("INVALID_TKD_REGISTRY_SNAPSHOT".into());
             }
             if !is_retired {
-                VetKdMasterRecord::validate_pair_roots(
+                TkdMasterRecord::validate_pair_roots(
                     &rec.pair_commitments,
                     &rec.anchor_commitments,
                 )?;
             }
         }
-        crate::threshold::verify_registered_queue(&snap.vetkd_masters, &snap.pending_syscalls)?;
+        crate::threshold::verify_registered_queue(&snap.tkd_masters, &snap.pending_syscalls)?;
         let records: BTreeMap<_, _> = snap
-            .vetkd_masters
+            .tkd_masters
             .iter()
             .map(|m| (m.master_key_id, m))
             .collect();
-        if records.len() != snap.vetkd_masters.len() {
-            return Err("duplicate vetKD master".into());
+        if records.len() != snap.tkd_masters.len() {
+            return Err("duplicate TKD master".into());
         }
         let (
             rebuilt_tpk_expiries,
@@ -481,7 +481,7 @@ impl Chain {
             rebuilt_slot_expiries,
             rebuilt_master_reservations,
         ) = {
-            use crate::pq_vetkd::lifecycle::{
+            use crate::pq_tkd::lifecycle::{
                 ATTEMPTS, MAX_ACCOUNT_REGISTERED_TPKS, MAX_ACTIVE_REGISTERED_TPKS,
                 MAX_RESERVATION_SLOTS_PER_ACCOUNT, MasterLifecycleStatus, Purpose,
             };
@@ -508,7 +508,7 @@ impl Chain {
                     } => {
                         tpk.validate()
                             .map_err(|e| format!("corrupt snapshot TPK: {e}"))?;
-                        if crate::pq_vetkd::compute_transport_key_id(tpk) != **tpk_id {
+                        if crate::pq_tkd::compute_transport_key_id(tpk) != **tpk_id {
                             return Err("corrupt snapshot: TPK handle mismatch".into());
                         }
                         tpk_exp.insert((*expires_at_unix_ms, **tpk_id));
@@ -519,20 +519,20 @@ impl Chain {
                             return Err("corrupt snapshot: per-account TPK limit exceeded".into());
                         }
                     }
-                    BeaconNamespaceEntry::VetKdUseReservation {
+                    BeaconNamespaceEntry::TkdUseReservation {
                         master_key_id,
                         owner,
                         slots,
                     } => {
                         let rec = records
                             .get(master_key_id)
-                            .ok_or("corrupt snapshot: reservation for unknown vetKD master")?;
+                            .ok_or("corrupt snapshot: reservation for unknown TKD master")?;
                         if matches!(rec.status, MasterLifecycleStatus::Retired { .. })
                             || matches!(rec.purpose, Purpose::Beacon { .. })
                             || slots.is_empty()
                             || slots.len() > MAX_RESERVATION_SLOTS_PER_ACCOUNT
                         {
-                            return Err("corrupt snapshot: invalid vetKD reservation entry".into());
+                            return Err("corrupt snapshot: invalid TKD reservation entry".into());
                         }
                         let mut prev_slot: Option<u8> = None;
                         for s in slots {
@@ -541,7 +541,7 @@ impl Chain {
                                 || (s.from_recovery && rec.purpose != Purpose::Identity)
                             {
                                 return Err(
-                                    "corrupt snapshot: non-canonical vetKD reservation slots".into(),
+                                    "corrupt snapshot: non-canonical TKD reservation slots".into(),
                                 );
                             }
                             prev_slot = Some(s.slot_id);
@@ -594,15 +594,15 @@ impl Chain {
                 }
             }
             if !in_use_slots.is_empty() {
-                return Err("corrupt snapshot: orphaned in_use vetKD reservation slot".into());
+                return Err("corrupt snapshot: orphaned in_use TKD reservation slot".into());
             }
-            for rec in &snap.vetkd_masters {
+            for rec in &snap.tkd_masters {
                 let (exp_tot, exp_rec) = expected_targeted
                     .get(&rec.master_key_id)
                     .copied()
                     .unwrap_or((0, 0));
                 if rec.budget.targeted != exp_tot || rec.budget.targeted_recovery != exp_rec {
-                    return Err("VETKD_REGISTERED_QUEUE_BUDGET_MISMATCH".into());
+                    return Err("TKD_REGISTERED_QUEUE_BUDGET_MISMATCH".into());
                 }
             }
             (tpk_exp, acct_tpks, slot_exp, master_res)
@@ -641,7 +641,7 @@ impl Chain {
             for ek in state.transport_keys.values() {
                 validate_ml_kem_768_ek(ek)?;
             }
-            if slot == ThresholdKeySlot::VetKd
+            if slot == ThresholdKeySlot::Tkd
                 && (snap.threshold_accounting.signed_genesis
                     || !state.pairwise_seed_commitments.is_empty()
                     || !state.pair_versions.is_empty())
@@ -673,7 +673,7 @@ impl Chain {
                 for ek in session.transport_keys.values() {
                     validate_ml_kem_768_ek(ek)?;
                 }
-                if snap.threshold_accounting.signed_genesis && slot == ThresholdKeySlot::VetKd {
+                if snap.threshold_accounting.signed_genesis && slot == ThresholdKeySlot::Tkd {
                     let mut projected = (*state).clone();
                     projected.pairwise_seed_commitments = session.target_pairs.clone();
                     projected.pair_versions = session.target_pair_versions.clone();
@@ -719,7 +719,7 @@ impl Chain {
                         snap.qvsp,
                         e.context.enqueued_height,
                         master.copied(),
-                        snap.threshold_accounting.vetkd_active(),
+                        snap.threshold_accounting.tkd_active(),
                     )?;
                     if e.context.enqueued_height > snap.height {
                         return Err("future application order".into());
@@ -731,7 +731,7 @@ impl Chain {
                         records
                             .get(&e.context.key_id)
                             .map(|rec| rec.order_accounting(&snap.threshold_accounting))
-                            .ok_or("UNKNOWN_VETKD_MASTER")
+                            .ok_or("UNKNOWN_TKD_MASTER")
                     })
                     .transpose()?;
                 call.validate_pending(
@@ -764,7 +764,7 @@ impl Chain {
                         e.context.key_slot,
                     )?;
                 }
-                if e.context.key_slot == ThresholdKeySlot::VetKd
+                if e.context.key_slot == ThresholdKeySlot::Tkd
                     && e.self_test.is_none()
                     && e.beacon_round.is_none()
                     && !deriving.insert(call.caller_account())
@@ -776,7 +776,7 @@ impl Chain {
                     let (_, state) = snap
                         .committee_epochs
                         .iter()
-                        .find(|(s, _)| *s == ThresholdKeySlot::VetKd)
+                        .find(|(s, _)| *s == ThresholdKeySlot::Tkd)
                         .ok_or("missing derivation committee")?;
                     let target = e
                         .self_test
@@ -788,7 +788,7 @@ impl Chain {
                         .map(|_| {
                             records
                                 .get(&e.context.key_id)
-                                .ok_or("UNKNOWN_VETKD_MASTER")?
+                                .ok_or("UNKNOWN_TKD_MASTER")?
                                 .order_committee_for_call(state, call)
                         })
                         .transpose()?;
@@ -1059,8 +1059,8 @@ impl Chain {
             .collect();
         self.tpk_expiries = rebuilt_tpk_expiries;
         self.account_tpks = rebuilt_account_tpks;
-        self.vetkd_slot_expiries = rebuilt_slot_expiries;
-        self.vetkd_master_reservations = rebuilt_master_reservations;
+        self.tkd_slot_expiries = rebuilt_slot_expiries;
+        self.tkd_master_reservations = rebuilt_master_reservations;
         self.beacon_l1_validators = snap.beacon_l1_validators.into_iter().collect();
         if snap.beacon_window_slots != 0 || snap.qvsp.is_some_and(|q| q.g2.is_some()) {
             self.beacon_window_slots = snap.beacon_window_slots;
@@ -1068,12 +1068,12 @@ impl Chain {
         self.active_beacon_round_start_height = snap.active_beacon_round_start_height;
         self.active_beacon_round_start_slot = snap.active_beacon_round_start_slot;
         self.active_beacon_batch_id = snap.active_beacon_batch_id;
-        self.vetkd_masters = snap
-            .vetkd_masters
+        self.tkd_masters = snap
+            .tkd_masters
             .into_iter()
             .map(|r| (*r.master_key_id, r))
             .collect();
-        self.vetkd_directory = snap.vetkd_directory;
+        self.tkd_directory = snap.tkd_directory;
         self.header_log_frontier = if snap.header_log_peaks.len() == 48 {
             let mut peaks = [ByteArray::new([0u8; 32]); 48];
             for (i, p) in snap.header_log_peaks.into_iter().enumerate() {

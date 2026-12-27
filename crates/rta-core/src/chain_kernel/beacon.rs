@@ -238,7 +238,7 @@ pub(super) fn spent_scheduled_pulse(
     if e.next_attempt == 0 || !matches!(e.registered_hold, Some(Pooled | Scheduled)) {
         return None;
     }
-    let QueuedThresholdSyscall::VetKdDerive { enforced_scope, .. } = call else {
+    let QueuedThresholdSyscall::TkdDerive { enforced_scope, .. } = call else {
         return None;
     };
     Some(BeaconNamespaceEntry::SpentPublicPulse {
@@ -248,9 +248,9 @@ pub(super) fn spent_scheduled_pulse(
 }
 
 impl Chain {
-    /// Synchronizes the four in-memory derived `PQ-vetKD` limit/expiry indices with a single
+    /// Synchronizes the four in-memory derived `PQ-TKD` limit/expiry indices with a single
     /// `beacon_entries` key mutation (`apply_state_delta_reversible`, `SimplexStateUndo`, `LedgerUndo`).
-    pub(crate) fn sync_vetkd_limit_entry(
+    pub(crate) fn sync_tkd_limit_entry(
         &mut self,
         old: Option<&BeaconNamespaceEntry>,
         new: Option<&BeaconNamespaceEntry>,
@@ -265,16 +265,16 @@ impl Chain {
                 self.tpk_expiries.remove(&(*expires_at_unix_ms, **tpk_id));
                 self.account_tpks.remove(&(*owner, **tpk_id));
             }
-            Some(BeaconNamespaceEntry::VetKdUseReservation {
+            Some(BeaconNamespaceEntry::TkdUseReservation {
                 master_key_id,
                 owner,
                 slots,
             }) => {
-                self.vetkd_master_reservations
+                self.tkd_master_reservations
                     .remove(&(**master_key_id, *owner));
                 for s in slots {
                     if !s.in_use {
-                        self.vetkd_slot_expiries.remove(&(
+                        self.tkd_slot_expiries.remove(&(
                             s.expires_at_unix_ms,
                             **master_key_id,
                             *owner,
@@ -295,16 +295,16 @@ impl Chain {
                 self.tpk_expiries.insert((*expires_at_unix_ms, **tpk_id));
                 self.account_tpks.insert((*owner, **tpk_id));
             }
-            Some(BeaconNamespaceEntry::VetKdUseReservation {
+            Some(BeaconNamespaceEntry::TkdUseReservation {
                 master_key_id,
                 owner,
                 slots,
             }) if !slots.is_empty() => {
-                self.vetkd_master_reservations
+                self.tkd_master_reservations
                     .insert((**master_key_id, *owner));
                 for s in slots {
                     if !s.in_use {
-                        self.vetkd_slot_expiries.insert((
+                        self.tkd_slot_expiries.insert((
                             s.expires_at_unix_ms,
                             **master_key_id,
                             *owner,
@@ -558,40 +558,40 @@ impl Chain {
 
     /// Select the registered MP12 publisher for a Simplex round. An active
     /// ephemeral batch takes precedence. A gap uses the genesis MPK.
-    pub fn beacon_master_for_round(&self, round: u64) -> Option<&VetKdMasterRecord> {
+    pub fn beacon_master_for_round(&self, round: u64) -> Option<&TkdMasterRecord> {
         if !self.threshold_accounting.uses_registered_beacon()
             || self.active_beacon_batch_covers_base(round)
         {
             return None;
         }
-        let scope = VetKdIdentityScope::BeaconRound { round };
-        self.vetkd_directory
+        let scope = TkdIdentityScope::BeaconRound { round };
+        self.tkd_directory
             .as_ref()?
             .entries
             .iter()
             .find_map(|entry| {
-                if entry.status != crate::pq_vetkd::lifecycle::MasterLifecycleStatus::Active
+                if entry.status != crate::pq_tkd::lifecycle::MasterLifecycleStatus::Active
                     || entry.purpose.check_scope(&scope).is_err()
                 {
                     return None;
                 }
-                self.vetkd_masters.get(&*entry.master_key_id)
+                self.tkd_masters.get(&*entry.master_key_id)
             })
     }
 
     pub(super) fn check_beacon_route_change(
         &self,
-        purpose: crate::pq_vetkd::lifecycle::Purpose,
+        purpose: crate::pq_tkd::lifecycle::Purpose,
     ) -> Result<(), String> {
         if !self.threshold_accounting.uses_registered_beacon()
-            || !matches!(purpose, crate::pq_vetkd::lifecycle::Purpose::Beacon { .. })
+            || !matches!(purpose, crate::pq_tkd::lifecycle::Purpose::Beacon { .. })
         {
             return Ok(());
         }
         let round = self.latest_strong_beacon_round.saturating_add(1);
         if !self.active_beacon_batch_covers_base(round)
             && purpose
-                .check_scope(&VetKdIdentityScope::BeaconRound { round })
+                .check_scope(&TkdIdentityScope::BeaconRound { round })
                 .is_ok()
             && (self
                 .beacon_buffer
@@ -658,11 +658,11 @@ impl Chain {
             q.execution().is_some_and(|e| e.beacon_round == Some(round))
                 || matches!(
                     q,
-                    QueuedThresholdSyscall::VetKdDerive {
+                    QueuedThresholdSyscall::TkdDerive {
                         enforced_scope,
                         identity,
                         ..
-                    } if identity == crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY
+                    } if identity == crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY
                         && parse_chain_beacon_round_scope(&self.chain_id, enforced_scope)
                             == Some(round)
                 )
@@ -746,7 +746,7 @@ impl Chain {
         next_height: u64,
         next_slot: u64,
         contributor: AccountId,
-        ciphertext: &PqVetKdCiphertext,
+        ciphertext: &PqTkdCiphertext,
         witness_free_replay: bool,
     ) -> Result<(), String> {
         if (self.genesis_unix_ms == 0 || slots == 0) && self.beacon_window_blocks == 0 {
@@ -821,11 +821,11 @@ impl Chain {
                 ciphertext.encrypted_payload.len()
             ));
         }
-        let enforced_scope = VetKdIdentityScope::BeaconRound { round }
+        let enforced_scope = TkdIdentityScope::BeaconRound { round }
             .canonical_scope_for_chain(&self.chain_id);
         ciphertext.validate_structure(
             &enforced_scope,
-            crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY,
+            crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY,
         )?;
         Ok(())
     }
@@ -835,7 +835,7 @@ impl Chain {
         round: u64,
         contributor: AccountId,
         committed_height: u64,
-        ciphertext: PqVetKdCiphertext,
+        ciphertext: PqTkdCiphertext,
         witness_free_replay: bool,
     ) -> Result<(), String> {
         let round_count = self
@@ -871,7 +871,7 @@ impl Chain {
     /// Collects active L2 committee members' `ML-DSA-65` authentication public keys (`NodeId -> PK`).
     pub fn l2_committee_auth_pks(&self) -> BTreeMap<NodeId, [u8; PK_BYTES]> {
         let mut pks = BTreeMap::new();
-        if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::VetKd) {
+        if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::Tkd) {
             for (&node_id, acct) in &st.members {
                 if let Some(reg) = self.l2_signers.get(acct) {
                     if reg.active
@@ -920,8 +920,8 @@ impl Chain {
     pub(super) fn ensure_no_legacy_beacon_pending(&self) -> Result<(), String> {
         if self.pending_syscalls.iter().any(|q| {
             q.execution().is_some_and(|e| e.beacon_round.is_some())
-                || matches!(q, QueuedThresholdSyscall::VetKdDerive { enforced_scope, identity, .. }
-                    if identity == crate::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY
+                || matches!(q, QueuedThresholdSyscall::TkdDerive { enforced_scope, identity, .. }
+                    if identity == crate::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY
                         && parse_chain_beacon_round_scope(&self.chain_id, enforced_scope).is_some())
         }) {
             return Err("LEGACY_BEACON_PENDING".into());
@@ -969,7 +969,7 @@ impl Chain {
             ));
         }
         let auth_pks = self.l2_committee_auth_pks();
-        if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::VetKd) {
+        if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::Tkd) {
             if batch.manifest.epoch != st.epoch {
                 return Err(format!(
                     "BEACON_BATCH_EPOCH_MISMATCH: manifest={} active={}",
@@ -1047,7 +1047,7 @@ impl Chain {
         // opening a brand-new round (`round_count == 0`) under a stale-epoch batch so epoch
         // rotation and new-batch registration are never starved for remaining old-batch rounds.
         if round_count == 0 {
-            if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::VetKd) {
+            if let Some(st) = self.committee_epochs.get(&ThresholdKeySlot::Tkd) {
                 if batch.manifest.epoch != st.epoch {
                     return Err(format!(
                         "STALE_EPOCH_BEACON_BATCH_NEW_ROUND_FORBIDDEN: batch_epoch={} active_epoch={}",

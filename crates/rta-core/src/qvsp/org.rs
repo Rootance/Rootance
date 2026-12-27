@@ -266,7 +266,7 @@ impl OrgTemplate {
                 },
             ])),
             veto: None,
-            vetkd_read_guard: None,
+            tkd_read_guard: None,
         })
     }
 
@@ -330,7 +330,7 @@ impl AppCollectionSpec {
             || self.write_guard != policy.write
             || self.revoke_or_delete_guard != policy.revoke_or_delete
             || self.veto_guard.is_some()
-            || self.vetkd_read_guard.is_some()
+            || self.tkd_read_guard.is_some()
         {
             return Err("noncanonical organization template".into());
         }

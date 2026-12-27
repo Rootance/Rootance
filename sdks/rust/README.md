@@ -39,9 +39,9 @@ On a Simplex network with guarded extraction enabled, configure pinned trust and
 
 Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. The pair uses a single archive request. `read_many` accepts up to 17 queries and `read_many_with_attempts` also reports complete HTTP attempts, capped at three for HTTP 503. Mode 1 re-reads the manifest in the batch with all 16 chunks. It verifies CSR proof of possession and the requested [profile](../../docs/qvsp-reference.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
 
-## PQ-II
+## PQ-Auth
 
-[Vault and relying party](src/pqii/mod.rs) · [End-to-end fixtures](tests/pqii.rs) · [Browser](../ts/README.md) · [Swift](../swift/README.md)
+[Vault and relying party](src/pq_auth/mod.rs) · [End-to-end fixtures](tests/pq_auth.rs) · [Browser](../ts/README.md) · [Swift](../swift/README.md)
 
 1. Set up a funded account with an explicitly configured recovery guardian or policy. Use `PasskeyCredential::challenge` for a registered WebAuthn device. Sign each role separately and submit the signed transaction with `LocalClient::submit`.
 2. Use `fresh_root(None)` for first enrollment. Use `fresh_root(Some(&old))` to keep the subject secret when rotating. For high-assurance sites generate an independent `fresh_site()` and keep its own encrypted backup.
@@ -52,10 +52,10 @@ Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expecte
 
 ### Mobile bridge
 
-The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pqii_site_identity` accepts fixed-width input bytes and returns only the site public key, subject and blind tag. Level 2 requires a separate 32-byte seed. `pqii_public_vectors` has no private inputs. Compare its output with `rta-cli pq-ii vectors` and [the shared fixture](../pqii-vectors.json). The fixture uses root bytes 0 through 95, independent bytes 96 through 127, account bytes 0 through 15, chain `qtn-test`, generation 7, origin `https://app.example.test`, persona `0x01020304` and epoch `0x0102030405060708`.
+The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pq_auth_site_identity` accepts fixed-width input bytes and returns only the site public key, subject and blind tag. Level 2 requires a separate 32-byte seed. `pq_auth_public_vectors` has no private inputs. Compare its output with `rta-cli pq-auth vectors` and [the shared fixture](../pq-auth-vectors.json). The fixture uses root bytes 0 through 95, independent bytes 96 through 127, account bytes 0 through 15, chain `qtn-test`, generation 7, origin `https://app.example.test`, persona `0x01020304` and epoch `0x0102030405060708`.
 
 Run from the workspace root.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --features mobile --lib --test pqii --test-threads=1 -E 'test(qvsp_q4)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --features mobile --lib --test pq_auth --test-threads=1 -E 'test(qvsp_q4)'
 ```

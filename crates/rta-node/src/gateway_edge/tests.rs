@@ -544,15 +544,15 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
 
     // The explicit-master endpoint uses the same verified transaction ingress, including
     // when an ACME upstream is absent. Only key derivation is admissible on this route.
-    let post_keyed = |raw: &[u8]| forward_http_once(&gw, "POST", "/pki/vetkd/derive",
+    let post_keyed = |raw: &[u8]| forward_http_once(&gw, "POST", "/pki/tkd/derive",
         "application/cbor", raw, Duration::from_secs(2)).unwrap().0;
     assert_eq!(post_keyed(&tx_cbor),400);
     let keyed = sign_passkey_tx(alice_acct, "alice-pq", 2,
-        SystemPrimitivePayload::DeriveVetKdByKey {
+        SystemPrimitivePayload::DeriveTkdByKey {
             app_read_deps: vec![],
             master_key_id: [7;32].into(),
-            scope: rta_core::pq_vetkd::VetKdIdentityScope::TimeLockUnixSec {unlock_unix_secs:600},
-            sub_identity:"public".into(),transport:rta_core::pq_vetkd::TransportKeyRef::PublicDeterministic,
+            scope: rta_core::pq_tkd::TkdIdentityScope::TimeLockUnixSec {unlock_unix_secs:600},
+            sub_identity:"public".into(),transport:rta_core::pq_tkd::TransportKeyRef::PublicDeterministic,
         }, Some(&alice_fips_sk),None);
     assert_eq!(post_keyed(&cbor2::to_canonical_vec(&keyed).unwrap()),202);
 

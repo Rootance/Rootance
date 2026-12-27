@@ -190,7 +190,7 @@ impl OrgTestSchedule {
                         attr_slot: 0,
                     },
                 },
-                VetKdSubIdPrefixAttr {
+                TkdSubIdPrefixAttr {
                     dep_idx: 0,
                     attr_slot: 1,
                     delimiter: b'/',
@@ -216,7 +216,7 @@ impl OrgTestSchedule {
             }]),
             revoke_or_delete_guard: Some(VerifyGuard::new(nodes)),
             veto_guard: None,
-            vetkd_read_guard: read,
+            tkd_read_guard: read,
             spec_locked_bond_gas: 0,
             active_record_count: 0,
             instance_id: reference.expected_instance_id,

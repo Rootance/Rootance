@@ -8,7 +8,7 @@
 //!   `burn-gas`, `transfer-gas`, `transfer`, `bond`, `unbond`, `claim`, `delegate`, `undelegate`,
 //!   `add-key`, `revoke-key`, `register-account`, `set-guardian`
 //! - Track B **`PQ-ICCSA`** register / rotate / get / revoke (JWS authenticated)
-//! - Track B **Module-MP12 Offline `PQ-vetKD` V3** (`vetkd keygen-tpk|register-tpk|reserve-use|encrypt|request-key|extract-key|recover-key|decrypt|derive`)
+//! - Track B **Module-MP12 Offline `PQ-TKD` V3** (`tkd keygen-tpk|register-tpk|reserve-use|encrypt|request-key|extract-key|recover-key|decrypt|derive`)
 //! - Dual-Track **IETF PLANTS MTC** (`draft-ietf-plants-merkle-tree-certs-09`) `C2SP mtc-tlog` fetch
 //! - Offline cryptographic **`verify cert`** (RFC 9881 `ML-DSA-65`) and **`mtc-verify` / `verify mtc`**
 //!   (mandatory clock-anchored 12-step IETF PLANTS verifier for Standalone & 0-sig Landmark-Relative MTCs)
@@ -26,7 +26,7 @@ use rta_core::account_id::{
 };
 use rta_core::acme_server::{
     AcmeJwk, FaucetHttpRequest, IccsaRegisterRequest, IccsaRevokeRequest,
-    KeyedVetKdDeriveHttpRequest, MtcDualTrackTreeHead, VetKdDeriveHttpRequest,
+    KeyedTkdDeriveHttpRequest, MtcDualTrackTreeHead, TkdDeriveHttpRequest,
 };
 use rta_core::block::{L1LandmarkAuthProof, L1LandmarkRecord};
 use rta_core::chain_kernel::{
@@ -37,7 +37,7 @@ use rta_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_
 use rta_core::light_client::{
     compute_simplex_validator_set_digest, sha3_256_digest, verify_account_proof_wire,
     verify_app_master_wire, verify_l1_landmark_record, verify_randomness_beacon_proof_wire,
-    verify_timestamp_token_wire, verify_vetkd_legacy_key_status_wire, verify_vetkd_master_wire,
+    verify_timestamp_token_wire, verify_tkd_legacy_key_status_wire, verify_tkd_master_wire,
     AppMasterUse, PublicTimelockKeyResponse, SimplexStateProofCbor, SimplexVerifierTrust,
     StateProofEnvelope, ThresholdStatusResponse, TrustedLandmarkAnchor,
 };
@@ -49,16 +49,16 @@ use rta_core::mtc_plants::{
     MtcCaTrack, MtcCosignerPolicy, MtcVerifierContext, RevokedSerialRange, TrustedCosignerKey,
     TrustedLandmarkSubtree,
 };
-use rta_core::pq_vetkd::{
-    client_decrypt_with_vetkd_share, client_recover_and_verify_identity_key,
-    derive_public_transport_keypair, generate_transport_keypair, try_pq_vetkd_encrypt,
-    vetkd_ibe_decrypt, AggregatedEncryptedVetKdShare, PqTransportPublicKey, PqTransportSecretKey,
-    PqVetKdCiphertext, PqVetKdMasterPublicKey, TransportKeyRef, ValidatedVetKdMpk,
-    VetKdDerivedIdentityKeyV3, VetKdEnvelope, VetKdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
+use rta_core::pq_tkd::{
+    client_decrypt_with_tkd_share, client_recover_and_verify_identity_key,
+    derive_public_transport_keypair, generate_transport_keypair, try_pq_tkd_encrypt,
+    tkd_ibe_decrypt, AggregatedEncryptedTkdShare, PqTransportPublicKey, PqTransportSecretKey,
+    PqTkdCiphertext, PqTkdMasterPublicKey, TransportKeyRef, ValidatedTkdMpk,
+    TkdDerivedIdentityKeyV3, TkdEnvelope, TkdIdentityScope, DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
 };
 use rta_core::wire_codec::{
     self, AdmissionResponse, ApiError, ChainAccountView, ChainBlocksPage, IccsaRevokeResponse,
-    L1LandmarksPage, ValidatorsRosterResponse, VetKdAsyncPendingResponse, WireFormat,
+    L1LandmarksPage, ValidatorsRosterResponse, TkdAsyncPendingResponse, WireFormat,
 };
 use zeroize::{Zeroize, Zeroizing};
 use rta_core::ring::os_seeded_rng;
@@ -84,12 +84,12 @@ mod keys;
 mod mtc;
 mod threshold;
 mod verify;
-mod vetkd;
+mod tkd;
 mod gov;
 mod ov_ev;
 mod stake;
-mod vetkd_delivery;
-mod vetkd_inputs;
+mod tkd_delivery;
+mod tkd_inputs;
 
 const DEFAULT_URL: &str = "http://127.0.0.1:18880";
 
@@ -338,7 +338,7 @@ fn http_request(
         Instant::now() + Duration::from_secs(90),
     )
 }
-fn submit_idempotent_vetkd_derive_jws(
+fn submit_idempotent_tkd_derive_jws(
     kf: &KeyFile,
     base_url: &str,
     url: &str,
@@ -347,7 +347,7 @@ fn submit_idempotent_vetkd_derive_jws(
     resp_fmt: WireFormat,
 ) -> Result<Vec<u8>, String> {
     let mut idem_preimage = Vec::with_capacity(22 + payload_json.len());
-    idem_preimage.extend_from_slice(b"QTN-CLI-VETKD-IDEM-V1|");
+    idem_preimage.extend_from_slice(b"QTN-CLI-TKD-IDEM-V1|");
     idem_preimage.extend_from_slice(payload_json);
     let idem_key = hex::encode(sha3_256_digest(&idem_preimage));
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -378,7 +378,7 @@ fn submit_idempotent_vetkd_derive_jws(
                     .cloned()
                     .or_else(|| {
                         resp_fmt
-                            .decode::<VetKdAsyncPendingResponse>(&resp.body)
+                            .decode::<TkdAsyncPendingResponse>(&resp.body)
                             .ok()
                             .map(|p| p.poll_url)
                     })
@@ -401,7 +401,7 @@ fn submit_idempotent_vetkd_derive_jws(
                 let mut wait_ms = 200u64;
                 loop {
                     if Instant::now() >= deadline {
-                        return Err("vetkd async derivation polling timed out".into());
+                        return Err("tkd async derivation polling timed out".into());
                     }
                     std::thread::sleep(Duration::from_millis(wait_ms));
                     wait_ms = (wait_ms * 2).min(1_000);
@@ -419,7 +419,7 @@ fn submit_idempotent_vetkd_derive_jws(
                     }
                     if pr.status != 202 {
                         return Err(format!(
-                            "vetkd derive poll failed HTTP {}: {}",
+                            "tkd derive poll failed HTTP {}: {}",
                             pr.status,
                             format_http_error_body(resp_fmt, &pr.body)
                         ));
@@ -998,7 +998,7 @@ fn submit_prepared_tx_with_format(
     fmt: WireFormat,
 ) -> Result<(), String> {
     let path = match &tx.payload {
-        SystemPrimitivePayload::DeriveVetKdByKey { .. } => "/pki/vetkd/derive",
+        SystemPrimitivePayload::DeriveTkdByKey { .. } => "/pki/tkd/derive",
         _ => "/chain/tx",
     };
     let url = format!("{base_url}{path}");
@@ -1043,7 +1043,7 @@ NOTE ON ACCOUNT IDS:
 
 COMMANDS:
   genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>
-  pq-ii vectors    Print public cross-platform PQ-II test vectors
+  pq-auth vectors    Print public cross-platform PQ-Auth test vectors
   ov-ev create-claims --key <ra.json> --chain-id <id> --ra-slug <slug> --vault-gas <n> --max-gas <n>
   ov-ev claim-prepare --key <ra.json> --chain-id <id> --instance <n> --ra-slug <slug> --subscriber <id> --subscriber-cred <name> --tier <1|2|4|8> --claim-key <hex> --dn-cbor <file> --dossier-sha3 <hex> --expires-ms <n> --max-gas <n> --out <request.cbor>
   ov-ev claim-inspect --tx <request.cbor>
@@ -1092,7 +1092,7 @@ COMMANDS:
   gov report-outage ... --evidence <digest> --projection <cbor>
   gov install|create-roster|member|propose|inspect|vote|execute|veto|prune|vault|uninstall
   gov propose-upgrade --spec <cbor> --deposit <gas> [--hotfix]
-  gov propose-committee --slot <root|ica|vetkd> --source-epoch <n> --members <cbor|json> --threshold <n> --deposit 1000 [--ttl-ms <ms>]
+  gov propose-committee --slot <root|ica|tkd> --source-epoch <n> --members <cbor|json> --threshold <n> --deposit 1000 [--ttl-ms <ms>]
   gov complete-dacme-roster --roster <cbor>
   gov complete-cred-rotation --creds <cbor>
   gov review|complete-roster|complete-rotation|restrict
@@ -1111,8 +1111,8 @@ COMMANDS:
 
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
-        replenish-vetkd  --cbor-file <pool.cbor> (committee-approved capacity change)
-        submit-vetkd-dispute --cbor-file <dispute.cbor> (submit staged post-delivery vetKD dispute STARK proof)
+        replenish-tkd  --cbor-file <pool.cbor> (committee-approved capacity change)
+        submit-tkd-dispute --cbor-file <dispute.cbor> (submit staged post-delivery TKD dispute STARK proof)
         burn-gas         --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250]
                          (100% permanent QTN burn -> 1-hop minted_gas; works even at 0 Gas balance!)
         transfer-gas     --to <22-b64url> --gas <UNITS>
@@ -1155,7 +1155,7 @@ COMMANDS:
       & `/consistency` proofs before trusting any Landmark (`§7.4`), and enforces CA-signed fresh
       revocation & retired-generation status.
 
-  vetkd <keygen-tpk|register-tpk|reserve-use|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
+  tkd <keygen-tpk|register-tpk|reserve-use|verify-key|encrypt|request-key|extract-key|recover-key|decrypt|derive|timelock-encrypt|timelock-decrypt>
       verify-key       --chain-id <id> --key-id <64-hex> --min-height <h> (--trusted-pk <file> | --consensus-pk-digest <64-hex> | --validator-set-digest <64-hex> | --wots-root <64-hex> | --landmarks <landmarks.cbor|json>) [--known-landmark <id>] [--omit-pks] --out <mpk.cbor> [--record-out <record.cbor>]
       keygen-tpk       --out-tpk <tpk.cbor> --out-tsk <tsk.cbor>
       register-tpk     --key <key.json> --tpk <tpk.cbor> [--periods 1..12] [--chain-id <id>]
@@ -1225,10 +1225,10 @@ fn write_secret_0600(path: &str, body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn vetkd_chain_id(args: &[String], base_url: &str, offline: bool) -> Result<String, String> {
+fn tkd_chain_id(args: &[String], base_url: &str, offline: bool) -> Result<String, String> {
     let explicit = get_opt_checked(args, "--chain-id")?;
     if let Some(id) = explicit.as_deref() {
-        rta_core::pq_vetkd::vetkd_bind_chain_scope(id, "check")?;
+        rta_core::pq_tkd::tkd_bind_chain_scope(id, "check")?;
         if offline {
             return Ok(id.to_owned());
         }
@@ -1247,23 +1247,23 @@ fn vetkd_chain_id(args: &[String], base_url: &str, offline: bool) -> Result<Stri
     Ok(live)
 }
 
-fn load_vetkd_mpk(args: &[String], base_url: &str) -> Result<PqVetKdMasterPublicKey, String> {
+fn load_tkd_mpk(args: &[String], base_url: &str) -> Result<PqTkdMasterPublicKey, String> {
     if has_flag(args, "--envelope") && get_opt_checked(args, "--mpk")?.is_none() {
         return Err("--envelope requires an authenticated local --mpk file".into());
     }
-    let mpk: PqVetKdMasterPublicKey = if let Some(p) = get_opt(args, "--mpk") {
+    let mpk: PqTkdMasterPublicKey = if let Some(p) = get_opt(args, "--mpk") {
         read_wire_file(&p)?.1
     } else {
         let fmt = cli_wire_format(args)?;
         let mpk_r = http_request(
             "GET",
-            &format!("{}/pki/vetkd/mpk", base_url),
+            &format!("{}/pki/tkd/mpk", base_url),
             None,
             Some(fmt.content_type()),
             &[],
         )?;
         if mpk_r.status != 200 {
-            return Err(format!("GET /pki/vetkd/mpk failed HTTP {}", mpk_r.status));
+            return Err(format!("GET /pki/tkd/mpk failed HTTP {}", mpk_r.status));
         }
         fmt.decode(&mpk_r.body)?
     };
@@ -1277,7 +1277,7 @@ fn timelock_mpk(
     args: &[String],
     base_url: &str,
     detected_envelope: bool,
-) -> Result<(PqVetKdMasterPublicKey, Option<[u8; 32]>), String> {
+) -> Result<(PqTkdMasterPublicKey, Option<[u8; 32]>), String> {
     let pin = get_opt_checked(args, "--master-key-id")?;
     let typed = detected_envelope
         || has_flag(args, "--envelope")
@@ -1286,7 +1286,7 @@ fn timelock_mpk(
     if typed && get_opt_checked(args, "--mpk")?.is_none() {
         return Err("timelock envelope requires an authenticated local --mpk file".into());
     }
-    let mpk = load_vetkd_mpk(args, base_url)?;
+    let mpk = load_tkd_mpk(args, base_url)?;
     if !typed {
         return Ok((mpk, None));
     }
@@ -1303,8 +1303,8 @@ fn timelock_mpk(
 }
 
 enum TimelockCiphertext {
-    Envelope(VetKdEnvelope),
-    Legacy(PqVetKdCiphertext),
+    Envelope(TkdEnvelope),
+    Legacy(PqTkdCiphertext),
 }
 
 impl TimelockCiphertext {
@@ -1312,16 +1312,16 @@ impl TimelockCiphertext {
         // The first byte is the CBOR map length. 0x51 is the value of field 1.
         // Never retry a failed envelope parse as a legacy ciphertext.
         match raw.first() {
-            Some(0xa9) => VetKdEnvelope::from_canonical_bytes(raw).map(Self::Envelope),
+            Some(0xa9) => TkdEnvelope::from_canonical_bytes(raw).map(Self::Envelope),
             Some(0xa6) => cbor2::from_slice(raw)
                 .map(Self::Legacy)
                 .map_err(|e| e.to_string()),
             _ => {
                 let mut value: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
                 if value.get("magic").is_some() || value.get("master_key_id").is_some() {
-                    let raw_env: VetKdEnvelope = WireFormat::Json.decode(raw)?;
+                    let raw_env: TkdEnvelope = WireFormat::Json.decode(raw)?;
                     let canon = cbor2::to_canonical_vec(&raw_env).map_err(|e| e.to_string())?;
-                    return VetKdEnvelope::from_canonical_bytes(&canon).map(Self::Envelope);
+                    return TkdEnvelope::from_canonical_bytes(&canon).map(Self::Envelope);
                 }
                 let ct = value
                     .get_mut("ciphertext")
@@ -1337,9 +1337,9 @@ impl TimelockCiphertext {
         match self {
             Self::Envelope(env) => {
                 if env.chain_id != chain || Some(*env.master_key_id) != master {
-                    return Err("VETKD_ENVELOPE_CONTEXT_MISMATCH".into());
+                    return Err("TKD_ENVELOPE_CONTEXT_MISMATCH".into());
                 }
-                let VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } = &env.scope else {
+                let TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs } = &env.scope else {
                     return Err("expected a UTC timelock envelope".into());
                 };
                 Ok((*unlock_unix_secs, &env.identity))
@@ -1353,7 +1353,7 @@ impl TimelockCiphertext {
                     .strip_prefix(&format!("chain:{chain}|timelock-utc:"))
                     .and_then(|s| s.parse().ok())
                     .ok_or("expected a UTC timelock on the selected chain")?;
-                let scope = VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs };
+                let scope = TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs };
                 let (tag, identity) = scope.extraction_input(chain, &ct.identity)?;
                 ct.validate_structure(&tag, identity)?;
                 Ok((unlock_unix_secs, identity))
@@ -1362,25 +1362,25 @@ impl TimelockCiphertext {
     }
 }
 
-fn resolve_cli_vetkd_scope(args: &[String]) -> Result<Option<VetKdIdentityScope>, String> {
+fn resolve_cli_tkd_scope(args: &[String]) -> Result<Option<TkdIdentityScope>, String> {
     if let Some(app) = get_opt_checked(args, "--scope-app")? {
-        return VetKdIdentityScope::parse_app_scope("cli", &format!("chain:cli|app:{app}"));
+        return TkdIdentityScope::parse_app_scope("cli", &format!("chain:cli|app:{app}"));
     }
     if let Some(acct_s) = get_opt(args, "--scope-account") {
         let owner = parse_account_id(&acct_s)?;
-        Ok(Some(VetKdIdentityScope::AccountPrivate { owner }))
+        Ok(Some(TkdIdentityScope::AccountPrivate { owner }))
     } else if let Some(uri) = get_opt(args, "--scope-domain") {
-        Ok(Some(VetKdIdentityScope::VerifiedDomain { identity_uri: uri }))
+        Ok(Some(TkdIdentityScope::VerifiedDomain { identity_uri: uri }))
     } else if let Some(h_s) = get_opt(args, "--scope-timelock") {
         let unlock_height = h_s
             .parse::<u64>()
             .map_err(|_| format!("invalid --scope-timelock height '{}'", h_s))?;
-        Ok(Some(VetKdIdentityScope::TimeLock { unlock_height }))
+        Ok(Some(TkdIdentityScope::TimeLock { unlock_height }))
     } else if let Some(utc_s) = get_opt(args, "--scope-timelock-utc") {
         let unlock_unix_secs = utc_s
             .parse::<u64>()
             .map_err(|_| format!("invalid --scope-timelock-utc UNIX timestamp '{}'", utc_s))?;
-        Ok(Some(VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs }))
+        Ok(Some(TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs }))
     } else {
         Ok(None)
     }
@@ -1824,7 +1824,7 @@ fn verify_cli_account_proof(args: &[String], base_url: &str) -> Result<Value, St
     }))
 }
 
-fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String> {
+fn verify_cli_tkd_key(args: &[String], base_url: &str) -> Result<Value, String> {
     if has_flag(args, "--allow-unpinned") {
         return Err(
             "verify-key writes a trusted local MPK and does not accept --allow-unpinned".into(),
@@ -1858,7 +1858,7 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
         let _ = resolve_output_wire_format(args, rec_file)?;
     }
     let req_fmt = cli_explicit_wire_format(args)?.unwrap_or(out_fmt);
-    let mut path = format!("{base_url}/pki/vetkd/keys/{}", hex::encode(key));
+    let mut path = format!("{base_url}/pki/tkd/keys/{}", hex::encode(key));
     let mut query = Vec::new();
     if let Some(id) = get_opt_checked(args, "--known-landmark")? {
         let id = id.parse::<u64>().map_err(|_| "invalid --known-landmark")?;
@@ -1873,9 +1873,9 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
     }
     let response = http_request("GET", &path, None, Some(req_fmt.content_type()), &[])?;
     if response.status != 200 {
-        return Err(format!("vetKD key directory HTTP {}", response.status));
+        return Err(format!("TKD key directory HTTP {}", response.status));
     }
-    let decoded_resp: rta_core::light_client::VetKdKeysResponse =
+    let decoded_resp: rta_core::light_client::TkdKeysResponse =
         req_fmt.decode(&response.body)?;
     let trust = trust_bundle.verifier();
     let app_use = match get_opt_checked(args, "--app-use")?.as_deref() {
@@ -1896,7 +1896,7 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
                 usage,
             )?
         } else {
-            verify_vetkd_master_wire(req_fmt, &response.body, &chain, minimum, &trust, &key)?
+            verify_tkd_master_wire(req_fmt, &response.body, &chain, minimum, &trust, &key)?
         };
         let st = format!("{:?}", rec.status);
         if let Some(file) = get_opt_checked(args, "--record-out")? {
@@ -1907,7 +1907,7 @@ fn verify_cli_vetkd_key(args: &[String], base_url: &str) -> Result<Value, String
         if get_opt_checked(args, "--record-out")?.is_some() {
             return Err("legacy K0 has no registered master record".into());
         }
-        let (h, retired, validated) = verify_vetkd_legacy_key_status_wire(
+        let (h, retired, validated) = verify_tkd_legacy_key_status_wire(
             req_fmt,
             &response.body,
             &chain,
@@ -2001,8 +2001,8 @@ fn run() -> Result<(), String> {
     match args[0].as_str() {
         "genesis" => run_genesis_cli(&args)?,
         "stake-audit" => println!("{}", stake::audit(&args)?),
-        "pq-ii" if args.len() == 2 && args[1] == "vectors" => {
-            println!("{}", rta_core::qvsp::pqii_vectors()?);
+        "pq-auth" if args.len() == 2 && args[1] == "vectors" => {
+            println!("{}", rta_core::qvsp::pq_auth_vectors()?);
         }
         "gov" => gov::run(&args, &base_url)?,
         "ov-ev" => ov_ev::run(&args, &base_url)?,
@@ -2019,7 +2019,7 @@ fn run() -> Result<(), String> {
         "iccsa" => iccsa::run(&args, &base_url)?,
         "mtc" => mtc::fetch(&args, &base_url)?,
         "mtc-verify" => mtc::verify(&args, &base_url)?,
-        "vetkd-keygen-tpk" | "vetkd-encrypt" | "vetkd-recover-key" | "vetkd-decrypt" | "vetkd" => vetkd::run(&args, &base_url)?,
+        "tkd-keygen-tpk" | "tkd-encrypt" | "tkd-recover-key" | "tkd-decrypt" | "tkd" => tkd::run(&args, &base_url)?,
         "beacon" => beacon::run(&args, &base_url)?,
         "verify" => verify::run(&args, &base_url)?,
         other => return Err(format!("unknown command '{}' (run `rta-cli --help`)", other)),
@@ -2040,8 +2040,8 @@ fn main() {
 #[test]
 fn qvsp_q4_cli_interop_vectors() {
     let expected: serde_json::Value =
-        serde_json::from_str(include_str!("../../../sdks/pqii-vectors.json")).unwrap();
-    assert_eq!(rta_core::qvsp::pqii_vectors().unwrap(), expected);
+        serde_json::from_str(include_str!("../../../sdks/pq-auth-vectors.json")).unwrap();
+    assert_eq!(rta_core::qvsp::pq_auth_vectors().unwrap(), expected);
 }
 
 #[test]

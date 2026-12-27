@@ -48,7 +48,7 @@ fn members(
             ctx[1..5].copy_from_slice(&j.to_le_bytes());
             ctx[5..9].copy_from_slice(&id.to_le_bytes());
             let pair_root =
-                rta_zk::vetkd_air::pair::derive(&ctx, &[(j * 13 + id) as u8; 32]);
+                rta_zk::tkd_air::pair::derive(&ctx, &[(j * 13 + id) as u8; 32]);
             pairs.insert((j, id), ByteArray::new(pair_root));
         }
     }
@@ -515,13 +515,13 @@ fn sparse_spending_and_retirement_survive_canonical_cbor() {
     let ranges = &a.spent_bundles[&(c.key_slot.tag_byte(), c.key_id, 1)];
     assert_eq!(ranges.len(), 2);
     assert_eq!(ranges[&1], 3);
-    a.rotation_seq.insert(Slot::VetKd, 1);
+    a.rotation_seq.insert(Slot::Tkd, 1);
     a.master.retired = true;
     a.replace_retired_master(Id::new([45; 32])).unwrap();
     a.master.retired = true;
     assert!(a.replace_retired_master(Id::new([44; 32])).is_err());
     let bytes = cbor2::to_canonical_vec(&a).unwrap();
-    assert!(!bytes.windows(5).any(|w| w == b"VetKd"));
+    assert!(!bytes.windows(5).any(|w| w == b"Tkd"));
     let restored: Accounting = cbor2::from_slice(&bytes).unwrap();
     assert_eq!(restored, a);
     restored.validate([45; 32]).unwrap();
@@ -540,7 +540,7 @@ fn signed_genesis_and_rotation_require_dedicated_test_and_frozen_roster() {
 fn release_with_context(is_test: bool) {
     use crate::committee::{CommitteeEpochPhase, ReshareSession};
     use fips204::traits::Signer;
-    let master = crate::pq_vetkd::PqVetKdMasterPublicKey {
+    let master = crate::pq_tkd::PqTkdMasterPublicKey {
         version: 3,
         rho_a: Id::new([11; 32]),
         b_packed: std::sync::Arc::new(ByteBuf::new()),
@@ -865,7 +865,7 @@ fn release_with_context(is_test: bool) {
 
 #[test]
 fn rotation_requires_active_quorum_complete_target_and_fresh_sequence() {
-    let (state, regs, keys) = members(Slot::VetKd);
+    let (state, regs, keys) = members(Slot::Tkd);
     let roster = Roster {
         state: &state,
         registrations: &regs,
@@ -882,7 +882,7 @@ fn rotation_requires_active_quorum_complete_target_and_fresh_sequence() {
         .map(|&k| {
             let ctx = hash("test-pair-rot", &k).unwrap();
             let seed = hash("test-pair-seed", &k).unwrap();
-            (k, Id::new(rta_zk::vetkd_air::pair::derive(&ctx, &seed)))
+            (k, Id::new(rta_zk::tkd_air::pair::derive(&ctx, &seed)))
         })
         .collect();
     let mut consent = RotationConsent {
@@ -920,10 +920,10 @@ fn rotation_requires_active_quorum_complete_target_and_fresh_sequence() {
 #[test]
 fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_opening() {
     use crate::{
-        pq_vetkd::protocol::MaskClaim,
+        pq_tkd::protocol::MaskClaim,
         threshold_history::{EvidenceRecord, FraudEvidence, History, Record},
     };
-    let (state, regs, keys) = members(Slot::VetKd);
+    let (state, regs, keys) = members(Slot::Tkd);
     let mut call = base_call();
     let usage = Accounting::genesis([31; 32]);
     call.enqueue(
@@ -937,14 +937,14 @@ fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_openi
     .unwrap();
     let mut e = call.execution().unwrap().clone();
     e.context.key_id = usage.master.master_key_id;
-    e.context.key_slot = Slot::VetKd;
+    e.context.key_slot = Slot::Tkd;
     let ids: Vec<u32> = (1..=9).collect();
     let roster = Roster {
         state: &state,
         registrations: &regs,
     };
     let pair_root = roster.pair_root().unwrap();
-    let d = VetKdDecision {
+    let d = TkdDecision {
         attempt: e.authorization(&roster, &(&ids, pair_root)).unwrap(),
         session_id: 1,
         use_index: 4,
@@ -952,7 +952,7 @@ fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_openi
         signers: ids,
         pair_version_root: pair_root,
     };
-    let decision = hash("VetKdDecision", &d).unwrap();
+    let decision = hash("TkdDecision", &d).unwrap();
     let make = |id, aux_tag, output| {
         let mut claim = MaskClaim {
             node: id,
@@ -965,7 +965,7 @@ fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_openi
         };
         claim.signature = sign_threshold_vote(
             id,
-            "VetKdShare",
+            "TkdShare",
             &claim.message(decision, 1, 4).unwrap(),
             &keys[&id],
         )
@@ -990,7 +990,7 @@ fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_openi
     // Wrong commitment length (!= 3) or wrong root commitment is rejected (`V07`).
     let mut bad_layout = make(2, [7; 32], [1; 32]);
     bad_layout.commitments.push(Id::new([8; 32]));
-    let bad_wire = cbor2::to_canonical_vec(&FraudEvidence::VetKdShareEquivocation {
+    let bad_wire = cbor2::to_canonical_vec(&FraudEvidence::TkdShareEquivocation {
         anchor,
         left: make(2, [7; 32], [1; 32]),
         right: bad_layout,
@@ -999,7 +999,7 @@ fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_openi
     assert!(FraudEvidence::verify("test", 3, &history, &bad_wire).is_err());
 
     let double = |aux_tag, output| {
-        cbor2::to_canonical_vec(&FraudEvidence::VetKdShareEquivocation {
+        cbor2::to_canonical_vec(&FraudEvidence::TkdShareEquivocation {
             anchor,
             left: make(2, [7; 32], [1; 32]),
             right: make(2, aux_tag, output),
@@ -1018,7 +1018,7 @@ fn mask_evidence_requires_both_signed_headers_and_an_authenticated_session_openi
 }
 #[test]
 fn master_budget_is_global_and_spent_before_delivery() {
-    let (state, registrations, keys) = members(Slot::VetKd);
+    let (state, registrations, keys) = members(Slot::Tkd);
     let r = Roster {
         state: &state,
         registrations: &registrations,
@@ -1045,12 +1045,12 @@ fn master_budget_is_global_and_spent_before_delivery() {
         let mut e = call.execution().unwrap().clone();
         e.context.call_id = first as u64 + 1;
         e.context.key_id = usage.master.master_key_id;
-        e.context.key_slot = Slot::VetKd;
+        e.context.key_slot = Slot::Tkd;
         let a = e
             .authorization(&r, &(&ids, r.pair_root().unwrap()))
             .unwrap();
-        let votes = sign("AuthorizeVetKdAttempt", &a.authorization_id, &ids, &keys);
-        let cmd = Action::AuthorizeVetKdAttempt {
+        let votes = sign("AuthorizeTkdAttempt", &a.authorization_id, &ids, &keys);
+        let cmd = Action::AuthorizeTkdAttempt {
             signers: ids,
             votes,
         };

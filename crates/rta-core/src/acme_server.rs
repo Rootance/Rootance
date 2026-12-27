@@ -2,7 +2,7 @@
 //!
 //! ## Core Unified Devnet Loop Capabilities (`v0.5.0`)
 //! 1. **Single Source of Truth (`pub chain: Chain`)**: ACME issuance, revocation,
-//!    `PQ-ICCSA` lifecycle, and `PQ-vetKD` derivations directly settle pure-BME capacity-anchored
+//!    `PQ-ICCSA` lifecycle, and `PQ-TKD` derivations directly settle pure-BME capacity-anchored
 //!    **`Gas`** (minted solely via 100% permanent `QTN` burns) or **Web2 EAB Sponsor on-demand
 //!    `QTN -> Gas` burns** on the live PoS-BFT chain ledger — producing real `43-of-64` PQ-finalized blocks!
 //! 2. **Dynamic Real UTC Clock (`time_util`)**: Eliminates all hardcoded certificate, CRL, and ARI
@@ -35,12 +35,12 @@ use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
 use crate::chain_kernel::{
     acct_state_key, block_base_emission_uqtn, derive_account_id,
-    validate_vetkd_identity_suffix, validate_vetkd_request, AccountId,
+    validate_tkd_identity_suffix, validate_tkd_request, AccountId,
     ChainLedgerSnapshot, CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt,
     GatewayOperation, PasskeyCredential, PresigCoordinator, Chain, SignedPasskeyTx,
     SystemPrimitivePayload, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
-    GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
+    GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_TKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
     GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN,
     INSURANCE_POOL_CAP_BPS, MAX_BLOCK_GAS, MAX_BLOCK_SUMMARIES, RETENTION_PRUNE_BATCH, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
     MIN_GAS_MINT_RATE_UQTN, POOL_SHARE_ARCHIVE_BPS, POOL_SHARE_INSURANCE_BPS,
@@ -49,7 +49,7 @@ use crate::chain_kernel::{
 };
 use crate::committee::{
     compute_mldsa_share_commitment, mldsa_share_from_u64, mldsa_share_to_u64,
-    vetkd_share_from_vault_bytes, vetkd_share_to_vault_bytes, ThresholdKeySlot,
+    tkd_share_from_vault_bytes, tkd_share_to_vault_bytes, ThresholdKeySlot,
 };
 use crate::csr::{
     parse_and_verify_mldsa_csr, verify_and_extract_x509_cert_serial_and_pk, CsrSubjectPublicKey,
@@ -62,7 +62,7 @@ use crate::fast_plane::{
     PqIccsaCredential,
 };
 use crate::identity::{
-    authorize_identity_claim, authorize_vetkd_verified_domain_extraction_at_time,
+    authorize_identity_claim, authorize_tkd_verified_domain_extraction_at_time,
 };
 use crate::block::FinalizedPublicBlock;
 use crate::mtc_plants::tiled_log::{
@@ -90,15 +90,15 @@ use crate::mtc_plants::{
 use crate::p2p_node::{
     check_caa_issuance, is_safe_acme_dns_identifier, load_wal_tombstones, system_dns_resolver,
     try_spawn_replica_tcp_daemon_with_identity_on, NetworkedP2pCluster, ReplicaTransportIdentity,
-    SignedNodeAcmeAttestation, CAA_ISSUER_DOMAIN, GATEWAY_VETKD_SESSION_NAMESPACE,
-    VETKD_BASE_SESSION_LIMIT,
+    SignedNodeAcmeAttestation, CAA_ISSUER_DOMAIN, GATEWAY_TKD_SESSION_NAMESPACE,
+    TKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{
     GenesisCertificates, PkiBlockHeader, PkiBlockchain, DEFAULT_PUBLIC_ROOT_CRL_URL,
 };
-use crate::pq_vetkd::{
-    run_pq_vetkd_dkg_with_ids, PqTransportPublicKey, PqVetKdCiphertext, VetKdIbeMasterPublicKeyV3,
-    VetKdIdentityScope, DEFAULT_PERTURBATION_POOL_SLOTS,
+use crate::pq_tkd::{
+    run_pq_tkd_dkg_with_ids, PqTransportPublicKey, PqTkdCiphertext, TkdIbeMasterPublicKeyV3,
+    TkdIdentityScope, DEFAULT_PERTURBATION_POOL_SLOTS,
 };
 use crate::ring::{
     compute_tr, ct_eq_bytes, derive_subseed, expand_a, hedged_rng, os_seeded_rng, pk_encode,
@@ -219,17 +219,17 @@ pub struct GatewayConfig {
     /// persisted in `<data_dir>/mirrors/mirror-*.cbor` (zero gateway access to mirror private keys).
     pub external_mtc_mirrors: Vec<ExternalMirrorCosignerEndpoint>,
     /// Explicit acknowledgement (`--dev` or [`GatewayConfig::devnet_local`]) that this single-host
-    /// `rta-core` simulator derives Root/ICA `ML-DSA-65` and `PQ-vetKD` trapdoor keys from a local
+    /// `rta-core` simulator derives Root/ICA `ML-DSA-65` and `PQ-TKD` trapdoor keys from a local
     /// `genesis_seed` (`X-02`). Defaults to `false` (fails closed in [`start_gateway_with_config`]).
     pub dev_simulation_acknowledged: bool,
     /// Number of 16-slot ICA pre-signature bundles to warm at startup (default `2`).
     pub initial_presig_bundles: usize,
-    /// Number of Module-MP12 `PQ-vetKD` perturbation pool slots generated on fresh genesis DKG
+    /// Number of Module-MP12 `PQ-TKD` perturbation pool slots generated on fresh genesis DKG
     /// (default [`DEFAULT_PERTURBATION_POOL_SLOTS`] = `64`).
-    pub vetkd_pool_slots: usize,
+    pub tkd_pool_slots: usize,
     /// Optional read-only directory containing pre-generated genesis files (`devnet_keys.cbor`,
     /// `committee_transcripts.cbor`, and `replicas/*.cbor`) so ephemeral test clusters reload
-    /// verified `11-of-16` Root & `9-of-13` ICA/vetKD replicas without repeating DKG or genesis signing.
+    /// verified `11-of-16` Root & `9-of-13` ICA/TKD replicas without repeating DKG or genesis signing.
     pub genesis_template_dir: Option<PathBuf>,
     /// Whether to sign initial ICA & Root CRLs eagerly during startup (default `true`).
     pub eager_initial_crls: bool,
@@ -257,7 +257,7 @@ impl Default for GatewayConfig {
             external_mtc_mirrors: Vec::new(),
             dev_simulation_acknowledged: false,
             initial_presig_bundles: 2,
-            vetkd_pool_slots: DEFAULT_PERTURBATION_POOL_SLOTS,
+            tkd_pool_slots: DEFAULT_PERTURBATION_POOL_SLOTS,
             genesis_template_dir: None,
             eager_initial_crls: true,
             target_gas_per_window: None,
@@ -875,16 +875,16 @@ pub struct IccsaRevokeRequest {
 /// Explicit K0 input. No fallback from an unknown ID to an implicit MPK.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct KeyedVetKdDeriveHttpRequest {
+pub struct KeyedTkdDeriveHttpRequest {
     /// Lowercase hexadecimal, exactly 32 bytes.
     pub master_key_id: String,
-    pub scope: VetKdIdentityScope,
+    pub scope: TkdIdentityScope,
     pub identity_suffix: String,
-    pub transport: crate::pq_vetkd::TransportKeyRef,
+    pub transport: crate::pq_tkd::TransportKeyRef,
 }
 
-impl KeyedVetKdDeriveHttpRequest {
-    pub fn resolve(self, chain: &str, key: &[u8; 32]) -> Result<VetKdDeriveHttpRequest, String> {
+impl KeyedTkdDeriveHttpRequest {
+    pub fn resolve(self, chain: &str, key: &[u8; 32]) -> Result<TkdDeriveHttpRequest, String> {
         self.resolve_with(chain, key, |_| None)
     }
 
@@ -893,7 +893,7 @@ impl KeyedVetKdDeriveHttpRequest {
         chain: &str,
         key: &[u8; 32],
         lookup_registered: F,
-    ) -> Result<VetKdDeriveHttpRequest, String>
+    ) -> Result<TkdDeriveHttpRequest, String>
     where
         F: FnOnce(&[u8; 32]) -> Option<PqTransportPublicKey>,
     {
@@ -903,7 +903,7 @@ impl KeyedVetKdDeriveHttpRequest {
         let tpk = self
             .transport
             .resolve_with(chain, &self.scope, &self.identity_suffix, lookup_registered)?;
-        Ok(VetKdDeriveHttpRequest {
+        Ok(TkdDeriveHttpRequest {
             identity_suffix: self.identity_suffix,
             scope: Some(self.scope),
             ciphertext: None,
@@ -914,16 +914,16 @@ impl KeyedVetKdDeriveHttpRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct VetKdDeriveHttpRequest {
+pub struct TkdDeriveHttpRequest {
     /// Identity suffix (`sub_identity`). When `scope` is omitted, gateway scopes to
-    /// `"sys:vetkd::acme-gateway"` + `"{account_id}:{identity_suffix}"`.
+    /// `"sys:tkd::acme-gateway"` + `"{account_id}:{identity_suffix}"`.
     pub identity_suffix: String,
-    /// Optional explicit V3 [`VetKdIdentityScope`] (`AccountPrivate`, `VerifiedDomain`, `TimeLock`).
+    /// Optional explicit V3 [`TkdIdentityScope`] (`AccountPrivate`, `VerifiedDomain`, `TimeLock`).
     #[serde(default)]
-    pub scope: Option<VetKdIdentityScope>,
+    pub scope: Option<TkdIdentityScope>,
     /// Optional ciphertext (`None` for pure offline V3 identity-key extraction!).
     #[serde(default)]
-    pub ciphertext: Option<PqVetKdCiphertext>,
+    pub ciphertext: Option<PqTkdCiphertext>,
     pub transport_public_key: PqTransportPublicKey,
 }
 
@@ -1084,7 +1084,7 @@ pub(crate) struct GatewayPersistentSnapshot {
     #[cbor(key = 6)]
     pub(crate) mtc_window_id: u64,
     #[cbor(key = 7)]
-    pub(crate) next_vetkd_session: u64,
+    pub(crate) next_tkd_session: u64,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sponsor_accounts: Vec<(String, AccountId)>,
@@ -1170,7 +1170,7 @@ use routes::*;
 /// always exempt).
 const MAX_PENDING_FREE_SYSTEM_OPS: usize = 256;
 
-fn vetkd_archive_ops(
+fn tkd_archive_ops(
     public_utc: Option<u64>,
     archive: Result<Option<Vec<u8>>, String>,
     next_height: impl FnOnce() -> Result<u64, String>,
@@ -1191,32 +1191,32 @@ fn vetkd_archive_ops(
                 Some(height),
             ))
         }
-        _ => Err("incomplete public vetKD archive".into()),
+        _ => Err("incomplete public TKD archive".into()),
     }
 }
 
 #[test]
-fn vetkd_archive_failure_never_produces_an_empty_paid_operation() {
+fn tkd_archive_failure_never_produces_an_empty_paid_operation() {
     for error in ["recovery", "encoding"] {
-        assert!(vetkd_archive_ops(Some(1), Err(error.into()), || Ok(7), 1000).is_err());
+        assert!(tkd_archive_ops(Some(1), Err(error.into()), || Ok(7), 1000).is_err());
     }
-    assert!(vetkd_archive_ops(Some(1), Ok(None), || Ok(7), 1000).is_err());
-    assert!(vetkd_archive_ops(Some(1), Ok(Some(vec![1])), || Err("height".into()), 1000).is_err());
-    let (ops, h) = vetkd_archive_ops(Some(1), Ok(Some(vec![1])), || Ok(7), 1000).unwrap();
+    assert!(tkd_archive_ops(Some(1), Ok(None), || Ok(7), 1000).is_err());
+    assert!(tkd_archive_ops(Some(1), Ok(Some(vec![1])), || Err("height".into()), 1000).is_err());
+    let (ops, h) = tkd_archive_ops(Some(1), Ok(Some(vec![1])), || Ok(7), 1000).unwrap();
     assert_eq!(h, Some(7));
     assert!(matches!(
         ops.as_slice(),
         [SystemOp::ArchivePublicTimelockKey { height: 7, .. }]
     ));
-    assert!(vetkd_archive_ops(None, Ok(None), || panic!(), 0)
+    assert!(tkd_archive_ops(None, Ok(None), || panic!(), 0)
         .unwrap()
         .0
         .is_empty());
 }
 
-/// Releases an in-flight `/pki/vetkd/derive` Gas reservation if the thread unwinds while the
+/// Releases an in-flight `/pki/tkd/derive` Gas reservation if the thread unwinds while the
 /// gateway mutex is released across network RPCs.
-struct InflightVetKdGuard {
+struct InflightTkdGuard {
     state: Arc<Mutex<AcmeGatewayState>>,
     billed_account: AccountId,
     reserved_gas: u64,
@@ -1224,13 +1224,13 @@ struct InflightVetKdGuard {
     released: bool,
 }
 
-impl InflightVetKdGuard {
+impl InflightTkdGuard {
     fn release_locked(&mut self, st: &mut AcmeGatewayState) {
         if !self.released {
-            if let Some(v) = st.inflight_vetkd_gas.get_mut(&self.billed_account) {
+            if let Some(v) = st.inflight_tkd_gas.get_mut(&self.billed_account) {
                 *v = v.saturating_sub(self.reserved_gas);
                 if *v == 0 {
-                    st.inflight_vetkd_gas.remove(&self.billed_account);
+                    st.inflight_tkd_gas.remove(&self.billed_account);
                 }
             }
             if let Some(secs) = self.public_timelock_secs {
@@ -1253,7 +1253,7 @@ struct CachedV8ProofIndex {
     finality: crate::light_client::StandaloneFinalityAnchor,
 }
 
-impl Drop for InflightVetKdGuard {
+impl Drop for InflightTkdGuard {
     fn drop(&mut self) {
         if !self.released {
             let state = Arc::clone(&self.state);
@@ -1264,11 +1264,11 @@ impl Drop for InflightVetKdGuard {
     }
 }
 
-pub(crate) type VetKdHttpWaiter = Arc<(
+pub(crate) type TkdHttpWaiter = Arc<(
     Mutex<
         Option<
             Result<
-                Arc<crate::pq_vetkd::AggregatedEncryptedVetKdShare>,
+                Arc<crate::pq_tkd::AggregatedEncryptedTkdShare>,
                 (u16, &'static str, String),
             >,
         >,
@@ -1276,12 +1276,12 @@ pub(crate) type VetKdHttpWaiter = Arc<(
     std::sync::Condvar,
 )>;
 
-pub(crate) enum VetKdHttpJobStatus {
+pub(crate) enum TkdHttpJobStatus {
     InFlight {
-        waiter: VetKdHttpWaiter,
+        waiter: TkdHttpWaiter,
     },
     Completed {
-        output: Arc<crate::pq_vetkd::AggregatedEncryptedVetKdShare>,
+        output: Arc<crate::pq_tkd::AggregatedEncryptedTkdShare>,
     },
     Failed {
         code: u16,
@@ -1290,15 +1290,15 @@ pub(crate) enum VetKdHttpJobStatus {
     },
 }
 
-pub(crate) struct VetKdHttpJobEntry {
+pub(crate) struct TkdHttpJobEntry {
     pub(crate) account_id: AccountId,
     pub(crate) fingerprint: [u8; 32],
-    pub(crate) status: VetKdHttpJobStatus,
+    pub(crate) status: TkdHttpJobStatus,
 }
 
 #[derive(Default)]
-pub(crate) struct VetKdHttpJobTable {
-    pub(crate) entries: BTreeMap<String, VetKdHttpJobEntry>,
+pub(crate) struct TkdHttpJobTable {
+    pub(crate) entries: BTreeMap<String, TkdHttpJobEntry>,
     pub(crate) completed_order: VecDeque<String>,
     pub(crate) async_inflight: usize,
 }
@@ -1361,7 +1361,7 @@ pub struct AcmeGatewayState {
     pub local_http_addr: SocketAddr,
     pub config: GatewayConfig,
     /// **Single source of truth** for the PoS-BFT ledger, accounts, pure-BME `Gas`, SMT-CT tree,
-    /// `43-of-64` consensus plane, `13`-node P2P TCP cluster, `PQ-vetKD` MPK, and pre-sig stash!
+    /// `43-of-64` consensus plane, `13`-node P2P TCP cluster, `PQ-TKD` MPK, and pre-sig stash!
     pub chain: Chain,
     /// Lock-free published view of `chain.cert_registry.mtc_logs` so `/mtc/*` tile/checkpoint/consistency
     /// reads from external HTTP Mirror Cosigners never contend or deadlock on the gateway `Mutex` (`M02`, `M03`).
@@ -1418,13 +1418,13 @@ pub struct AcmeGatewayState {
     /// Last CRL number issued (monotonic across both CRL scopes).
     pub(crate) last_crl_number: u64,
     pub block_consensus_sigs: BTreeMap<u64, ConsensusBlockSignature>,
-    pub next_vetkd_session: u64,
-    /// In-memory `Gas` reservations for concurrent `/pki/vetkd/derive` RPCs running without the lock.
-    pub(crate) inflight_vetkd_gas: BTreeMap<AccountId, u64>,
-    /// In-flight public UTC timelock derivations deduplicated across concurrent `/pki/vetkd/derive` calls (`R2-TB-05`).
+    pub next_tkd_session: u64,
+    /// In-memory `Gas` reservations for concurrent `/pki/tkd/derive` RPCs running without the lock.
+    pub(crate) inflight_tkd_gas: BTreeMap<AccountId, u64>,
+    /// In-flight public UTC timelock derivations deduplicated across concurrent `/pki/tkd/derive` calls (`R2-TB-05`).
     pub(crate) inflight_public_timelocks: BTreeSet<u64>,
-    /// Idempotent & `202 -> 200` job table for `/pki/vetkd/derive` (`0` duplicate Gas on HTTP retry).
-    pub(crate) vetkd_http_jobs: VetKdHttpJobTable,
+    /// Idempotent & `202 -> 200` job table for `/pki/tkd/derive` (`0` duplicate Gas on HTTP retry).
+    pub(crate) tkd_http_jobs: TkdHttpJobTable,
     /// Per-finalized-block cached `V8` proof index shared via `Arc` (`B17`).
     cached_v8_proof_index: Mutex<Option<Arc<CachedV8ProofIndex>>>,
     /// Maps EAB sponsor `kid` -> standard registered on-chain `AccountId`.
@@ -1444,7 +1444,7 @@ pub struct AcmeGatewayState {
     pub metrics_http_requests: u64,
     pub metrics_certs_issued: u64,
     pub metrics_certs_revoked: u64,
-    pub metrics_vetkd_derived: u64,
+    pub metrics_tkd_derived: u64,
     pub rng: ChaCha20Rng,
     wal_tracker: Mutex<GatewayWalTracker>,
     shutdown_handle: Option<GatewayShutdownHandle>,
@@ -2145,7 +2145,7 @@ impl AcmeGatewayState {
             self.chain.ica_ski,
             self.chain.root_cert_der.clone(),
             self.chain.ica_cert_der.clone(),
-            self.chain.vetkd_mpk.clone(),
+            self.chain.tkd_mpk.clone(),
             bundles,
         );
         c.presig_holders = holders;
@@ -2607,7 +2607,7 @@ fn directory(
             "mtcLeafSignatureSuite": "FIPS-204 ML-DSA-44 (RFC 9881 OID 2.16.840.1.101.3.4.3.17)",
             "mtcCosignerSignatureSuite": "FIPS-204 ML-DSA-44 (C2SP 0x06 signed-note)",
             "fastConsensusPlane": "43-of-64 Lattice BFT (Q_C=2^52-4095, N=2560, >=128-bit PQ)",
-            "vetKdPlane": "Module-MP12 Offline FO-IBE + KoalaBear STARK Threshold Extraction (Q_MP12=1073479681, N=256)",
+            "tkdPlane": "Module-MP12 Offline FO-IBE + KoalaBear STARK Threshold Extraction (Q_MP12=1073479681, N=256)",
             "cqrpMtcTreeHead": format!("{}/pki/mtc/tree-head", base_url),
             "mtcTrackACa": format!("{}/pki/mtc/track-a/ca.pem", base_url),
             "mtcTrackBCa": format!("{}/pki/mtc/track-b/ca.pem", base_url),
@@ -2779,15 +2779,15 @@ fn dispatch_single_http_request(
     }
 
     // Project legacy K0 from GLOBAL and any registered bounded multi-master directory
-    // records from NS_VETKD_KEY (`id = [0]` directory summary, `id = [2, K]` master record).
+    // records from NS_TKD_KEY (`id = [0]` directory summary, `id = [2, K]` master record).
     if req.method == "GET"
-        && (req.path == "/pki/vetkd/keys" || req.path.starts_with("/pki/vetkd/keys/"))
+        && (req.path == "/pki/tkd/keys" || req.path.starts_with("/pki/tkd/keys/"))
     {
-        return vetkd::keys(&mut stream, &req, &shared_state);
+        return tkd::keys(&mut stream, &req, &shared_state);
     }
 
-    if req.method == "GET" && req.path == "/pki/vetkd/mpk" {
-        return vetkd::mpk(&mut stream, &req, &shared_state);
+    if req.method == "GET" && req.path == "/pki/tkd/mpk" {
+        return tkd::mpk(&mut stream, &req, &shared_state);
     }
 
     if req.method == "GET" && req.path.starts_with("/pki/iccsa/credential/") {
@@ -2880,7 +2880,7 @@ fn dispatch_single_http_request(
     }
 
     // -------------------------------------------------------------------------
-    // 4. JWS-Authenticated Track B `PQ-ICCSA` (register / rotate / revoke) & `PQ-vetKD`
+    // 4. JWS-Authenticated Track B `PQ-ICCSA` (register / rotate / revoke) & `PQ-TKD`
     // -------------------------------------------------------------------------
     if req.path == "/pki/iccsa/register" || req.path == "/pki/iccsa/rotate" {
         return iccsa::register(&mut stream, &req, &shared_state);
@@ -2890,12 +2890,12 @@ fn dispatch_single_http_request(
         return iccsa::revoke(&mut stream, &req, &shared_state);
     }
 
-    if req.method == "GET" && req.path.starts_with("/pki/vetkd/derive/") {
-        return vetkd::derive_status(&mut stream, &req, &shared_state);
+    if req.method == "GET" && req.path.starts_with("/pki/tkd/derive/") {
+        return tkd::derive_status(&mut stream, &req, &shared_state);
     }
 
-    if req.path == "/pki/vetkd/derive" {
-        return vetkd::derive(&mut stream, &req, &shared_state);
+    if req.path == "/pki/tkd/derive" {
+        return tkd::derive(&mut stream, &req, &shared_state);
     }
 
     // Post-Quantum Trusted Timestamp Authority lookup (`B21`: retrieve previously anchored token).

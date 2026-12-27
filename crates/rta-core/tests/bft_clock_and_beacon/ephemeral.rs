@@ -104,10 +104,10 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     ct3_bad.aead_tag[0] ^= 0xFF;
 
     // Guardrail: legacy MP12 SubmitBeaconSeed MUST be rejected while ephemeral batch covers round 1!
-    let legacy_scope = VetKdIdentityScope::BeaconRound { round: 1 }
+    let legacy_scope = TkdIdentityScope::BeaconRound { round: 1 }
         .canonical_scope_for_chain(&chain.chain_id);
-    let legacy_ct = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let legacy_ct = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &legacy_scope,
         DEFAULT_STRONG_BEACON_IDENTITY,
         &seed1,
@@ -158,14 +158,14 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         assert_eq!(g_seeded.seeded_beacon_round, Some((1, 1)));
         assert!(g_seeded.frozen_beacon.is_none());
     }
-    // `P1-3` / `P1-5`: Even if the VetKd committee rotates (`epoch 1 -> 2`) while round 1 already
+    // `P1-3` / `P1-5`: Even if the Tkd committee rotates (`epoch 1 -> 2`) while round 1 already
     // has `>= 1` buffered seed under epoch-1 batch 1, additional seeds for round 1 MUST STILL be
     // accepted so round 1 finishes collecting seeds and settles cleanly at full security!
-    let saved_vetkd_epoch = chain
+    let saved_tkd_epoch = chain
         .committee_epochs
-        .get(&ThresholdKeySlot::VetKd)
+        .get(&ThresholdKeySlot::Tkd)
         .map(|s| s.epoch);
-    if let Some(st) = chain.committee_epochs.get_mut(&ThresholdKeySlot::VetKd) {
+    if let Some(st) = chain.committee_epochs.get_mut(&ThresholdKeySlot::Tkd) {
         st.epoch += 1;
     }
     chain
@@ -176,8 +176,8 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         })
         .unwrap();
     if let (Some(st), Some(ep)) = (
-        chain.committee_epochs.get_mut(&ThresholdKeySlot::VetKd),
-        saved_vetkd_epoch,
+        chain.committee_epochs.get_mut(&ThresholdKeySlot::Tkd),
+        saved_tkd_epoch,
     ) {
         st.epoch = ep;
     }
@@ -196,7 +196,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     // At height 3 (window = 3), collection freezes — verify ZERO MP12 StrongBeacon syscall was enqueued!
     assert!(
         chain.pending_syscalls.is_empty(),
-        "ephemeral beacon batch must NOT enqueue MP12 vetKD StrongBeacon syscalls"
+        "ephemeral beacon batch must NOT enqueue MP12 TKD StrongBeacon syscalls"
     );
 
     // 3. 1-round reveal: corrupt node 3's share and re-sign to verify 0-STARK linear attribution!
@@ -327,14 +327,14 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         None,
         "settling round 1 must clear seeded_beacon_round"
     );
-    // `P1-3` / `P1-5`: Once round 1 settles and round 2 has `0` seeds, if the VetKd committee has
+    // `P1-3` / `P1-5`: Once round 1 settles and round 2 has `0` seeds, if the Tkd committee has
     // rotated to `epoch 2` while `active_beacon_batch_id` is still epoch-1 batch 1, opening a
     // brand-new round 2 under the stale epoch-1 batch MUST be rejected so rotation is not starved!
     {
         let st = chain
             .committee_epochs
-            .get_mut(&ThresholdKeySlot::VetKd)
-            .expect("VetKd committee epoch present");
+            .get_mut(&ThresholdKeySlot::Tkd)
+            .expect("Tkd committee epoch present");
         st.epoch += 1;
         let (pk2, _) = round_pks.get(&2).unwrap();
         let ct_r2 = beacon_pke_encrypt(&chain.chain_id, pk2, &[0x22; 32], &mut rng).unwrap();
@@ -347,7 +347,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
             .unwrap_err();
         chain
             .committee_epochs
-            .get_mut(&ThresholdKeySlot::VetKd)
+            .get_mut(&ThresholdKeySlot::Tkd)
             .unwrap()
             .epoch -= 1;
         assert!(
@@ -480,7 +480,7 @@ fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
         chain.apply_system_op(op).unwrap_err(),
         "BEACON_BATCH_SWITCH_TOO_EARLY"
     );
-    let member = chain.committee_epochs[&rta_core::committee::ThresholdKeySlot::VetKd].members[&1];
+    let member = chain.committee_epochs[&rta_core::committee::ThresholdKeySlot::Tkd].members[&1];
     let bond = chain.accounts[&member].locked_bond_uqtn;
     chain.accounts.get_mut(&member).unwrap().locked_bond_uqtn = 0;
     assert!(!chain.l2_committee_auth_pks().contains_key(&1));

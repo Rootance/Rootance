@@ -1,5 +1,5 @@
 //! Bounded, topologically ordered guards shared by execution and offline policy checks.
-//! Sub-identity constraints can only be evaluated for a state-only vetKD read.
+//! Sub-identity constraints can only be evaluated for a state-only TKD read.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Cbor)]
@@ -144,7 +144,7 @@ pub enum GuardNode {
         rhs: AttrOperand,
     },
 
-    VetKdSubIdPrefixAttr {
+    TkdSubIdPrefixAttr {
         #[cbor(key = 10)]
         dep_idx: u8,
         #[cbor(key = 18)]
@@ -152,7 +152,7 @@ pub enum GuardNode {
         #[cbor(key = 19)]
         delimiter: u8,
     },
-    VetKdSubIdPrefixKey {
+    TkdSubIdPrefixKey {
         #[cbor(key = 10)]
         dep_idx: u8,
         #[cbor(key = 19)]
@@ -185,7 +185,7 @@ pub enum GuardRole {
     Write,
     RevokeOrDelete,
     Veto,
-    VetKdRead,
+    TkdRead,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -201,8 +201,8 @@ fn check_source(
     slot: u8,
     flow: &mut Flow,
 ) -> Result<(), String> {
-    if role == GuardRole::VetKdRead && !matches!(source, RecordSource::ReadDep { .. }) {
-        return Err("vetKD read requires a dependency source".into());
+    if role == GuardRole::TkdRead && !matches!(source, RecordSource::ReadDep { .. }) {
+        return Err("TKD read requires a dependency source".into());
     }
     if slot >= 8 || (role == GuardRole::RevokeOrDelete && source == RecordSource::TargetNew) {
         return Err("invalid QVSP attribute source".into());
@@ -241,7 +241,7 @@ impl VerifyGuard {
         let mut identity_count = 0;
         let mut bound = 0u8;
         for (i, node) in self.nodes.iter().enumerate() {
-            if role == GuardRole::VetKdRead
+            if role == GuardRole::TkdRead
                 && matches!(
                     node,
                     AccountSigned { .. }
@@ -254,7 +254,7 @@ impl VerifyGuard {
                         }
                 )
             {
-                return Err("transaction predicate or unpinned version in vetKD read".into());
+                return Err("transaction predicate or unpinned version in TKD read".into());
             }
             let mut f = Flow::default();
             match node {
@@ -413,13 +413,13 @@ impl VerifyGuard {
                         }
                     }
                 }
-                VetKdSubIdPrefixAttr {
+                TkdSubIdPrefixAttr {
                     dep_idx,
                     attr_slot,
                     delimiter,
                 } => {
-                    if role != GuardRole::VetKdRead || !valid_separator(*delimiter) {
-                        return Err("invalid vetKD prefix predicate".into());
+                    if role != GuardRole::TkdRead || !valid_separator(*delimiter) {
+                        return Err("invalid TKD prefix predicate".into());
                     }
                     check_source(
                         role,
@@ -428,16 +428,16 @@ impl VerifyGuard {
                         &mut f,
                     )?;
                 }
-                VetKdSubIdPrefixKey {
+                TkdSubIdPrefixKey {
                     dep_idx,
                     delimiter,
                     key_delimiter,
                 } => {
-                    if role != GuardRole::VetKdRead
+                    if role != GuardRole::TkdRead
                         || !valid_separator(*delimiter)
                         || !valid_separator(*key_delimiter)
                     {
-                        return Err("invalid vetKD key predicate".into());
+                        return Err("invalid TKD key predicate".into());
                     }
                     check_source(role, RecordSource::ReadDep { dep_idx: *dep_idx }, 0, &mut f)?;
                 }
@@ -555,8 +555,8 @@ impl VerifyGuard {
         ctx: &GuardContext<'_>,
         sub: Option<&str>,
     ) -> Result<bool, String> {
-        if sub.is_some() != (role == GuardRole::VetKdRead) {
-            return Err("missing vetKD read context".into());
+        if sub.is_some() != (role == GuardRole::TkdRead) {
+            return Err("missing TKD read context".into());
         }
         self.validate(role)?;
         if ctx.deps.len() != ctx.projection.read_deps.len()
@@ -688,7 +688,7 @@ impl VerifyGuard {
                         false
                     }
                 }
-                VetKdSubIdPrefixAttr {
+                TkdSubIdPrefixAttr {
                     dep_idx,
                     attr_slot,
                     delimiter,
@@ -698,7 +698,7 @@ impl VerifyGuard {
                     }
                     _ => false,
                 },
-                VetKdSubIdPrefixKey {
+                TkdSubIdPrefixKey {
                     dep_idx,
                     delimiter,
                     key_delimiter,
@@ -707,7 +707,7 @@ impl VerifyGuard {
                         continue;
                     };
                     let Some((prefix, _)) = split_component(&r.record_key, *key_delimiter) else {
-                        return Err("invalid delimited vetKD record key".into());
+                        return Err("invalid delimited TKD record key".into());
                     };
                     r.record.active_at(ctx.timestamp_ms) && matches_prefix(sub, prefix, *delimiter)
                 }
@@ -774,7 +774,7 @@ impl AppCollectionSpec {
             Some(&self.write_guard),
             self.revoke_or_delete_guard.as_ref(),
             self.veto_guard.as_ref(),
-            self.vetkd_read_guard.as_ref(),
+            self.tkd_read_guard.as_ref(),
         ]
         .into_iter()
         .flatten()

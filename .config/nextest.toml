@@ -15,10 +15,10 @@ final-status-level = "flaky"
 slow-timeout = { period = "60s", terminate-after = 6 }
 
 [[profile.default.overrides]]
-filter = 'test(/(64_l1_13_l2|byzantine_chaos|forwarded_certificates_are_enough_to_follow|stark|reshare|multi_master_cross_epoch_batch_handover|dispute_proof|strong_beacon_slashing|strong_beacon_sybil|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|vetkd_share|finality_aggregate|active_signing|pool_replenish|cached_epoch_factor_refills|dev_epoch_refills|pinned_plan_three_of_five|vetkd_anchor_batch_air|crt_statistical_schur_lr|subset_independent_batch_preparation)/) | binary(threshold_workers)'
+filter = 'test(/(64_l1_13_l2|byzantine_chaos|forwarded_certificates_are_enough_to_follow|stark|reshare|multi_master_cross_epoch_batch_handover|dispute_proof|strong_beacon_slashing|strong_beacon_sybil|networked_qtn_acme|block_replay_reproduces|full_committee|threshold_workers|mldsa_air|tkd_share|finality_aggregate|active_signing|pool_replenish|cached_epoch_factor_refills|dev_epoch_refills|pinned_plan_three_of_five|tkd_anchor_batch_air|crt_statistical_schur_lr|subset_independent_batch_preparation)/) | binary(threshold_workers)'
 test-group = "heavy-mem"
 
-# VK-03 runs sequential distributed vetKD extractions; give it a longer budget when other tests share the CPUs.
+# VK-03 runs sequential distributed TKD extractions; give it a longer budget when other tests share the CPUs.
 [[profile.default.overrides]]
 filter = 'test(/pool_replenish/)'
 slow-timeout = { period = "60s", terminate-after = 15 }
@@ -42,7 +42,7 @@ test-group = "heavy-mem"
 threads-required = "num-test-threads"
 
 [[profile.ci.overrides]]
-filter = 'test(/(forwarded_certificates_are_enough_to_follow|stark|reshare|multi_master_cross_epoch_batch_handover|dispute_proof|strong_beacon_slashing|strong_beacon_sybil|networked_qtn_acme|block_replay_reproduces|full_committee|mldsa_air|vetkd_share|finality_aggregate|active_signing|pool_replenish|cached_epoch_factor_refills|dev_epoch_refills|pinned_plan_three_of_five|vetkd_anchor_batch_air|crt_statistical_schur_lr|subset_independent_batch_preparation)/)'
+filter = 'test(/(forwarded_certificates_are_enough_to_follow|stark|reshare|multi_master_cross_epoch_batch_handover|dispute_proof|strong_beacon_slashing|strong_beacon_sybil|networked_qtn_acme|block_replay_reproduces|full_committee|mldsa_air|tkd_share|finality_aggregate|active_signing|pool_replenish|cached_epoch_factor_refills|dev_epoch_refills|pinned_plan_three_of_five|tkd_anchor_batch_air|crt_statistical_schur_lr|subset_independent_batch_preparation)/)'
 test-group = "heavy-mem"
 
 # Reserve the runner for the 2 ms append and 5 µs MTC verification measurements.

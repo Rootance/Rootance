@@ -93,7 +93,7 @@ pub fn stream_witness(
 
 /// Drives the synchronized Distributed Secret `SampleG` (`VK-01`) + optimistic `Job::Derive` (`VK-06`)
 /// across `threshold` live `rta-signer` worker pipes (`0` critical-path STARKs!).
-pub fn drive_distributed_vetkd_derive_on_pipes<R: Read, W: Write>(
+pub fn drive_distributed_tkd_derive_on_pipes<R: Read, W: Write>(
     pipes: &mut [(u32, &mut R, &mut W)],
     call_id: u64,
     decision: Id,
@@ -101,7 +101,7 @@ pub fn drive_distributed_vetkd_derive_on_pipes<R: Read, W: Write>(
     enforced_identity: &str,
 ) -> Result<(Vec<Contribution>, Vec<u8>), String> {
     let _ = (enforced_scope, enforced_identity);
-    drive_vetkd_rounds(call_id, decision, |job| {
+    drive_tkd_rounds(call_id, decision, |job| {
         let mut framed = Vec::new();
         write_frame(&mut framed, job)?;
         let mut replies = Vec::with_capacity(pipes.len());
@@ -122,31 +122,31 @@ pub fn drive_distributed_vetkd_derive_on_pipes<R: Read, W: Write>(
 }
 
 /// The transport must return one reply per participant for each barrier.
-pub fn drive_vetkd_rounds(
+pub fn drive_tkd_rounds(
     call_id: u64,
     decision: Id,
     mut exchange: impl FnMut(&Job) -> Result<Vec<(u32, Reply)>, String>,
 ) -> Result<(Vec<Contribution>, Vec<u8>), String> {
-    let result = drive_vetkd_inner(call_id, decision, &mut exchange);
+    let result = drive_tkd_inner(call_id, decision, &mut exchange);
     if result.is_err() {
         // Only remove ephemeral state. Never undo durable consumption.
-        let _ = exchange(&Job::CancelVetKd { call_id, decision });
+        let _ = exchange(&Job::CancelTkd { call_id, decision });
     }
     result
 }
 
-pub(super) fn drive_vetkd_inner(
+pub(super) fn drive_tkd_inner(
     call_id: u64,
     decision: Id,
     exchange: &mut impl FnMut(&Job) -> Result<Vec<(u32, Reply)>, String>,
 ) -> Result<(Vec<Contribution>, Vec<u8>), String> {
     let mut meta: Option<(Id, u64, u64, u64)> = None;
-    let mut current_msgs: Vec<VetKdSampleGRoundMsg> = Vec::new();
+    let mut current_msgs: Vec<TkdSampleGRoundMsg> = Vec::new();
 
-    let begin_job = Job::VetKdSampleGBegin { call_id, decision };
+    let begin_job = Job::TkdSampleGBegin { call_id, decision };
     for (expected_id, reply) in exchange(&begin_job)? {
         match reply {
-            Reply::VetKdSampleGRound {
+            Reply::TkdSampleGRound {
                 node,
                 mpk_digest,
                 epoch,
@@ -164,7 +164,7 @@ pub(super) fn drive_vetkd_inner(
                 current_msgs.push(msg);
             }
             Reply::Refused { reason } => return Err(reason),
-            _ => return Err("unexpected VetKdSampleGBegin reply".into()),
+            _ => return Err("unexpected TkdSampleGBegin reply".into()),
         }
     }
     let meta = meta.ok_or("empty worker pipe list")?;
@@ -174,7 +174,7 @@ pub(super) fn drive_vetkd_inner(
     }
 
     let delta_z_packed = loop {
-        let step_job = Job::VetKdSampleGStep {
+        let step_job = Job::TkdSampleGStep {
             call_id,
             decision,
             incoming: current_msgs,
@@ -187,7 +187,7 @@ pub(super) fn drive_vetkd_inner(
         }
         for (expected_id, reply) in replies {
             match reply {
-                Reply::VetKdSampleGRound {
+                Reply::TkdSampleGRound {
                     node,
                     msg,
                     mpk_digest,
@@ -200,12 +200,12 @@ pub(super) fn drive_vetkd_inner(
                 {
                     next_msgs.push(msg);
                 }
-                Reply::VetKdSampleGDone {
+                Reply::TkdSampleGDone {
                     node,
                     delta_z_packed,
                     delta_z_digest,
                     final_transcript_digest,
-                } if node == expected_id && delta_z_packed.len() == VETKD_DELTA_Z_PACKED_BYTES => {
+                } if node == expected_id && delta_z_packed.len() == TKD_DELTA_Z_PACKED_BYTES => {
                     let dz = delta_z_packed.into_vec();
                     if let Some((ref prev_dz, prev_dig, tr)) = agreed_done {
                         if tr != final_transcript_digest
@@ -221,7 +221,7 @@ pub(super) fn drive_vetkd_inner(
                     }
                 }
                 Reply::Refused { reason } => return Err(reason),
-                _ => return Err("unexpected VetKdSampleGStep reply".into()),
+                _ => return Err("unexpected TkdSampleGStep reply".into()),
             }
         }
         if let Some((dz, _, _)) = agreed_done {
@@ -261,7 +261,7 @@ pub(super) fn drive_vetkd_inner(
 /// Dispute-fallback coordinator over worker pipes (`R2-VK-02`): requests deterministic
 /// `Job::ProveDisputedDerivation` STARK proofs from every signer in `pipes`, returning
 /// `(received_contributions, refusing_or_erroring_signers)` so faulty signers can be slashed.
-pub fn drive_vetkd_dispute_on_pipes(
+pub fn drive_tkd_dispute_on_pipes(
     pipes: &mut [(u32, &mut dyn Read, &mut dyn Write)],
     call_id: u64,
     decision: Id,

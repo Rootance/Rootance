@@ -20,7 +20,7 @@ export type DocSlug =
 	| 'governance-and-roles'
 	| 'master-key-custody-explained'
 	| 'merkle-tree-certificates'
-	| 'pq-vetkd'
+	| 'pq-tkd'
 	| 'trusted-time-and-randomness-beacon'
 	| 'qvsp'
 

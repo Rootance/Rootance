@@ -2,7 +2,7 @@ mod qvsp;
 
 use crate::acme_server::start_cached_test_qtn_acme_cluster;
 use crate::chain_kernel::{
-    block_base_emission_uqtn, compute_kernel_vetkd_scope, compute_stake_weighted_median_rate,
+    block_base_emission_uqtn, compute_kernel_tkd_scope, compute_stake_weighted_median_rate,
     derive_account_id, sign_account_registration_pop, sign_passkey_tx, verify_finalized_block,
     AccountId, CosePasskeyAlg, EmissionEmaState, FaucetAccountOpening, GasRateState,
     PasskeyCredential, Chain, SystemPrimitivePayload, ThresholdSyscallReceipt,
@@ -27,11 +27,11 @@ use crate::p2p_node::{
     P2pRpcRequest, P2pRpcResponse, WireNonceShare, WirePublicBundle,
 };
 use crate::pki_chain::{DAcmeReplicaAttestation, PkiBlockchain};
-use crate::pq_vetkd::{
-    aggregate_encrypted_vetkd_shares, client_decrypt_with_vetkd_share,
-    derive_quorum_encrypted_vetkd_shares, generate_transport_keypair, pq_vetkd_encrypt,
-    run_pq_vetkd_dkg_with_ids, VETKD_SHARE_U_PACKED_BYTES,
-    VETKD_SHARE_V_PACKED_BYTES,
+use crate::pq_tkd::{
+    aggregate_encrypted_tkd_shares, client_decrypt_with_tkd_share,
+    derive_quorum_encrypted_tkd_shares, generate_transport_keypair, pq_tkd_encrypt,
+    run_pq_tkd_dkg_with_ids, TKD_SHARE_U_PACKED_BYTES,
+    TKD_SHARE_V_PACKED_BYTES,
 };
 use crate::ring::{PK_BYTES, SIG_BYTES};
 use crate::shamir::{setup_pairwise_prf_network, NodeId};
@@ -151,8 +151,8 @@ fn boot_headless_test_chain_seeded(
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
     let (ica_transcript, _) = run_distributed_keygen("qtn-headless-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(3, &mut rng);
-    let (vetkd_mpk, _) =
-        run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng).unwrap();
+    let (tkd_mpk, _) =
+        run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng).unwrap();
     let empty_cluster = std::sync::Arc::new(crate::p2p_node::NetworkedP2pCluster::new(
         BTreeMap::new(),
         BTreeMap::new(),
@@ -171,7 +171,7 @@ fn boot_headless_test_chain_seeded(
         [0x51; 20],
         Vec::new(),
         Vec::new(),
-        vetkd_mpk,
+        tkd_mpk,
         std::collections::VecDeque::new(),
     ));
     chain.clock = crate::clock::ChainClock::Manual;
@@ -210,7 +210,7 @@ fn boot_headless_replica_from(src: &Chain) -> Box<Chain> {
         src.ica_ski,
         src.root_cert_der.clone(),
         src.ica_cert_der.clone(),
-        src.vetkd_mpk.clone(),
+        src.tkd_mpk.clone(),
         std::collections::VecDeque::new(),
     ));
     r.chain_id = src.chain_id.clone();
@@ -218,8 +218,8 @@ fn boot_headless_replica_from(src: &Chain) -> Box<Chain> {
     r.beacon_window_blocks = src.beacon_window_blocks;
     r.beacon_window_slots = src.beacon_window_slots;
     r.dacme_attestor_pks = src.dacme_attestor_pks.clone();
-    r.vetkd_masters = src.vetkd_masters.clone();
-    r.vetkd_directory = src.vetkd_directory.clone();
+    r.tkd_masters = src.tkd_masters.clone();
+    r.tkd_directory = src.tkd_directory.clone();
     r
 }
 
@@ -244,7 +244,7 @@ fn with_unreachable_replicas(chain: &mut Chain, dead: &[NodeId]) {
     cluster.set_replica_suspect_ttl(std::time::Duration::from_secs(24 * 3600));
     let next_nonce = old.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
     cluster.next_rpc_nonce.store(next_nonce, std::sync::atomic::Ordering::SeqCst);
-    cluster.clone_vetkd_verifier_from(&old);
+    cluster.clone_tkd_verifier_from(&old);
     chain.p2p_cluster = std::sync::Arc::new(cluster);
 }
 

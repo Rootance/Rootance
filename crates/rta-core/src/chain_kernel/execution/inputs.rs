@@ -50,8 +50,8 @@ impl Chain {
                             order.request.payload,
                             SystemPrimitivePayload::CallAppVaultDerive { .. }
                                 | SystemPrimitivePayload::CallTimelockDerive { .. }
-                                | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
-                                | SystemPrimitivePayload::DeriveVetKdByKey { .. }
+                                | SystemPrimitivePayload::DeriveTkdIdentityKey { .. }
+                                | SystemPrimitivePayload::DeriveTkdByKey { .. }
                                 | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
                         )
                     {
@@ -101,8 +101,8 @@ impl Chain {
         let mut background_count = 0usize;
         let mut reveal_count = 0usize;
         let q1_active = self.qvsp.is_some_and(|q| q.q1_active(new_height));
-        let mut stage1_new_vetkd_count: u64 = 0;
-        let (mut filter_active_user_syscalls, mut filter_active_vetkd_callers) =
+        let mut stage1_new_tkd_count: u64 = 0;
+        let (mut filter_active_user_syscalls, mut filter_active_tkd_callers) =
             if filter_ctx.is_some() {
                 let mut cnt = 0usize;
                 let mut callers = BTreeSet::new();
@@ -113,7 +113,7 @@ impl Chain {
                     }
                     if e.crl.is_none() && e.self_test.is_none() && e.beacon_round.is_none() {
                         cnt += 1;
-                        if matches!(q, QueuedThresholdSyscall::VetKdDerive { .. }) {
+                        if matches!(q, QueuedThresholdSyscall::TkdDerive { .. }) {
                             callers.insert(q.caller_account());
                         }
                     }
@@ -190,14 +190,14 @@ impl Chain {
                 _ if pulse.is_some() => Some(true),
                 SystemPrimitivePayload::CallAppVaultDerive { .. }
                 | SystemPrimitivePayload::CallTimelockDerive { .. }
-                | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
-                | SystemPrimitivePayload::DeriveVetKdByKey { .. } => Some(true),
+                | SystemPrimitivePayload::DeriveTkdIdentityKey { .. }
+                | SystemPrimitivePayload::DeriveTkdByKey { .. } => Some(true),
                 SystemPrimitivePayload::RequestThresholdX509Cert { .. } => Some(false),
                 _ => None,
             };
             let registered_key = match &tx.payload {
                 _ if pulse.is_some() => pulse.map(|r| *r.master),
-                SystemPrimitivePayload::DeriveVetKdByKey { master_key_id, .. }
+                SystemPrimitivePayload::DeriveTkdByKey { master_key_id, .. }
                     if *master_key_id != staged.accounting.master.master_key_id =>
                 {
                     Some(**master_key_id)
@@ -243,35 +243,35 @@ impl Chain {
                                 tx.payload,
                                 SystemPrimitivePayload::CallAppVaultDerive { .. }
                                     | SystemPrimitivePayload::CallTimelockDerive { .. }
-                                    | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
-                                    | SystemPrimitivePayload::DeriveVetKdByKey { .. }
+                                    | SystemPrimitivePayload::DeriveTkdIdentityKey { .. }
+                                    | SystemPrimitivePayload::DeriveTkdByKey { .. }
                                     | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
                             ))
                     {
                         return Err("invalid gateway order".into());
                     }
                     if is_filtering && simplex {
-                        if let Some(is_vetkd) = syscall_kind {
+                        if let Some(is_tkd) = syscall_kind {
                             new_height
                                 .checked_add(crate::threshold::TTL)
                                 .ok_or("threshold deadline overflow")?;
                             if filter_active_user_syscalls + 1 > crate::threshold::MAX_PENDING {
                                 return Err("threshold backlog full".into());
                             }
-                            if is_vetkd {
+                            if is_tkd {
                                 if registered_key.is_none()
                                     && (staged.accounting.master.retired
                                         || staged
                                             .accounting
                                             .master
                                             .used
-                                            .saturating_add(stage1_new_vetkd_count)
+                                            .saturating_add(stage1_new_tkd_count)
                                             >= staged.accounting.master.limit)
                                 {
                                     return Err("MASTER_EXHAUSTED".into());
                                 }
-                                if filter_active_vetkd_callers.contains(&tx.sender) {
-                                    return Err("vetKD order already pending for caller".into());
+                                if filter_active_tkd_callers.contains(&tx.sender) {
+                                    return Err("TKD order already pending for caller".into());
                                 }
                             }
                         }
@@ -327,10 +327,10 @@ impl Chain {
                                 )?;
                             }
                             if request.requires_g3() {
-                                budget.read(db::vetkd_directory_state_key(), || {
-                                    self.vetkd_directory
+                                budget.read(db::tkd_directory_state_key(), || {
+                                    self.tkd_directory
                                         .as_ref()
-                                        .map_or(Ok(0), db::vetkd_directory_wire_len)
+                                        .map_or(Ok(0), db::tkd_directory_wire_len)
                                 });
                             }
                             let owns_identity = |uri: &str, id: AccountId| {
@@ -383,11 +383,11 @@ impl Chain {
                                 &owns_identity,
                                 Some(crate::qvsp::GovernanceContext {
                                     chain: &self.chain_id,
-                                    directory: self.vetkd_directory.as_ref(),
+                                    directory: self.tkd_directory.as_ref(),
                                     masters: budget.map(
                                         &staged.maps.masters,
-                                        db::vetkd_master_state_key,
-                                        db::vetkd_master_wire_len,
+                                        db::tkd_master_state_key,
+                                        db::tkd_master_wire_len,
                                     ),
                                     beacon: budget.map(
                                         &staged.maps.beacon_entries,
@@ -451,17 +451,17 @@ impl Chain {
                             &mut staged.maps.apps,
                             &mut staged.qvsp,
                         )?;
-                        tx.payload = SystemPrimitivePayload::DeriveVetKdByKey {
+                        tx.payload = SystemPrimitivePayload::DeriveTkdByKey {
                             master_key_id: r.master,
                             scope: r.scope(),
                             app_read_deps: vec![],
-                            transport: crate::pq_vetkd::TransportKeyRef::PublicDeterministic,
-                            sub_identity: crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY.into(),
+                            transport: crate::pq_tkd::TransportKeyRef::PublicDeterministic,
+                            sub_identity: crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY.into(),
                         };
                     }
                     // Preserve the compact signed payload in tx_for_record and the
                     // fee receipt. Expand only the local, authenticated execution copy.
-                    if let SystemPrimitivePayload::DeriveVetKdByKey {
+                    if let SystemPrimitivePayload::DeriveTkdByKey {
                         app_read_deps,
                         scope,
                         sub_identity,
@@ -470,12 +470,12 @@ impl Chain {
                     } = &tx.payload
                     {
                         if !simplex
-                            || (registered_key.is_none() && !staged.accounting.vetkd_active())
+                            || (registered_key.is_none() && !staged.accounting.tkd_active())
                         {
                             return Err("MASTER_NOT_READY".into());
                         }
                         let (now_coord, _) =
-                            crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+                            crate::pq_tkd::lifecycle::tkd_limit_coordinate(
                                 stake_time.clocked,
                                 new_height,
                                 timestamp_unix_ms,
@@ -508,29 +508,29 @@ impl Chain {
                             let committee = staged
                                 .maps
                                 .committee_epochs
-                                .get(&ThresholdKeySlot::VetKd)
-                                .ok_or("missing vetKD epoch")?;
+                                .get(&ThresholdKeySlot::Tkd)
+                                .ok_or("missing TKD epoch")?;
                             if rec.pair_commitments.is_empty()
                                 || rec.activated_epoch != committee.epoch
                                 || !rec.anchor_commitments.keys().eq(committee.members.keys())
                             {
-                                return Err("VETKD_MASTER_COMMITTEE_NOT_READY".into());
+                                return Err("TKD_MASTER_COMMITTEE_NOT_READY".into());
                             }
                             let (tag, identity) =
                                 scope.extraction_input(&self.chain_id, sub_identity)?;
                             let public =
-                                matches!(scope, VetKdIdentityScope::TimeLockUnixSec { .. })
+                                matches!(scope, TkdIdentityScope::TimeLockUnixSec { .. })
                                     && identity
-                                        == crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
+                                        == crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
                                     && tpk
-                                        == crate::pq_vetkd::derive_public_transport_keypair(
+                                        == crate::pq_tkd::derive_public_transport_keypair(
                                             &self.chain_id,
                                             &tag,
                                             identity,
                                         )
                                         .0;
                             let first_pulse = match scope {
-                                VetKdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => !staged
+                                TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs } => !staged
                                     .maps
                                     .beacon_entries
                                     .contains_key(&crate::state_delta::spent_pulse_state_key(
@@ -540,11 +540,11 @@ impl Chain {
                                 _ => true,
                             };
                             let res_key =
-                                crate::state_delta::vetkd_reservation_state_key(&key, &tx.sender);
+                                crate::state_delta::tkd_reservation_state_key(&key, &tx.sender);
                             let chosen_slot = if !public {
                                 match staged.maps.beacon_entries.get(&res_key) {
                                     Some(
-                                        crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
+                                        crate::state_delta::BeaconNamespaceEntry::TkdUseReservation {
                                             slots,
                                             ..
                                         },
@@ -566,10 +566,10 @@ impl Chain {
                                 {
                                     slot_mut.in_use = true;
                                 }
-                                staged.maps.put_vetkd_limit_entry(
+                                staged.maps.put_tkd_limit_entry(
                                     res_key,
                                     Some(
-                                        crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
+                                        crate::state_delta::BeaconNamespaceEntry::TkdUseReservation {
                                             master_key_id: ByteArray::new(key),
                                             owner: tx.sender,
                                             slots: next_slots,
@@ -585,7 +585,7 @@ impl Chain {
                                 registered_hold = Some(rec.funding(scope, public && first_pulse)?);
                             }
                         }
-                        tx.payload = SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                        tx.payload = SystemPrimitivePayload::DeriveTkdIdentityKey {
                             app_read_deps: app_read_deps.clone(),
                             scope: scope.clone(),
                             sub_identity: sub_identity.clone(),
@@ -615,10 +615,10 @@ impl Chain {
                         match &tx.payload {
                             SystemPrimitivePayload::CallAppVaultDerive { .. }
                             | SystemPrimitivePayload::CallTimelockDerive { .. }
-                            | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => {
+                            | SystemPrimitivePayload::DeriveTkdIdentityKey { .. } => {
                                 staged.accounting.require_active(
-                                    staged.maps.committee_epochs.get(&ThresholdKeySlot::VetKd),
-                                    ThresholdKeySlot::VetKd,
+                                    staged.maps.committee_epochs.get(&ThresholdKeySlot::Tkd),
+                                    ThresholdKeySlot::Tkd,
                                 )?;
                             }
                             SystemPrimitivePayload::RequestThresholdX509Cert { .. } => {
@@ -692,7 +692,7 @@ impl Chain {
                             tx.payload,
                             SystemPrimitivePayload::CallAppVaultDerive { .. }
                                 | SystemPrimitivePayload::CallTimelockDerive { .. }
-                                | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. }
+                                | SystemPrimitivePayload::DeriveTkdIdentityKey { .. }
                                 | SystemPrimitivePayload::RequestThresholdX509Cert { .. }
                         )
                     {
@@ -800,12 +800,12 @@ impl Chain {
                             .maps
                             .masters
                             .get_mut(&key)
-                            .ok_or("UNKNOWN_VETKD_MASTER")?;
+                            .ok_or("UNKNOWN_TKD_MASTER")?;
                         if let Err(err) = hold.hold(&mut master.budget) {
                             // Probe the actual release destinations, including this block's prior holds.
                             if is_filtering && master.budget.pending > 0 {
                                 let (now_coord, _) =
-                                    crate::pq_vetkd::lifecycle::vetkd_limit_coordinate(
+                                    crate::pq_tkd::lifecycle::tkd_limit_coordinate(
                                         stake_time.clocked,
                                         new_height,
                                         timestamp_unix_ms,
@@ -828,13 +828,13 @@ impl Chain {
                                             slot, ..
                                         } => {
                                             let rk =
-                                                crate::state_delta::vetkd_reservation_state_key(
+                                                crate::state_delta::tkd_reservation_state_key(
                                                     &key,
                                                     &call.caller_account(),
                                                 );
                                             match staged.maps.beacon_entries.get(&rk) {
                                                 Some(
-                                                    crate::state_delta::BeaconNamespaceEntry::VetKdUseReservation {
+                                                    crate::state_delta::BeaconNamespaceEntry::TkdUseReservation {
                                                         slots,
                                                         ..
                                                     },
@@ -864,31 +864,31 @@ impl Chain {
                                             &mut released,
                                             master.purpose,
                                             master.status,
-                                            crate::pq_vetkd::lifecycle::ATTEMPTS,
+                                            crate::pq_tkd::lifecycle::ATTEMPTS,
                                             false,
                                             hold,
                                         )?;
                                     }
                                 }
                                 if hold.hold(&mut released).is_ok() {
-                                    return Err("VETKD_MASTER_CAPACITY_BUSY".into());
+                                    return Err("TKD_MASTER_CAPACITY_BUSY".into());
                                 }
                             }
                             return Err(err);
                         }
                         staged.keyed_orders.insert(call.call_id(), (key, hold));
-                        tx_dirty.vetkd_masters.insert(key);
+                        tx_dirty.tkd_masters.insert(key);
                     } else if simplex && syscall_kind == Some(true) {
-                        if let Err(err) = staged.accounting.hold_vetkd(new_height, false) {
+                        if let Err(err) = staged.accounting.hold_tkd(new_height, false) {
                             if is_filtering
                                 && err == "NO_UNRESERVED_CAPACITY"
                                 && staged.accounting.legacy_capacity_busy(
                                     new_height,
                                     &self.pending_syscalls,
-                                    stage1_new_vetkd_count,
+                                    stage1_new_tkd_count,
                                 )?
                             {
-                                return Err("VETKD_MASTER_CAPACITY_BUSY".into());
+                                return Err("TKD_MASTER_CAPACITY_BUSY".into());
                             }
                             return Err(err);
                         }
@@ -904,12 +904,12 @@ impl Chain {
                             mutated_cred_accounts.insert(id);
                         }
                     }
-                    if let Some(is_vetkd) = syscall_kind {
+                    if let Some(is_tkd) = syscall_kind {
                         if is_filtering && simplex {
                             filter_active_user_syscalls += 1;
-                            if is_vetkd {
-                                stage1_new_vetkd_count += u64::from(registered_key.is_none());
-                                filter_active_vetkd_callers.insert(tx_sender);
+                            if is_tkd {
+                                stage1_new_tkd_count += u64::from(registered_key.is_none());
+                                filter_active_tkd_callers.insert(tx_sender);
                             }
                             if paid_gas_cost > 0 {
                                 if let Some(last_call) = staged.queued.last() {
@@ -959,7 +959,7 @@ impl Chain {
             }
         }
 
-        Ok((applied_txs, stage1_new_vetkd_count))
+        Ok((applied_txs, stage1_new_tkd_count))
     }
 }
 
@@ -979,8 +979,8 @@ impl Chain {
             SystemPrimitivePayload::Qvsp { .. } => {
                 ActionPlan::Qvsp(qvsp_plan.ok_or("missing QVSP plan")?)
             }
-            SystemPrimitivePayload::DeriveVetKdByKey { .. } => {
-                return Err("unresolved vetKD input".into())
+            SystemPrimitivePayload::DeriveTkdByKey { .. } => {
+                return Err("unresolved TKD input".into())
             }
             SystemPrimitivePayload::ReportThresholdFraud { header_evidence } => {
                 ActionPlan::Fraud(crate::threshold_history::FraudEvidence::verify(
@@ -1042,24 +1042,24 @@ impl Chain {
             }
             SystemPrimitivePayload::CallAppVaultDerive { .. }
             | SystemPrimitivePayload::CallTimelockDerive { .. }
-            | SystemPrimitivePayload::DeriveVetKdIdentityKey { .. } => {
+            | SystemPrimitivePayload::DeriveTkdIdentityKey { .. } => {
                 ActionPlan::Derivation(self.plan_derivation(ctx, tx, staged, tx_dirty)?)
             }
             SystemPrimitivePayload::SubmitBeaconSeed { .. }
             | SystemPrimitivePayload::AnchorTimestampDigest { .. }
-            | SystemPrimitivePayload::RegisterVetKdTransportKey { .. }
-            | SystemPrimitivePayload::ReserveVetKdUse { .. }
-            | SystemPrimitivePayload::ReplenishVetKdPerturbationPool { .. }
-            | SystemPrimitivePayload::ChallengeDeliveredVetKd { .. }
-            | SystemPrimitivePayload::SubmitVetKdDisputeProof { .. }
-            | SystemPrimitivePayload::FinalizeVetKdChallenge { .. } => {
+            | SystemPrimitivePayload::RegisterTkdTransportKey { .. }
+            | SystemPrimitivePayload::ReserveTkdUse { .. }
+            | SystemPrimitivePayload::ReplenishTkdPerturbationPool { .. }
+            | SystemPrimitivePayload::ChallengeDeliveredTkd { .. }
+            | SystemPrimitivePayload::SubmitTkdDisputeProof { .. }
+            | SystemPrimitivePayload::FinalizeTkdChallenge { .. } => {
                 ActionPlan::Beacon(self.plan_beacon(ctx, tx, staged)?)
             }
         };
 
         // Preserve the per-domain quorum errors above, then check the entire list,
         // including any surplus attestations, before committing the transaction.
-        if let SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        if let SystemPrimitivePayload::DeriveTkdIdentityKey {
             dacme_attestations, ..
         }
         | SystemPrimitivePayload::RequestThresholdX509Cert {

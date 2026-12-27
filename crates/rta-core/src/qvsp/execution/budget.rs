@@ -25,7 +25,7 @@ impl Budget {
         &mut self,
         pulse: SealRequest,
         call_id: u64,
-        masters: &OverlayMap<'_, Hash256, VetKdMasterRecord>,
+        masters: &OverlayMap<'_, Hash256, TkdMasterRecord>,
         beacon: &OverlayMap<'_, Hash256, BeaconNamespaceEntry>,
         committees: &OverlayMap<
             '_,
@@ -35,19 +35,19 @@ impl Budget {
     ) -> Result<(), String> {
         let key = &*pulse.master;
         let master = masters.get(key).ok_or("unknown G3 master")?;
-        let mk = vetkd_master_state_key(key);
-        let bk = vetkd_budget_state_key(key);
+        let mk = tkd_master_state_key(key);
+        let bk = tkd_budget_state_key(key);
         let spent = spent_pulse_state_key(key, pulse.end_secs);
         self.read(spent, || {
             beacon.get(&spent).map_or(Ok(0), beacon_entry_wire_len)
         });
-        let slot = crate::committee::ThresholdKeySlot::VetKd;
+        let slot = crate::committee::ThresholdKeySlot::Tkd;
         self.read(comm_state_key(slot), || {
             committees.get(&slot).map_or(Ok(0), comm_wire_len)
         });
         for (k, len) in [
-            (mk, vetkd_master_wire_len(master)?),
-            (bk, vetkd_budget_wire_len(&master.budget)?),
+            (mk, tkd_master_wire_len(master)?),
+            (bk, tkd_budget_wire_len(&master.budget)?),
         ] {
             self.reads.get_mut().insert(k, Ok(len));
             // A hold advances existing counters only.
@@ -55,7 +55,7 @@ impl Budget {
         }
         self.reserved.insert(
             syscall_state_key(call_id),
-            crate::chain_kernel::MAX_VETKD_PAYLOAD_BYTES,
+            crate::chain_kernel::MAX_TKD_PAYLOAD_BYTES,
         );
         Ok(())
     }

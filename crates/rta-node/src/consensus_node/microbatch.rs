@@ -118,10 +118,10 @@ impl MicroBatch {
         {
             return false;
         }
-        let scope = rta_core::pq_vetkd::VetKdIdentityScope::BeaconRound { round: *round }
+        let scope = rta_core::pq_tkd::TkdIdentityScope::BeaconRound { round: *round }
             .canonical_scope_for_chain(&template.chain_id);
         ciphertext
-            .validate_structure(&scope, rta_core::pq_vetkd::DEFAULT_STRONG_BEACON_IDENTITY)
+            .validate_structure(&scope, rta_core::pq_tkd::DEFAULT_STRONG_BEACON_IDENTITY)
             .is_ok()
             && op.reattach_witness(witness).is_ok()
     }

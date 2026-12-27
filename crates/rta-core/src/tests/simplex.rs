@@ -136,13 +136,13 @@ fn test_rfc002_patricia_smt_and_v8_state_delta_roundtrip() {
         .restore_from_state_entries(&anchor, blk.header_hash(), kv_map.clone())
         .unwrap_err()
         .contains("threshold accounting"));
-    restored.vetkd_mpk = chain.vetkd_mpk.clone();
+    restored.tkd_mpk = chain.tkd_mpk.clone();
     let mut changed = anchor.clone();
-    changed.vetkd_mpk.rho_a[0] ^= 1;
+    changed.tkd_mpk.rho_a[0] ^= 1;
     assert!(restored
         .restore_from_state_entries(&changed, blk.header_hash(), kv_map.clone())
         .is_err());
-    assert_eq!(restored.vetkd_mpk, chain.vetkd_mpk);
+    assert_eq!(restored.tkd_mpk, chain.tkd_mpk);
     restored
         .restore_from_state_entries(&anchor, blk.header_hash(), kv_map)
         .unwrap();
@@ -240,11 +240,11 @@ fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
 
 #[test]
 fn multi_master_overdue_legacy_order_releases_capacity_in_activation_block() {
-    use crate::pq_vetkd::VetKdIdentityScope;
+    use crate::pq_tkd::TkdIdentityScope;
     use crate::state_delta::{
-        beacon_round_state_key, vetkd_budget_state_key, BeaconNamespaceEntry,
+        beacon_round_state_key, tkd_budget_state_key, BeaconNamespaceEntry,
     };
-    use crate::threshold::{VetKdPolicy, MASTER_LIMIT, TTL};
+    use crate::threshold::{TkdPolicy, MASTER_LIMIT, TTL};
 
     let (mut chain, _) = boot_headless_test_chain();
     let mut rng = ChaCha20Rng::seed_from_u64(1245);
@@ -258,18 +258,18 @@ fn multi_master_overdue_legacy_order_releases_capacity_in_activation_block() {
     chain.beacon_window_slots = 1;
     chain.beacon_window_blocks = 1;
     chain.threshold_accounting.master.used = MASTER_LIMIT - 1;
-    chain.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(h + 1).unwrap());
+    chain.threshold_accounting.tkd_policy = Some(TkdPolicy::at_height(h + 1).unwrap());
     let key = chain.threshold_accounting.master.master_key_id;
-    let state_key = vetkd_budget_state_key(&key);
-    let (tpk, _) = crate::pq_vetkd::generate_transport_keypair(&mut rng);
+    let state_key = tkd_budget_state_key(&key);
+    let (tpk, _) = crate::pq_tkd::generate_transport_keypair(&mut rng);
     let legacy = crate::chain_kernel::sign_passkey_tx_for_chain(
         &chain.chain_id,
         alice,
         "a",
         1,
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             app_read_deps: vec![],
-            scope: VetKdIdentityScope::AccountPrivate { owner: alice },
+            scope: TkdIdentityScope::AccountPrivate { owner: alice },
             sub_identity: "inbox".into(),
             tpk,
             dacme_attestations: vec![],
@@ -284,7 +284,7 @@ fn multi_master_overdue_legacy_order_releases_capacity_in_activation_block() {
         .execute_simplex_block(proposer, h + 1, ts + 2000, 2, [2; 32], vec![], vec![])
         .unwrap();
     assert_eq!(chain.accounts[&alice].total_gas(), 0);
-    assert!(!chain.threshold_accounting.vetkd_active());
+    assert!(!chain.threshold_accounting.tkd_active());
     assert!(!chain
         .build_standalone_v8_kv_map()
         .unwrap()
@@ -304,7 +304,7 @@ fn multi_master_overdue_legacy_order_releases_capacity_in_activation_block() {
         .unwrap();
     assert_eq!(expired.gas_refunded, 50);
     assert_eq!(chain.accounts[&alice].received_gas, 50);
-    let b = chain.threshold_accounting.vetkd_budget().unwrap().unwrap();
+    let b = chain.threshold_accounting.tkd_budget().unwrap().unwrap();
     assert_eq!((b.pending, b.maintenance, b.used), (0, 1, MASTER_LIMIT - 1));
     assert!(chain
         .build_standalone_v8_kv_map()
@@ -321,11 +321,11 @@ fn multi_master_overdue_legacy_order_releases_capacity_in_activation_block() {
 
 #[test]
 fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
-    use crate::pq_vetkd::{lifecycle::MAINTENANCE, TransportKeyRef, VetKdIdentityScope};
+    use crate::pq_tkd::{lifecycle::MAINTENANCE, TransportKeyRef, TkdIdentityScope};
     use crate::state_delta::{
-        decode_state_db_entry, vetkd_budget_state_key, DecodedStateEntry,
+        decode_state_db_entry, tkd_budget_state_key, DecodedStateEntry,
     };
-    use crate::threshold::{VetKdPolicy, MASTER_LIMIT};
+    use crate::threshold::{TkdPolicy, MASTER_LIMIT};
     let (mut chain, _) = boot_headless_test_chain();
     let mut rng = ChaCha20Rng::seed_from_u64(1244);
     let (alice, a_sk) = open_test_staker(&mut chain, &mut rng, "a", 0);
@@ -339,9 +339,9 @@ fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
     chain.beacon_window_blocks = 1;
     chain.beacon_window_slots = 1;
     chain.threshold_accounting.master.used = MASTER_LIMIT - MAINTENANCE - 5;
-    chain.threshold_accounting.vetkd_policy = Some(VetKdPolicy::at_height(h).unwrap());
+    chain.threshold_accounting.tkd_policy = Some(TkdPolicy::at_height(h).unwrap());
     let key = chain.threshold_accounting.master.master_key_id;
-    let state_key = vetkd_budget_state_key(&key);
+    let state_key = tkd_budget_state_key(&key);
     let before = chain.export_ledger_snapshot();
     let before_root = chain.v8_state_root();
     assert!(!chain
@@ -354,10 +354,10 @@ fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
             sender,
             cred,
             1,
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: vec![],
                 master_key_id,
-                scope: VetKdIdentityScope::TimeLockUnixSec {
+                scope: TkdIdentityScope::TimeLockUnixSec {
                     unlock_unix_secs: t,
                 },
                 sub_identity: String::new(),
@@ -402,13 +402,13 @@ fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
     for (r, reason) in outcome.rejected_txs.iter().zip([
         "UNKNOWN_MASTER",
         "TIMELOCK_LOCKED",
-        "VETKD_MASTER_CAPACITY_BUSY",
+        "TKD_MASTER_CAPACITY_BUSY",
     ]) {
         assert!(r.4.contains(reason), "{r:?}");
     }
     assert_eq!(outcome.rejected_txs.len(), 3);
     assert_eq!(chain.v8_state_root(), before_root);
-    assert!(!chain.threshold_accounting.vetkd_active());
+    assert!(!chain.threshold_accounting.tkd_active());
     let (filtered, _) = outcome
         .prepared
         .seal_standalone(&chain.chain_id, None)
@@ -423,7 +423,7 @@ fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
     assert_eq!(chain.latest_strong_beacon_round, 1);
     assert_eq!(chain.export_ledger_snapshot().next_call_id, 2);
     let entries = chain.build_standalone_v8_kv_map().unwrap();
-    let DecodedStateEntry::VetKdBudget(budget) =
+    let DecodedStateEntry::TkdBudget(budget) =
         decode_state_db_entry(&state_key, &entries[&state_key]).unwrap()
     else {
         panic!()
@@ -445,7 +445,7 @@ fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
         chain.latest_strong_beacon_round,
         Some(strong_beacon.clone()),
     );
-    let canonical = crate::block::StoredCanonicalBlock::from_finalized(header, &blk, "vetkd");
+    let canonical = crate::block::StoredCanonicalBlock::from_finalized(header, &blk, "tkd");
     chain.restore_ledger_snapshot(before).unwrap();
     let (replayed, _) = chain.replay_canonical_block(&canonical, None).unwrap();
     assert_eq!(replayed.block_state_root, blk.block_state_root);
@@ -463,7 +463,7 @@ fn multi_master_simplex_activation_filter_restart_expiry_and_pruned_replay() {
         .unwrap();
     assert_eq!(expired.gas_refunded, 45);
     assert_eq!(chain.accounts[&alice].received_gas, 45);
-    let b = chain.threshold_accounting.vetkd_budget().unwrap().unwrap();
+    let b = chain.threshold_accounting.tkd_budget().unwrap().unwrap();
     assert_eq!((b.pending, b.used, b.free().unwrap()), (0, budget.used, 5));
     assert!(chain.pending_syscalls.is_empty());
 }

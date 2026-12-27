@@ -28,17 +28,17 @@ BUILD_MIB = 2000
 GITHUB_HOSTED_BUILD_MIB = 3072
 RUN_MIB = 768
 CASE_TIMEOUT = 240
-# The vetKD case runs a full 2/3 -> 3/4 reshare, distributed SampleG, a dispute STARK and a
+# The TKD case runs a full 2/3 -> 3/4 reshare, distributed SampleG, a dispute STARK and a
 # 150-block expiry ledger with rta-core in the dev profile: ~3 min on an Apple M-series core and
 # well over 240 s on a hosted 2-vCPU runner.
-CASE_TIMEOUTS = {"vetkd": 900}
+CASE_TIMEOUTS = {"tkd": 900}
 POLL = 0.15
-CASES = ("parameters", "sign", "pair", "network", "recovery", "vetkd")
+CASES = ("parameters", "sign", "pair", "network", "recovery", "tkd")
 # Use the workspace's incremental test profile on macOS developer hosts.
 # Linux CI keeps the original targeted optimization settings for cold builds.
 DEFAULT_PROFILE = "test" if sys.platform == "darwin" else "dev"
 EXCLUDED = [
-    "full distributed ICA / root / vetKD DKG and binding proofs",
+    "full distributed ICA / root / TKD DKG and binding proofs",
     "16-slot distributed inventory, signing proofs and live threshold issuance",
     "live Simplex engines, QMDB proofs and worker-driven order delivery",
     "all-target release test suite",
@@ -169,7 +169,7 @@ def build_example(row, profile=DEFAULT_PROFILE):
         "--config", "profile.dev.package.rta-mpc.opt-level=2",
         "--config", "profile.dev.package.fips204.opt-level=2",
         "--config", "profile.dev.package.rand_chacha.opt-level=2",
-        # SHAKE/Keccak and the Plonky3 KoalaBear field dominate the vetKD case when unoptimized.
+        # SHAKE/Keccak and the Plonky3 KoalaBear field dominate the TKD case when unoptimized.
         "--config", "profile.dev.package.tiny-keccak.opt-level=2",
         "--config", "profile.dev.package.keccak.opt-level=2",
         "--config", "profile.dev.package.sha3.opt-level=2",

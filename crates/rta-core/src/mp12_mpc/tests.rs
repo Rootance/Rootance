@@ -1,11 +1,11 @@
 use super::*;
-use crate::pq_vetkd::{
-    aggregate_encrypted_vetkd_shares, client_recover_and_verify_identity_key,
-    generate_transport_keypair, pq_vetkd_encrypt,
-    replica_derive_encrypted_vetkd_share_with_delta,
-    replica_prove_standalone_vetkd_share_with_delta, run_pq_vetkd_dkg_with_ids,
-    verify_replica_vetkd_share_proof_with_delta, vetkd_ibe_decrypt, VetKdIdentityScope,
-    VetKdRatchetSession,
+use crate::pq_tkd::{
+    aggregate_encrypted_tkd_shares, client_recover_and_verify_identity_key,
+    generate_transport_keypair, pq_tkd_encrypt,
+    replica_derive_encrypted_tkd_share_with_delta,
+    replica_prove_standalone_tkd_share_with_delta, run_pq_tkd_dkg_with_ids,
+    verify_replica_tkd_share_proof_with_delta, tkd_ibe_decrypt, TkdIdentityScope,
+    TkdRatchetSession,
 };
 use crate::shamir::setup_pairwise_prf_network;
 use rand::SeedableRng;
@@ -133,7 +133,7 @@ fn active_checks_reject_wrong_degree_and_fold_before_delta() {
 
 #[test]
 fn subset_independent_batch_preparation_serves_distinct_online_subsets() {
-    use crate::pq_vetkd::*;
+    use crate::pq_tkd::*;
     use crate::shamir::setup_pairwise_prf_network_for_ids;
 
     let mut rng = ChaCha20Rng::seed_from_u64(0x5EED_BA7C);
@@ -142,7 +142,7 @@ fn subset_independent_batch_preparation_serves_distinct_online_subsets() {
     let batch_size = 2usize;
     let books = setup_pairwise_prf_network_for_ids(&full_members, &mut rng);
     let (master, reps) =
-        run_pq_vetkd_dkg_with_ids(1, threshold, &full_members, 2, &books, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, threshold, &full_members, 2, &books, &mut rng).unwrap();
 
     // Run ONE committee-wide `(n = 5, f = 1)` vectorized batch preparation of `B = 2` slots:
     let fresh = setup_pairwise_prf_network_for_ids(&full_members, &mut rng);
@@ -201,7 +201,7 @@ fn subset_independent_batch_preparation_serves_distinct_online_subsets() {
     // Consume slot 0 on subset A `[1, 5, 9]` and slot 1 on DIFFERENT subset B `[3, 5, 7]`!
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     for (idx, subset) in [[1u32, 5, 9], [3u32, 5, 7]].into_iter().enumerate() {
-        let ct = pq_vetkd_encrypt(&master, "batch-test", &format!("id-{idx}"), b"subset-ok", &mut rng);
+        let ct = pq_tkd_encrypt(&master, "batch-test", &format!("id-{idx}"), b"subset-ok", &mut rng);
         let (mut states, mut msgs): (Vec<_>, Vec<_>) = subset
             .iter()
             .map(|id| {
@@ -252,7 +252,7 @@ fn subset_independent_batch_preparation_serves_distinct_online_subsets() {
             .iter()
             .zip(&deltas)
             .map(|(id, delta)| {
-                replica_derive_encrypted_vetkd_share_with_delta(
+                replica_derive_encrypted_tkd_share_with_delta(
                     &reps[id],
                     &subset,
                     (idx as u64) + 10,
@@ -266,7 +266,7 @@ fn subset_independent_batch_preparation_serves_distinct_online_subsets() {
                 .unwrap()
             })
             .collect();
-        let agg = aggregate_encrypted_vetkd_shares(&shares, threshold).unwrap();
+        let agg = aggregate_encrypted_tkd_shares(&shares, threshold).unwrap();
         let sk = client_recover_and_verify_identity_key(
             &master,
             &tsk,
@@ -275,7 +275,7 @@ fn subset_independent_batch_preparation_serves_distinct_online_subsets() {
             &agg,
         )
         .unwrap();
-        assert_eq!(vetkd_ibe_decrypt(&master, &sk, &ct).unwrap(), b"subset-ok");
+        assert_eq!(tkd_ibe_decrypt(&master, &sk, &ct).unwrap(), b"subset-ok");
     }
 }
 
@@ -333,7 +333,7 @@ fn round_counter_is_injective_and_fails_closed() {
         derive_prg_scalars(&[1; 32], b"DN07-RF", 1, 1, 0, 256, 1, 2, 4)
     );
     ctx.round = u16::MAX;
-    assert_eq!(ctx.next_round().unwrap_err(), "VETKD_MPC_ROUND_OVERFLOW");
+    assert_eq!(ctx.next_round().unwrap_err(), "TKD_MPC_ROUND_OVERFLOW");
     assert_eq!(ctx.round, u16::MAX);
 }
 
@@ -342,7 +342,7 @@ fn interactive_sample_g_aborts_on_corrupt_ciphertext() {
     let mut rng = ChaCha20Rng::seed_from_u64(234);
     let prf = setup_pairwise_prf_network(4, &mut rng);
     let (_, reps) =
-        crate::pq_vetkd::run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 1, &prf, &mut rng)
+        crate::pq_tkd::run_pq_tkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 1, &prf, &mut rng)
             .unwrap();
     let (mut handles, mut msgs): (Vec<_>, Vec<_>) = (1..=3)
         .map(|i| {
@@ -372,11 +372,11 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x2026_1215_0001);
     let prf = setup_pairwise_prf_network(5, &mut rng);
     let (mpk, reps) =
-        run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 4, &prf, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 4, &prf, &mut rng).unwrap();
     let scope = "chain:qtn-devnet-v1|self:alice";
     let identity = "oblivious-v5";
 
-    let ct = pq_vetkd_encrypt(&mpk, scope, identity, b"zero-leakage-sampleg", &mut rng);
+    let ct = pq_tkd_encrypt(&mpk, scope, identity, b"zero-leakage-sampleg", &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
     let quorum = [1u32, 3, 5];
 
@@ -393,7 +393,7 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
 
     let mut shares = Vec::new();
     for &id in &quorum {
-        let sh = replica_derive_encrypted_vetkd_share_with_delta(
+        let sh = replica_derive_encrypted_tkd_share_with_delta(
             &reps[&id],
             &quorum,
             42,
@@ -407,10 +407,10 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
         .expect("optimistic share derive");
         shares.push(sh);
     }
-    let mut agg = aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
+    let mut agg = aggregate_encrypted_tkd_shares(&shares, 3).unwrap();
     let sk_id = client_recover_and_verify_identity_key(&mpk, &tsk, scope, identity, &agg)
         .expect("recovered sk_id must satisfy [A_0|B] sk_id == H_id and short norm");
-    let pt = vetkd_ibe_decrypt(&mpk, &sk_id, &ct).unwrap();
+    let pt = tkd_ibe_decrypt(&mpk, &sk_id, &ct).unwrap();
     assert_eq!(pt, b"zero-leakage-sampleg");
 
     // R2-VK-04: share_count != mpk.threshold rejected by client_recover_and_verify_identity_key!
@@ -420,7 +420,7 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
     // V01 + R2-ZK-01: Deterministic dispute STARK retry produces identical commitments & passes 58-query verify!
     let mut rng_a = ChaCha20Rng::seed_from_u64(0xAAAA);
     let mut rng_b = ChaCha20Rng::seed_from_u64(0xBBBB);
-    let disp_a = replica_prove_standalone_vetkd_share_with_delta(
+    let disp_a = replica_prove_standalone_tkd_share_with_delta(
         &reps[&1],
         &quorum,
         42,
@@ -433,7 +433,7 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
         &mut rng_a,
     )
     .expect("dispute STARK A");
-    let disp_b = replica_prove_standalone_vetkd_share_with_delta(
+    let disp_b = replica_prove_standalone_tkd_share_with_delta(
         &reps[&1],
         &quorum,
         42,
@@ -454,7 +454,7 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
         .public_anchor
         .anchor_commitment(reps[&1].epoch, 1)
         .unwrap();
-    verify_replica_vetkd_share_proof_with_delta(
+    verify_replica_tkd_share_proof_with_delta(
         &mpk,
         reps[&1].epoch,
         &anchor_com,
@@ -467,11 +467,11 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
         &delta_z,
         &disp_a,
     )
-    .expect("58-query Proven Johnson-Bound VetKdExtractShareAir proof must verify");
+    .expect("58-query Proven Johnson-Bound TkdExtractShareAir proof must verify");
 
-    // V12: Atomic VetKdRatchetSession::open_next must NOT advance on corrupted packet!
-    let mut tx_r = VetKdRatchetSession::from_derived_identity_key(&sk_id, b"ctx");
-    let mut rx_r = VetKdRatchetSession::from_derived_identity_key(&sk_id, b"ctx");
+    // V12: Atomic TkdRatchetSession::open_next must NOT advance on corrupted packet!
+    let mut tx_r = TkdRatchetSession::from_derived_identity_key(&sk_id, b"ctx");
+    let mut rx_r = TkdRatchetSession::from_derived_identity_key(&sk_id, b"ctx");
     let (step0, mut ct0) = tx_r.seal_next(b"aad", b"hello-v12").unwrap();
     ct0[0] ^= 0xFF;
     assert!(rx_r.open_next(step0, b"aad", &ct0).is_err());
@@ -484,15 +484,15 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
     assert_eq!(rx_r.open_next(step0, b"aad", &ct0).unwrap(), b"hello-v12");
     assert_eq!(rx_r.current_step(), 1);
 
-    // V11: normalize_vetkd_sub_identity normalizes empty TimeLockUnixSec to "public":
+    // V11: normalize_tkd_sub_identity normalizes empty TimeLockUnixSec to "public":
     assert_eq!(
-        crate::pq_vetkd::normalize_vetkd_sub_identity(
-            &VetKdIdentityScope::TimeLockUnixSec {
+        crate::pq_tkd::normalize_tkd_sub_identity(
+            &TkdIdentityScope::TimeLockUnixSec {
                 unlock_unix_secs: 1_800_000_000
             },
             ""
         ),
-        crate::pq_vetkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
+        crate::pq_tkd::DEFAULT_PUBLIC_TIMELOCK_IDENTITY
     );
 
     // Active tamper test: corrupting one replica's `v_off_share_packed` MUST abort via RS check!
@@ -512,11 +512,11 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
     // 2. Test `t = 2, n = 3` (`f = 0` compatibility for legacy small test fixtures):
     let prf2 = setup_pairwise_prf_network(3, &mut rng);
     let (mpk2, reps2) =
-        run_pq_vetkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &prf2, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 2, &prf2, &mut rng).unwrap();
     let (dz2, _) =
         run_quorum_oblivious_sample_g(&reps2, &[1, 2], 7, 0, scope, identity, &mut rng)
             .expect("t=2 oblivious SampleG must succeed");
-    let sh1 = replica_derive_encrypted_vetkd_share_with_delta(
+    let sh1 = replica_derive_encrypted_tkd_share_with_delta(
         &reps2[&1],
         &[1, 2],
         7,
@@ -528,7 +528,7 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
         &dz2,
     )
     .unwrap();
-    let sh2 = replica_derive_encrypted_vetkd_share_with_delta(
+    let sh2 = replica_derive_encrypted_tkd_share_with_delta(
         &reps2[&2],
         &[1, 2],
         7,
@@ -540,7 +540,7 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
         &dz2,
     )
     .unwrap();
-    let agg2 = aggregate_encrypted_vetkd_shares(&[sh1, sh2], 2).unwrap();
+    let agg2 = aggregate_encrypted_tkd_shares(&[sh1, sh2], 2).unwrap();
     assert!(
         client_recover_and_verify_identity_key(&mpk2, &tsk, scope, identity, &agg2).is_ok()
     );

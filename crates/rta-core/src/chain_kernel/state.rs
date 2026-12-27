@@ -64,7 +64,7 @@ impl Chain {
             ica_ski: ByteArray::new(self.ica_ski),
             root_cert_der: ByteBuf::from(self.root_cert_der.clone()),
             ica_cert_der: ByteBuf::from(self.ica_cert_der.clone()),
-            vetkd_mpk: self.vetkd_mpk.clone(),
+            tkd_mpk: self.tkd_mpk.clone(),
             ica_transcript_pk_sha256: Some(ByteArray::new(ica_pk_digest)),
         }
     }
@@ -250,12 +250,12 @@ impl Chain {
                 .map(|(k, rec)| (*k, Some(rec.clone())))
                 .collect(),
             beacon_entries: BTreeMap::new(),
-            vetkd_masters: self
-                .vetkd_masters
+            tkd_masters: self
+                .tkd_masters
                 .iter()
                 .map(|(k, rec)| (*k, Some(rec.clone())))
                 .collect(),
-            vetkd_directory: self.vetkd_directory.clone(),
+            tkd_directory: self.tkd_directory.clone(),
             appended_ct_records: Vec::new(),
             appended_mtc_entries: Vec::new(),
             mtc_lifecycle_ops: Vec::new(),
@@ -554,7 +554,7 @@ impl Chain {
                 );
             }
         }
-        if anchor.vetkd_mpk != self.vetkd_mpk {
+        if anchor.tkd_mpk != self.tkd_mpk {
             return Err(
                 "corrupt StateDb: threshold accounting master key differs from genesis".into(),
             );
@@ -578,26 +578,26 @@ impl Chain {
         let mut pending_sysops: Vec<(u64, SystemOp)> = Vec::new();
         let mut beacon_buffer: Vec<BeaconSeedCommitmentRecord> = Vec::new();
         let mut beacon_entries: Vec<BeaconNamespaceEntry> = Vec::new();
-        let mut vetkd_masters: Vec<VetKdMasterRecord> = Vec::new();
-        let mut vetkd_directory: Option<VetKdDirectorySummary> = None;
+        let mut tkd_masters: Vec<TkdMasterRecord> = Vec::new();
+        let mut tkd_directory: Option<TkdDirectorySummary> = None;
         let mut governed_dacme: Option<crate::qvsp::DacmeRoster> = None;
         let mut predecoded_stake: Vec<StakeRow> = Vec::new();
         let mut predecoded_apps: Vec<crate::qvsp::AppValue> = Vec::new();
 
-        let mut extra_budgets: BTreeMap<Hash256, crate::pq_vetkd::lifecycle::MasterBudget> =
+        let mut extra_budgets: BTreeMap<Hash256, crate::pq_tkd::lifecycle::MasterBudget> =
             BTreeMap::new();
         for (key, raw) in entries {
             match decode_state_db_entry(&key, &raw)? {
-                DecodedStateEntry::VetKdBudget(b) => {
+                DecodedStateEntry::TkdBudget(b) => {
                     if extra_budgets.insert(*b.key_id, b).is_some() {
                         return Err("corrupt StateDb: duplicate VK budget".into());
                     }
                 }
-                DecodedStateEntry::VetKdMaster(rec) => {
-                    vetkd_masters.push(rec);
+                DecodedStateEntry::TkdMaster(rec) => {
+                    tkd_masters.push(rec);
                 }
-                DecodedStateEntry::VetKdDirectory(dir) => {
-                    if vetkd_directory.replace(dir).is_some() {
+                DecodedStateEntry::TkdDirectory(dir) => {
+                    if tkd_directory.replace(dir).is_some() {
                         return Err("corrupt StateDb: duplicate VK directory".into());
                     }
                 }
@@ -683,18 +683,18 @@ impl Chain {
         }
 
         let g = global_opt.ok_or("corrupt StateDb: missing GLOBAL record")?;
-        if let Some(expected) = g.threshold_accounting.vetkd_budget()? {
+        if let Some(expected) = g.threshold_accounting.tkd_budget()? {
             if extra_budgets.remove(&*expected.key_id).as_ref() != Some(&expected) {
                 return Err("corrupt StateDb: VK budget mismatch".into());
             }
         } else if extra_budgets.contains_key(&*g.threshold_accounting.master.master_key_id)
-            && !vetkd_masters
+            && !tkd_masters
                 .iter()
                 .any(|m| m.master_key_id == g.threshold_accounting.master.master_key_id)
         {
             return Err("corrupt StateDb: unexpected VK budget for legacy K0".into());
         }
-        for m in &vetkd_masters {
+        for m in &tkd_masters {
             if extra_budgets.remove(&*m.master_key_id).as_ref() != Some(&m.budget) {
                 return Err("corrupt StateDb: multi-master VK budget mismatch".into());
             }
@@ -797,8 +797,8 @@ impl Chain {
             header_log_peaks: Vec::new(),
             header_log_tree_size: 0,
             active_beacon_batch_id: g.active_beacon_batch_id,
-            vetkd_masters,
-            vetkd_directory,
+            tkd_masters,
+            tkd_directory,
         };
         let is_paged = paged_cache_opt.is_some();
         if let Err(e) = self.restore_ledger_snapshot_inner_full_or_paged(
@@ -947,14 +947,14 @@ impl Chain {
             .into_iter()
             .map(|k| (k, self.beacon_entries.get(&k).cloned()))
             .collect();
-        let vetkd_masters = dirty
-            .vetkd_masters
+        let tkd_masters = dirty
+            .tkd_masters
             .into_iter()
-            .map(|k| (k, self.vetkd_masters.get(&k).cloned()))
+            .map(|k| (k, self.tkd_masters.get(&k).cloned()))
             .collect();
-        let vetkd_directory = dirty
-            .vetkd_directory_dirty
-            .then(|| self.vetkd_directory.clone())
+        let tkd_directory = dirty
+            .tkd_directory_dirty
+            .then(|| self.tkd_directory.clone())
             .flatten();
 
         let governed_dacme = dirty.governed_dacme_dirty.then(|| {
@@ -996,8 +996,8 @@ impl Chain {
             pending_system_ops,
             beacon_buffer,
             beacon_entries,
-            vetkd_masters,
-            vetkd_directory,
+            tkd_masters,
+            tkd_directory,
             appended_ct_records: dirty.ct_events,
             appended_mtc_entries: dirty.mtc_entries,
             mtc_lifecycle_ops: dirty.mtc_lifecycle_ops,

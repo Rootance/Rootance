@@ -439,7 +439,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
 
     // Replay phase 1 (open + SignDisputeAir response) before synthetic wall-clock jump.
     let (mut follower1, _) = boot_headless_test_chain();
-    follower1.vetkd_mpk = chain.vetkd_mpk.clone();
+    follower1.tkd_mpk = chain.tkd_mpk.clone();
     follower1
         .restore_ledger_snapshot(from_compact_slice(&snap_before).unwrap())
         .unwrap();
@@ -616,7 +616,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
 
     // (7) Full deterministic block replay reproduces every single block state root!
     let (mut follower, _) = boot_headless_test_chain();
-    follower.vetkd_mpk = chain.vetkd_mpk.clone();
+    follower.tkd_mpk = chain.tkd_mpk.clone();
     follower
         .restore_ledger_snapshot(from_compact_slice(&snap_after_jump).unwrap())
         .unwrap();

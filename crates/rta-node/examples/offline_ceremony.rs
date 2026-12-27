@@ -37,15 +37,15 @@ fn main() {
     let start = Instant::now();
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.len() != 2 || args[0] != "--run-isolated" {
-        eprintln!("Refusing to launch 13 or 16 processes by default. Dedicated host only. Usage: offline_ceremony --run-isolated vetkd|ica|root");
+        eprintln!("Refusing to launch 13 or 16 processes by default. Dedicated host only. Usage: offline_ceremony --run-isolated tkd|ica|root");
         std::process::exit(2);
     }
     let slot_name = args[1].clone();
     let slot = match slot_name.as_str() {
-        "vetkd" => Slot::VetKd,
+        "tkd" => Slot::Tkd,
         "ica" => Slot::Ica,
         "root" => Slot::Root,
-        _ => panic!("expected vetkd, ica or root"),
+        _ => panic!("expected tkd, ica or root"),
     };
     let signer = std::env::current_exe()
         .unwrap()
@@ -168,9 +168,9 @@ fn main() {
         assert_eq!(plan, p);
         assert_eq!(votes.len(), n as usize);
         assert!(commitments.keys().eq(net.peers.keys()));
-        let key_id = if slot == Slot::VetKd {
+        let key_id = if slot == Slot::Tkd {
             assert_eq!(pairs.len(), (n as usize * (n as usize - 1)) / 2);
-            let mpk: rta_core::pq_vetkd::PqVetKdMasterPublicKey =
+            let mpk: rta_core::pq_tkd::PqTkdMasterPublicKey =
                 decode(&public_key, 256 * 1024).unwrap();
             mpk.master_key_id().unwrap()
         } else {

@@ -1,4 +1,4 @@
-// The PQ-II session wire only needs fixed-order integer keys, text, byte
+// The PQ-Auth session wire only needs fixed-order integer keys, text, byte
 // strings and integer values. Produce shortest-width canonical CBOR.
 const pack = (...parts) => {
   const out = new Uint8Array(parts.reduce((n, v) => n + v.length, 0));

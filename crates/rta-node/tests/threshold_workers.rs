@@ -6,18 +6,18 @@ use fips204::{ml_dsa_65, traits::SerDes};
 use rta_core::{
     account_id::AccountId,
     chain_kernel::{
-        compute_kernel_vetkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
+        compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
         PasskeyCredential, Chain, SystemPrimitivePayload as Tx,
         ThresholdSyscallReceipt as Receipt, MIN_L2_SIGNER_BOND_UQTN,
     },
     committee::{
-        compute_vetkd_share_commitment, vetkd_share_to_vault_bytes, CommitteeEpochState,
+        compute_tkd_share_commitment, tkd_share_to_vault_bytes, CommitteeEpochState,
         L2SignerRegistration, ThresholdKeySlot as Slot,
     },
     p2p_node::sign_threshold_vote,
-    pq_vetkd::{
-        client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
-        run_pq_vetkd_dkg_with_ids,
+    pq_tkd::{
+        client_decrypt_with_tkd_share, generate_transport_keypair, pq_tkd_encrypt,
+        run_pq_tkd_dkg_with_ids,
     },
     ring::os_seeded_rng,
     shamir::setup_pairwise_prf_network,
@@ -128,16 +128,16 @@ fn fixture(
     let books = setup_pairwise_prf_network(13, &mut rng);
     let ids_13: Vec<u32> = (1..=13).collect();
     let (master, replicas) =
-        run_pq_vetkd_dkg_with_ids(1, 9, &ids_13, 4, &books, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(1, 9, &ids_13, 4, &books, &mut rng).unwrap();
     let master_id = Id::new(master.master_key_id().unwrap());
-    chain.vetkd_mpk = master.clone();
+    chain.tkd_mpk = master.clone();
     chain.ica_ski = rta_core::x509::compute_ski_20(&chain.ica_transcript.pk_bytes);
     chain.threshold_accounting = Accounting::genesis(*master_id);
     chain.threshold_accounting.signed_genesis = true;
     let mut transcripts = BTreeMap::new();
     let mut identities = BTreeMap::new();
     let issuance = signing.then(|| ica::install(dir, pass, &mut chain, &mut identities));
-    for slot in [Slot::Root, Slot::Ica, Slot::VetKd] {
+    for slot in [Slot::Root, Slot::Ica, Slot::Tkd] {
         if signing && slot == Slot::Ica {
             transcripts.insert(slot, issuance.as_ref().unwrap().transcript);
             continue;
@@ -147,12 +147,12 @@ fn fixture(
         let mut shares = BTreeMap::new();
         let mut pairs = BTreeMap::new();
         for i in 1..=n {
-            let data = if slot == Slot::VetKd {
+            let data = if slot == Slot::Tkd {
                 let rep = &replicas[&i];
-                SignerVaultData::generate_fresh_vetkd(
+                SignerVaultData::generate_fresh_tkd(
                     i,
                     1,
-                    vetkd_share_to_vault_bytes(rep),
+                    tkd_share_to_vault_bytes(rep),
                     books[&i].peer_seeds.clone(),
                 )
             } else {
@@ -174,18 +174,18 @@ fn fixture(
                 },
             );
             members.insert(i, a);
-            if slot == Slot::VetKd {
+            if slot == Slot::Tkd {
                 let rep = &replicas[&i];
                 shares.insert(
                     i,
-                    Id::new(compute_vetkd_share_commitment(1, i, rep).unwrap()),
+                    Id::new(compute_tkd_share_commitment(1, i, rep).unwrap()),
                 );
                 for j in 1..i {
                     let p =
                         hash("PairRoot", &(21u8, CHAIN, 3u8, master_id, 1u64, j, i, 1u64)).unwrap();
                     pairs.insert(
                         (j, i),
-                        Id::new(rta_zk::vetkd_air::pair::derive(
+                        Id::new(rta_zk::tkd_air::pair::derive(
                             &p,
                             books[&i].peer_seed(j).unwrap(),
                         )),
@@ -214,7 +214,7 @@ fn fixture(
         let pk = match slot {
             Slot::Ica => chain.ica_transcript.pk_bytes.to_vec(),
             Slot::Root => key().raw_pk_bytes().to_vec(),
-            Slot::VetKd => bytes(&master),
+            Slot::Tkd => bytes(&master),
         };
         transcripts.insert(slot, Id::new(rng.random()));
         chain
@@ -236,13 +236,13 @@ fn fixture(
     let target = TestTarget::next(
         CHAIN,
         &chain.threshold_accounting,
-        &chain.committee_epochs[&if signing { Slot::Ica } else { Slot::VetKd }],
+        &chain.committee_epochs[&if signing { Slot::Ica } else { Slot::Tkd }],
         &chain.l2_signers,
         1,
     )
     .unwrap();
     let ct = (!signing).then(|| {
-        pq_vetkd_encrypt(
+        pq_tkd_encrypt(
             &master,
             SELF_TEST_SCOPE,
             &target.identity(),
@@ -578,12 +578,12 @@ fn exercise(signing: bool) {
             Reply::Refused{reason} if reason=="not a signing holder")
         );
     }
-    let master = &genesis.anchor.vetkd_mpk;
+    let master = &genesis.anchor.tkd_mpk;
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
     let sign = |n, t| sign_passkey_tx_for_chain(CHAIN, caller, "holder", n, t, Some(&sk), None);
-    let ct = pq_vetkd_encrypt(
+    let ct = pq_tkd_encrypt(
         master,
-        &compute_kernel_vetkd_scope("dmsg-vault"),
+        &compute_kernel_tkd_scope("dmsg-vault"),
         &format!("{caller}:live"),
         b"live worker",
         &mut rng,
@@ -677,7 +677,7 @@ fn exercise(signing: bool) {
             "/rpc/threshold",
             &Command {
                 call_id,
-                action: Action::AuthorizeVetKdAttempt {
+                action: Action::AuthorizeTkdAttempt {
                     signers: participants.clone(),
                     votes: permits,
                 },
@@ -694,9 +694,9 @@ fn exercise(signing: bool) {
                 let attempt = entry.derivation.as_ref()?;
                 assert_eq!(attempt.use_index, call_id);
                 assert_eq!(entry.self_test.is_some(), call_id == 1);
-                let digest = Id::new(hash("VetKdDecision", attempt).unwrap());
+                let digest = Id::new(hash("TkdDecision", attempt).unwrap());
                 assert_eq!(*d.get_or_insert(digest), digest);
-                let si = rta_core::pq_vetkd::protocol::ShareInput::from_call(&call, attempt)
+                let si = rta_core::pq_tkd::protocol::ShareInput::from_call(&call, attempt)
                     .expect("ShareInput::from_call");
                 meta = Some((si.scope, si.identity));
             }
@@ -715,7 +715,7 @@ fn exercise(signing: bool) {
                     )
                 })
                 .collect();
-            rta_node::worker_rpc::drive_distributed_vetkd_derive_on_pipes(
+            rta_node::worker_rpc::drive_distributed_tkd_derive_on_pipes(
                 &mut pipes,
                 call_id,
                 decision,
@@ -734,7 +734,7 @@ fn exercise(signing: bool) {
             ));
             let Reply::Refused { reason } = request(
                 &mut workers[0],
-                &Job::VetKdSampleGBegin { call_id, decision },
+                &Job::TkdSampleGBegin { call_id, decision },
             ) else {
                 panic!("reused sid in SampleGBegin")
             };
@@ -774,7 +774,7 @@ fn exercise(signing: bool) {
         assert_eq!(receipt.witnesses.len(), 9);
         let deliver = Command {
             call_id,
-            action: Action::DeliverVetKdReceipt {
+            action: Action::DeliverTkdReceipt {
                 derivation: receipt,
             },
         };
@@ -793,11 +793,11 @@ fn exercise(signing: bool) {
             Receipt::CommitteeTestPassed { .. } if call_id == 1 => {
                 assert!(fetch(&rpc[0], "/rpc/threshold", &bytes(&begin)).is_none());
             }
-            Receipt::VetKdDerived {
+            Receipt::TkdDerived {
                 aggregated_share, ..
             } if call_id == 2 => {
                 assert_eq!(
-                    client_decrypt_with_vetkd_share(master, &tsk, &ct, &aggregated_share).unwrap(),
+                    client_decrypt_with_tkd_share(master, &tsk, &ct, &aggregated_share).unwrap(),
                     b"live worker"
                 );
             }

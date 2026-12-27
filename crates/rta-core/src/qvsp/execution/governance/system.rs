@@ -259,7 +259,7 @@ impl Execution<'_, '_> {
                     expires_ms: add(now, *mandate_ttl_ms)?,
                     rotation: [0; 32].into(),
                     consumed: false,
-                    endorsed: *key_slot != Slot::VetKd,
+                    endorsed: *key_slot != Slot::Tkd,
                 };
                 self.system_write(g, MANDATES, &key, &m, writes)?;
             }
@@ -318,7 +318,7 @@ impl Execution<'_, '_> {
                 }
                 let k = target.key()?;
                 if let Some(policy) = policy {
-                    if policy.veto.is_some() || policy.vetkd_read_guard.is_some() {
+                    if policy.veto.is_some() || policy.tkd_read_guard.is_some() {
                         return Err("invalid bulletin policy".into());
                     }
                     let old_bond = match self.rows.get(&k) {

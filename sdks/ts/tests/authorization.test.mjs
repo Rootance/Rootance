@@ -17,10 +17,10 @@ const fixture = () => {
   const callback = server.issue(request, "subject", 0);
   return { client, server, request, callback };
 };
-test("PQ-II public vectors, including ML-DSA public keys", async () => {
+test("PQ-Auth public vectors, including ML-DSA public keys", async () => {
   assert.deepEqual(
     await vectors(),
-    JSON.parse(readFileSync(new URL("../../pqii-vectors.json", import.meta.url))),
+    JSON.parse(readFileSync(new URL("../../pq-auth-vectors.json", import.meta.url))),
   );
   assert.throws(() => prfOutput({ getClientExtensionResults: () => ({}) }), /PRF unavailable/);
 });
@@ -116,7 +116,7 @@ test("canonical delegation matches Rust", async () => {
       .update(new Uint8Array(33))
       .update(cred)
       .digest("hex"),
-    "ae4f1aabb27ada373d653ceb8a68070c6e30961547bbdcc21e7ac450602ba176",
+    "37231b5c87d9b55e40c3d16e9c2cd29b4a60b6e9a176a5b818cf57e69088d17a",
   );
   const req = {
     sessionAlg: -49,
@@ -129,7 +129,7 @@ test("canonical delegation matches Rust", async () => {
     createHash("sha256")
       .update(delegation(ctx, site, req))
       .digest("hex"),
-    "af0589bc135a84e4b78871eda7acade837355b7a7d9ea40a10e3d73be8a26793",
+    "175ac735d02a779ff9fdf099d6e66042f72e39a36e93ce360cc60ea7d29215dd",
   );
   assert.throws(() => delegation(ctx, site, { ...req, expires: 28811 }));
   assert.throws(() => delegation(ctx, site, { ...req, sessionPublicKey: site.publicKey }));

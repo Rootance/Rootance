@@ -18,7 +18,7 @@ fn public_transport_cold_and_cached_derivation() {
     assert!(hit * 100 < cold, "cache hit {hit:?} vs cold {cold:?}");
     let (again, _) = derive();
     assert!(Arc::ptr_eq(&pk.b_tpk_packed, &again.b_tpk_packed));
-    rta_core::pq_vetkd::verify_transport_keypair(&pk, &sk).unwrap();
+    rta_core::pq_tkd::verify_transport_keypair(&pk, &sk).unwrap();
 }
 
 #[test]
@@ -29,13 +29,13 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
     let (payer, _, _) =
         register_pq_account(&mut chain, &mut rng, "payer", 20 * MICRO_QTN, 5 * MICRO_QTN);
     chain.pending_system_ops.clear();
-    let scope = VetKdIdentityScope::TimeLockUnixSec {
+    let scope = TkdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: 1,
     }
     .canonical_scope_for_chain(&chain.chain_id);
     let id = DEFAULT_PUBLIC_TIMELOCK_IDENTITY;
     let (pk, sk) = derive_public_transport_keypair(&chain.chain_id, &scope, id);
-    let (parts, _) = derive_quorum_encrypted_vetkd_shares(
+    let (parts, _) = derive_quorum_encrypted_tkd_shares(
         &shares,
         &[1, 2],
         101,
@@ -47,8 +47,8 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
         &mut rng,
     )
     .unwrap();
-    let agg = aggregate_encrypted_vetkd_shares(&parts, 2).unwrap();
-    let packed = client_recover_and_verify_identity_key(&chain.vetkd_mpk, &sk, &scope, id, &agg)
+    let agg = aggregate_encrypted_tkd_shares(&parts, 2).unwrap();
+    let packed = client_recover_and_verify_identity_key(&chain.tkd_mpk, &sk, &scope, id, &agg)
         .unwrap()
         .to_compact_cbor_bytes()
         .unwrap();
@@ -124,9 +124,9 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
 #[test]
 fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     use fips204::traits::Signer;
-    use rta_core::pq_vetkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
-    use rta_core::pq_vetkd::run_pq_vetkd_dkg_with_rho;
-    use rta_core::state_delta::{timelock_utc_key_scoped_state_key, VetKdMasterRecord};
+    use rta_core::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_rho;
+    use rta_core::state_delta::{timelock_utc_key_scoped_state_key, TkdMasterRecord};
 
     let (mut chain, mut rng, k0_shares) = headless_chain_with_shares(0x71E1_0C4B);
     let unlock_secs = 1_800_000_000u64; // 2027-01-15 UTC (inside 2027..2057 UtcLong)
@@ -138,15 +138,15 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
 
     let (l2_seeds, _) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
 
-    // Derive K_1 sharing `rho_a = chain.vetkd_mpk.rho_a` for 30-year tiered `UtcLong`.
+    // Derive K_1 sharing `rho_a = chain.tkd_mpk.rho_a` for 30-year tiered `UtcLong`.
     let prf = setup_pairwise_prf_network(4, &mut rng);
-    let (k1_mpk, k1_shares) = run_pq_vetkd_dkg_with_rho(
+    let (k1_mpk, k1_shares) = run_pq_tkd_dkg_with_rho(
         1,
         3,
         &[1, 2, 3, 4],
         4,
         &prf,
-        *chain.vetkd_mpk.rho_a,
+        *chain.tkd_mpk.rho_a,
         &mut rng,
     )
     .unwrap();
@@ -168,7 +168,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         .map(|(i, j)| {
             (
                 (i, j),
-                rta_core::pq_vetkd::protocol::epoch_pair_commitment(
+                rta_core::pq_tkd::protocol::epoch_pair_commitment(
                     &chain.chain_id,
                     &k1_id,
                     1,
@@ -181,7 +181,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
             )
         })
         .collect();
-    let k1_rec = VetKdMasterRecord {
+    let k1_rec = TkdMasterRecord {
         master_key_id: ByteArray::new(k1_id),
         generation: 1,
         purpose: k1_purpose,
@@ -200,14 +200,14 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         plan_id: ByteArray::new([0xAA; 32]),
     };
     let ready_digest =
-        Chain::vetkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
+        Chain::tkd_master_readiness_digest(&chain.chain_id, &k1_rec).unwrap();
     let mut ready_sigs = BTreeMap::new();
     for nid in [1u32, 2, 3, 4] {
         let (_, sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&nid]);
         ready_sigs.insert(
             nid,
             ByteBuf::from(
-                sk.try_sign(&ready_digest, b"QTN-VETKD-MASTER-READY-SIG-V1")
+                sk.try_sign(&ready_digest, b"QTN-TKD-MASTER-READY-SIG-V1")
                     .unwrap()
                     .to_vec(),
             ),
@@ -217,7 +217,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     let pre_snap = chain.export_ledger_snapshot();
     let mut blocks = Vec::new();
     chain
-        .apply_system_op(SystemOp::RegisterVetKdMaster {
+        .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: k1_rec,
             readiness_signatures: ready_sigs,
         })
@@ -229,18 +229,18 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     );
 
     // Encrypt two distinct plaintexts to the SAME `unlock_secs`, one under K0 and one under K1.
-    let scope = VetKdIdentityScope::TimeLockUnixSec {
+    let scope = TkdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: unlock_secs,
     };
     let canister_scope = scope.canonical_scope_for_chain(&chain.chain_id);
-    let ct_k0 = pq_vetkd_encrypt(
-        &chain.vetkd_mpk,
+    let ct_k0 = pq_tkd_encrypt(
+        &chain.tkd_mpk,
         &canister_scope,
         DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
         b"legacy-k0-secret",
         &mut rng,
     );
-    let ct_k1 = pq_vetkd_encrypt(
+    let ct_k1 = pq_tkd_encrypt(
         &k1_mpk,
         &canister_scope,
         DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
@@ -254,12 +254,12 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         &canister_scope,
         DEFAULT_PUBLIC_TIMELOCK_IDENTITY,
     );
-    let derive_packed = |mpk: &rta_core::pq_vetkd::VetKdIbeMasterPublicKeyV3,
-                         shares: &BTreeMap<u32, rta_core::pq_vetkd::ReplicaVetKdShare>,
+    let derive_packed = |mpk: &rta_core::pq_tkd::TkdIbeMasterPublicKeyV3,
+                         shares: &BTreeMap<u32, rta_core::pq_tkd::ReplicaTkdShare>,
                          signers: &[u32],
                          sid: u64,
                          r: &mut ChaCha20Rng| {
-        let (enc_shares, _) = derive_quorum_encrypted_vetkd_shares(
+        let (enc_shares, _) = derive_quorum_encrypted_tkd_shares(
             shares,
             signers,
             sid,
@@ -271,7 +271,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
             r,
         )
         .unwrap();
-        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, signers.len()).unwrap();
+        let agg = aggregate_encrypted_tkd_shares(&enc_shares, signers.len()).unwrap();
         let sk = client_recover_and_verify_identity_key(
             mpk,
             &tsk,
@@ -282,13 +282,13 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         .unwrap();
         ByteBuf::from(sk.to_compact_cbor_bytes().unwrap())
     };
-    let packed_k0 = derive_packed(&chain.vetkd_mpk, &k0_shares, &[1, 2], 101, &mut rng);
+    let packed_k0 = derive_packed(&chain.tkd_mpk, &k0_shares, &[1, 2], 101, &mut rng);
     let packed_k1 = derive_packed(&k1_mpk, &k1_shares, &[1, 2, 3], 102, &mut rng);
 
     let archive_h = chain.next_block_height().unwrap();
     let archive_ts = chain.last_block_timestamp_ms + 2_000;
     // Guardrail: legacy K0 archive MUST use `master_key_id: None`, never `Some(k0_id)`.
-    let k0_id = chain.vetkd_mpk.master_key_id().unwrap();
+    let k0_id = chain.tkd_mpk.master_key_id().unwrap();
     assert_eq!(
         chain
             .apply_system_op(SystemOp::ArchivePublicTimelockKey {
@@ -340,20 +340,20 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     assert_eq!(tl0.master_key_id, None);
     assert_eq!(tl1.master_key_id, Some(ByteArray::new(k1_id)));
     let rec_sk0 =
-        VetKdDerivedIdentityKeyV3::from_cbor_bytes(&chain.vetkd_mpk, &tl0.packed_sk_cbor).unwrap();
+        TkdDerivedIdentityKeyV3::from_cbor_bytes(&chain.tkd_mpk, &tl0.packed_sk_cbor).unwrap();
     let rec_sk1 =
-        VetKdDerivedIdentityKeyV3::from_cbor_bytes(&k1_mpk, &tl1.packed_sk_cbor).unwrap();
+        TkdDerivedIdentityKeyV3::from_cbor_bytes(&k1_mpk, &tl1.packed_sk_cbor).unwrap();
     assert_eq!(
-        vetkd_ibe_decrypt(&chain.vetkd_mpk, &rec_sk0, &ct_k0).unwrap(),
+        tkd_ibe_decrypt(&chain.tkd_mpk, &rec_sk0, &ct_k0).unwrap(),
         b"legacy-k0-secret"
     );
     assert_eq!(
-        vetkd_ibe_decrypt(&k1_mpk, &rec_sk1, &ct_k1).unwrap(),
+        tkd_ibe_decrypt(&k1_mpk, &rec_sk1, &ct_k1).unwrap(),
         b"long-horizon-k1-secret"
     );
     // Cross-master decryption MUST fail!
-    assert!(vetkd_ibe_decrypt(&k1_mpk, &rec_sk1, &ct_k0).is_err());
-    assert!(vetkd_ibe_decrypt(&chain.vetkd_mpk, &rec_sk0, &ct_k1).is_err());
+    assert!(tkd_ibe_decrypt(&k1_mpk, &rec_sk1, &ct_k0).is_err());
+    assert!(tkd_ibe_decrypt(&chain.tkd_mpk, &rec_sk0, &ct_k1).is_err());
     assert!(k1_purpose.check_scope(&scope).is_ok());
 
     // Replay & cold restore verify bit-identical V8 roots.
@@ -387,5 +387,5 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
     assert!(restored
         .beacon_entries
         .contains_key(&timelock_utc_key_scoped_state_key(&k1_id, unlock_secs)));
-    assert!(restored.vetkd_masters.contains_key(&k1_id));
+    assert!(restored.tkd_masters.contains_key(&k1_id));
 }

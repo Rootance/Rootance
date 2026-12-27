@@ -26,11 +26,11 @@ use rta_core::{
     beacon_pke::BeaconBatchParams,
     chain_kernel::{derive_account_id, CosePasskeyAlg, MIN_L2_SIGNER_BOND_UQTN},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
-    mp12_mpc::{InteractiveObliviousSampleG, ObliviousSampleGStepOut, VetKdSampleGRoundMsg},
+    mp12_mpc::{InteractiveObliviousSampleG, ObliviousSampleGStepOut, TkdSampleGRoundMsg},
     p2p_node::sign_threshold_vote,
-    pq_vetkd::{protocol::Contribution, VETKD_DELTA_Z_PACKED_BYTES},
+    pq_tkd::{protocol::Contribution, TKD_DELTA_Z_PACKED_BYTES},
     state_delta::*,
-    threshold::{candidate, Id, Roster, TestGrant, TestTarget, VetKdAggregatedReceipt},
+    threshold::{candidate, Id, Roster, TestGrant, TestTarget, TkdAggregatedReceipt},
 };
 use rta_core::{
     pki_chain::DAcmeReplicaAttestation as Attestation,
@@ -64,7 +64,7 @@ mod lifecycle;
 #[cfg(test)]
 pub(crate) mod maintenance_tests;
 mod pool;
-pub use pool::LOW_WATER as VETKD_LOW_WATER;
+pub use pool::LOW_WATER as TKD_LOW_WATER;
 pub(crate) mod sample_g;
 
 pub const MAX_BUNDLE: usize = 16 * 1024 * 1024;
@@ -127,7 +127,7 @@ pub enum Job {
         #[serde(default, skip_serializing_if = "is_zero_u32")]
         batch: u32,
     },
-    RunVetKdSampleG {
+    RunTkdSampleG {
         #[cbor(key = 25)]
         prepared: Option<Id>,
         #[cbor(key = 2)]
@@ -135,20 +135,20 @@ pub enum Job {
         #[cbor(key = 4)]
         decision: Id,
     },
-    VetKdSampleGBegin {
+    TkdSampleGBegin {
         #[cbor(key = 2)]
         call_id: u64,
         #[cbor(key = 4)]
         decision: Id,
     },
     /// Advances an active Oblivious Active-Secure `SampleG` session by one round (`R2-VK-01`, `V03`).
-    VetKdSampleGStep {
+    TkdSampleGStep {
         #[cbor(key = 2)]
         call_id: u64,
         #[cbor(key = 4)]
         decision: Id,
         #[cbor(key = 22)]
-        incoming: Vec<VetKdSampleGRoundMsg>,
+        incoming: Vec<TkdSampleGRoundMsg>,
     },
     Derive {
         #[cbor(key = 2)]
@@ -163,13 +163,13 @@ pub enum Job {
         #[cbor(key = 49)]
         delivery_anchor: Id,
         #[cbor(key = 50)]
-        share_input: rta_core::pq_vetkd::protocol::ShareInput,
+        share_input: rta_core::pq_tkd::protocol::ShareInput,
         #[cbor(key = 21)]
         delta_z_packed: ByteBuf,
     },
     /// Automatically loads the retained `(ShareInput, delta_z_packed)` request archived locally by
     /// the holder, generates/loads the post-delivery dispute STARK proof, and returns a canonical
-    /// `SystemPrimitivePayload::SubmitVetKdDisputeProof` CBOR payload ready for operator submission.
+    /// `SystemPrimitivePayload::SubmitTkdDisputeProof` CBOR payload ready for operator submission.
     ProveRetainedDeliveryAuto {
         #[cbor(key = 49)]
         delivery_anchor: Id,
@@ -241,7 +241,7 @@ pub enum Job {
         #[cbor(key = 10)]
         step: SigningStep,
     },
-    CloseVetKd {
+    CloseTkd {
         #[cbor(key = 2)]
         call_id: u64,
         #[cbor(key = 4)]
@@ -271,7 +271,7 @@ pub enum Job {
     },
     ReconcileRotation,
     Discard,
-    CancelVetKd {
+    CancelTkd {
         #[cbor(key = 2)]
         call_id: u64,
         #[cbor(key = 4)]
@@ -600,11 +600,11 @@ struct Session {
     staged_witness: Option<(u64, Id, u32, Id, Vec<Contribution>)>,
     staged_beacon_accept: Option<StagedBeaconAcceptState>,
     /// Concurrent Oblivious `SampleG` sessions keyed by `(call_id, decision)` (`V10`, cap `4`).
-    vetkd_sample_g: BTreeMap<(u64, Id), (std::time::Instant, u64, Id, InteractiveObliviousSampleG)>,
+    tkd_sample_g: BTreeMap<(u64, Id), (std::time::Instant, u64, Id, InteractiveObliviousSampleG)>,
     // One-shot reuse only for the very same call and pinned certified head.
-    vetkd_witness: Option<(u64, Id, VerifiedOrder)>,
+    tkd_witness: Option<(u64, Id, VerifiedOrder)>,
     /// Completed `SampleG` `(delta_z_digest, final_transcript_digest)` bindings ready for `Job::Derive`.
-    vetkd_ready_slots: BTreeMap<(u64, Id), ([u8; 32], [u8; 32])>,
+    tkd_ready_slots: BTreeMap<(u64, Id), ([u8; 32], [u8; 32])>,
 }
 impl Session {
     /// Clears all live cryptographic/protocol sessions. Post-rotation / post-retirement
@@ -635,7 +635,7 @@ impl Session {
             data.kem_dk.is_empty(),
             data.share_salt,
             data.offline.as_ref().map(|k| k.key_id),
-            data.vetkd_mp12_payload.is_some(),
+            data.tkd_mp12_payload.is_some(),
         )
     }
     /// Clears live protocol/derivation sessions while retaining master-independent `SampleG`
@@ -645,7 +645,7 @@ impl Session {
         data: &crate::signer_vault::SignerVaultData,
     ) {
         let mut kept = std::mem::take(&mut self.preparations);
-        if data.key_slot != Slot::VetKd || data.kem_dk.is_empty() {
+        if data.key_slot != Slot::Tkd || data.kem_dk.is_empty() {
             kept.clear();
         } else {
             kept.retain(|p| p.matches_epoch(data.epoch));
@@ -655,15 +655,15 @@ impl Session {
             ..Self::default()
         };
     }
-    fn cancel_vetkd(&mut self, key: (u64, Id)) {
-        self.vetkd_sample_g.remove(&key);
-        self.vetkd_ready_slots.remove(&key);
+    fn cancel_tkd(&mut self, key: (u64, Id)) {
+        self.tkd_sample_g.remove(&key);
+        self.tkd_ready_slots.remove(&key);
         if self
-            .vetkd_witness
+            .tkd_witness
             .as_ref()
             .is_some_and(|(c, d, _)| (*c, *d) == key)
         {
-            self.vetkd_witness = None;
+            self.tkd_witness = None;
         }
         if self
             .staged_witness
@@ -674,7 +674,7 @@ impl Session {
         }
     }
     fn reap<E: Context>(&mut self, v: &IsolatedSignerVault<E>) {
-        self.vetkd_sample_g
+        self.tkd_sample_g
             .retain(|_, (last, _, _, _)| last.elapsed() < Duration::from_secs(90));
         self.prep.retain(|(b, _), _| !v.closed(*b));
         if self.deferred.as_ref().is_some_and(|x| v.closed(x.0)) {
@@ -802,7 +802,7 @@ pub enum Reply {
     },
     Witness {
         #[cbor(key = 5)]
-        receipt: VetKdAggregatedReceipt,
+        receipt: TkdAggregatedReceipt,
     },
     Status {
         #[cbor(key = 1)]
@@ -862,7 +862,7 @@ pub enum Reply {
         #[cbor(key = 16)]
         accepted: u32,
     },
-    VetKdSampleGRound {
+    TkdSampleGRound {
         #[cbor(key = 1)]
         node: u32,
         #[cbor(key = 17)]
@@ -874,9 +874,9 @@ pub enum Reply {
         #[cbor(key = 20)]
         slot_id: u64,
         #[cbor(key = 24)]
-        msg: VetKdSampleGRoundMsg,
+        msg: TkdSampleGRoundMsg,
     },
-    VetKdSampleGDone {
+    TkdSampleGDone {
         #[cbor(key = 1)]
         node: u32,
         #[cbor(key = 23)]
@@ -926,7 +926,7 @@ pub struct WorkerNetwork {
     http: UpstreamKeepAlivePool,
     reports: std::sync::mpsc::SyncSender<HeadRequest>,
     genesis: GenesisTemplate,
-    dev_vetkd: Option<StoredKey>,
+    dev_tkd: Option<StoredKey>,
     scheme: MlDsa65SimplexScheme,
     validators: Vec<(MlDsa65PublicKey, SocketAddr)>,
     peers: BTreeMap<u32, Peer>,
@@ -940,9 +940,9 @@ pub struct WorkerNetwork {
 fn failed_begin_cancels_only_its_decision() {
     let decision = Id::new([7; 32]);
     let mut cancelled = false;
-    let result = drive_vetkd_rounds(17, decision, |job| match job {
-        Job::VetKdSampleGBegin { .. } => Err("peer exited".into()),
-        Job::CancelVetKd {
+    let result = drive_tkd_rounds(17, decision, |job| match job {
+        Job::TkdSampleGBegin { .. } => Err("peer exited".into()),
+        Job::CancelTkd {
             call_id,
             decision: d,
         } => {
@@ -954,13 +954,13 @@ fn failed_begin_cancels_only_its_decision() {
     });
     assert!(result.is_err() && cancelled);
     let mut live = Session::default();
-    live.vetkd_ready_slots
+    live.tkd_ready_slots
         .insert((17, decision), ([0; 32], [0; 32]));
-    live.vetkd_ready_slots
+    live.tkd_ready_slots
         .insert((18, decision), ([0; 32], [0; 32]));
-    live.cancel_vetkd((17, decision));
+    live.cancel_tkd((17, decision));
     assert_eq!(
-        live.vetkd_ready_slots.keys().copied().collect::<Vec<_>>(),
+        live.tkd_ready_slots.keys().copied().collect::<Vec<_>>(),
         vec![(18, decision)]
     );
 }
@@ -1014,14 +1014,14 @@ impl WorkerNetwork {
             .try_collect()
             .map_err(|_| "invalid validator set")?;
         let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), roster);
-        let (genesis, dev_vetkd) = if dev {
+        let (genesis, dev_tkd) = if dev {
             let verified = PublicGenesis::load_local_testnet(genesis, chain, keys)?;
             let document: PublicGenesis = decode(genesis, 8 * 1024 * 1024)?;
             let transcript = document
                 .dkg_transcripts
-                .get(&Slot::VetKd)
-                .ok_or("missing genesis vetKD transcript")?;
-            let key = StoredKey::dev_vetkd(&verified, *transcript)?;
+                .get(&Slot::Tkd)
+                .ok_or("missing genesis TKD transcript")?;
+            let key = StoredKey::dev_tkd(&verified, *transcript)?;
             (verified, Some(key))
         } else {
             (PublicGenesis::load(genesis, chain, keys)?, None)
@@ -1031,7 +1031,7 @@ impl WorkerNetwork {
             reports: head_readers(&http, validators.len())?,
             http,
             genesis,
-            dev_vetkd,
+            dev_tkd,
             scheme,
             validators,
             peers: BTreeMap::new(),
@@ -1049,27 +1049,27 @@ impl WorkerNetwork {
     }
 
     fn beacon_member<E: Context>(&self, v: &IsolatedSignerVault<E>) -> Result<&std::path::Path, String> {
-        if v.data.key_slot != Slot::VetKd {
-            return Err("ephemeral beacon shares live on vetKD workers".into());
+        if v.data.key_slot != Slot::Tkd {
+            return Err("ephemeral beacon shares live on TKD workers".into());
         }
         self.beacon_dir
             .as_deref()
             .ok_or_else(|| "worker has no beacon share directory".into())
     }
-    fn vetkd_key<'a, E: Context>(
+    fn tkd_key<'a, E: Context>(
         &'a self,
         v: &'a IsolatedSignerVault<E>,
     ) -> Result<&'a StoredKey, String> {
         if let Some(key) = v.data.offline.as_ref() {
             return Ok(key);
         }
-        let key = self.dev_vetkd.as_ref().ok_or("missing stored committee")?;
+        let key = self.dev_tkd.as_ref().ok_or("missing stored committee")?;
         if !self.dev
             || v.data.epoch != 1
-            || v.data.key_slot != Slot::VetKd
+            || v.data.key_slot != Slot::Tkd
             || key.commitments.get(&v.data.node_id).map(|c| **c) != Some(v.verified_commitment()?)
         {
-            return Err("wrong dev genesis vetKD opening".into());
+            return Err("wrong dev genesis TKD opening".into());
         }
         Ok(key)
     }
@@ -1135,7 +1135,7 @@ fn local_member(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rta_core::pq_vetkd::{AggregatedEncryptedVetKdShare, VetKdAnchorSlotOpeningV3};
+    use rta_core::pq_tkd::{AggregatedEncryptedTkdShare, TkdAnchorSlotOpeningV3};
     use serde_bytes::ByteArray;
 
     #[test]
@@ -1208,7 +1208,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("qtn-beacon-compact-retry-{}", std::process::id()));
         let member =
-            SignerVaultData::generate_fresh_vetkd(1, 1, Zeroizing::new(vec![]), BTreeMap::new());
+            SignerVaultData::generate_fresh_tkd(1, 1, Zeroizing::new(vec![]), BTreeMap::new());
         let (old_root, _) = verified_test_dealing(chain, &member)()
             .finish(chain, &member, &dir)
             .unwrap();
@@ -1299,7 +1299,7 @@ mod tests {
     fn realistic_full_size_contribution(node: u32) -> Contribution {
         Contribution {
             node,
-            output: AggregatedEncryptedVetKdShare {
+            output: AggregatedEncryptedTkdShare {
                 u_sum_packed: ByteBuf::from(vec![0x11; 8 * 960]),
                 v_sum_packed: ByteBuf::from(vec![0x22; 84 * 960]),
                 share_count: 1,
@@ -1310,9 +1310,9 @@ mod tests {
                 ByteArray::new([0x03; 32]),
             ],
             // Exercise the full protocol allowance for a dispute proof.
-            proof: ByteBuf::from(vec![node as u8; rta_core::pq_vetkd::MAX_VETKD_STARK_PROOF_BYTES]),
+            proof: ByteBuf::from(vec![node as u8; rta_core::pq_tkd::MAX_TKD_STARK_PROOF_BYTES]),
             signature: ByteBuf::from(vec![0x5A; 3_400]),
-            anchor_opening: VetKdAnchorSlotOpeningV3 {
+            anchor_opening: TkdAnchorSlotOpeningV3 {
                 yr_packed: ByteBuf::from(vec![0x33; 172_800]),
                 zr_packed: ByteBuf::from(vec![0x44; 172_800]),
                 epoch_pad_commitment: ByteArray::new([0x04; 32]),
@@ -1329,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn nine_of_thirteen_vetkd_contributions_round_trip_both_streamed_and_framed() {
+    fn nine_of_thirteen_tkd_contributions_round_trip_both_streamed_and_framed() {
         let shares: Vec<Contribution> = (1..=9).map(realistic_full_size_contribution).collect();
         let decision = Id::new([0xAB; 32]);
 
@@ -1341,7 +1341,7 @@ mod tests {
         };
         let mut wire = Vec::new();
         write_frame(&mut wire, &full_job).expect("9-share Job::Witness must fit MAX_JOB");
-        assert!(wire.len() > 9 * rta_core::pq_vetkd::MAX_VETKD_STARK_PROOF_BYTES);
+        assert!(wire.len() > 9 * rta_core::pq_tkd::MAX_TKD_STARK_PROOF_BYTES);
         let mut cursor = std::io::Cursor::new(wire);
         let raw = read_frame(&mut cursor).unwrap().unwrap();
         let decoded: Job = decode(&raw, MAX_JOB).unwrap();
@@ -1376,7 +1376,7 @@ mod tests {
             loop {
                 let frame = read_frame(&mut worker_sock).unwrap().unwrap();
                 assert!(
-                    frame.len() < rta_core::pq_vetkd::MAX_VETKD_STARK_PROOF_BYTES + 512 * 1024,
+                    frame.len() < rta_core::pq_tkd::MAX_TKD_STARK_PROOF_BYTES + 512 * 1024,
                     "frame exceeds the proof plus public input allowance: {} B",
                     frame.len()
                 );
@@ -1485,9 +1485,9 @@ mod tests {
                 signed_genesis: true,
                 crls: BTreeMap::new(),
                 ceremonies: BTreeMap::new(),
-                vetkd_epoch_used: BTreeMap::new(),
-                vetkd_epoch_capacity: BTreeMap::new(),
-                vetkd_policy: None,
+                tkd_epoch_used: BTreeMap::new(),
+                tkd_epoch_capacity: BTreeMap::new(),
+                tkd_policy: None,
             },
             next_bundle_id: 1,
             clock_genesis_unix_ms: 0,
@@ -1504,7 +1504,7 @@ mod tests {
             frozen_beacon: None,
             seeded_beacon_round: None,
         };
-        assert!(!WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, None).unwrap());
+        assert!(!WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::Tkd, 1, 1, &g, None).unwrap());
 
         let batch = BeaconPkBatchRecord {
             manifest: BeaconPkBatchManifest {
@@ -1532,16 +1532,16 @@ mod tests {
         g.active_beacon_batch_id = Some(4);
         g.seeded_beacon_round = Some((4, 12));
         assert!(
-            WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, Some(&batch))
+            WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::Tkd, 1, 1, &g, Some(&batch))
                 .unwrap()
         );
-        // Non-member, already-rotated epoch-2 worker, or non-VetKd slot is NOT locked.
+        // Non-member, already-rotated epoch-2 worker, or non-Tkd slot is NOT locked.
         assert!(
-            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 4, &g, Some(&batch))
+            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::Tkd, 1, 4, &g, Some(&batch))
                 .unwrap()
         );
         assert!(
-            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 2, 1, &g, Some(&batch))
+            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::Tkd, 2, 1, &g, Some(&batch))
                 .unwrap()
         );
         assert!(
@@ -1550,44 +1550,44 @@ mod tests {
         );
         // Missing batch proof when a seeded round is active MUST fail closed.
         assert!(
-            WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, None).is_err()
+            WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::Tkd, 1, 1, &g, None).is_err()
         );
 
         // Once settled (`seeded_beacon_round == None && frozen_beacon == None`), rotation unblocks.
         g.seeded_beacon_round = None;
         g.frozen_beacon = None;
         assert!(
-            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::VetKd, 1, 1, &g, Some(&batch))
+            !WorkerNetwork::beacon_batch_locks_outgoing_epoch(Slot::Tkd, 1, 1, &g, Some(&batch))
                 .unwrap()
         );
 
         // `P2-6`: `Session::clear_active_sessions` clears active protocol sessions (e.g. ready
         // slots, staged beacon acceptance); post-rotation dispute unlinks live durably in `vault_meta`.
         let mut sess = Session::default();
-        sess.vetkd_ready_slots
+        sess.tkd_ready_slots
             .insert((7, Id::new([0x11; 32])), ([0x22; 32], [0x33; 32]));
         sess.clear_active_sessions();
-        assert!(sess.vetkd_ready_slots.is_empty());
+        assert!(sess.tkd_ready_slots.is_empty());
 
         // Same-epoch scoped master import/retirement clears active protocol sessions while
         // preserving current-epoch master-independent `SampleG` preparations.
         let mut vault_data = crate::signer_vault::SignerVaultData::generate_fresh(
             1,
-            Slot::VetKd,
+            Slot::Tkd,
             2,
             vec![],
             vec![],
             BTreeMap::new(),
         );
         let mut sess = Session::default();
-        sess.vetkd_ready_slots
+        sess.tkd_ready_slots
             .insert((9, Id::new([0x44; 32])), ([0x55; 32], [0x66; 32]));
         sess.preparations
             .push_back(sample_g::Preparation::stub_inflight_for_test(1, 10));
         sess.preparations
             .push_back(sample_g::Preparation::stub_inflight_for_test(2, 11));
         sess.clear_active_sessions_preserving_epoch_preparations(&vault_data);
-        assert!(sess.vetkd_ready_slots.is_empty());
+        assert!(sess.tkd_ready_slots.is_empty());
         assert_eq!(sess.preparations.len(), 1);
         assert!(sess.preparations[0].matches_epoch(2));
 

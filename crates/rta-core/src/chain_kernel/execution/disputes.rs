@@ -119,7 +119,7 @@ impl Chain {
                 nonce_commitments,
                 signed_bundles,
             } => {
-                if matches!(key_slot, ThresholdKeySlot::VetKd) {
+                if matches!(key_slot, ThresholdKeySlot::Tkd) {
                     return Err(
                         "SIGNING_DISPUTE_REJECTED: SignDisputeAir applies only to ML-DSA-65 slots"
                             .into(),

@@ -7,7 +7,7 @@
 
 [简体中文](README.zh-CN.md) · [Website](https://rootance.org) · [Quickstart](#quickstart) · [Whitepaper](docs/whitepaper.md) · [User guide](docs/user-guide.md) · [API reference](docs/api-reference.md)
 
-**Rootance** is an open-source decentralized root-of-trust network written in Rust — *building a decentralized root of trust for the digital world.* It provides a post-quantum certificate authority (CA), Merkle Tree Certificates (MTC), consensus-anchored trusted time, and a threshold key derivation service (`PQ-vetKD`). Independent operators hold key shares, and clients verify requests, authorizations, and receipts offline against cryptographic proofs.
+**Rootance** is an open-source decentralized root-of-trust network written in Rust — *building a decentralized root of trust for the digital world.* It provides a post-quantum certificate authority (CA), Merkle Tree Certificates (MTC), consensus-anchored trusted time, and a threshold key derivation service (`PQ-TKD`). Independent operators hold key shares, and clients verify requests, authorizations, and receipts offline against cryptographic proofs.
 
 For example, a deployment tool can encrypt a bootstrap secret for a domain before the server comes online. Once the operator proves control of that domain, a threshold committee delivers encrypted key shares. The recipient recovers the key locally and decrypts offline.
 
@@ -20,9 +20,9 @@ For example, a deployment tool can encrypt a bootstrap secret for a domain befor
 | --- | --- |
 | [Automate certificate issuance](docs/user-guide.md#4-acme-v2-certificate-automation) | Request X.509 and MTC certificates over ACME v2. Track A is restricted to TLS servers. Track B supports mutual TLS and agent identities. Revocation uses a dedicated priority path and is never blocked by rate limits. |
 | [Verify a Merkle Tree Certificate (MTC)](docs/merkle-tree-certificates.md) | Check an inclusion proof against a cosigned checkpoint or a previously trusted landmark. Export the evidence for sub-kilobyte offline verification. |
-| [Encrypt for an identity](docs/pq-vetkd.md) | Use the master public key to encrypt offline. `PQ-vetKD` controls who can obtain a decryption key for an account or verified identity. |
+| [Encrypt for an identity](docs/pq-tkd.md) | Use the master public key to encrypt offline. `PQ-TKD` controls who can obtain a decryption key for an account or verified identity. |
 | [Can a node operator steal the master key?](docs/master-key-custody-explained.md) | Plain-language guide to dealerless threshold custody, 4-layer signer vaults, proactive resharing, insider attack scenarios, and honest security boundaries. |
-| [PQ-vetKD research](docs/research/pq-vetkd/README.md) · [Chinese paper](docs/research/pq-vetkd/paper.zh-CN.md) | Reproduce honest-decryption vectors, cross-epoch delivery, dedicated Beacon settlement, and the measured costs of offline IBE, WAL recovery, and slot expiry. |
+| [PQ-TKD research](docs/research/pq-tkd/README.md) · [Chinese paper](docs/research/pq-tkd/paper.zh-CN.md) | Reproduce honest-decryption vectors, cross-epoch delivery, dedicated Beacon settlement, and the measured costs of offline IBE, WAL recovery, and slot expiry. |
 | [Use consensus time and randomness](docs/trusted-time-and-randomness-beacon.md) | Timestamp a file digest, schedule public decryption at a UTC time, or verify a post-quantum randomness beacon. |
 | [Verify ledger state](docs/merkle-tree-blocks.md) | A light client checks a record against a finalized block. Merkle Tree Blocks (MTB) let it verify historical headers against a cached landmark. |
 
@@ -66,7 +66,7 @@ This demo trusts the simulator you started. For a remote network, obtain the con
 
 For deployment, start with the [multi-node architecture](docs/multi-node-architecture-rfc.md) and [signer setup](docs/threshold-protocol-21.md#issuer-driver). Use fresh storage for incompatible development builds. Keep each signer vault paired with its own journal. Each committee must pass a self-test and have the result finalized on-chain before serving requests. Full cross-host acceptance is still pending.
 
-The ephemeral beacon driver uses joint custody. Dealing requires local pipes to the whole roster and every member's signed acceptance and masked check. A quorum then signs the manifest and reveals each round. Master handover requires both committees and a public test for each key. MP12 key generation and replenishment verify masked opening proofs offline. Read the [offline MPC collusion and share verification limits](docs/pq-vetkd.md) before deployment.
+The ephemeral beacon driver uses joint custody. Dealing requires local pipes to the whole roster and every member's signed acceptance and masked check. A quorum then signs the manifest and reveals each round. Master handover requires both committees and a public test for each key. MP12 key generation and replenishment verify masked opening proofs offline. Read the [offline MPC collusion and share verification limits](docs/pq-tkd.md) before deployment.
 
 ## Repository guide
 

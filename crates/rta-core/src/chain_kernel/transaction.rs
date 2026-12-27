@@ -2,16 +2,16 @@
 
 use super::*;
 
-/// Optional algebraic fault proof for [`SystemPrimitivePayload::FinalizeVetKdChallenge`] (`V05`):
-/// proves on-chain that a delivered `PQ-vetKD` aggregate fails key recovery under the order's
+/// Optional algebraic fault proof for [`SystemPrimitivePayload::FinalizeTkdChallenge`] (`V05`):
+/// proves on-chain that a delivered `PQ-TKD` aggregate fails key recovery under the order's
 /// committed Ring-LWE transport public key `tpk`, entitling `debited_account` to a `received_gas`
 /// refund when all signers stayed silent (while never penalizing silence on signer stake).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdInvalidDeliveryProof {
+pub struct TkdInvalidDeliveryProof {
     #[cbor(key = 1)]
-    pub share_input: crate::pq_vetkd::protocol::ShareInput,
+    pub share_input: crate::pq_tkd::protocol::ShareInput,
     #[cbor(key = 2)]
-    pub delivered_aggregate: AggregatedEncryptedVetKdShare,
+    pub delivered_aggregate: AggregatedEncryptedTkdShare,
     #[cbor(key = 3)]
     pub tsk_cbor: ByteBuf,
 }
@@ -167,32 +167,32 @@ pub enum SystemPrimitivePayload {
     ClaimUnbonded,
     /// Withdraws the caller's pending staking rewards (validator + L2 signer pools) to liquid `QTN`.
     ClaimStakingRewards,
-    /// Invokes `sys::pq_vetkd_derive` scoped to `"sys:vetkd::dmsg-vault"` (requires valid ZK proof).
+    /// Invokes `sys::pq_tkd_derive` scoped to `"sys:tkd::dmsg-vault"` (requires valid ZK proof).
     CallAppVaultDerive {
         #[cbor(key = 16)]
         identity_suffix: String,
         #[cbor(key = 17)]
-        ciphertext: PqVetKdCiphertext,
+        ciphertext: PqTkdCiphertext,
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
     },
-    /// Invokes `sys::pq_vetkd_derive` scoped to `"sys:vetkd::timelock-seal"` if `height >= unlock_height`.
+    /// Invokes `sys::pq_tkd_derive` scoped to `"sys:tkd::timelock-seal"` if `height >= unlock_height`.
     CallTimelockDerive {
         #[cbor(key = 19)]
         unlock_height: u64,
         #[cbor(key = 17)]
-        ciphertext: PqVetKdCiphertext,
+        ciphertext: PqTkdCiphertext,
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
     },
-    /// Ciphertext-free Module-MP12 offline `PQ-vetKD` V3 identity-key extraction across all three
-    /// [`VetKdIdentityScope`] authorization models (`AccountPrivate`, `VerifiedDomain`, `TimeLock`).
-    DeriveVetKdIdentityKey {
+    /// Ciphertext-free Module-MP12 offline `PQ-TKD` V3 identity-key extraction across all three
+    /// [`TkdIdentityScope`] authorization models (`AccountPrivate`, `VerifiedDomain`, `TimeLock`).
+    DeriveTkdIdentityKey {
         #[cbor(key = 147)]
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         app_read_deps: Vec<ByteArray<32>>,
         #[cbor(key = 80)]
-        scope: VetKdIdentityScope,
+        scope: TkdIdentityScope,
         #[cbor(key = 81)]
         sub_identity: String,
         #[cbor(key = 18)]
@@ -284,7 +284,7 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 38)]
         endpoint_hint: String,
     },
-    /// Proposes a committee rotation (`t-of-n -> t'-of-n'`) for `key_slot` (`Root`, `Ica`, `VetKd`),
+    /// Proposes a committee rotation (`t-of-n -> t'-of-n'`) for `key_slot` (`Root`, `Ica`, `Tkd`),
     /// entering Phase 1 (`Dealing`). Caller must be an active member of the current committee.
     ProposeCommitteeRotation {
         #[cbor(key = 69)]
@@ -457,11 +457,11 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 83)]
         beacon_round: u64,
         #[cbor(key = 17)]
-        ciphertext: PqVetKdCiphertext,
+        ciphertext: PqTkdCiphertext,
     },
-    /// Quorum-authorized online replenishment of the active `PQ-vetKD` epoch's offline perturbation
+    /// Quorum-authorized online replenishment of the active `PQ-TKD` epoch's offline perturbation
     /// pool capacity and refreshed member anchor commitments (`R2-VK-03`, `V04`).
-    ReplenishVetKdPerturbationPool {
+    ReplenishTkdPerturbationPool {
         #[cbor(key = 84)]
         epoch: u64,
         #[cbor(key = 85)]
@@ -471,32 +471,32 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 87)]
         votes: crate::threshold::Votes,
     },
-    /// Opens a post-delivery optimistic `PQ-vetKD` challenge without exposing private `tsk` (`V05`).
-    ChallengeDeliveredVetKd {
+    /// Opens a post-delivery optimistic `PQ-TKD` challenge without exposing private `tsk` (`V05`).
+    ChallengeDeliveredTkd {
         #[cbor(key = 88)]
         delivery_anchor: crate::threshold::Id,
     },
-    /// Submits a signer's deterministic `VetKdExtractShareAir` dispute STARK proof answering an
+    /// Submits a signer's deterministic `TkdExtractShareAir` dispute STARK proof answering an
     /// open post-delivery challenge (`V05`): valid proof matching the delivered `output_digest`
     /// exonerates the signer; invalid or equivocated proof slashes the signer and refunds
     /// `paid_gas` into `debited_account.received_gas`.
-    SubmitVetKdDisputeProof {
+    SubmitTkdDisputeProof {
         #[cbor(key = 88)]
         delivery_anchor: crate::threshold::Id,
         #[cbor(key = 89)]
-        share_input: crate::pq_vetkd::protocol::ShareInput,
+        share_input: crate::pq_tkd::protocol::ShareInput,
         #[cbor(key = 90)]
-        contribution: crate::pq_vetkd::protocol::Contribution,
+        contribution: crate::pq_tkd::protocol::Contribution,
     },
-    /// Closes an expired post-delivery `PQ-vetKD` challenge without penalizing silence (`V05`),
-    /// optionally verifying an algebraic [`VetKdInvalidDeliveryProof`] to refund `paid_gas` into
+    /// Closes an expired post-delivery `PQ-TKD` challenge without penalizing silence (`V05`),
+    /// optionally verifying an algebraic [`TkdInvalidDeliveryProof`] to refund `paid_gas` into
     /// `debited_account.received_gas` when no signer answered.
-    FinalizeVetKdChallenge {
+    FinalizeTkdChallenge {
         #[cbor(key = 88)]
         delivery_anchor: crate::threshold::Id,
         #[cbor(key = 92)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        refund_proof: Option<VetKdInvalidDeliveryProof>,
+        refund_proof: Option<TkdInvalidDeliveryProof>,
     },
     /// Anchors a 32-byte digest into `NS_BEACON` bound to the executing finalized block's BFT
     /// height, millisecond timestamp, and beacons (`1 Gas`, multi-host PQ TSA — `R2-TB-06`, `B11`).
@@ -506,22 +506,22 @@ pub enum SystemPrimitivePayload {
     },
     /// Compact, key-bound Protocol 21 input. No detached dACME witnesses:
     /// domains must already have a qualifying on-chain ownership record.
-    DeriveVetKdByKey {
+    DeriveTkdByKey {
         #[cbor(key = 147)]
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         app_read_deps: Vec<ByteArray<32>>,
         #[cbor(key = 93)]
         master_key_id: ByteArray<32>,
         #[cbor(key = 80)]
-        scope: VetKdIdentityScope,
+        scope: TkdIdentityScope,
         #[cbor(key = 81)]
         sub_identity: String,
         #[cbor(key = 94)]
-        transport: crate::pq_vetkd::TransportKeyRef,
+        transport: crate::pq_tkd::TransportKeyRef,
     },
     /// Registers or renews an `84.5 KiB` Ring-LWE transport public key into `NS_TPK`
     /// (`50 Gas × periods`, `periods` in `1..=12`, global cap `1,024`, per-account cap `16`).
-    RegisterVetKdTransportKey {
+    RegisterTkdTransportKey {
         #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
         #[cbor(key = 151)]
@@ -529,7 +529,7 @@ pub enum SystemPrimitivePayload {
     },
     /// Pre-reserves one 5-attempt slot into `MasterBudget.targeted` (`10 Gas × periods`,
     /// `periods` in `1..=36`, up to `8` slots per `(K, sender)` and at most half of `F` or `R`).
-    ReserveVetKdUse {
+    ReserveTkdUse {
         #[cbor(key = 93)]
         master_key_id: ByteArray<32>,
         #[cbor(key = 150)]
@@ -554,7 +554,7 @@ pub(super) fn hash_tpk(h: &mut Sha3_256, tpk: &PqTransportPublicKey) {
     hash_bytes(h, &tpk.b_tpk_packed);
 }
 
-pub(super) fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTransportPublicKey) {
+pub(super) fn hash_tkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqTkdCiphertext, tpk: &PqTransportPublicKey) {
     sha3::Digest::update(h, [ct.version]);
     hash_str(h, &ct.canister_scope);
     hash_str(h, &ct.identity);
@@ -661,7 +661,7 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             initial_bond_uqtn,
             initial_liquid_uqtn,
         ),
-        CanonicalTxPayload::DeriveVetKdIdentityKey {
+        CanonicalTxPayload::DeriveTkdIdentityKey {
             scope,
             sub_identity,
             tpk,
@@ -749,7 +749,7 @@ fn hash_derivation(
     h: &mut Sha3_256,
     chain: &str,
     deps: &[ByteArray<32>],
-    scope: &VetKdIdentityScope,
+    scope: &TkdIdentityScope,
     sub_identity: &str,
     tpk: &PqTransportPublicKey,
     dacme_attestations: impl ExactSizeIterator<Item = Hash256>,
@@ -767,9 +767,9 @@ fn hash_derivation(
         }
     }
     let mut writer = ScopeWriter(0, None);
-    let tag = crate::pq_vetkd::ScopeTag(scope);
+    let tag = crate::pq_tkd::ScopeTag(scope);
     // Preserve the original five scope vectors exactly.
-    let scope_chain = if matches!(scope, VetKdIdentityScope::AppStateGuarded { .. }) {
+    let scope_chain = if matches!(scope, TkdIdentityScope::AppStateGuarded { .. }) {
         chain
     } else {
         DEFAULT_CHAIN_ID
@@ -781,7 +781,7 @@ fn hash_derivation(
     std::fmt::write(&mut writer, args).unwrap();
     hash_str(
         h,
-        crate::pq_vetkd::normalize_vetkd_sub_identity(scope, sub_identity),
+        crate::pq_tkd::normalize_tkd_sub_identity(scope, sub_identity),
     );
     hash_tpk(h, tpk);
     sha3::Digest::update(h, (dacme_attestations.len() as u32).to_be_bytes());
@@ -1023,7 +1023,7 @@ fn signed_payload_digest(
         } => {
             sha3::Digest::update(&mut h, [0x05]);
             hash_str(&mut h, identity_suffix);
-            hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
+            hash_tkd_ct_and_tpk(&mut h, ciphertext, tpk);
         }
         SystemPrimitivePayload::CallTimelockDerive {
             unlock_height,
@@ -1032,9 +1032,9 @@ fn signed_payload_digest(
         } => {
             sha3::Digest::update(&mut h, [0x06]);
             sha3::Digest::update(&mut h, unlock_height.to_be_bytes());
-            hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
+            hash_tkd_ct_and_tpk(&mut h, ciphertext, tpk);
         }
-        SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
             scope,
             sub_identity,
             tpk,
@@ -1299,7 +1299,7 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, beacon_round.to_be_bytes());
             sha3::Digest::update(&mut h, *ciphertext.beacon_digest());
         }
-        SystemPrimitivePayload::ReplenishVetKdPerturbationPool {
+        SystemPrimitivePayload::ReplenishTkdPerturbationPool {
             epoch,
             new_capacity,
             new_share_commitments,
@@ -1319,11 +1319,11 @@ fn signed_payload_digest(
                 hash_bytes(&mut h, sig);
             }
         }
-        SystemPrimitivePayload::ChallengeDeliveredVetKd { delivery_anchor } => {
+        SystemPrimitivePayload::ChallengeDeliveredTkd { delivery_anchor } => {
             sha3::Digest::update(&mut h, [0x26]);
             sha3::Digest::update(&mut h, &**delivery_anchor);
         }
-        SystemPrimitivePayload::SubmitVetKdDisputeProof {
+        SystemPrimitivePayload::SubmitTkdDisputeProof {
             delivery_anchor,
             share_input,
             contribution,
@@ -1332,11 +1332,11 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, &**delivery_anchor);
             sha3::Digest::update(
                 &mut h,
-                hash_ordered_threshold_value("VetKdShareInput", share_input),
+                hash_ordered_threshold_value("TkdShareInput", share_input),
             );
             hash_ordered_cbor(&mut h, contribution);
         }
-        SystemPrimitivePayload::FinalizeVetKdChallenge {
+        SystemPrimitivePayload::FinalizeTkdChallenge {
             delivery_anchor,
             refund_proof,
         } => {
@@ -1349,7 +1349,7 @@ fn signed_payload_digest(
                 sha3::Digest::update(&mut h, [0u8]);
             }
         }
-        SystemPrimitivePayload::DeriveVetKdByKey {
+        SystemPrimitivePayload::DeriveTkdByKey {
             master_key_id,
             scope,
             sub_identity,
@@ -1366,12 +1366,12 @@ fn signed_payload_digest(
             sha3::Digest::update(&mut h, [0x29]);
             sha3::Digest::update(&mut h, &**digest);
         }
-        SystemPrimitivePayload::RegisterVetKdTransportKey { tpk, periods } => {
+        SystemPrimitivePayload::RegisterTkdTransportKey { tpk, periods } => {
             sha3::Digest::update(&mut h, [0x32]);
             hash_tpk(&mut h, tpk);
             sha3::Digest::update(&mut h, [*periods]);
         }
-        SystemPrimitivePayload::ReserveVetKdUse {
+        SystemPrimitivePayload::ReserveTkdUse {
             master_key_id,
             from_recovery,
             periods,
@@ -2020,31 +2020,31 @@ impl ChainAuthSnapshot {
             .qvsp
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
         let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
-        if let SystemPrimitivePayload::DeriveVetKdByKey {
+        if let SystemPrimitivePayload::DeriveTkdByKey {
             scope,
             app_read_deps,
             ..
         }
-        | SystemPrimitivePayload::DeriveVetKdIdentityKey {
+        | SystemPrimitivePayload::DeriveTkdIdentityKey {
             scope,
             app_read_deps,
             ..
         } = &tx.payload
         {
             scope.validate_app_deps(app_read_deps)?;
-            if matches!(scope, VetKdIdentityScope::AppStateGuarded { .. }) {
+            if matches!(scope, TkdIdentityScope::AppStateGuarded { .. }) {
                 let q = self
                     .qvsp
                     .filter(|q| q.q2_active(self.height.saturating_add(1)))
                     .ok_or("QVSP Q2 inactive")?;
                 match &tx.payload {
-                    SystemPrimitivePayload::DeriveVetKdByKey {
+                    SystemPrimitivePayload::DeriveTkdByKey {
                         transport:
-                            crate::pq_vetkd::TransportKeyRef::Inline { .. }
-                            | crate::pq_vetkd::TransportKeyRef::Registered { .. },
+                            crate::pq_tkd::TransportKeyRef::Inline { .. }
+                            | crate::pq_tkd::TransportKeyRef::Registered { .. },
                         ..
                     } => {}
-                    SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    SystemPrimitivePayload::DeriveTkdIdentityKey {
                         dacme_attestations, ..
                     } if q.q2.is_some_and(|a| a.allow_k0) && dacme_attestations.is_empty() => {}
                     _ => return Err("unsupported application derivation route".into()),
@@ -2135,7 +2135,7 @@ impl ChainAuthSnapshot {
                     q4,
                 )?;
             }
-            SystemPrimitivePayload::DeriveVetKdIdentityKey {
+            SystemPrimitivePayload::DeriveTkdIdentityKey {
                 dacme_attestations, ..
             }
             | SystemPrimitivePayload::RequestThresholdX509Cert {
@@ -2672,7 +2672,7 @@ impl Chain {
                     _ => false,
                 };
                 let dacme_slice = match &tx.payload {
-                    SystemPrimitivePayload::DeriveVetKdIdentityKey {
+                    SystemPrimitivePayload::DeriveTkdIdentityKey {
                         dacme_attestations, ..
                     }
                     | SystemPrimitivePayload::RequestThresholdX509Cert {

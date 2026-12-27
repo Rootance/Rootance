@@ -299,8 +299,8 @@ fn upstream_response_body_limit(method: &str, path: &str) -> usize {
             || path.starts_with("/rpc/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
-            || path.starts_with("/pki/vetkd/keys")
-            || path.starts_with("/rpc/vetkd/keys")
+            || path.starts_with("/pki/tkd/keys")
+            || path.starts_with("/rpc/tkd/keys")
             || path.ends_with("/proof"))
     {
         16 * 1024 * 1024
@@ -669,8 +669,8 @@ fn forward_http_once_with_headers_and_accept(
             || path.starts_with("/chain/state/proof/")
             || path.starts_with("/rpc/mtc/")
             || path.starts_with("/mtc/")
-            || path.starts_with("/pki/vetkd/keys")
-            || path.starts_with("/rpc/vetkd/keys")
+            || path.starts_with("/pki/tkd/keys")
+            || path.starts_with("/rpc/tkd/keys")
             || path.ends_with("/proof"))
     {
         16 * 1024 * 1024
@@ -1458,7 +1458,7 @@ fn proxy_tx_primary_backup(
     let Some(req_fmt) = request_wire_or_415(stream, req, resp_fmt) else {
         return;
     };
-    let keyed = req.path == "/pki/vetkd/derive";
+    let keyed = req.path == "/pki/tkd/derive";
     let (tx, raw_cbor) = match decode_single_tx_for_routing(req_fmt, &req.body) {
         Ok(pair) => pair,
         Err((code, reason, msg)) => {
@@ -1468,7 +1468,7 @@ fn proxy_tx_primary_backup(
                     resp_fmt,
                     400,
                     "Bad Request",
-                    "expected signed DeriveVetKdByKey transaction",
+                    "expected signed DeriveTkdByKey transaction",
                 );
             } else {
                 write_wire_error(stream, resp_fmt, code, reason, msg);
@@ -1479,7 +1479,7 @@ fn proxy_tx_primary_backup(
     if keyed
         && !matches!(
             tx.payload,
-            rta_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey { .. }
+            rta_core::chain_kernel::SystemPrimitivePayload::DeriveTkdByKey { .. }
         )
     {
         write_wire_error(
@@ -1487,7 +1487,7 @@ fn proxy_tx_primary_backup(
             resp_fmt,
             400,
             "Bad Request",
-            "expected signed DeriveVetKdByKey transaction",
+            "expected signed DeriveTkdByKey transaction",
         );
         return;
     }
@@ -2037,13 +2037,13 @@ fn handle_gateway_connection(
                 timeout,
             );
         }
-        ("POST", "/pki/vetkd/derive")
+        ("POST", "/pki/tkd/derive")
             if acme_upstream.is_none()
                 || WireFormat::from_content_type(&req.content_type).is_ok() =>
         {
             proxy_tx_primary_backup(stream, upstreams, rr_cursor, pool, routes, &req, timeout);
         }
-        ("GET", p) if p == "/pki/vetkd/keys" || p.starts_with("/pki/vetkd/keys/") => {
+        ("GET", p) if p == "/pki/tkd/keys" || p.starts_with("/pki/tkd/keys/") => {
             let upstream_path = append_query(p.to_string(), &req.query);
             proxy_to_validators_accept(
                 stream,

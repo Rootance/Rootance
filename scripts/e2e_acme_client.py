@@ -12,7 +12,7 @@ End-to-End Live Networked Verification Suite for Rootance v0.5.0:
 - Unified PoS-BFT Chain Ledger RPC (`/chain/status`, real Quota/QTN/Sponsor burns) & `/metrics`
 - Negative security regression suite (unauth /pki/*, replay nonce, cross-account, SSRF port, CSR SAN/email injection, forged cert revoke)
 - Cold restart persistence (`--data-dir` with `state.cbor`, `devnet_keys.cbor`, `wal/replica-*.wal`)
-- Full `rta-cli` smoke test (keygen, faucet, bond, transfer --cbor, iccsa register/get/revoke, vetkd encrypt/derive, verify cert/mtc)
+- Full `rta-cli` smoke test (keygen, faucet, bond, transfer --cbor, iccsa register/get/revoke, tkd encrypt/derive, verify cert/mtc)
 """
 import base64
 import datetime
@@ -247,7 +247,7 @@ def build_mldsa65_csr_der(sk, cn: str, dns_sans, emails=None, uris=None) -> byte
 
 def wait_for_server(base_url: str, proc=None, timeout_s: float | None = None):
     # Fresh genesis runs the full single-host threshold MPC (Root/ICA certificates, CRLs and
-    # vetKD bootstrap) before the gateway binds. That takes ~20 s on a 10-core workstation and
+    # TKD bootstrap) before the gateway binds. That takes ~20 s on a 10-core workstation and
     # several minutes on a 2-vCPU hosted CI runner, so the default budget is generous and the
     # loop fails fast (with the server's stderr) if the process exits early.
     if timeout_s is None:
@@ -298,29 +298,29 @@ def check_timelock_envelope(tmp, mpk, chain, key_id, unlock, plain, expected, sk
     ct = os.path.join(tmp, "timelock.envelope")
     out = os.path.join(tmp, "timelock.output")
     common = ["--mpk", mpk, "--chain-id", chain]
-    enc = json.loads(run_cli("vetkd", "timelock-encrypt", *common, "--master-key-id", key_id,
+    enc = json.loads(run_cli("tkd", "timelock-encrypt", *common, "--master-key-id", key_id,
                              "--unlock-utc", str(unlock), "--in", plain, "--out", ct))
     assert enc["masterKeyId"] == key_id and enc["suite"] == 1
     with open(ct, "rb") as stream:
         raw = stream.read()
     assert raw.startswith(bytes.fromhex("a90118510201"))
-    dec = json.loads(run_cli("vetkd", "timelock-decrypt", *common, "--in", ct, "--key", sk,
+    dec = json.loads(run_cli("tkd", "timelock-decrypt", *common, "--in", ct, "--key", sk,
                              "--out", out, "--url", "http://127.0.0.1:1"))
     assert dec["masterKeyId"] == key_id
     with open(out, "rb") as stream:
         assert stream.read() == expected
 
     legacy_json = os.path.join(tmp, "timelock-legacy.json")
-    run_cli("vetkd", "timelock-encrypt", *common, "--unlock-utc", str(unlock),
+    run_cli("tkd", "timelock-encrypt", *common, "--unlock-utc", str(unlock),
             "--in", plain, "--out", legacy_json)
-    run_cli("vetkd", "timelock-decrypt", *common, "--in", legacy_json,
+    run_cli("tkd", "timelock-decrypt", *common, "--in", legacy_json,
             "--key", sk, "--out", out)
     with open(out, "rb") as stream:
         assert stream.read() == expected
 
     rejected = os.path.join(tmp, "rejected.bin")
     for pin in ("00" * 32, "abc"):
-        r = subprocess.run([QTN_CLI_BIN, "vetkd", "timelock-encrypt", *common,
+        r = subprocess.run([QTN_CLI_BIN, "tkd", "timelock-encrypt", *common,
                             "--unlock-utc", str(unlock), "--master-key-id", pin,
                             "--in", plain, "--out", rejected], capture_output=True, timeout=30)
         assert r.returncode != 0 and not os.path.exists(rejected)
@@ -346,7 +346,7 @@ def check_timelock_envelope(tmp, mpk, chain, key_id, unlock, plain, expected, sk
         worker.start()
         try:
             url = f"http://127.0.0.1:{archive.server_port}"
-            run_cli("vetkd", "timelock-decrypt", *common, "--in", ct, "--out", out, "--url", url)
+            run_cli("tkd", "timelock-decrypt", *common, "--in", ct, "--out", out, "--url", url)
             assert paths == [f"/chain/timelock/utc/{unlock}?key_id={key_id}"], paths
             with open(out, "rb") as stream:
                 assert stream.read() == expected
@@ -361,7 +361,7 @@ def check_timelock_envelope(tmp, mpk, chain, key_id, unlock, plain, expected, sk
                 (malformed, common),
                 (legacy, [*common, "--envelope"]),
             ]:
-                r = subprocess.run([QTN_CLI_BIN, "vetkd", "timelock-decrypt", *opts,
+                r = subprocess.run([QTN_CLI_BIN, "tkd", "timelock-decrypt", *opts,
                                     "--url", url, "--in", name, "--out", rejected],
                                    capture_output=True, timeout=30)
                 assert r.returncode != 0 and not os.path.exists(rejected), (name, opts)
@@ -462,10 +462,10 @@ def main():
         print(f"[2. P2P Cluster + WAL Health]    13/13 CBOR/COSE Daemons Online | WAL=True | Bundles={st_json['availablePreSigBundles']}")
 
         # 2b. Unauth /pki/* defenses
-        u1, _, _ = http_req("POST", f"{BASE_URL}/pki/vetkd/derive", b"{}", "application/json")
+        u1, _, _ = http_req("POST", f"{BASE_URL}/pki/tkd/derive", b"{}", "application/json")
         u2, _, _ = http_req("POST", f"{BASE_URL}/pki/iccsa/register", b"{}", "application/json")
         assert u1 in (400, 403) and u2 in (400, 403)
-        print("[2b. Unauth Endpoint Defense]    /pki/vetkd/derive & /pki/iccsa/register require JWS (OK)")
+        print("[2b. Unauth Endpoint Defense]    /pki/tkd/derive & /pki/iccsa/register require JWS (OK)")
 
         # 3. Create PQ ACME account + Attacker account
         _, nh, _ = http_req("HEAD", directory["newNonce"])
@@ -926,7 +926,7 @@ def main():
             landmark_paths.append(local)
         print(f"[13b. PLANTS ACME MTC + Tiles OK] Standalone={len(mtc_st_pem)} B (CA+2 Mirrors) -> 202 -> Landmark 0-sig={len(mtc_lm_pem)} B | ARI=200 | C2SP tiles=200")
 
-        # 14. End-to-end `rta-cli` test (vanity keygen, faucet, PoP register-account, bond, transfer --cbor, system-pool block, split-brain check, iccsa, vetkd, verify)
+        # 14. End-to-end `rta-cli` test (vanity keygen, faucet, PoP register-account, bond, transfer --cbor, system-pool block, split-brain check, iccsa, tkd, verify)
         alice_k = os.path.join(cli_tmp, "alice.json")
         bob_k = os.path.join(cli_tmp, "bob.json")
         carol_k = os.path.join(cli_tmp, "carol.json")
@@ -1036,32 +1036,32 @@ def main():
 
         invalid_ct_path = os.path.join(cli_tmp, "invalid.ct.json")
         bad_suffix = subprocess.run(
-            [QTN_CLI_BIN, "vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k,
+            [QTN_CLI_BIN, "tkd", "encrypt", "--url", BASE_URL, "--key", alice_k,
              "--suffix", "bad suffix", "--message", "unused", "--out", invalid_ct_path],
             capture_output=True, text=True,
         )
-        assert bad_suffix.returncode != 0 and "INVALID_VETKD_IDENTITY" in bad_suffix.stderr
+        assert bad_suffix.returncode != 0 and "INVALID_TKD_IDENTITY" in bad_suffix.stderr
         assert not os.path.exists(invalid_ct_path)
         ct_path = os.path.join(cli_tmp, "secret.ct.json")
         ct2_path = os.path.join(cli_tmp, "secret2.ct.json")
         sk_id_path = os.path.join(cli_tmp, "alice_box1.sk.json")
-        run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "hello-pq-world", "--out", ct_path)
-        run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "second-offline-msg", "--out", ct2_path)
+        run_cli("tkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "hello-pq-world", "--out", ct_path)
+        run_cli("tkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "second-offline-msg", "--out", ct2_path)
         # Two independently generated pairs, with one file selected from each.
         # Both this mistake and a wrong local master pin must fail before billing.
         pairs = [(os.path.join(cli_tmp, f"test-{i}.tpk.json"), os.path.join(cli_tmp, f"test-{i}.tsk.json"))
                  for i in (1, 2)]
         for pk, sk in pairs:
-            run_cli("vetkd", "keygen-tpk", "--out-tpk", pk, "--out-tsk", sk)
+            run_cli("tkd", "keygen-tpk", "--out-tpk", pk, "--out-tsk", sk)
         def extraction_state():
             account = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
             _, _, chain_body = http_req("GET", f"{BASE_URL}/chain/status")
             chain = json.loads(chain_body)
             _, _, metrics_body = http_req("GET", f"{BASE_URL}/metrics")
             gauges = dict(line.split() for line in metrics_body.decode().splitlines()
-                          if line.startswith("qtn_vetkd_"))
+                          if line.startswith("qtn_tkd_"))
             return (account["total_gas"], chain["pendingSyscalls"], chain["completedReceipts"],
-                    gauges["qtn_vetkd_perturbation_slots_available"], gauges["qtn_vetkd_derived_total"])
+                    gauges["qtn_tkd_perturbation_slots_available"], gauges["qtn_tkd_derived_total"])
 
         before = extraction_state()
         for flags, message in [
@@ -1069,25 +1069,25 @@ def main():
             (["--master-key-id", "00" * 32], "does not match"),
         ]:
             rejected = subprocess.run(
-                [QTN_CLI_BIN, "vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k,
+                [QTN_CLI_BIN, "tkd", "extract-key", "--url", BASE_URL, "--key", alice_k,
                  "--suffix", "box-1", "--out", sk_id_path, *flags],
                 capture_output=True, text=True, timeout=30,
             )
             assert rejected.returncode != 0 and message in rejected.stderr, rejected.stderr
             assert not os.path.exists(sk_id_path) and extraction_state() == before
         started = time.monotonic()
-        ext = json.loads(run_cli("vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--out", sk_id_path))
+        ext = json.loads(run_cli("tkd", "extract-key", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--out", sk_id_path))
         extract_seconds = time.monotonic() - started
         assert ext["status"] == "extracted_and_verified"
         assert int(extraction_state()[-1]) == int(before[-1]) + 1
-        dec1 = json.loads(run_cli("vetkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct_path))
+        dec1 = json.loads(run_cli("tkd", "decrypt", "--url", BASE_URL, "--sk-id", sk_id_path, "--ct", ct_path))
         # `A03`: Local `--mpk` offline decryption MUST succeed with zero network reachability (`--url http://127.0.0.1:1`)!
-        _, _, mpk_json_b = http_req("GET", f"{BASE_URL}/pki/vetkd/mpk")
-        mpk_pin_path = os.path.join(cli_tmp, "vetkd_mpk.json")
+        _, _, mpk_json_b = http_req("GET", f"{BASE_URL}/pki/tkd/mpk")
+        mpk_pin_path = os.path.join(cli_tmp, "tkd_mpk.json")
         open(mpk_pin_path, "wb").write(mpk_json_b)
         dec2 = json.loads(
             run_cli(
-                "vetkd", "decrypt",
+                "tkd", "decrypt",
                 "--url", "http://127.0.0.1:1",
                 "--mpk", mpk_pin_path,
                 "--sk-id", sk_id_path,
@@ -1096,11 +1096,11 @@ def main():
         )
         assert dec1["plaintextUtf8"] == "hello-pq-world" and dec2["plaintextUtf8"] == "second-offline-msg"
         started = time.monotonic()
-        dec = json.loads(run_cli("vetkd", "derive", "--url", BASE_URL, "--key", alice_k, "--ct", ct_path))
+        dec = json.loads(run_cli("tkd", "derive", "--url", BASE_URL, "--key", alice_k, "--ct", ct_path))
         derive_seconds = time.monotonic() - started
         assert dec["plaintextUtf8"] == "hello-pq-world"
         assert int(extraction_state()[-1]) == int(before[-1]) + 2
-        print(f"[14a. vetKD admission and delivery OK] rejected inputs preserved Gas, orders and slots; "
+        print(f"[14a. TKD admission and delivery OK] rejected inputs preserved Gas, orders and slots; "
               f"one success per paid call; extract={extract_seconds:.2f}s derive={derive_seconds:.2f}s")
         for local_cert in [mtc_standalone_path, *landmark_paths]:
             evidence = local_cert + ".evidence.json"
@@ -1174,7 +1174,7 @@ def main():
         tl_early_code, tl_early_hdrs, _ = http_req("GET", f"{BASE_URL}/chain/timelock/utc/{future_utc}")
         assert tl_early_code == 425 and get_header_ci(tl_early_hdrs, "Retry-After"), tl_early_code
         early_extract = subprocess.run(
-            [QTN_CLI_BIN, "vetkd", "extract-key", "--url", BASE_URL, "--key", alice_k,
+            [QTN_CLI_BIN, "tkd", "extract-key", "--url", BASE_URL, "--key", alice_k,
              "--scope-timelock-utc", str(future_utc), "--out", os.path.join(cli_tmp, "early.sk.cbor")],
             capture_output=True, text=True,
         )
@@ -1190,7 +1190,7 @@ def main():
         open(tl_plain_path, "wb").write(tl_plain_bytes)
         tl_enc = json.loads(
             run_cli(
-                "vetkd", "timelock-encrypt",
+                "tkd", "timelock-encrypt",
                 "--url", "http://127.0.0.1:1",
                 "--mpk", mpk_pin_path,
                 "--unlock-utc", str(unlock_utc),
@@ -1203,7 +1203,7 @@ def main():
         assert tl_wait_code == 404, tl_wait_code
         tl_ext = json.loads(
             run_cli(
-                "vetkd", "extract-key",
+                "tkd", "extract-key",
                 "--url", BASE_URL,
                 "--key", alice_k,
                 "--scope-timelock-utc", str(unlock_utc),
@@ -1212,30 +1212,30 @@ def main():
         )
         assert tl_ext["publicTransportKey"] is True and 26_880 <= tl_ext["skIdCborBytes"] < 27_500
         # K0 is explicitly selected even when an immutable archive hit already exists.
-        vetkd_directory = json.loads(http_req("GET", f"{BASE_URL}/pki/vetkd/keys")[2])
-        key_id = vetkd_directory["legacy_master_key_id"]
-        vetkd_hdr = vetkd_directory["primary_proof"]["Standalone"]["finality"]["header"]
-        detail = json.loads(http_req("GET", f"{BASE_URL}/pki/vetkd/keys/{key_id}")[2])
+        tkd_directory = json.loads(http_req("GET", f"{BASE_URL}/pki/tkd/keys")[2])
+        key_id = tkd_directory["legacy_master_key_id"]
+        tkd_hdr = tkd_directory["primary_proof"]["Standalone"]["finality"]["header"]
+        detail = json.loads(http_req("GET", f"{BASE_URL}/pki/tkd/keys/{key_id}")[2])
         assert "Inclusion" in detail["primary_proof"]["Standalone"]["proof"] and detail["mpk"]["rho_a"]
-        assert http_req("GET", f"{BASE_URL}/pki/vetkd/keys/{'00' * 32}")[0] == 404
+        assert http_req("GET", f"{BASE_URL}/pki/tkd/keys/{'00' * 32}")[0] == 404
         assert http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?key_id={'00' * 32}")[0] == 404
         assert http_req("GET", f"{BASE_URL}/chain/timelock/utc/{unlock_utc}?key_id={key_id}")[0] == 200
         verified_path = os.path.join(cli_tmp, "verified.cbor")
-        verified = json.loads(run_cli("vetkd", "verify-key", "--url", BASE_URL,
-                                      "--chain-id", vetkd_hdr["chain_id"],
-                                      "--min-height", str(vetkd_hdr["height"]),
+        verified = json.loads(run_cli("tkd", "verify-key", "--url", BASE_URL,
+                                      "--chain-id", tkd_hdr["chain_id"],
+                                      "--min-height", str(tkd_hdr["height"]),
                                       "--key-id", key_id, "--consensus-pk-digest", pk_digest,
                                       "--out", verified_path))
         assert verified["masterKeyId"] == key_id and verified["format"] == "cbor"
         typed_path = os.path.join(cli_tmp, "typed.cbor")
-        enc = json.loads(run_cli("vetkd", "encrypt", "--mpk", verified_path, "--envelope",
+        enc = json.loads(run_cli("tkd", "encrypt", "--mpk", verified_path, "--envelope",
                                  "--scope-timelock-utc", str(unlock_utc), "--suffix", "public",
                                  "--message", "bound", "--out", typed_path))
         assert enc["masterKeyId"] == key_id and enc["suite"] == 1
-        dec = json.loads(run_cli("vetkd", "decrypt", "--mpk", verified_path, "--envelope",
+        dec = json.loads(run_cli("tkd", "decrypt", "--mpk", verified_path, "--envelope",
                                  "--sk-id", tl_sk_path, "--ct", typed_path))
         assert dec["plaintextUtf8"] == "bound"
-        pulse = json.loads(run_cli("vetkd", "timelock-encrypt", "--mpk", mpk_pin_path, "--envelope",
+        pulse = json.loads(run_cli("tkd", "timelock-encrypt", "--mpk", mpk_pin_path, "--envelope",
                                    "--unlock-utc", "1893455701", "--public-pulse", "--legacy-k0",
                                    "--message", "future", "--out", os.path.join(cli_tmp, "pulse.cbor")))
         assert (pulse["unlockUnixSecs"], pulse["alignmentDelaySecs"]) == (1893456000, 299)
@@ -1251,7 +1251,7 @@ def main():
         open(tl_pub_json_path, "wb").write(tl_pub_body)
         tl_dec = json.loads(
             run_cli(
-                "vetkd", "timelock-decrypt",
+                "tkd", "timelock-decrypt",
                 "--url", "http://127.0.0.1:1",
                 "--mpk", mpk_pin_path,
                 "--key", tl_pub_json_path,
@@ -1261,7 +1261,7 @@ def main():
         )
         assert tl_dec["status"] == "timelock_decrypted_offline"
         assert open(tl_dec_path, "rb").read() == tl_plain_bytes
-        check_timelock_envelope(cli_tmp, verified_path, vetkd_hdr["chain_id"],
+        check_timelock_envelope(cli_tmp, verified_path, tkd_hdr["chain_id"],
                                 key_id, unlock_utc, tl_plain_path, tl_plain_bytes, tl_sk_path,
                                 tl_pub_body, tl_ct_path)
 
@@ -1311,7 +1311,7 @@ def main():
                 )
             )
             assert v_tsa["status"] == "VALID" and v_tsa["consensusKeyPinned"] is True
-        print(f"[14. rta-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · beacon+timelock+TSA · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
+        print(f"[14. rta-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · tkd · beacon+timelock+TSA · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
 
         # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
         _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")

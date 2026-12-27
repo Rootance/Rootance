@@ -93,8 +93,8 @@ fn scoped_wal_requires_monotone_batches_and_burns_in_flight_on_recovery() {
         })
         .is_err());
     let sid = ConsumedNonceFrame {
-        kind: VetKdSession,
-        key_slot: ThresholdKeySlot::VetKd,
+        kind: TkdSession,
+        key_slot: ThresholdKeySlot::Tkd,
         sub_slot: 1,
         ..reserve
     };
@@ -221,7 +221,7 @@ fn derived_bindings_use_full_session_and_decision_across_restart() {
         )
         .await
         .unwrap();
-        let mut binding = VetKdDerivedBinding {
+        let mut binding = TkdDerivedBinding {
             retain_through: u64::MAX,
             path: None,
             public_tpk_verified: false,
@@ -233,24 +233,24 @@ fn derived_bindings_use_full_session_and_decision_across_restart() {
             transcript_digest: ByteArray::new([3; 32]),
             output_digest: ByteArray::new([4; 32]),
         };
-        vault.record_vetkd_derived_binding(&binding).await.unwrap();
+        vault.record_tkd_derived_binding(&binding).await.unwrap();
         let old = binding.clone();
         binding.decision[31] ^= 1;
-        assert!(vault.record_vetkd_derived_binding(&binding).await.is_err());
+        assert!(vault.record_tkd_derived_binding(&binding).await.is_err());
         binding.session_id |= 1 << 56;
-        vault.record_vetkd_derived_binding(&binding).await.unwrap();
+        vault.record_tkd_derived_binding(&binding).await.unwrap();
         drop(vault);
         let vault =
             IsolatedSignerVault::open_with_rounds(ctx.child("reader"), "binding", b"pass", 50)
                 .await
                 .unwrap();
         assert!(vault
-            .load_vetkd_derived_binding(old.session_id, &binding.decision)
+            .load_tkd_derived_binding(old.session_id, &binding.decision)
             .is_err());
         for b in [old, binding] {
             assert_eq!(
                 vault
-                    .load_vetkd_derived_binding(b.session_id, &b.decision)
+                    .load_tkd_derived_binding(b.session_id, &b.decision)
                     .unwrap(),
                 Some(b)
             );
@@ -335,9 +335,9 @@ fn encrypted_signer_vault_persists_enforces_fixed_journal_wal_and_rotates_epoch(
         .await
         .unwrap();
         vault.consume_bundle(10).await.unwrap();
-        vault.consume_vetkd_session(99).await.unwrap();
+        vault.consume_tkd_session(99).await.unwrap();
         assert!(vault.consume_bundle(10).await.is_err());
-        assert!(vault.consume_vetkd_session(99).await.is_err());
+        assert!(vault.consume_tkd_session(99).await.is_err());
 
         // Drop open exclusive handles before reopening the same Commonware Metadata partition.
         drop(vault);
@@ -370,7 +370,7 @@ fn encrypted_signer_vault_persists_enforces_fixed_journal_wal_and_rotates_epoch(
         assert_eq!(reopened.data.kem_ek, expected_ek);
         assert_eq!(reopened.data.share_coeffs, share);
         assert!(reopened.is_bundle_consumed(10));
-        assert!(reopened.is_vetkd_session_consumed(99));
+        assert!(reopened.is_tkd_session_consumed(99));
         assert!(reopened.consume_bundle(10).await.is_err());
 
         // Rotate epoch 1 -> 2 atomically in Metadata and verify after cold restart.
@@ -421,7 +421,7 @@ fn encrypted_signer_vault_persists_enforces_fixed_journal_wal_and_rotates_epoch(
         assert_eq!(after_rot.data.share_coeffs[0], 99);
         assert_eq!(*after_rot.data.share_salt, [0xEF; 32]);
         assert!(after_rot.is_bundle_consumed(10));
-        assert!(after_rot.is_vetkd_session_consumed(99));
+        assert!(after_rot.is_tkd_session_consumed(99));
     });
 }
 
@@ -436,7 +436,7 @@ fn signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_r
         .with_seed(0x5174_6E99)
         .with_storage_fault_config(faults);
 
-    // Run 1: create vault, durably tombstone bundles 1..=8 & vetKD sessions 101..=104, rotate
+    // Run 1: create vault, durably tombstone bundles 1..=8 & TKD sessions 101..=104, rotate
     // epoch to 2, then append an unsynced tail frame right as power is cut (`start_and_recover`).
     let (_, ckpt1) = deterministic::Runner::new(cfg).start_and_recover(|context| async move {
         let data = SignerVaultData::generate_fresh(
@@ -460,7 +460,7 @@ fn signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_r
             vault.consume_bundle(b).await.unwrap();
         }
         for s in 101..=104 {
-            vault.consume_vetkd_session(s).await.unwrap();
+            vault.consume_tkd_session(s).await.unwrap();
         }
         let (ek, dk) = rta_zk::ml_kem_768_keygen().unwrap();
         vault
@@ -521,8 +521,8 @@ fn signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_r
             assert!(vault.consume_bundle(b).await.is_err());
         }
         for s in 101..=104 {
-            assert!(vault.is_vetkd_session_consumed(s));
-            assert!(vault.consume_vetkd_session(s).await.is_err());
+            assert!(vault.is_tkd_session_consumed(s));
+            assert!(vault.consume_tkd_session(s).await.is_err());
         }
         assert!(vault.is_bundle_consumed(999));
         assert!(vault.is_bundle_slot_consumed(999, 17));
@@ -676,9 +676,9 @@ fn signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_wri
 }
 
 #[test]
-fn vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings() {
-    use rta_core::committee::vetkd_share_to_vault_bytes;
-    use rta_core::pq_vetkd::run_pq_vetkd_dkg_with_ids;
+fn vault_v23_rejects_v22_headers_and_mismatched_tkd_openings() {
+    use rta_core::committee::tkd_share_to_vault_bytes;
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
     use rta_core::shamir::setup_pairwise_prf_network;
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
@@ -686,14 +686,14 @@ fn vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x5632_3301);
     let prf = setup_pairwise_prf_network(5, &mut rng);
     let (_mpk, reps) =
-        run_pq_vetkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 2, &prf, &mut rng).unwrap();
-    let good_vetkd = SignerVaultData::generate_fresh_vetkd(
+        run_pq_tkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 2, &prf, &mut rng).unwrap();
+    let good_tkd = SignerVaultData::generate_fresh_tkd(
         1,
         1,
-        vetkd_share_to_vault_bytes(&reps[&1]),
+        tkd_share_to_vault_bytes(&reps[&1]),
         prf[&1].peer_seeds.clone(),
     );
-    let mut raw_enc = encrypt_vault_bytes(&good_vetkd, b"v23-pass", 50).unwrap();
+    let mut raw_enc = encrypt_vault_bytes(&good_tkd, b"v23-pass", 50).unwrap();
     let reopened = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap();
     assert!(reopened.has_active_share());
     assert_eq!(
@@ -703,7 +703,7 @@ fn vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings() {
 
     // Downgrading the vault header to an older format MUST be rejected immediately at open (`Z07`, `X-03`),
     // and `kdf_rounds == 0` must fail closed:
-    assert!(encrypt_vault_bytes(&good_vetkd, b"v24-pass", 0).is_err());
+    assert!(encrypt_vault_bytes(&good_tkd, b"v24-pass", 0).is_err());
     raw_enc[8..10].copy_from_slice(&23u16.to_be_bytes());
     let ver23_err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
     assert!(ver23_err.contains("VAULT_UNSUPPORTED_VERSION: 23"));
@@ -711,10 +711,10 @@ fn vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings() {
     let ver_err = decrypt_vault_bytes(&raw_enc, b"v23-pass", 50).unwrap_err();
     assert!(ver_err.contains("VAULT_UNSUPPORTED_VERSION: 22"));
 
-    // VetKd vault carrying legacy u64 `share_coeffs` MUST be rejected (`Z07`):
+    // Tkd vault carrying legacy u64 `share_coeffs` MUST be rejected (`Z07`):
     let legacy_stuffed = SignerVaultData::generate_fresh(
         1,
-        ThresholdKeySlot::VetKd,
+        ThresholdKeySlot::Tkd,
         1,
         vec![1, 2, 3],
         vec![],
@@ -722,33 +722,33 @@ fn vault_v23_rejects_v22_headers_and_mismatched_vetkd_openings() {
     );
     assert!(encrypt_vault_bytes(&legacy_stuffed, b"v23-pass", 50).is_err());
 
-    // Tampered VetKd private trapdoor opening inside vault MUST be rejected (`V14`):
+    // Tampered Tkd private trapdoor opening inside vault MUST be rejected (`V14`):
     let mut bad_rep = reps[&1].clone();
     bad_rep.s_pad[0][0][0] = if bad_rep.s_pad[0][0][0] == 1 { -1 } else { 1 };
-    let bad_vetkd = SignerVaultData::generate_fresh_vetkd(
+    let bad_tkd = SignerVaultData::generate_fresh_tkd(
         1,
         1,
-        vetkd_share_to_vault_bytes(&bad_rep),
+        tkd_share_to_vault_bytes(&bad_rep),
         prf[&1].peer_seeds.clone(),
     );
-    assert!(encrypt_vault_bytes(&bad_vetkd, b"v23-pass", 50).is_err());
+    assert!(encrypt_vault_bytes(&bad_tkd, b"v23-pass", 50).is_err());
 }
 
 #[test]
-fn detached_vetkd_slots_survive_restart_and_expire_only_after_disputes() {
-    use rta_core::pq_vetkd::{
-        replica_vetkd_share_to_vault_bytes, run_pq_vetkd_dkg_with_ids, vetkd_epoch_header,
+fn detached_tkd_slots_survive_restart_and_expire_only_after_disputes() {
+    use rta_core::pq_tkd::{
+        replica_tkd_share_to_vault_bytes, run_pq_tkd_dkg_with_ids, tkd_epoch_header,
     };
     use rand::SeedableRng;
     let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(351);
     let books = rta_core::shamir::setup_pairwise_prf_network(4, &mut rng);
     let (master, mut reps) =
-        run_pq_vetkd_dkg_with_ids(2, 3, &[1, 2, 3, 4], 1, &books, &mut rng).unwrap();
+        run_pq_tkd_dkg_with_ids(2, 3, &[1, 2, 3, 4], 1, &books, &mut rng).unwrap();
     let mut rep = reps.remove(&1).unwrap();
-    let data = SignerVaultData::generate_fresh_vetkd(
+    let data = SignerVaultData::generate_fresh_tkd(
         1,
         2,
-        replica_vetkd_share_to_vault_bytes(&rep),
+        replica_tkd_share_to_vault_bytes(&rep),
         books[&1].peer_seeds.clone(),
     );
     // Exercise real-sized independent envelopes without a distributed
@@ -778,8 +778,8 @@ fn detached_vetkd_slots_survive_restart_and_expire_only_after_disputes() {
         rep.perturbation_pool.insert(id, slot);
     }
     let frame = ConsumedNonceFrame {
-        kind: NonceTombstoneKind::VetKdSession,
-        key_slot: ThresholdKeySlot::VetKd,
+        kind: NonceTombstoneKind::TkdSession,
+        key_slot: ThresholdKeySlot::Tkd,
         epoch: 2,
         primary_id: 42,
         sub_slot: 810,
@@ -800,7 +800,7 @@ fn detached_vetkd_slots_survive_restart_and_expire_only_after_disputes() {
         .bitmap,
         1_000_000
     );
-    let binding = VetKdDerivedBinding {
+    let binding = TkdDerivedBinding {
         decision: ByteArray::new(frame.binding_digest),
         epoch: 2,
         session_id: 42,
@@ -824,30 +824,30 @@ fn detached_vetkd_slots_survive_restart_and_expire_only_after_disputes() {
         .unwrap();
         v.save_pool_slots(&rep, 1, 441).await.unwrap();
         let mut next = v.data.clone();
-        let mut header = vetkd_epoch_header(&rep).unwrap();
+        let mut header = tkd_epoch_header(&rep).unwrap();
         assert!(header.len() < MAX_ENCRYPTED_VAULT_BYTES / 8);
-        next.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *header)));
+        next.tkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *header)));
         let root = next.active_share_commitment().unwrap();
         v.stage_pool(&next, b"pass", 1, 441, &[7; 32])
             .await
             .unwrap();
         v.accept_pool(next, root).await.unwrap();
         drop(rep);
-        let loaded = v.load_cached_vetkd_share(2, &master).unwrap();
+        let loaded = v.load_cached_tkd_share(2, &master).unwrap();
         assert!(loaded.has_available_slot(440));
         assert!(loaded.perturbation_pool.is_empty());
         assert!(v.open_reserved_slot(&loaded, &frame).await.is_err());
         v.record_authorized(frame).await.unwrap();
         assert!(!loaded.has_available_slot(440));
         v.open_reserved_slot(&loaded, &frame).await.unwrap();
-        v.record_vetkd_derived_binding(&binding).await.unwrap();
+        v.record_tkd_derived_binding(&binding).await.unwrap();
         drop(loaded);
         drop(v);
         let mut v =
             IsolatedSignerVault::open_with_rounds(ctx.child("recovered"), "stock", b"pass", 50)
                 .await
                 .unwrap();
-        let loaded = v.load_cached_vetkd_share(2, &master).unwrap();
+        let loaded = v.load_cached_tkd_share(2, &master).unwrap();
         assert!(!loaded.has_available_slot(440));
         assert_eq!(
             loaded.runtime_slots.lock().unwrap().consumed_slots[&440],
@@ -869,7 +869,7 @@ fn detached_vetkd_slots_survive_restart_and_expire_only_after_disputes() {
         assert!(v.has_slot_record(&loaded, 439));
         assert!(!v.has_slot_record(&loaded, 438));
         assert!(v
-            .load_vetkd_derived_binding(42, &frame.binding_digest)
+            .load_tkd_derived_binding(42, &frame.binding_digest)
             .unwrap()
             .is_none());
         assert!(v.record_authorized(frame).await.is_err());
@@ -878,21 +878,21 @@ fn detached_vetkd_slots_survive_restart_and_expire_only_after_disputes() {
 
 #[test]
 fn staged_pool_survives_restart_and_needs_finalized_commitment() {
-    use rta_core::pq_vetkd::{
-        replenish_vetkd_perturbation_pool_dev, run_pq_vetkd_dkg,
-        try_replica_vetkd_share_to_vault_bytes,
+    use rta_core::pq_tkd::{
+        replenish_tkd_perturbation_pool_dev, run_pq_tkd_dkg,
+        try_replica_tkd_share_to_vault_bytes,
     };
     use rand::SeedableRng;
     let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(3921);
     let books = rta_core::shamir::setup_pairwise_prf_network(4, &mut rng);
-    let (master, mut replicas) = run_pq_vetkd_dkg(3, 4, &books, &mut rng);
-    let old = SignerVaultData::generate_fresh_vetkd(
+    let (master, mut replicas) = run_pq_tkd_dkg(3, 4, &books, &mut rng);
+    let old = SignerVaultData::generate_fresh_tkd(
         1,
         1,
-        try_replica_vetkd_share_to_vault_bytes(&replicas[&1]).unwrap(),
+        try_replica_tkd_share_to_vault_bytes(&replicas[&1]).unwrap(),
         books[&1].peer_seeds.clone(),
     );
-    let first = replenish_vetkd_perturbation_pool_dev(&mut replicas, 1, &mut rng).unwrap()[0];
+    let first = replenish_tkd_perturbation_pool_dev(&mut replicas, 1, &mut rng).unwrap()[0];
     let dir = std::env::temp_dir().join(format!(
         "qtn-stage-test-{}-{}",
         std::process::id(),
@@ -907,9 +907,9 @@ fn staged_pool_survives_restart_and_needs_finalized_commitment() {
             > 0
     );
     let mut next = old.clone();
-    let mut bytes = try_replica_vetkd_share_to_vault_bytes(&replicas[&1]).unwrap();
-    next.vetkd_mp12_payload.as_mut().unwrap().as_mut().zeroize();
-    next.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *bytes)));
+    let mut bytes = try_replica_tkd_share_to_vault_bytes(&replicas[&1]).unwrap();
+    next.tkd_mp12_payload.as_mut().unwrap().as_mut().zeroize();
+    next.tkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *bytes)));
     let expected = next.active_share_commitment().unwrap();
     drop(replicas);
     std::fs::remove_dir_all(dir).unwrap();
@@ -923,7 +923,7 @@ fn staged_pool_survives_restart_and_needs_finalized_commitment() {
         )
         .await
         .unwrap();
-        slots::provision(&mut vault.vetkd_slots, &mut next, Some(&mut vault.poisoned))
+        slots::provision(&mut vault.tkd_slots, &mut next, Some(&mut vault.poisoned))
             .await
             .unwrap();
         vault
@@ -943,7 +943,7 @@ fn staged_pool_survives_restart_and_needs_finalized_commitment() {
         .await
         .unwrap();
         assert!(!vault
-            .load_cached_vetkd_share(1, &master)
+            .load_cached_tkd_share(1, &master)
             .unwrap()
             .has_available_slot(first));
         let staged = vault.pending_pool(b"pass").unwrap().unwrap();
@@ -951,7 +951,7 @@ fn staged_pool_survives_restart_and_needs_finalized_commitment() {
         let staged = vault.pending_pool(b"pass").unwrap().unwrap();
         vault.accept_pool(staged, expected).await.unwrap();
         assert!(vault
-            .load_cached_vetkd_share(1, &master)
+            .load_cached_tkd_share(1, &master)
             .unwrap()
             .has_available_slot(first));
         drop(vault);
@@ -965,7 +965,7 @@ fn staged_pool_survives_restart_and_needs_finalized_commitment() {
         .unwrap();
         assert!(vault.pending_pool(b"pass").unwrap().is_none());
         assert!(vault
-            .load_cached_vetkd_share(1, &master)
+            .load_cached_tkd_share(1, &master)
             .unwrap()
             .has_available_slot(first));
     });

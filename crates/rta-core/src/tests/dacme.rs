@@ -326,9 +326,9 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     assert_eq!(c, 403, "rotated attestor set must block finalize: {b}");
     assert!(b.contains("0/5 dACME attestor confirmations"), "{b}");
 
-    // 4. Gateway `/pki/vetkd/derive` supports `Idempotency-Key` (`0` duplicate Gas on retry,
+    // 4. Gateway `/pki/tkd/derive` supports `Idempotency-Key` (`0` duplicate Gas on retry,
     //    `409` on parameter mismatch) and `Prefer: respond-async` (`202 -> GET -> 200`), and
-    //    rejects `next_vetkd_session >= VETKD_BASE_SESSION_LIMIT`.
+    //    rejects `next_tkd_session >= TKD_BASE_SESSION_LIMIT`.
     let http_req_headers =
         |method: &str, path: &str, extra: &[(&str, &str)], body: &[u8]| -> (u16, String, String) {
             let mut s = TcpStream::connect(gw_addr).unwrap();
@@ -364,7 +364,7 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
         let aid = *st.accounts.keys().next().unwrap();
         st.chain.faucet_credit_devnet(aid, None, 0, 500 * MICRO_QTN, 2_000).unwrap();
     }
-    let mpk = shared_st.lock().unwrap().chain.vetkd_mpk.clone();
+    let mpk = shared_st.lock().unwrap().chain.tkd_mpk.clone();
     let aid = *shared_st.lock().unwrap().accounts.keys().next().unwrap();
 
     // An unusable `Accept` is refused before ICCSA registration or revocation settles a block.
@@ -395,8 +395,8 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
         assert!(tip().0 > before.0);
     }
     let chain_id = shared_st.lock().unwrap().chain.chain_id.clone();
-    let scope = crate::pq_vetkd::vetkd_bind_chain_scope(&chain_id, "sys:vetkd::acme-gateway").unwrap();
-    let ct = pq_vetkd_encrypt(&mpk, &scope, &format!("{}:k1", aid), b"hi", &mut rng);
+    let scope = crate::pq_tkd::tkd_bind_chain_scope(&chain_id, "sys:tkd::acme-gateway").unwrap();
+    let ct = pq_tkd_encrypt(&mpk, &scope, &format!("{}:k1", aid), b"hi", &mut rng);
     let (tpk, _) = generate_transport_keypair(&mut rng);
     let vbody = serde_json::to_string(&serde_json::json!({
         "identity_suffix": "k1",
@@ -409,9 +409,9 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     // Async `Prefer: respond-async` returns `202 Accepted` immediately and resolves to `200 OK` on poll.
     let (c1, h1, b1_init) = http_req_headers(
         "POST",
-        "/pki/vetkd/derive",
+        "/pki/tkd/derive",
         &[("Prefer", "respond-async"), ("Idempotency-Key", "idem-k1-001")],
-        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody)),
+        &sign_jws("/pki/tkd/derive", Some(&kid), Some(&vbody)),
     );
     assert!(c1 == 202 || c1 == 200, "async derive must be accepted: {c1} {b1_init}");
     let poll_loc = h1
@@ -420,11 +420,11 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
             let (k, v) = l.split_once(':')?;
             k.eq_ignore_ascii_case("location").then(|| v.trim().to_string())
         })
-        .expect("Location header on /pki/vetkd/derive");
+        .expect("Location header on /pki/tkd/derive");
 
     let mut completed_body = (c1 == 200).then_some(b1_init);
     let poll_started = std::time::Instant::now();
-    // Match `wait_for_inflight_vetkd_job` (`240 s`) so 9-replica SampleG under CI CPU contention
+    // Match `wait_for_inflight_tkd_job` (`240 s`) so 9-replica SampleG under CI CPU contention
     // cannot outrun a tighter test-local poll cutoff.
     let deadline = poll_started + Duration::from_secs(240);
     while completed_body.is_none() && std::time::Instant::now() < deadline {
@@ -438,29 +438,29 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     }
     let b1 = completed_body.unwrap_or_else(|| {
         panic!(
-            "async /pki/vetkd/derive job did not resolve to 200 OK within {:?}",
+            "async /pki/tkd/derive job did not resolve to 200 OK within {:?}",
             poll_started.elapsed()
         )
     });
     let gas_after_first = shared_st.lock().unwrap().chain.accounts[&aid].total_gas();
     assert_eq!(
         gas_before - gas_after_first,
-        crate::chain_kernel::GAS_COST_PQ_VETKD
+        crate::chain_kernel::GAS_COST_PQ_TKD
     );
 
     // Synchronous retry with fresh ACME nonce + identical Idempotency-Key & payload -> 200 OK, 0 extra Gas!
     let (c2, h2, b2) = http_req_headers(
         "POST",
-        "/pki/vetkd/derive",
+        "/pki/tkd/derive",
         &[("Idempotency-Key", "idem-k1-001")],
-        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody)),
+        &sign_jws("/pki/tkd/derive", Some(&kid), Some(&vbody)),
     );
     assert_eq!(c2, 200, "idempotent replay must succeed: {b2}");
     assert_eq!(b1, b2, "idempotent replay must return exact cached share");
     assert!(
         h2.to_ascii_lowercase()
-            .contains("x-vetkd-idempotent-replay: true"),
-        "expected X-VetKd-Idempotent-Replay header: {h2}"
+            .contains("x-tkd-idempotent-replay: true"),
+        "expected X-Tkd-Idempotent-Replay header: {h2}"
     );
     assert_eq!(
         shared_st.lock().unwrap().chain.accounts[&aid].total_gas(),
@@ -476,36 +476,36 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     .unwrap();
     let (cc, _, bc) = http_req_headers(
         "POST",
-        "/pki/vetkd/derive",
+        "/pki/tkd/derive",
         &[("Idempotency-Key", "idem-k1-001")],
-        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody_conflict)),
+        &sign_jws("/pki/tkd/derive", Some(&kid), Some(&vbody_conflict)),
     );
     assert_eq!(cc, 409, "mismatched Idempotency-Key reuse must fail 409: {bc}");
-    assert!(bc.contains("VETKD_IDEMPOTENCY_KEY_CONFLICT"), "{bc}");
+    assert!(bc.contains("TKD_IDEMPOTENCY_KEY_CONFLICT"), "{bc}");
 
-    // Public `GET /pki/vetkd/derive/{requestId}` polling of a `Failed` job MUST return static
+    // Public `GET /pki/tkd/derive/{requestId}` polling of a `Failed` job MUST return static
     // `application/problem+json` without issuing/evicting any global ACME `Replay-Nonce`.
     let failed_req_id = "f".repeat(64);
     let (nonces_before, order_before) = {
         let mut st = shared_st.lock().unwrap();
-        st.vetkd_http_jobs.entries.insert(
+        st.tkd_http_jobs.entries.insert(
             failed_req_id.clone(),
-            crate::acme_server::VetKdHttpJobEntry {
+            crate::acme_server::TkdHttpJobEntry {
                 account_id: aid,
                 fingerprint: [0xAB; 32],
-                status: crate::acme_server::VetKdHttpJobStatus::Failed {
+                status: crate::acme_server::TkdHttpJobStatus::Failed {
                     code: 503,
                     kind: "urn:ietf:params:acme:error:serverInternal",
-                    detail: "VETKD_CLUSTER_TIMEOUT: simulated background worker failure".into(),
+                    detail: "TKD_CLUSTER_TIMEOUT: simulated background worker failure".into(),
                 },
             },
         );
         (st.active_nonces.clone(), st.nonce_order.clone())
     };
-    let failed_poll_path = format!("/pki/vetkd/derive/{failed_req_id}");
+    let failed_poll_path = format!("/pki/tkd/derive/{failed_req_id}");
     let (cf, hf, bf) = http_req_headers("GET", &failed_poll_path, &[], b"");
     assert_eq!(cf, 503, "failed job poll must return recorded problem code: {bf}");
-    assert!(bf.contains("VETKD_CLUSTER_TIMEOUT"), "{bf}");
+    assert!(bf.contains("TKD_CLUSTER_TIMEOUT"), "{bf}");
     let hf_lower = hf.to_ascii_lowercase();
     assert!(
         !hf_lower.contains("replay-nonce:"),
@@ -520,12 +520,12 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     }
 
     // Reusing the `Idempotency-Key` of a `Failed` job with DIFFERENT derivation parameters MUST
-    // return `409 VETKD_IDEMPOTENCY_KEY_CONFLICT` without wiping the recorded `Failed` poll entry!
+    // return `409 TKD_IDEMPOTENCY_KEY_CONFLICT` without wiping the recorded `Failed` poll entry!
     let failed_idem_key = "idem-failed-conflict-001";
     let failed_idem_req_id = {
         use sha3::Digest;
         let mut h = sha3::Sha3_256::new();
-        h.update(b"QTN-VETKD-HTTP-IDEMKEY-V1|");
+        h.update(b"QTN-TKD-HTTP-IDEMKEY-V1|");
         h.update(aid.as_bytes());
         h.update((failed_idem_key.len() as u64).to_le_bytes());
         h.update(failed_idem_key.as_bytes());
@@ -534,33 +534,33 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     };
     {
         let mut st = shared_st.lock().unwrap();
-        st.vetkd_http_jobs.entries.insert(
+        st.tkd_http_jobs.entries.insert(
             failed_idem_req_id.clone(),
-            crate::acme_server::VetKdHttpJobEntry {
+            crate::acme_server::TkdHttpJobEntry {
                 account_id: aid,
                 fingerprint: [0xCD; 32],
-                status: crate::acme_server::VetKdHttpJobStatus::Failed {
+                status: crate::acme_server::TkdHttpJobStatus::Failed {
                     code: 503,
                     kind: "urn:ietf:params:acme:error:serverInternal",
-                    detail: "VETKD_CLUSTER_TIMEOUT: prior failed attempt".into(),
+                    detail: "TKD_CLUSTER_TIMEOUT: prior failed attempt".into(),
                 },
             },
         );
     }
     let (cf_conf, _, bf_conf) = http_req_headers(
         "POST",
-        "/pki/vetkd/derive",
+        "/pki/tkd/derive",
         &[("Idempotency-Key", failed_idem_key)],
-        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody_conflict)),
+        &sign_jws("/pki/tkd/derive", Some(&kid), Some(&vbody_conflict)),
     );
     assert_eq!(
         cf_conf, 409,
         "conflicting reuse of Failed Idempotency-Key must fail 409: {bf_conf}"
     );
-    assert!(bf_conf.contains("VETKD_IDEMPOTENCY_KEY_CONFLICT"), "{bf_conf}");
+    assert!(bf_conf.contains("TKD_IDEMPOTENCY_KEY_CONFLICT"), "{bf_conf}");
     let (cf_still, _, bf_still) = http_req_headers(
         "GET",
-        &format!("/pki/vetkd/derive/{failed_idem_req_id}"),
+        &format!("/pki/tkd/derive/{failed_idem_req_id}"),
         &[],
         b"",
     );
@@ -569,7 +569,7 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
 
     {
         let mut st = shared_st.lock().unwrap();
-        st.next_vetkd_session = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;
+        st.next_tkd_session = crate::p2p_node::TKD_BASE_SESSION_LIMIT;
     }
     let (tpk_lim, _) = generate_transport_keypair(&mut rng);
     let vbody_lim = serde_json::to_string(&serde_json::json!({
@@ -579,12 +579,12 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     .unwrap();
     let (c, _, b) = http_req(
         "POST",
-        "/pki/vetkd/derive",
-        &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody_lim)),
+        "/pki/tkd/derive",
+        &sign_jws("/pki/tkd/derive", Some(&kid), Some(&vbody_lim)),
     );
     assert_eq!(c, 500, "expected session overflow rejection: {b}");
-    assert!(b.contains("VETKD_SESSION_SPACE_EXHAUSTED"), "{b}");
-    assert!(shared_st.lock().unwrap().inflight_vetkd_gas.values().all(|&g| g == 0));
+    assert!(b.contains("TKD_SESSION_SPACE_EXHAUSTED"), "{b}");
+    assert!(shared_st.lock().unwrap().inflight_tkd_gas.values().all(|&g| g == 0));
 
     stop.store(true, Ordering::Relaxed);
 }

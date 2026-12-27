@@ -453,10 +453,10 @@ pub(super) fn submit(
         );
         return;
     }
-    if req.path == "/pki/vetkd/derive"
+    if req.path == "/pki/tkd/derive"
         && !matches!(
             tx.payload,
-            rta_core::chain_kernel::SystemPrimitivePayload::DeriveVetKdByKey { .. }
+            rta_core::chain_kernel::SystemPrimitivePayload::DeriveTkdByKey { .. }
         )
     {
         write_wire_error(
@@ -464,7 +464,7 @@ pub(super) fn submit(
             resp_fmt,
             400,
             "Bad Request",
-            "expected signed DeriveVetKdByKey transaction",
+            "expected signed DeriveTkdByKey transaction",
         );
         return;
     }

@@ -2,8 +2,8 @@
 import PackageDescription
 
 let package = Package(
-    name: "PQII",
+    name: "PQAuth",
     platforms: [.iOS(.v15), .macOS(.v12)],
-    products: [.library(name: "PQII", targets: ["PQII"])],
-    targets: [.target(name: "PQII"), .testTarget(name: "PQIITests", dependencies: ["PQII"])]
+    products: [.library(name: "PQAuth", targets: ["PQAuth"])],
+    targets: [.target(name: "PQAuth"), .testTarget(name: "PQAuthTests", dependencies: ["PQAuth"])]
 )

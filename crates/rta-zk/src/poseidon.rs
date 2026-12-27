@@ -20,29 +20,29 @@ pub const MLDSA_NUM_POLYS: usize = 5;
 /// Total canonical coefficients (`5 * 256 = 1,280`) in an `ML-DSA-65` share.
 pub const MLDSA_COEFFS: usize = MLDSA_NUM_POLYS * 256;
 
-/// `PQ-vetKD` 52-bit NTT prime modulus `Q_C = 2^52 - 4,095 = 4,503,599,627,366,401` (legacy reshare bridge).
-pub const Q_VETKD: u64 = (1u64 << 52) - 4_095;
-/// Number of polynomials (`2 * K_IBE = 20`) in a legacy `PQ-vetKD` share.
-pub const VETKD_NUM_POLYS: usize = 20;
-/// Total canonical coefficients (`20 * 256 = 5,120`) in a legacy `PQ-vetKD` share.
-pub const VETKD_COEFFS: usize = VETKD_NUM_POLYS * 256;
+/// `PQ-TKD` 52-bit NTT prime modulus `Q_C = 2^52 - 4,095 = 4,503,599,627,366,401` (legacy reshare bridge).
+pub const Q_TKD: u64 = (1u64 << 52) - 4_095;
+/// Number of polynomials (`2 * K_IBE = 20`) in a legacy `PQ-TKD` share.
+pub const TKD_NUM_POLYS: usize = 20;
+/// Total canonical coefficients (`20 * 256 = 5,120`) in a legacy `PQ-TKD` share.
+pub const TKD_COEFFS: usize = TKD_NUM_POLYS * 256;
 
-/// Module-MP12 `PQ-vetKD` V3 prime modulus `Q = 2^30 - 2^18 + 1 = 1,073,479,681` (`< p_KB`).
+/// Module-MP12 `PQ-TKD` V3 prime modulus `Q = 2^30 - 2^18 + 1 = 1,073,479,681` (`< p_KB`).
 pub const Q_MP12: u64 = (1u64 << 30) - (1u64 << 18) + 1;
 /// Number of blinding polynomials (`(M0 - K) * M1 = 6 * 30 = 180`) in a replica's Module-MP12 zero-kernel epoch commitment.
-pub const VETKD_MP12_BLIND_POLYS: usize = 180;
+pub const TKD_MP12_BLIND_POLYS: usize = 180;
 /// Number of ternary polynomials (`6 * 8 + 6 * 30 = 228`) in a replica's Module-MP12 zero-kernel epoch pad `(S_pad, E_pad)`.
-pub const VETKD_MP12_PAD_POLYS: usize = 228;
+pub const TKD_MP12_PAD_POLYS: usize = 228;
 /// Number of ternary polynomials (`K_TPK + K_TPK + 2*42 = 8 + 8 + 84 = 100`) in transport LWE encryption `(r_i, e_U, e_V)`.
-pub const VETKD_MP12_LWE_TRIT_POLYS: usize = 100;
+pub const TKD_MP12_LWE_TRIT_POLYS: usize = 100;
 /// Number of 15-bit limb polynomials (`2 * M0 = 24`) for `y_0^{(i)}` absorbed in `C_aux0`.
-pub const VETKD_MP12_Y0_LIMB_POLYS: usize = 24;
+pub const TKD_MP12_Y0_LIMB_POLYS: usize = 24;
 /// Number of polynomials (`5`) in a combined `F_{Q^5}` wraparound quotient `Q_comb(X)`.
-pub const VETKD_MP12_QUOT_POLYS: usize = 5;
+pub const TKD_MP12_QUOT_POLYS: usize = 5;
 /// Number of polynomials (`M0 + M1 = 12 + 30 = 42`) in a Module-MP12 offline perturbation / derived identity key.
-pub const VETKD_MP12_PERTURB_POLYS: usize = 42;
+pub const TKD_MP12_PERTURB_POLYS: usize = 42;
 /// Number of polynomials (`M0 * M1 = 12 * 30 = 360`) in a Module-MP12 trapdoor matrix share `R^{(i)}`.
-pub const VETKD_MP12_TRAPDOOR_POLYS: usize = 360;
+pub const TKD_MP12_TRAPDOOR_POLYS: usize = 360;
 
 /// Poseidon2 permutation width on `KoalaBear` (`rate = 8`, `capacity = 8` = 248-bit sponge capacity).
 pub const P2_WIDTH: usize = 16;
@@ -86,36 +86,36 @@ pub const DOMAIN_MP12_EXTRACT_AUX_COM: u32 = ascii_tag4(b"QVEX");
 pub enum ShareProfile {
     /// FIPS 204 `ML-DSA-65` (`Root` / `Ica`): `L = 5` polynomials (`1,280` coeffs) mod `q`.
     MlDsa65,
-    /// `PQ-vetKD` (`VetKd`): `5,120` coeffs mod `Q_C` (upgraded to Module-MP12 in Wave 3A).
-    VetKd,
+    /// `PQ-TKD` (`Tkd`): `5,120` coeffs mod `Q_C` (upgraded to Module-MP12 in Wave 3A).
+    Tkd,
 }
 
 impl ShareProfile {
     pub const fn modulus(self) -> u64 {
         match self {
             Self::MlDsa65 => Q_MLDSA,
-            Self::VetKd => Q_VETKD,
+            Self::Tkd => Q_TKD,
         }
     }
 
     pub const fn num_polys(self) -> usize {
         match self {
             Self::MlDsa65 => MLDSA_NUM_POLYS,
-            Self::VetKd => VETKD_NUM_POLYS,
+            Self::Tkd => TKD_NUM_POLYS,
         }
     }
 
     pub const fn num_coeffs(self) -> usize {
         match self {
             Self::MlDsa65 => MLDSA_COEFFS,
-            Self::VetKd => VETKD_COEFFS,
+            Self::Tkd => TKD_COEFFS,
         }
     }
 
     pub const fn from_key_slot_tag(key_slot_tag: u8) -> Result<Self, &'static str> {
         match key_slot_tag {
             1 | 2 => Ok(Self::MlDsa65),
-            3 => Ok(Self::VetKd),
+            3 => Ok(Self::Tkd),
             _ => Err("INVALID_KEY_SLOT_TAG"),
         }
     }
@@ -337,7 +337,7 @@ pub fn sign_blind_commitment_header(
 /// Sponge schedule (matching [`crate::mldsa_air::MlDsaKoalaAir`] row-for-row):
 /// 1. `state = [header[0..8], 0..0]`, permute (`1` row).
 /// 2. For `ShareProfile::MlDsa65`: absorb each 8-element chunk of `coeffs` (`160` rows).
-///    For `ShareProfile::VetKd` (`52`-bit `Q_C`): split each coeff into `(lo_26, hi_26)` and absorb
+///    For `ShareProfile::Tkd` (`52`-bit `Q_C`): split each coeff into `(lo_26, hi_26)` and absorb
 ///    4 coeffs (`8` 26-bit limbs) per permutation (`1,280` rows).
 /// 3. Absorb `salt_u16[0..8]`, permute (`1` row).
 /// 4. Absorb `salt_u16[8..16]`, permute (`1` row).
@@ -379,7 +379,7 @@ pub fn compute_poseidon_commitment(
                 perm.permute_mut(&mut state);
             }
         }
-        ShareProfile::VetKd => {
+        ShareProfile::Tkd => {
             for chunk in coeffs.chunks_exact(4) {
                 for m in 0..4 {
                     let (lo, hi) = split_qc_26(chunk[m]);
@@ -526,7 +526,7 @@ pub fn compute_mp12_trapdoor_blind_commitment(
     blind_coeffs: &[u32],
     salt: &[u8; 32],
 ) -> Result<[u8; 32], String> {
-    if node_id == 0 || blind_coeffs.len() != VETKD_MP12_BLIND_POLYS * 256 {
+    if node_id == 0 || blind_coeffs.len() != TKD_MP12_BLIND_POLYS * 256 {
         return Err("INVALID_MP12_BLIND_COMMIT_INPUT".into());
     }
     let hdr = encode_mp12_header_8(
@@ -546,7 +546,7 @@ pub fn compute_mp12_full_trapdoor_commitment(
     trapdoor_coeffs: &[u32],
     salt: &[u8; 32],
 ) -> Result<[u8; 32], String> {
-    if node_id == 0 || trapdoor_coeffs.len() != VETKD_MP12_TRAPDOOR_POLYS * 256 {
+    if node_id == 0 || trapdoor_coeffs.len() != TKD_MP12_TRAPDOOR_POLYS * 256 {
         return Err("INVALID_MP12_FULL_TRAPDOOR_COMMIT_INPUT".into());
     }
     let hdr = encode_mp12_header_8(
@@ -559,7 +559,7 @@ pub fn compute_mp12_full_trapdoor_commitment(
     compute_mp12_direct_sponge_commitment(hdr, trapdoor_coeffs, Q_MP12 as u32, salt)
 }
 
-/// Computes a replica's Module-MP12 offline perturbation slot commitment `P_vetkd_i^(slot)` (`29 * 256 = 7,424` coeffs).
+/// Computes a replica's Module-MP12 offline perturbation slot commitment `P_tkd_i^(slot)` (`29 * 256 = 7,424` coeffs).
 pub fn compute_mp12_perturbation_commitment(
     epoch: u64,
     slot_id: u64,
@@ -567,7 +567,7 @@ pub fn compute_mp12_perturbation_commitment(
     perturb_coeffs: &[u32],
     salt: &[u8; 32],
 ) -> Result<[u8; 32], String> {
-    if node_id == 0 || perturb_coeffs.len() != VETKD_MP12_PERTURB_POLYS * 256 {
+    if node_id == 0 || perturb_coeffs.len() != TKD_MP12_PERTURB_POLYS * 256 {
         return Err("INVALID_MP12_PERTURB_COMMIT_INPUT".into());
     }
     let hdr = encode_mp12_header_8(
@@ -582,7 +582,7 @@ pub fn compute_mp12_perturbation_commitment(
 
 /// Absorbs one 256-coeff ternary polynomial (`signed_trits[u] in {-1, 0, +1}`, shifted to `t = u + 1 in {0, 1, 2}`)
 /// in `6` Rate-8 permutations (`5` rows of `48` trits + `1` row of `16` trits padded with `32` zeros,
-/// `6` base-3 trits per lane), matching `VetKdExtractShareAir` row-for-row.
+/// `6` base-3 trits per lane), matching `TkdExtractShareAir` row-for-row.
 pub fn absorb_mp12_ternary_poly_6rows(
     perm: &p3_koala_bear::Poseidon2KoalaBear<16>,
     state: &mut [KoalaBear; P2_WIDTH],
@@ -619,7 +619,7 @@ pub fn absorb_mp12_ternary_poly_6rows(
 pub fn compute_mp12_ternary_pad_commitment(
     epoch: u64,
     node_id: u32,
-    pad_polys: &[[i8; 256]; VETKD_MP12_PAD_POLYS],
+    pad_polys: &[[i8; 256]; TKD_MP12_PAD_POLYS],
     salt: &[u8; 32],
 ) -> Result<[u8; 32], String> {
     if node_id == 0 {
@@ -627,7 +627,7 @@ pub fn compute_mp12_ternary_pad_commitment(
     }
     let hdr = encode_mp12_header_8(
         DOMAIN_MP12_TRAP_COM,
-        (VETKD_MP12_PAD_POLYS * 256) as u32,
+        (TKD_MP12_PAD_POLYS * 256) as u32,
         epoch,
         2,
         node_id,
@@ -658,8 +658,8 @@ pub fn compute_mp12_extract_aux0_commitment(
     epoch: u64,
     session_id: u64,
     node_id: u32,
-    lwe_trit_polys: &[[i8; 256]; VETKD_MP12_LWE_TRIT_POLYS],
-    y0_limb_polys: &[[u16; 256]; VETKD_MP12_Y0_LIMB_POLYS],
+    lwe_trit_polys: &[[i8; 256]; TKD_MP12_LWE_TRIT_POLYS],
+    y0_limb_polys: &[[u16; 256]; TKD_MP12_Y0_LIMB_POLYS],
     salt: &[u8; 32],
 ) -> Result<[u8; 32], String> {
     if node_id == 0 {
@@ -667,7 +667,7 @@ pub fn compute_mp12_extract_aux0_commitment(
     }
     let hdr = encode_mp12_header_8(
         DOMAIN_MP12_EXTRACT_AUX_COM,
-        ((VETKD_MP12_LWE_TRIT_POLYS + VETKD_MP12_Y0_LIMB_POLYS) * 256) as u32,
+        ((TKD_MP12_LWE_TRIT_POLYS + TKD_MP12_Y0_LIMB_POLYS) * 256) as u32,
         epoch,
         session_id,
         node_id,
@@ -714,7 +714,7 @@ pub fn compute_mp12_quotient_commitment(
     quot_coeffs: &[u32],
     salt: &[u8; 32],
 ) -> Result<[u8; 32], String> {
-    if node_id == 0 || quot_coeffs.len() != VETKD_MP12_QUOT_POLYS * 256 {
+    if node_id == 0 || quot_coeffs.len() != TKD_MP12_QUOT_POLYS * 256 {
         return Err("INVALID_MP12_QUOT_COMMIT_INPUT".into());
     }
     let hdr = encode_mp12_header_8(
@@ -877,7 +877,7 @@ mod tests {
         .is_err());
 
         // MP12 header preserves top 4 bits (bits 60..63) of both `epoch` and `slot_id` (`Z05`):
-        let mp12_coeffs = vec![11u32; VETKD_MP12_QUOT_POLYS * 256];
+        let mp12_coeffs = vec![11u32; TKD_MP12_QUOT_POLYS * 256];
         let e_lo = 0x0123_4567_89AB_CDEFu64;
         let e_hi = e_lo ^ (0x9u64 << 60);
         let q1 = compute_mp12_quotient_commitment(e_lo, 7, 100_000, &mp12_coeffs, &salt).unwrap();

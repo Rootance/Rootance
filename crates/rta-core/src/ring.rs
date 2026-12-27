@@ -51,7 +51,7 @@ fn absorb_len_prefixed(h: &mut Shake256, bytes: &[u8]) {
 /// `SHAKE256("QTN-GENESIS-SUBSEED-V1|" || len(label) || label || master)`.
 ///
 /// Every deterministic genesis key component (Root/ICA DKG, mirror witnesses, fast-plane BFT keys,
-/// `PQ-vetKD` DKG, coordinator identity, sponsor keys, MAC keys) consumes its OWN sub-seed, so the
+/// `PQ-TKD` DKG, coordinator identity, sponsor keys, MAC keys) consumes its OWN sub-seed, so the
 /// key material of one component never depends on how many RNG words another component consumed
 /// (e.g. rejection-sampling retries inside a signing ceremony).
 pub fn derive_subseed(master: &[u8; 32], label: &str) -> [u8; 32] {

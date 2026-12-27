@@ -121,7 +121,7 @@ where
             return Err("invalid SampleG preparation context".into());
         }
         self.direct = true;
-        self.scalar_limit = MAX_VETKD_MPC_PACKET_SCALARS;
+        self.scalar_limit = MAX_TKD_MPC_PACKET_SCALARS;
 
         let masks_vec = self.generate_masks_batch(batch_size, DIGITS_2BIT)?;
 
@@ -437,7 +437,7 @@ pub fn prepare_batch_on_links(
     ) -> Result<Vec<(NodeId, Zeroizing<Vec<u8>>)>, String>,
 ) -> Result<Vec<PreparedSampleG>, String> {
     if threshold < 3
-        || threshold > crate::pq_vetkd::MAX_VETKD_THRESHOLD
+        || threshold > crate::pq_tkd::MAX_TKD_THRESHOLD
         || ids.len() < threshold
         || canonicalize_prep_roster(ids)? != ids
     {

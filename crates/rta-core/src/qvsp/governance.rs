@@ -1023,7 +1023,7 @@ pub(super) fn validate_binding(s: &AppCollectionSpec) -> Result<(), String> {
         || s.write_guard != VerifyGuard::owner(owner)
         || s.veto_guard.is_some()
         || s.revoke_or_delete_guard.is_some()
-        || s.vetkd_read_guard.is_some()
+        || s.tkd_read_guard.is_some()
         || (s.bond_mode == BondAccountingMode::RecordCreatorPayer)
             != (m.role == ModuleRole::Proposals)
         || (s.bound_weight_slot.is_some()) != (m.role == ModuleRole::Members)

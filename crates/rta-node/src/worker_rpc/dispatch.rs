@@ -37,9 +37,9 @@ impl WorkerNetwork {
             return Err("beacon batch is not current at finalized head".into());
         }
         let DecodedStateEntry::CommitteeEpoch(state) =
-            head.lookup(&proofs, comm_state_key(Slot::VetKd))?
+            head.lookup(&proofs, comm_state_key(Slot::Tkd))?
         else {
-            return Err("missing authenticated vetKD committee for beacon batch".into());
+            return Err("missing authenticated TKD committee for beacon batch".into());
         };
         if state.epoch != v.data.epoch
             || params.epoch != state.epoch
@@ -56,7 +56,7 @@ impl WorkerNetwork {
             let who = state
                 .members
                 .get(&id)
-                .ok_or("beacon batch member not in finalized vetKD committee")?;
+                .ok_or("beacon batch member not in finalized TKD committee")?;
             let DecodedStateEntry::L2Signer(mut reg) =
                 head.lookup(&proofs, signer_state_key(who))?
             else {
@@ -346,9 +346,9 @@ impl WorkerNetwork {
                 total_shares,
                 session_digest,
             } => {
-                if v.data.key_slot != Slot::VetKd
+                if v.data.key_slot != Slot::Tkd
                     || call_id == 0
-                    || !(2..=rta_core::pq_vetkd::MAX_VETKD_THRESHOLD as u32).contains(&total_shares)
+                    || !(2..=rta_core::pq_tkd::MAX_TKD_THRESHOLD as u32).contains(&total_shares)
                 {
                     return Err("invalid WitnessBegin parameters".into());
                 }
@@ -445,7 +445,7 @@ impl WorkerNetwork {
                         .offline
                         .take()
                         .ok_or("missing sealed committee transcript")?;
-                    if incoming.key_slot != Slot::VetKd {
+                    if incoming.key_slot != Slot::Tkd {
                         transfer.signing_transcript(incoming.key_slot, incoming.epoch)?;
                     }
                     v.data.offline = Some(transfer);
@@ -455,7 +455,7 @@ impl WorkerNetwork {
                         v,
                         rotation,
                         std::mem::take(&mut incoming.share_coeffs),
-                        incoming.vetkd_mp12_payload.take(),
+                        incoming.tkd_mp12_payload.take(),
                         *incoming.share_salt,
                         incoming
                             .pairwise_seeds

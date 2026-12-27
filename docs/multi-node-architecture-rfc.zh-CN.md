@@ -1,6 +1,6 @@
 # RFC-001：多节点拜占庭容错架构与可追责 `ML-DSA-65` 委员会轮换（Resharing）规范
 
-**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-vetKD](pq-vetkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
 - **协议基线**：`rta-core` + `rta-zk` + `rta-mpc` + `rta-node`（Clean-Slate 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构；公开测试网启动时内部协议、存储与密钥库版本号将统一重置为 `1`）
@@ -45,7 +45,7 @@ $$C_i^{(e)} = \mathsf{Poseidon2}\Big(\texttt{"QTN-SHARE-COM-V1|"} \parallel \mat
 - **隐藏性**：随机盐 $\rho_i^{(e)}$ 在随机预言机模型下保证 $C_i^{(e)}$ 对 $s_{1,i}^{(e)}$ 零比特泄露；
 - **后量子强绑定**：128-bit 抗碰撞安全，不存在可逆矩阵 $B$，任何恶意节点无法将 $C_i^{(e)}$ 打开为不同的 $\tilde{s}_{1,i} \neq s_{1,i}^{(e)}$；
 - **无限次轮换零膨胀**：每个 epoch 重新生成哈希承诺，支持任意次、任意 $(t, n) \to (t', n')$ 成员与门限变更；
-- **多模数统一复用**：仅需切换电路模数（`ML-DSA-65` 使用 $q = 8{,}380{,}417$，Module-MP12 `PQ-vetKD` 使用 $Q = 2^{30} - 2^{18} + 1$，并向后兼容 $Q_C = 2^{52} - 4095$），同一协议同时覆盖 **`ML-DSA-65`** 与 **`PQ-vetKD`** 委员会轮换。
+- **多模数统一复用**：仅需切换电路模数（`ML-DSA-65` 使用 $q = 8{,}380{,}417$，Module-MP12 `PQ-TKD` 使用 $Q = 2^{30} - 2^{18} + 1$，并向后兼容 $Q_C = 2^{52} - 4095$），同一协议同时覆盖 **`ML-DSA-65`** 与 **`PQ-TKD`** 委员会轮换。
 
 每个 L2 签名节点在链上注册两把长期公钥：
 1. `node_auth_pk`：持久化 `ML-DSA-65` 身份公钥（所有协议消息均须 `COSE_Sign1` 签名，不可抵赖）；
@@ -115,15 +115,15 @@ sequenceDiagram
 ### 2.3 统一 Plonky3 零知识子系统（`crates/rta-zk`）
 
 统一采用基于 31-bit **`KoalaBear`** 素域（$p = 2^{31} - 2^{24} + 1$）及其 5 次扩域（`QuinticTrinomialExtensionField<KoalaBear>`，$p^5 \approx 2^{154.94}$）、`Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` 与 SIMD 向量化 LogUp 范围查表（`Range13` / `Range15`）的 **Plonky3**，并按职责显式区分两档经脚本审计的 FRI 可靠性配置（`ZK-01`）：
-- `SignAndShareAir`、签名争议、重分享证明和 `VetKdExtractShareAir` 使用 58 次 FRI 查询，按 Johnson 界估算。各电路假设见[参数检查](../scripts/verify_lattice_security.py)。
+- `SignAndShareAir`、签名争议、重分享证明和 `TkdExtractShareAir` 使用 58 次 FRI 查询，按 Johnson 界估算。各电路假设见[参数检查](../scripts/verify_lattice_security.py)。
 - 离线 `DkgBind` 和 `NonceBind` 证明使用 30 次查询，较高的可靠性估计依赖 FRI 接近容量猜想。
 
 | `crates/rta-zk` 电路 | 触发频率 | 协议职责 | 实测 / 目标性能预算 |
 | :--- | :--- | :--- | :--- |
 | **`MlDsaKoalaAir`** | DKG、预签名包绑定与争议响应 | 130 个主列、41 个五次扩域置换列，每块 168 行 | [工作进程测量结果](threshold-protocol-21.zh-CN.md#测量结果与局限) |
-| **`ReshareDealAir` & `ReshareAccAir`** *（M2 交付，已升级至 `KoalaBear`）* | 低频（委员会轮换） | `ML-DSA-65`（$q$, $\mathbb{F}_{p^5}$）与 `PQ-vetKD` 零范数膨胀可追责轮换（全零知识 `HidingFriPcs`，复合可靠性 `129.35 bits`） | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
+| **`ReshareDealAir` & `ReshareAccAir`** *（M2 交付，已升级至 `KoalaBear`）* | 低频（委员会轮换） | `ML-DSA-65`（$q$, $\mathbb{F}_{p^5}$）与 `PQ-TKD` 零范数膨胀可追责轮换（全零知识 `HidingFriPcs`，复合可靠性 `129.35 bits`） | `MAX_RESHARE_PAYLOAD_BYTES = 512 KiB` |
 | **`SignDisputeAir`（按需触发）** *（M2/M3 交付）* | 仅故障路径 | 故障路径按需证明（复合可靠性 `128.93 bits`），实现在线签名 **0 日常开销 + 100% 精准罚没** | **实测（`--release`）**：正常路径 `0 ms` |
-| **`VetKdExtractShareAir`** *（在线争议与独立的离线锚点证明）* | `PQ-vetKD` 身份密钥提取争议裁决（乐观正常路径 `0` STARK） | `112 列 × 4,096 行`（猜想口径复合可靠性 `133.30 bits`），证明 $Q = 2^{30} - 2^{18} + 1$ 上稠密三元 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化 Module-MP12 提取份额良构性 | 支持任意动态 `t-of-n` 与 `NodeId > 20`；流式见证信封 `<= 384 KiB` |
+| **`TkdExtractShareAir`** *（在线争议与独立的离线锚点证明）* | `PQ-TKD` 身份密钥提取争议裁决（乐观正常路径 `0` STARK） | `112 列 × 4,096 行`（猜想口径复合可靠性 `133.30 bits`），证明 $Q = 2^{30} - 2^{18} + 1$ 上稠密三元 `Z_Q[Y]/(Y^{2048}+1)` Ring-LWE 传输盲化 Module-MP12 提取份额良构性 | 支持任意动态 `t-of-n` 与 `NodeId > 20`；流式见证信封 `<= 384 KiB` |
 | **`FinalityAggregateAir`** *（M4 交付，已升级至 `KoalaBear`）* | 可选（轻客户端检查点） | 将 `43-of-64` 后量子 WOTS-C 终局检查点签名（复合可靠性 `133.46 bits`）压缩至单个毫秒级验证 STARK 证明 | 紧凑轻客户端终局检查点 |
 
 #### 模拟器中的首槽诊断
@@ -147,7 +147,7 @@ Simplex 门限协议将签名头绑定到批次、承诺列表、证明和密文
 | :--- | :---: | :--- | :--- |
 | **L1 BFT 共识（`43-of-64`）** | 否（链内逐票验签；轻客户端用 STARK 检查点） | **Commonware `simplex` + 独立可归因 `ML-DSA-65` 签名**（可选叠加 Plonky3 `FinalityAggregateAir`） | **不需要。** 彻底淘汰 `fast_plane.rs` 的未证明 ROS/Wagner 风险，双签天然可归因罚没。 |
 | **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立 C2SP `0x06` `ML-DSA-44` Mirror 共签**（`rta-core::mtc_plants`；Root/ICA X.509 仍保持 `ML-DSA-65`） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs-09` 与 Chrome CQRP 硬件合规要求。 |
-| **Module-MP12 离线 `PQ-vetKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 乐观 0-STARK 提取（争议按需触发 `VetKdExtractShareAir`）+ Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
+| **Module-MP12 离线 `PQ-TKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 乐观 0-STARK 提取（争议按需触发 `TkdExtractShareAir`）+ Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
 | **在线 X.509 ICA 与 Track B 门限 CA（`9-of-13` / `11-of-16`）** | **是** — RFC 9881 X.509v3 与 CRL 严格仅允许 1 个 `3,309 B` FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 离线 MPC 预签名池** + 1 轮在线签名 + 短周期 ICA 轮换 | **需要**（`crates/rta-mpc` 的核心目标）。 |
 
 ### 3.2 无发牌方门限 `ML-DSA-65` 三大路线对比
@@ -171,7 +171,7 @@ Profile P2 **不依赖任何 TEE 证明硬件、芯片厂商或未冻结外部�
 3. **私有 MPC 拒绝采样判定**：
    - 在线签发时，签名委员会在轻量 MPC 边界内按顺序（或 4 槽波次，与工作进程电路及 `Network::presign` 默认宽度 `4` 一致）核验 $\|z\|_\infty < \gamma_1 - \beta$ 与 $\|\mathsf{LowBits}(w - c s_2)\|_\infty < \gamma_2 - \beta$；**仅唯一胜出槽位的 `z_sum` 允许明文还原**并经独立 `fips204` 验签放行，其余被拒槽位全程处于秘密分享态并即时 `zeroize`。
 4. **短周期轮换 ICA 运维减压**：
-   - 在线 Issuing CA 常态采用 **30–90 天短周期轮换**（新委员会离线完成新 DKG → Root 签发新 ICA 证书 → 旧 ICA 停止发新证、仅维护 CRL 至叶证书自然过期），将 Plonky3 ZK-VSR 轮换收敛到**周期内节点被罚没后的紧急驱逐/补位**以及**不可换公钥的长期密钥**（Track B 主权根与 `PQ-vetKD` MPK）。
+   - 在线 Issuing CA 常态采用 **30–90 天短周期轮换**（新委员会离线完成新 DKG → Root 签发新 ICA 证书 → 旧 ICA 停止发新证、仅维护 CRL 至叶证书自然过期），将 Plonky3 ZK-VSR 轮换收敛到**周期内节点被罚没后的紧急驱逐/补位**以及**不可换公钥的长期密钥**（Track B 主权根与 `PQ-TKD` MPK）。
 
 ---
 
@@ -202,7 +202,7 @@ flowchart TB
         KERN <--> CW_STR
     end
 
-    subgraph L2["L2 门限与 vetKD 委员会 — 独立进程 rta-signer（9-of-13 / 11-of-16）"]
+    subgraph L2["L2 门限与 TKD 委员会 — 独立进程 rta-signer（9-of-13 / 11-of-16）"]
         direction LR
         S_SYNC["L1 终局订阅器\n本地确定性重建 TBS（绝不盲签）"]
         S_VAULT["独立加密 Vault + fsync WAL\n仅存本节点当前 Epoch 份额与 ek/dk"]
@@ -220,7 +220,7 @@ flowchart TB
     GW -->|"提交已签名用户交易 / 查询终局状态与证书"| L1
     L1 -->|"终局区块事件（Syscall / Reshare / Complaint / Slash）"| S_SYNC
     S_ZK -->|"COSE_Sign1 签名交易（Dealing / Complaint / AccCommit / FraudProof）"| L1
-    S_MPC -->|"终局 X.509 / CRL / vetKD 回执"| L1
+    S_MPC -->|"终局 X.509 / CRL / TKD 回执"| L1
 ```
 
 ### 4.1 Commonware 核心原语与 `rta-core` 的精确映射
@@ -228,7 +228,7 @@ flowchart TB
 | Commonware 原语 | 替换单机模拟器中的组件 | 具体集成设计 |
 | :--- | :--- | :--- |
 | **`commonware-consensus::simplex`** | 进程内 `rta-core::fast_plane`（`43-of-64`）与 `rta-core::chain_kernel` 单机出块循环 | 实现封装 FIPS 204 `ML-DSA-65` 的自定义后量子可归因 **`Scheme`**（支持逐验证者双签罚没）；以 `Chain` 实现 `Automaton`（复用 `replay_block` 确定性核验）；通过 `Marshal` 实现终局区块有序交付与追块同步（2 跳公证、3 跳终局，稳定落入 `2.0 s` 墙钟槽位）。 |
-| **`commonware-p2p`** | `rta-core::p2p_node` 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_VETKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
+| **`commonware-p2p`** | `rta-core::p2p_node` 星型本机明文 TCP | 拆分独立多路复用 Channel（`CH_CONSENSUS_*`、`CH_BACKFILL`、`CH_DACME`、`CH_RESHARE`、`CH_SIGNING`、`CH_MPC_OFFLINE`、`CH_TKD`、`CH_MEMPOOL_BATCH = 9`、`CH_LANDMARK_WOTS = 10`），将主备静默去重微批分发（`primary 50 ms` / `backup 250 ms`）、`CompactProposal` 拼装、地标 WOTS 顺风车 STARK 聚合与离线 MPC 流量同共识投票物理隔离；传输层启用后量子混合加密（`X25519MLKEM768` / `Noise_PQ`），应用层回包强制携带 `COSE_Sign1` 签名。 |
 | **`commonware-storage`（四支柱 `StorageEngine`）** | `rta-core::storage` 单文件 `state.cbor` 与内存 128 块窗口 | 使用基于 `mmb::Family` 的 `p64k` `QMDB Current` 保存活跃状态，高度-8 RFC 9162 `L1HeaderTiledLog` 保存区块头祖先证明，双轨 `MtcTiledLogStore` 保存证书日志，以及 `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore` 分层保存区块与锚点。 |
 | **`commonware-runtime`** | 本机临时多线程与静态单测 | 生产运行 Tokio，CI 零改代码切换至 Commonware **确定性仿真运行时**，可在单机上确定性模拟 64 个 L1 节点 + 13 个 L2 节点的丢包、分区、时钟偏移、恶意发牌、恶意诬告、补偿篡改与崩溃重启，凭单一 `u64` seed 100% 复现任意故障。 |
 
@@ -246,9 +246,9 @@ flowchart TB
    - 纪元 0 从创世开始。使用 `--epoch N`（`N > 0`）时，`PublicGenesis` 必须包含 CBOR 键 11，格式为 `{1: 纪元, 2: 高度, 3: 摘要}`，指明新纪元接续哪个终局区块。先停止全部验证者，再让每个节点在旧纪元下单独运行（此时无法终局新区块），比较各自已提交的高度。取其中最高的区块，从 `/rpc/block/{height}` 读取它的 `digest`。验证者以 BFT 法定人数签署 `PublicGenesis::validator_vote_digest()`，它覆盖创世摘要和键 11。创世摘要本身不变，因此委员会投票和验证者数据目录继续有效。若 `--epoch` 与签名的纪元不同、本地在该高度的区块不同，或本地已在其他纪元提交了更高的区块，验证者会拒绝启动。尚未到达该高度的验证者可以启动，并从对端补齐缺少的区块。
    - 每条轨道通过 `--mtc-trust FILE` 独立固定 CA 证书和镜像机构公钥。未配置该轨道时拒绝发布。WOTS 聚合器按本地地标进度保留最近 512 个已证明编号和最多 32 组提前到达的份额。
    - 按签名创世文件指定的独立见证密钥核验 dACME 证据。见证者名单与 L1 验证者及 L2 委员会分离。
-2. **`rta-signer`（L2 门限签名与 `PQ-vetKD` 副本）**：
+2. **`rta-signer`（L2 门限签名与 `PQ-TKD` 副本）**：
    - Commonware 元数据分别保存现役与候选届的加密载荷（公开测试网启动时密钥库格式版本号将重置为 `1`），日志使用 128 字节帧。初始化只生成身份和传输密钥，此时没有现役份额。
-   - 守护进程提供状态服务，`--ceremony` 执行无发牌方仪式，`--driver` 调度工作进程管道以处理门限签发与 `PQ-vetKD` 订单。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
+   - 守护进程提供状态服务，`--ceremony` 执行无发牌方仪式，`--driver` 调度工作进程管道以处理门限签发与 `PQ-TKD` 订单。工作模块在释放份额前核验当前授权、dACME、CAA 和完整 TBS。网络调度及完整分布式预处理仍待接入。
 3. **`rta-gateway`（无状态代理）**
    - 基于持久 `UpstreamKeepAlivePool` HTTP/1.1 长连接池转发链查询、`C2SP /mtc/*` 与 `/chain/tlog/*` 瓦片、二进制 CBOR/JSON 证明，以及按 `sender` 哈希确定的 `(primary, backup)` 双投递交易路由（`POST /chain/tx` 与 `POST /chain/tx/batch`；通过 `/rpc/validators` 与各上游 `/rpc/status` 的 `validator_pk` 把共识参与者下标映射到 `--validators` 条目，无法解析时回退为按已配置上游取模）。完整本地 ACME 与 PKI 接口可通过 `--acme-upstream` 反代隔离进程。
    - 透传 `Accept` 和 `Cache-Control`。边缘节点仅在上游明确允许公开长期缓存时复用完整瓦片，缓存上限为 32 MiB。账户与状态证明使用与交易相同的三层终局认证，客户端还需针对已认证的状态根验证 QMDB 路径。
@@ -256,10 +256,10 @@ flowchart TB
 
 ### 4.3 链上委员会 Epoch 与自动罚没状态机
 
-`Chain` 为每个受管门限密钥槽位（`Root`、`ICA`、`VetKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
+`Chain` 为每个受管门限密钥槽位（`Root`、`ICA`、`TKD`）维护统一 `CommitteeEpochState`，纳入 `aux_root`、`replay_block` 与 `replay_simplex_block` 确定性重放：
 
 - **状态流转**：
-  `Active(e)` → `Dealing(e→e+1, deadline_1)` → *（前 `t` 个合法发牌）* → `ComplaintWindow(deadline_2)` → *（无未决争议）* → `Accumulating(deadline_3)` → *（全部 `n'` 个合法新承诺）* → `SelfTest(deadline_4)` → *（`Root`/`Ica` 通过 `fips204` 验签，`VetKd` 通过 `>= t'` 名新成员 `VetKdSelfTestAttestation` `ML-DSA-65` 共签）* → `Active(e+1)`。
+  `Active(e)` → `Dealing(e→e+1, deadline_1)` → *（前 `t` 个合法发牌）* → `ComplaintWindow(deadline_2)` → *（无未决争议）* → `Accumulating(deadline_3)` → *（全部 `n'` 个合法新承诺）* → `SelfTest(deadline_4)` → *（`Root`/`Ica` 通过 `fips204` 验签，`Tkd` 通过 `>= t'` 名新成员 `TkdSelfTestAttestation` `ML-DSA-65` 共签）* → `Active(e+1)`。
 - **新增 `SystemPrimitivePayload` 交易**（全部由已注册验证者/签名者账户 `COSE_Sign1` 签名）：
   1. `RegisterL2Signer { auth_pk, kem_ek, endpoint_hint }`（强制 `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` 并锁定 28 天解押冷却）；
   2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold, consent }`
@@ -268,14 +268,14 @@ flowchart TB
   5. `CommitResharedEpoch { key_slot, rotation_id, epoch_next, new_share_commitment, acc_stark_proof }`；
   6. `ActivateResharedEpoch { key_slot, rotation_id, epoch_next, test_msg_sig }`；
   7. `SubmitSigningFraudProof { bundle_id, slot_idx, culprit_account, evidence }`（支持 `BundleEquivocation`、`PairwiseMaskForgery` 与 `L1ConsensusEquivocation`；防重放只按证据实际绑定的字段识别同一违规，改换标签的证据不能重复罚没）；
-  8. 参考协议保留 `OpenSigningDispute`、`RespondSigningDispute` 和 `FinalizeSigningDispute`。超时关闭争议，缺席免罚。Simplex 门限协议的 `ReportThresholdFraud` 提交签名头、绑定历史记录的 ML-DSA 或 vetKD 错误证明、成对冲突或可验证的投递证据。
+  8. 参考协议保留 `OpenSigningDispute`、`RespondSigningDispute` 和 `FinalizeSigningDispute`。超时关闭争议，缺席免罚。Simplex 门限协议的 `ReportThresholdFraud` 提交签名头、绑定历史记录的 ML-DSA 或 TKD 错误证明、成对冲突或可验证的投递证据。
 - 账本按事发届的记录核验证据，并对已证实的事件去重。罚没金额等分销毁和计入 `INSURANCE_POOL`。
 
 ---
 
 ## 5. 分阶段实施路线图（M1–M4 → 首个公开多机测试网上线）
 
-部署时为 Root、ICA 和 vetKD 分配独立的密钥库与协调进程。前两者读取离线任务目录，后者处理用户提取和 StrongBeacon。待提交目录跨重启保留，worker 在审批、开始采样和派生时独立核验证明。配置 `mpc_peers` 后，入选成员直连交换采样分片，协调器按份转发见证材料。详见[运行步骤](threshold-protocol-21.zh-CN.md#issuer-driver)。
+部署时为 Root、ICA 和 TKD 分配独立的密钥库与协调进程。前两者读取离线任务目录，后者处理用户提取和 StrongBeacon。待提交目录跨重启保留，worker 在审批、开始采样和派生时独立核验证明。配置 `mpc_peers` 后，入选成员直连交换采样分片，协调器按份转发见证材料。详见[运行步骤](threshold-protocol-21.zh-CN.md#issuer-driver)。
 
 全部四个里程碑均为纯 Rust 自研工程，**无任何外部硬件、厂商或监管阻塞项**。首个公开多主机测试网在 M1–M4 全部完工后直接以零硬件信任终局架构上线。
 
@@ -309,6 +309,6 @@ Simplex 门限协议将每次重分享的轮换标识写入签名交易、发牌
 
 ## 多机注册主钥提取
 
-公共网关同时接受 JSON 和规范 CBOR 编码的 `DeriveVetKdByKey` 签名交易（`POST /chain/tx` 与 `POST /pki/vetkd/derive`），并送至付款账户对应的主、备验证者。签名节点从同一根核验终局订单、主钥记录和委员会。运维方为对应持有人配置份额和成对种子。交接签名覆盖目标名册、所有在役主钥的新锚点和起始槽位容量。未配置相应材料的持有人无法批准下一个物理槽。[线格式](api-reference.md)
+公共网关同时接受 JSON 和规范 CBOR 编码的 `DeriveTkdByKey` 签名交易（`POST /chain/tx` 与 `POST /pki/tkd/derive`），并送至付款账户对应的主、备验证者。签名节点从同一根核验终局订单、主钥记录和委员会。运维方为对应持有人配置份额和成对种子。交接签名覆盖目标名册、所有在役主钥的新锚点和起始槽位容量。未配置相应材料的持有人无法批准下一个物理槽。[线格式](api-reference.md)
 
-临时信标建批目前由一个联合托管的驱动器连接全部本地工作管道。每个成员都要对原始承诺和掩码校验结果签名。注册主钥轮换需要两届委员会分别背书和逐钥公开自测，新委员会签名覆盖完整的自测结果。MP12 节点先通过离线 STARK 和全员掩码响应检查锚点，再签署补池结果。联合托管还会检查原始份额，详见[预处理和争议校验的边界](pq-vetkd.zh-CN.md)。参见[运营配置](threshold-protocol-21.zh-CN.md#issuer-driver)。
+临时信标建批目前由一个联合托管的驱动器连接全部本地工作管道。每个成员都要对原始承诺和掩码校验结果签名。注册主钥轮换需要两届委员会分别背书和逐钥公开自测，新委员会签名覆盖完整的自测结果。MP12 节点先通过离线 STARK 和全员掩码响应检查锚点，再签署补池结果。联合托管还会检查原始份额，详见[预处理和争议校验的边界](pq-tkd.zh-CN.md)。参见[运营配置](threshold-protocol-21.zh-CN.md#issuer-driver)。

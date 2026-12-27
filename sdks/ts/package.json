@@ -1,5 +1,5 @@
 {
-  "name": "@rootance/pq-ii",
+  "name": "@rootance/pq-auth",
   "private": true,
   "type": "module",
   "engines": {

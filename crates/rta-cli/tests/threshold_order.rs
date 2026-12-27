@@ -10,7 +10,7 @@ use rta_core::{
     chain_kernel::{
         derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg, SystemPrimitivePayload,
     },
-    pq_vetkd::{TransportKeyRef, VetKdIdentityScope},
+    pq_tkd::{TransportKeyRef, TkdIdentityScope},
     threshold::GatewayOrder,
     wire_codec::{AdmissionResponse, WireFormat},
 };
@@ -26,11 +26,11 @@ fn invalid_order_arguments_never_submit_a_signed_order() {
             owner,
             "test-key",
             1,
-            SystemPrimitivePayload::DeriveVetKdByKey {
+            SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: vec![],
                 master_key_id: [1; 32].into(),
                 sub_identity: "public".into(),
-                scope: VetKdIdentityScope::TimeLockUnixSec {
+                scope: TkdIdentityScope::TimeLockUnixSec {
                     unlock_unix_secs: 1,
                 },
                 transport: TransportKeyRef::PublicDeterministic,

@@ -44,7 +44,7 @@ use rta_node::{
     pq_transport::{
         pq_hybrid_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
         CH_CONSENSUS_VOTES, CH_DACME, CH_LANDMARK_WOTS, CH_MEMPOOL_BATCH, CH_MPC_OFFLINE,
-        CH_RESHARE, CH_SIGNING, CH_VETKD,
+        CH_RESHARE, CH_SIGNING, CH_TKD,
     },
     storage_engine::{
         StorageEngine, StorageProfile, DEFAULT_PRODUCTION_APP_CACHE_MB,
@@ -739,7 +739,7 @@ fn main() {
         let _reshare = p2p_net.register(CH_RESHARE, quota);
         let _signing = p2p_net.register(CH_SIGNING, quota);
         let _mpc = p2p_net.register(CH_MPC_OFFLINE, quota);
-        let _vetkd = p2p_net.register(CH_VETKD, quota);
+        let _tkd = p2p_net.register(CH_TKD, quota);
         let (mb_tx, mb_rx) = p2p_net.register(CH_MEMPOOL_BATCH, quota);
         let (wots_tx, wots_rx) = p2p_net.register(CH_LANDMARK_WOTS, quota);
 

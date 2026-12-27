@@ -1,5 +1,5 @@
 //! Isolated Encrypted Local Vault & Commonware Fixed-Frame Nonce WAL for Standalone `rta-signer`
-//! L2 Threshold & `PQ-vetKD` Replicas (`RFC-001` §4.2 & `RFC-002` §6).
+//! L2 Threshold & `PQ-TKD` Replicas (`RFC-001` §4.2 & `RFC-002` §6).
 //!
 //! - **Zero Master Seed**: Never reads or holds `devnet_keys.cbor` or any peer's secret share.
 //! - Stores strictly THIS replica's own `ML-DSA-65` identity seed, FIPS 203 `ML-KEM-768`
@@ -13,7 +13,7 @@
 //! - Replaces raw `std::fs::OpenOptions` text files with Commonware's fixed-size append-only WAL
 //!   [`fixed::Journal<E, ConsumedNonceFrame>`](commonware_storage::journal::contiguous::fixed::Journal) (`128 B` logical frame packed inside `PageCache`
 //!   pages with page-level `CRC32`), requiring `append` + `sync` BEFORE releasing any partial
-//!   signature or `PQ-vetKD` share and integrating seamlessly with `commonware_runtime::deterministic`
+//!   signature or `PQ-TKD` share and integrating seamlessly with `commonware_runtime::deterministic`
 //!   + `storage::faulty` torn-write chaos tests (`RFC-002 §6 & §8.3`).
 
 use bytes::BufMut;
@@ -49,9 +49,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "signer_material.rs"]
 mod material;
-#[path = "signer_vetkd_slots.rs"]
+#[path = "signer_tkd_slots.rs"]
 mod slots;
-#[path = "signer_vetkd_masters.rs"]
+#[path = "signer_tkd_masters.rs"]
 mod masters;
 pub(crate) use masters::{DisputeInput, RotationCleanup, StagedMasterPoolInfo};
 
@@ -69,15 +69,15 @@ pub const VAULT_ARGON2_T_COST: u32 = 3;
 pub const VAULT_ARGON2_P_COST: u32 = 1;
 const MAX_ENCRYPTED_VAULT_BYTES: usize = 32 * 1024 * 1024;
 const VAULT_BLOB_META_KEY_PREFIX: u8 = 0;
-/// Metadata key prefix for persisted [`VetKdDerivedBinding`] records (`V02`, disjoint from `0..=80`).
-const VETKD_DERIVED_BINDING_PREFIX: u8 = 120;
+/// Metadata key prefix for persisted [`TkdDerivedBinding`] records (`V02`, disjoint from `0..=80`).
+const TKD_DERIVED_BINDING_PREFIX: u8 = 120;
 /// Owner of a legacy session-keyed binding, committed and expired with the binding.
-const VETKD_BINDING_OWNER_PREFIX: u8 = 123;
+const TKD_BINDING_OWNER_PREFIX: u8 = 123;
 
-/// Persistent binding written atomically to `vault_meta` when an optimistic `PQ-vetKD` share is
+/// Persistent binding written atomically to `vault_meta` when an optimistic `PQ-TKD` share is
 /// derived (`V02`), preventing post-restart dispute replay under a forged `delta_z_packed`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct VetKdDerivedBinding {
+pub struct TkdDerivedBinding {
     #[cbor(key = 1)]
     pub decision: ByteArray<32>,
     #[cbor(key = 2)]
@@ -95,7 +95,7 @@ pub struct VetKdDerivedBinding {
     #[cbor(key = 8)]
     pub retain_through: u64,
     #[cbor(key = 9)]
-    pub path: Option<rta_core::pq_vetkd::protocol::DeliveryPath>,
+    pub path: Option<rta_core::pq_tkd::protocol::DeliveryPath>,
     #[cbor(key = 10)]
     #[serde(default)]
     pub public_tpk_verified: bool,
@@ -111,8 +111,8 @@ pub const WHOLE_BUNDLE_SUB_SLOT: u32 = u32::MAX;
 pub enum NonceTombstoneKind {
     /// Consumed FIPS 204 `ML-DSA-65` pre-signing nonce bundle / slot (`kind = 1`).
     MlDsaBundleSlot = 1,
-    /// Consumed `PQ-vetKD` threshold derivation session (`kind = 2`).
-    VetKdSession = 2,
+    /// Consumed `PQ-TKD` threshold derivation session (`kind = 2`).
+    TkdSession = 2,
     OfflineFreeze = 3,
     Reserve = 4,
     ConsumeSlots = 5,
@@ -136,7 +136,7 @@ impl NonceTombstoneKind {
     pub const fn from_u8(raw: u8) -> Result<Self, CodecError> {
         match raw {
             1 => Ok(Self::MlDsaBundleSlot),
-            2 => Ok(Self::VetKdSession),
+            2 => Ok(Self::TkdSession),
             3 => Ok(Self::OfflineFreeze),
             4 => Ok(Self::Reserve),
             5 => Ok(Self::ConsumeSlots),
@@ -165,7 +165,7 @@ pub const fn slot_from_u8(raw: u8) -> Result<ThresholdKeySlot, CodecError> {
     match raw {
         1 => Ok(ThresholdKeySlot::Root),
         2 => Ok(ThresholdKeySlot::Ica),
-        3 => Ok(ThresholdKeySlot::VetKd),
+        3 => Ok(ThresholdKeySlot::Tkd),
         _ => Err(CodecError::Invalid(
             "ThresholdKeySlot",
             "unknown protocol 21 key slot",
@@ -215,21 +215,21 @@ impl ConsumedNonceFrame {
             binding_digest: Sha3_256::digest(tag).into(),
         }
     }
-    pub fn vetkd_session(
+    pub fn tkd_session(
         key_slot: ThresholdKeySlot,
         epoch: u64,
         primary_id: u64,
         tag: [u8; 7],
     ) -> Self {
         Self {
-            kind: NonceTombstoneKind::VetKdSession,
+            kind: NonceTombstoneKind::TkdSession,
             bitmap: 0,
             ..Self::mldsa_bundle_slot(key_slot, epoch, primary_id, 0, tag)
         }
     }
     fn canonical(&self) -> bool {
         use NonceTombstoneKind::*;
-        if self.kind != VetKdSession && self.bitmap & !ALL_SLOTS != 0 {
+        if self.kind != TkdSession && self.bitmap & !ALL_SLOTS != 0 {
             return false;
         }
         match self.kind {
@@ -243,11 +243,11 @@ impl ConsumedNonceFrame {
                             && self.bitmap == 1 << self.sub_slot
                     })
             }
-            VetKdSession => {
+            TkdSession => {
                 if self.key_id == [0; 32] {
                     self.bitmap == 0 && self.sub_slot == 0 && self.request_digest == [0; 32]
                 } else {
-                    self.key_slot == ThresholdKeySlot::VetKd
+                    self.key_slot == ThresholdKeySlot::Tkd
                         && (1..=rta_core::threshold::MASTER_LIMIT)
                             .contains(&u64::from(self.sub_slot))
                         && u64::from(self.bitmap) < rta_core::threshold::MASTER_LIMIT
@@ -259,7 +259,7 @@ impl ConsumedNonceFrame {
                 self.epoch == 1 && self.primary_id == 1 && self.bitmap == 0 && self.sub_slot == 0
             }
             SenderAdvance => {
-                self.key_slot != ThresholdKeySlot::VetKd
+                self.key_slot != ThresholdKeySlot::Tkd
                     && (self.sub_slot as usize) + 1 < rta_zk::threshold::SLOTS
                     && self.bitmap != 0
             }
@@ -267,7 +267,7 @@ impl ConsumedNonceFrame {
                 self.primary_id != 0 && self.bitmap == 0 && self.sub_slot == 0
             }
             Prepare => {
-                self.key_slot != ThresholdKeySlot::VetKd
+                self.key_slot != ThresholdKeySlot::Tkd
                     && self.primary_id > 0
                     && self.bitmap == 0
                     && (self.sub_slot as usize) < rta_zk::threshold::SLOTS
@@ -279,7 +279,7 @@ impl ConsumedNonceFrame {
                 self.bitmap >= 1
                     && self.bitmap <= rta_zk::poseidon::MAX_HEADER_NODE_ID
                     && (self.sub_slot as usize) < rta_zk::threshold::SLOTS
-                    && self.key_slot != ThresholdKeySlot::VetKd
+                    && self.key_slot != ThresholdKeySlot::Tkd
             }
             Reserve => self.sub_slot == 0 && self.bitmap == 0,
             Decision | ConsumeSlots | OpenWinner => {
@@ -434,7 +434,7 @@ impl JournalIndex {
             Material => self
                 .materials
                 .insert((f.key_slot, f.key_id, f.epoch, f.binding_digest)),
-            VetKdSession => {
+            TkdSession => {
                 // The per-master use index never resets. The slot number resets at rotation.
                 let slot_id = f.bitmap;
                 let use_page = (f.key_id, f.sub_slot / 64);
@@ -467,7 +467,7 @@ impl JournalIndex {
                 }
             }
             Reserve
-                if f.key_slot != ThresholdKeySlot::VetKd && !self.reservations.contains_key(&k) =>
+                if f.key_slot != ThresholdKeySlot::Tkd && !self.reservations.contains_key(&k) =>
             {
                 self.reservations.insert(k, f);
                 true
@@ -540,10 +540,10 @@ pub struct SignerVaultData {
     #[cbor(key = 6)]
     pub kem_dk: ByteBuf,
     /// Current epoch canonical `ML-DSA-65` share coefficients (`1,280` mod `q` for `Root`/`Ica`;
-    /// strictly empty for `VetKd`).
+    /// strictly empty for `Tkd`).
     #[cbor(key = 7)]
     pub share_coeffs: Vec<u64>,
-    /// Optional legacy blinding vector coefficients (strictly empty for `VetKd`).
+    /// Optional legacy blinding vector coefficients (strictly empty for `Tkd`).
     #[cbor(key = 8)]
     pub blind_coeffs: Vec<u64>,
     /// Private 32-byte blinding salt `rho_i^(e)` opening on-chain Poseidon2 commitment `C_i^(e)`.
@@ -554,9 +554,9 @@ pub struct SignerVaultData {
     pub pairwise_seeds: BTreeMap<NodeId, ByteArray<32>>,
     #[cbor(key = 11)]
     pub offline: Option<crate::ceremony_net::StoredKey>,
-    /// Compact Module-MP12 `PQ-vetKD` V3 vault payload (`ByteBuf`, encrypted slot records live separately).
+    /// Compact Module-MP12 `PQ-TKD` V3 vault payload (`ByteBuf`, encrypted slot records live separately).
     #[cbor(key = 12)]
-    pub vetkd_mp12_payload: Option<ByteBuf>,
+    pub tkd_mp12_payload: Option<ByteBuf>,
 }
 
 #[cfg(test)]
@@ -572,8 +572,8 @@ impl std::fmt::Debug for SignerVaultData {
             .field("epoch", &self.epoch)
             .field("share_coeffs_len", &self.share_coeffs.len())
             .field(
-                "vetkd_mp12_payload_len",
-                &self.vetkd_mp12_payload.as_ref().map_or(0, |b| b.len()),
+                "tkd_mp12_payload_len",
+                &self.tkd_mp12_payload.as_ref().map_or(0, |b| b.len()),
             )
             .field(
                 "pairwise_peers",
@@ -590,7 +590,7 @@ impl Drop for SignerVaultData {
         self.share_coeffs.zeroize();
         self.blind_coeffs.zeroize();
         (*self.share_salt).zeroize();
-        if let Some(ref mut buf) = self.vetkd_mp12_payload {
+        if let Some(ref mut buf) = self.tkd_mp12_payload {
             buf.as_mut().zeroize();
         }
         for seed in self.pairwise_seeds.values_mut() {
@@ -635,42 +635,42 @@ impl SignerVaultData {
                 .into_iter()
                 .map(|(k, v)| (k, ByteArray::new(v)))
                 .collect(),
-            vetkd_mp12_payload: None,
+            tkd_mp12_payload: None,
         }
     }
 
-    /// Generates a fresh `ThresholdKeySlot::VetKd` vault holding a compact binary
-    /// Module-MP12 `vetkd_mp12_payload`.
-    pub fn generate_fresh_vetkd(
+    /// Generates a fresh `ThresholdKeySlot::Tkd` vault holding a compact binary
+    /// Module-MP12 `tkd_mp12_payload`.
+    pub fn generate_fresh_tkd(
         node_id: NodeId,
         epoch: u64,
-        mut vetkd_payload: Zeroizing<Vec<u8>>,
+        mut tkd_payload: Zeroizing<Vec<u8>>,
         pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
     ) -> Self {
         let mut data = Self::generate_fresh(
             node_id,
-            ThresholdKeySlot::VetKd,
+            ThresholdKeySlot::Tkd,
             epoch,
             Vec::new(),
             Vec::new(),
             pairwise_seeds,
         );
-        if !vetkd_payload.is_empty() {
-            data.vetkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *vetkd_payload)));
+        if !tkd_payload.is_empty() {
+            data.tkd_mp12_payload = Some(ByteBuf::from(std::mem::take(&mut *tkd_payload)));
         }
         data
     }
 
     fn legacy_header_owner(&self) -> Result<Option<(u64, [u8; 32])>, String> {
-        let Some(raw) = &self.vetkd_mp12_payload else {
+        let Some(raw) = &self.tkd_mp12_payload else {
             return Ok(None);
         };
         #[cfg(test)]
         LEGACY_HEADER_READS.set(LEGACY_HEADER_READS.get() + 1);
-        let header = rta_core::pq_vetkd::vetkd_vault_master_id(raw)?;
+        let header = rta_core::pq_tkd::tkd_vault_master_id(raw)?;
         let roster = self.offline.as_ref().map(|key| *key.key_id);
         if matches!((header, roster), (Some(h), Some(r)) if h != r) {
-            return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+            return Err("TKD_DERIVED_BINDING_CONFLICT".into());
         }
         Ok(header.or(roster).map(|owner| (self.epoch, owner)))
     }
@@ -678,29 +678,29 @@ impl SignerVaultData {
     /// Returns `true` iff this vault holds active provisioned secret share material.
     pub fn has_active_share(&self) -> bool {
         match self.key_slot {
-            ThresholdKeySlot::VetKd => self
-                .vetkd_mp12_payload
+            ThresholdKeySlot::Tkd => self
+                .tkd_mp12_payload
                 .as_ref()
                 .is_some_and(|b| !b.is_empty()),
             ThresholdKeySlot::Root | ThresholdKeySlot::Ica => !self.share_coeffs.is_empty(),
         }
     }
 
-    /// Enforces current share semantics and algebraically verifies `VetKd` vault openings (`Z07`, `V14`).
+    /// Enforces current share semantics and algebraically verifies `Tkd` vault openings (`Z07`, `V14`).
     pub fn validate_share_semantics(&self) -> Result<(), String> {
         match self.key_slot {
-            ThresholdKeySlot::VetKd => {
+            ThresholdKeySlot::Tkd => {
                 if !self.share_coeffs.is_empty() || !self.blind_coeffs.is_empty() {
                     return Err(
-                        "VAULT_CORRUPT: VetKd vault must not contain legacy u64 share_coeffs/blind_coeffs"
+                        "VAULT_CORRUPT: Tkd vault must not contain legacy u64 share_coeffs/blind_coeffs"
                             .into(),
                     );
                 }
-                if let Some(ref raw) = self.vetkd_mp12_payload {
+                if let Some(ref raw) = self.tkd_mp12_payload {
                     if raw.is_empty() {
-                        return Err("VAULT_CORRUPT: empty VetKd MP12 payload".into());
+                        return Err("VAULT_CORRUPT: empty Tkd MP12 payload".into());
                     }
-                    let _ = rta_core::committee::compute_vetkd_vault_bytes_share_commitment(
+                    let _ = rta_core::committee::compute_tkd_vault_bytes_share_commitment(
                         self.epoch,
                         self.node_id,
                         raw,
@@ -709,9 +709,9 @@ impl SignerVaultData {
                 Ok(())
             }
             ThresholdKeySlot::Root | ThresholdKeySlot::Ica => {
-                if self.vetkd_mp12_payload.is_some() {
+                if self.tkd_mp12_payload.is_some() {
                     return Err(
-                        "VAULT_CORRUPT: ML-DSA-65 vault must not contain VetKd MP12 payload".into(),
+                        "VAULT_CORRUPT: ML-DSA-65 vault must not contain Tkd MP12 payload".into(),
                     );
                 }
                 if !self.share_coeffs.is_empty() {
@@ -732,18 +732,18 @@ impl SignerVaultData {
     }
 
     /// Computes and verifies this vault's active Poseidon2 share/anchor commitment `C_i^(e)`
-    /// across both `ML-DSA-65` (`Root`/`Ica`) and Module-MP12 `VetKd` (`Z07`, `V13`, `V14`).
+    /// across both `ML-DSA-65` (`Root`/`Ica`) and Module-MP12 `Tkd` (`Z07`, `V13`, `V14`).
     pub fn active_share_commitment(&self) -> Result<[u8; 32], String> {
         match self.key_slot {
-            ThresholdKeySlot::VetKd => {
+            ThresholdKeySlot::Tkd => {
                 if !self.share_coeffs.is_empty() || !self.blind_coeffs.is_empty() {
-                    return Err("legacy vetKD vault share".into());
+                    return Err("legacy TKD vault share".into());
                 }
                 let raw = self
-                    .vetkd_mp12_payload
+                    .tkd_mp12_payload
                     .as_ref()
-                    .ok_or_else(|| "UNPROVISIONED_VETKD_VAULT_SHARE".to_string())?;
-                rta_core::committee::compute_vetkd_vault_bytes_share_commitment(
+                    .ok_or_else(|| "UNPROVISIONED_TKD_VAULT_SHARE".to_string())?;
+                rta_core::committee::compute_tkd_vault_bytes_share_commitment(
                     self.epoch,
                     self.node_id,
                     raw,
@@ -923,7 +923,7 @@ pub type SignerVault<E> = IsolatedSignerVault<E>;
 /// Commonware-backed isolated L2 signer vault (`RFC-002 §6`):
 /// - Dual-blob ping-pong + `CRC32` [`Metadata`] for encrypted `QTNVLT21` key share storage;
 /// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`128 B` logical frames inside `CRC32`-protected
-///   `PageCache` pages) for crash-safe Nonce and `PQ-vetKD` session tombstones.
+///   `PageCache` pages) for crash-safe Nonce and `PQ-TKD` session tombstones.
 pub struct IsolatedSignerVault<E: StorageContext> {
     pub(crate) kdf_rounds: u32,
     storage_ctx: E,
@@ -933,7 +933,7 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     pub(crate) using_staged: bool,
     vault_meta: Option<Metadata<E, U64, Vec<u8>>>,
     nonce_meta: Option<Metadata<E, U64, Vec<u8>>>,
-    vetkd_slots: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
+    tkd_slots: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
     scoped_runtime_meta: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
     dispute_meta: Option<Metadata<E, material::DeliveryKey, Vec<u8>>>,
     wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
@@ -942,11 +942,11 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
     consumed_whole_bundles: BTreeSet<u64>,
     consumed_any_slot_bundles: BTreeSet<u64>,
-    legacy_vetkd_sessions: BTreeMap<u64, u64>,
+    legacy_tkd_sessions: BTreeMap<u64, u64>,
     // Extract these public identities once from each authenticated vault generation.
     legacy_owner: Option<(u64, [u8; 32])>,
     staged_legacy_owner: Option<(u64, [u8; 32])>,
-    cached_vetkd_share: Option<VerifiedPool>,
+    cached_tkd_share: Option<VerifiedPool>,
     scoped_cache: masters::ScopedMasterRuntime,
 }
 
@@ -955,7 +955,7 @@ pub struct IsolatedSignerVault<E: StorageContext> {
 struct VerifiedPool {
     bytes: Zeroizing<Vec<u8>>,
     commitment: [u8; 32],
-    share: Arc<rta_core::pq_vetkd::ReplicaVetKdShare>,
+    share: Arc<rta_core::pq_tkd::ReplicaTkdShare>,
 }
 
 impl<E: StorageContext> IsolatedSignerVault<E> {
@@ -991,14 +991,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     fn matching_pool(&self) -> Option<&VerifiedPool> {
-        let cached = self.cached_vetkd_share.as_ref()?;
+        let cached = self.cached_tkd_share.as_ref()?;
         let data = &self.data;
-        (data.key_slot == ThresholdKeySlot::VetKd
+        (data.key_slot == ThresholdKeySlot::Tkd
             && data.node_id == cached.share.node_id
             && data.epoch == cached.share.epoch
             && data.share_coeffs.is_empty()
             && data.blind_coeffs.is_empty()
-            && cached.bytes.as_slice() == data.vetkd_mp12_payload.as_ref()?.as_slice())
+            && cached.bytes.as_slice() == data.tkd_mp12_payload.as_ref()?.as_slice())
         .then_some(cached)
     }
 
@@ -1009,36 +1009,36 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.data.active_share_commitment()
     }
 
-    pub fn load_cached_vetkd_share(
+    pub fn load_cached_tkd_share(
         &mut self,
         epoch: u64,
-        mpk: &rta_core::pq_vetkd::PqVetKdMasterPublicKey,
-    ) -> Result<Arc<rta_core::pq_vetkd::ReplicaVetKdShare>, String> {
-        self.load_cached_vetkd_share_for_anchor(epoch, mpk, None)
+        mpk: &rta_core::pq_tkd::PqTkdMasterPublicKey,
+    ) -> Result<Arc<rta_core::pq_tkd::ReplicaTkdShare>, String> {
+        self.load_cached_tkd_share_for_anchor(epoch, mpk, None)
     }
 
-    pub fn load_cached_vetkd_share_for_anchor(
+    pub fn load_cached_tkd_share_for_anchor(
         &mut self,
         epoch: u64,
-        mpk: &rta_core::pq_vetkd::PqVetKdMasterPublicKey,
+        mpk: &rta_core::pq_tkd::PqTkdMasterPublicKey,
         expected_anchor: Option<&[u8; 32]>,
-    ) -> Result<Arc<rta_core::pq_vetkd::ReplicaVetKdShare>, String> {
+    ) -> Result<Arc<rta_core::pq_tkd::ReplicaTkdShare>, String> {
         self.check_not_poisoned()?;
-        if self.data.vetkd_mp12_payload.is_none() {
+        if self.data.tkd_mp12_payload.is_none() {
             return self.load_imported_master_for_anchor(epoch, mpk, expected_anchor);
         }
         let raw_payload = self
             .data
-            .vetkd_mp12_payload
+            .tkd_mp12_payload
             .as_ref()
-            .ok_or("unprovisioned VetKd MP12 vault payload")?;
+            .ok_or("unprovisioned Tkd MP12 vault payload")?;
         let node = self.data.node_id;
         if let Some(cached) = self.matching_pool() {
             if cached.share.epoch == epoch && &cached.share.mpk == mpk {
                 return Ok(Arc::clone(&cached.share));
             }
         }
-        let rep = rta_core::committee::vetkd_share_from_vault_bytes(
+        let rep = rta_core::committee::tkd_share_from_vault_bytes(
             node,
             epoch,
             mpk,
@@ -1047,7 +1047,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         )?;
         let key_id = mpk.master_key_id()?;
         if self.legacy_owner.is_some_and(|pin| pin != (epoch, key_id)) {
-            return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+            return Err("TKD_DERIVED_BINDING_CONFLICT".into());
         }
         {
             let mut rt = rep
@@ -1076,7 +1076,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
         let arc = Arc::new(rep);
-        self.cached_vetkd_share = Some(VerifiedPool {
+        self.cached_tkd_share = Some(VerifiedPool {
             commitment: arc.public_anchor.anchor_commitment(epoch, node)?,
             share: Arc::clone(&arc),
             bytes: Zeroizing::new(raw_payload.to_vec()),
@@ -1084,15 +1084,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(arc)
     }
 
-    fn vetkd_binding_meta_key(session: u64) -> U64 {
-        U64::new(VETKD_DERIVED_BINDING_PREFIX, session)
+    fn tkd_binding_meta_key(session: u64) -> U64 {
+        U64::new(TKD_DERIVED_BINDING_PREFIX, session)
     }
 
     /// Persists the exact `(decision, epoch, session_id, slot_id, delta_z_digest, transcript_digest, output_digest)`
     /// binding durably in `vault_meta` BEFORE returning an optimistic share (`V02`).
-    pub async fn record_vetkd_derived_binding(
+    pub async fn record_tkd_derived_binding(
         &mut self,
-        binding: &VetKdDerivedBinding,
+        binding: &TkdDerivedBinding,
     ) -> Result<(), String> {
         let owner = self.resolve_legacy_owner(binding)?;
         self.write_legacy_binding(binding, owner).await
@@ -1100,11 +1100,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
 
     async fn write_legacy_binding(
         &mut self,
-        binding: &VetKdDerivedBinding,
+        binding: &TkdDerivedBinding,
         owner: Option<[u8; 32]>,
     ) -> Result<(), String> {
-        let key = Self::vetkd_binding_meta_key(binding.session_id);
-        let owner_key = U64::new(VETKD_BINDING_OWNER_PREFIX, binding.session_id);
+        let key = Self::tkd_binding_meta_key(binding.session_id);
+        let owner_key = U64::new(TKD_BINDING_OWNER_PREFIX, binding.session_id);
         if let Some(frame) =
             owner.and_then(|id| self.journal_index.derived.get(&(id, binding.session_id)))
         {
@@ -1112,7 +1112,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         if let Some(existing) = self.read_legacy_binding(binding.session_id)? {
             if existing != *binding {
-                return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+                return Err("TKD_DERIVED_BINDING_CONFLICT".into());
             }
             let prior = self
                 .vault_meta
@@ -1121,14 +1121,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .get(&owner_key);
             match (owner, prior) {
                 (Some(id), Some(raw)) if raw.as_slice() != id => {
-                    return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+                    return Err("TKD_DERIVED_BINDING_CONFLICT".into());
                 }
                 (Some(_), None) => {}
                 _ => return Ok(()),
             }
         }
         let raw = cbor2::to_canonical_vec(binding)
-            .map_err(|e| format!("encode VetKdDerivedBinding failed: {e}"))?;
+            .map_err(|e| format!("encode TkdDerivedBinding failed: {e}"))?;
         let mut meta = self.take_vault_meta()?;
         meta.put(key, raw);
         if let Some(owner) = owner {
@@ -1138,42 +1138,42 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let synced = meta.sync().await.map_err(|e| {
             self.poisoned = true;
-            format!("sync VetKdDerivedBinding failed: {e}")
+            format!("sync TkdDerivedBinding failed: {e}")
         })?;
         self.vault_meta = Some(synced);
         Ok(())
     }
 
-    /// Loads the persisted [`VetKdDerivedBinding`] for `decision`, if any (`V02`).
-    pub fn load_vetkd_derived_binding(
+    /// Loads the persisted [`TkdDerivedBinding`] for `decision`, if any (`V02`).
+    pub fn load_tkd_derived_binding(
         &self,
         session: u64,
         decision: &[u8; 32],
-    ) -> Result<Option<VetKdDerivedBinding>, String> {
+    ) -> Result<Option<TkdDerivedBinding>, String> {
         let binding = self.read_legacy_binding(session)?;
         if let Some(b) = &binding {
             if *b.decision != *decision {
-                return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+                return Err("TKD_DERIVED_BINDING_CONFLICT".into());
             }
             let _ = self.find_legacy_reservation(b)?;
         }
         Ok(binding)
     }
 
-    fn read_legacy_binding(&self, session: u64) -> Result<Option<VetKdDerivedBinding>, String> {
+    fn read_legacy_binding(&self, session: u64) -> Result<Option<TkdDerivedBinding>, String> {
         self.check_not_poisoned()?;
         let meta = self
             .vault_meta
             .as_ref()
             .ok_or("SIGNER_VAULT_POISONED: signer vault Metadata handle missing")?;
-        let key = Self::vetkd_binding_meta_key(session);
+        let key = Self::tkd_binding_meta_key(session);
         let Some(raw) = meta.get(&key) else {
             return Ok(None);
         };
-        let b: VetKdDerivedBinding = cbor2::from_slice(raw)
-            .map_err(|e| format!("decode VetKdDerivedBinding failed: {e}"))?;
+        let b: TkdDerivedBinding = cbor2::from_slice(raw)
+            .map_err(|e| format!("decode TkdDerivedBinding failed: {e}"))?;
         if b.session_id != session {
-            return Err("VETKD_DERIVED_BINDING_CONFLICT".into());
+            return Err("TKD_DERIVED_BINDING_CONFLICT".into());
         }
         Ok(Some(b))
     }
@@ -1217,11 +1217,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 "VAULT_ALREADY_EXISTS: encrypted signer vault already initialized under '{partition_prefix}'; refusing overwrite"
             ));
         }
-        let mut vetkd_slots =
-            Some(material::partition(&context, partition_prefix, "vetkd_slots").await?);
+        let mut tkd_slots =
+            Some(material::partition(&context, partition_prefix, "tkd_slots").await?);
         let legacy_owner = data.legacy_header_owner()?;
         let mut data = data;
-        slots::provision(&mut vetkd_slots, &mut data, None).await?;
+        slots::provision(&mut tkd_slots, &mut data, None).await?;
         let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
         vault_meta.put(vault_blob_meta_key(), enc);
         vault_meta = vault_meta
@@ -1251,17 +1251,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut vault = Self {
             kdf_rounds,
-            storage_ctx: context.child("vetkd_slot_blobs"),
-            slot_blob_partition: format!("{partition_prefix}-vetkd-slot-blobs"),
+            storage_ctx: context.child("tkd_slot_blobs"),
+            slot_blob_partition: format!("{partition_prefix}-tkd-slot-blobs"),
             staged: None,
             using_staged: false,
             legacy_owner,
             staged_legacy_owner: None,
             data,
             vault_meta: Some(vault_meta),
-            vetkd_slots,
+            tkd_slots,
             scoped_runtime_meta: Some(
-                material::partition(&context, partition_prefix, "vetkd_scoped_meta").await?,
+                material::partition(&context, partition_prefix, "tkd_scoped_meta").await?,
             ),
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
@@ -1273,8 +1273,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
-            legacy_vetkd_sessions: BTreeMap::new(),
-            cached_vetkd_share: None,
+            legacy_tkd_sessions: BTreeMap::new(),
+            cached_tkd_share: None,
             scoped_cache: masters::ScopedMasterRuntime::default(),
         };
         vault.replay_existing_wal().await?;
@@ -1338,8 +1338,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             )
         })?;
         let data = decrypt_vault_bytes(raw, passphrase, kdf_rounds)?;
-        let vetkd_slots =
-            Some(material::partition(&context, partition_prefix, "vetkd_slots").await?);
+        let tkd_slots =
+            Some(material::partition(&context, partition_prefix, "tkd_slots").await?);
 
         let wal = FixedJournal::<E, ConsumedNonceFrame>::init(
             context.child("nonce_wal"),
@@ -1360,17 +1360,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let mut vault = Self {
             kdf_rounds,
-            storage_ctx: context.child("vetkd_slot_blobs"),
-            slot_blob_partition: format!("{partition_prefix}-vetkd-slot-blobs"),
+            storage_ctx: context.child("tkd_slot_blobs"),
+            slot_blob_partition: format!("{partition_prefix}-tkd-slot-blobs"),
             staged: None,
             using_staged: false,
             legacy_owner: data.legacy_header_owner()?,
             staged_legacy_owner: None,
             data,
             vault_meta: Some(vault_meta),
-            vetkd_slots,
+            tkd_slots,
             scoped_runtime_meta: Some(
-                material::partition(&context, partition_prefix, "vetkd_scoped_meta").await?,
+                material::partition(&context, partition_prefix, "tkd_scoped_meta").await?,
             ),
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
@@ -1382,8 +1382,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             consumed_bundle_slots: BTreeSet::new(),
             consumed_whole_bundles: BTreeSet::new(),
             consumed_any_slot_bundles: BTreeSet::new(),
-            legacy_vetkd_sessions: BTreeMap::new(),
-            cached_vetkd_share: None,
+            legacy_tkd_sessions: BTreeMap::new(),
+            cached_tkd_share: None,
             scoped_cache: masters::ScopedMasterRuntime::default(),
         };
         vault.replay_existing_wal().await?;
@@ -1456,7 +1456,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     }
                     if frame.key_id != [0; 32] {
                         self.journal_index.accept(frame)?;
-                        if frame.kind == NonceTombstoneKind::VetKdSession
+                        if frame.kind == NonceTombstoneKind::TkdSession
                             && !legacy_slots.contains(&(frame.epoch, u64::from(frame.bitmap)))
                             && !self.retain_wal_delivery(&frame)?
                         {
@@ -1491,10 +1491,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     ));
                 }
             }
-            NonceTombstoneKind::VetKdSession => {
+            NonceTombstoneKind::TkdSession => {
                 // Scoped sessions already have an exact (K, session) index.
                 if frame.key_id == [0; 32] {
-                    self.legacy_vetkd_sessions.insert(frame.primary_id, frame.epoch);
+                    self.legacy_tkd_sessions.insert(frame.primary_id, frame.epoch);
                 } else {
                     if let Some(cached) = self.matching_pool().filter(|p| {
                         p.share.epoch == frame.epoch
@@ -1579,7 +1579,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         self.retire_allocations(Some(h)).await?;
         self.expire_disputes(h).await?;
-        self.expire_vetkd_slots(h, observed).await?;
+        self.expire_tkd_slots(h, observed).await?;
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
 
@@ -1615,7 +1615,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .copied()
     }
 
-    pub(crate) fn latest_vetkd_session(
+    pub(crate) fn latest_tkd_session(
         &self,
         frame: &ConsumedNonceFrame,
     ) -> Option<ConsumedNonceFrame> {
@@ -1762,7 +1762,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if frame.key_slot != self.data.key_slot || frame.epoch != self.data.epoch {
             return Err("wrong WAL epoch or slot".into());
         }
-        if frame.kind == NonceTombstoneKind::VetKdSession {
+        if frame.kind == NonceTombstoneKind::TkdSession {
             self.check_scoped_reservation(&frame)?;
         }
         self.journal_index.accept(frame)?;
@@ -1874,15 +1874,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .await
     }
 
-    /// Atomically tombstones a `PQ-vetKD` `session_id` in `fixed::Journal` (`append` + `sync`).
-    pub async fn consume_vetkd_session(&mut self, session_id: u64) -> Result<u64, String> {
+    /// Atomically tombstones a `PQ-TKD` `session_id` in `fixed::Journal` (`append` + `sync`).
+    pub async fn consume_tkd_session(&mut self, session_id: u64) -> Result<u64, String> {
         self.check_not_poisoned()?;
-        if self.legacy_vetkd_sessions.contains_key(&session_id) {
+        if self.legacy_tkd_sessions.contains_key(&session_id) {
             return Err(format!(
-                "VETKD_REPLAY_ABORT: session_id {session_id} already tombstoned in WAL"
+                "TKD_REPLAY_ABORT: session_id {session_id} already tombstoned in WAL"
             ));
         }
-        let frame = ConsumedNonceFrame::vetkd_session(
+        let frame = ConsumedNonceFrame::tkd_session(
             self.data.key_slot,
             self.data.epoch,
             session_id,
@@ -1944,13 +1944,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     /// Legacy (unscoped) sessions only. Scoped WAL records never reserve this namespace.
-    pub fn is_vetkd_session_consumed(&self, session_id: u64) -> bool {
-        self.is_vetkd_session_consumed_for(&[0; 32], session_id)
+    pub fn is_tkd_session_consumed(&self, session_id: u64) -> bool {
+        self.is_tkd_session_consumed_for(&[0; 32], session_id)
     }
 
-    pub fn is_vetkd_session_consumed_for(&self, key_id: &[u8; 32], session_id: u64) -> bool {
+    pub fn is_tkd_session_consumed_for(&self, key_id: &[u8; 32], session_id: u64) -> bool {
         if *key_id == [0; 32] {
-            self.legacy_vetkd_sessions.contains_key(&session_id)
+            self.legacy_tkd_sessions.contains_key(&session_id)
         } else {
             self.journal_index.spent(*key_id, session_id)
         }
@@ -1960,8 +1960,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.consumed_any_slot_bundles.len() + self.journal_index.reservations.len()
     }
 
-    pub fn consumed_vetkd_count(&self) -> usize {
-        self.legacy_vetkd_sessions.len() + self.journal_index.session_count
+    pub fn consumed_tkd_count(&self) -> usize {
+        self.legacy_tkd_sessions.len() + self.journal_index.session_count
     }
 
     pub fn wal_frame_count(&self) -> u64 {
@@ -1984,7 +1984,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             return Err("cannot replace an active DKG".into());
         }
         let mut next = next;
-        slots::provision(&mut self.vetkd_slots, &mut next, Some(&mut self.poisoned)).await?;
+        slots::provision(&mut self.tkd_slots, &mut next, Some(&mut self.poisoned)).await?;
         let next_owner = next.legacy_header_owner()?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         let mut meta = self.take_vault_meta()?;
@@ -2059,7 +2059,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if self.has_scoped_masters()?
             || next.node_id != self.data.node_id
             || next.epoch != self.data.epoch
-            || next.key_slot != ThresholdKeySlot::VetKd
+            || next.key_slot != ThresholdKeySlot::Tkd
             || self.data.key_slot != next.key_slot
             || self.pending_rotation()?.is_some()
         {
@@ -2092,7 +2092,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     ) -> Result<(), String> {
         if next.node_id != self.data.node_id
             || next.epoch != self.data.epoch
-            || next.key_slot != ThresholdKeySlot::VetKd
+            || next.key_slot != ThresholdKeySlot::Tkd
             || next.active_share_commitment()? != expected
         {
             return Err("pool candidate commitment mismatch".into());
@@ -2112,7 +2112,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         );
         self.legacy_owner = next_owner;
         self.data = next;
-        self.cached_vetkd_share = None;
+        self.cached_tkd_share = None;
         self.poisoned = false;
         Ok(())
     }
@@ -2153,7 +2153,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             kem_ek: ByteBuf::new(),
             kem_dk: ByteBuf::new(),
             offline: None,
-            vetkd_mp12_payload: None,
+            tkd_mp12_payload: None,
         };
         let sealed = encrypt_vault_bytes(&blank, pass, self.kdf_rounds)?;
         self.retire_allocations(None).await?;
@@ -2165,20 +2165,20 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         meta.put(vault_blob_meta_key(), sealed);
         Self::stage_pending_dispute_unlinks_in_meta(&mut meta, pending_dispute_unlinks)?;
         self.vault_meta = Some(meta.sync().await.map_err(|e| format!("retire sync: {e}"))?);
-        self.cached_vetkd_share = None;
+        self.cached_tkd_share = None;
         self.scoped_cache.clear_epoch_caches();
         self.legacy_owner = None;
         self.data = blank;
         self.poisoned = false;
         let epoch = self.data.epoch;
-        let erase_res = self.erase_vetkd_epoch(epoch).await;
+        let erase_res = self.erase_tkd_epoch(epoch).await;
         self.prune_closed_deliveries(|f| f.epoch == epoch)?;
         erase_res
     }
 
     pub(crate) fn swap_staged(&mut self) -> Result<(), String> {
         let next = self.staged.as_mut().ok_or("no staged epoch")?;
-        self.cached_vetkd_share = None;
+        self.cached_tkd_share = None;
         std::mem::swap(&mut self.data, next);
         std::mem::swap(&mut self.legacy_owner, &mut self.staged_legacy_owner);
         self.using_staged = !self.using_staged;
@@ -2248,14 +2248,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .map_err(|e| format!("rotation sync: {e}"))?,
         );
         if active {
-            self.cached_vetkd_share = None;
+            self.cached_tkd_share = None;
             self.data = self.staged.take().ok_or("missing activated epoch")?;
             self.legacy_owner = self.staged_legacy_owner;
         }
         self.staged = None;
         self.staged_legacy_owner = None;
         self.poisoned = false;
-        let erase_res = self.erase_vetkd_epoch(epoch).await;
+        let erase_res = self.erase_tkd_epoch(epoch).await;
         self.prune_closed_deliveries(|f| f.epoch == epoch)?;
         erase_res
     }
@@ -2294,7 +2294,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         new_epoch: u64,
         new_share_coeffs: Vec<u64>,
         new_blind_coeffs: Vec<u64>,
-        new_vetkd_payload: Option<ByteBuf>,
+        new_tkd_payload: Option<ByteBuf>,
         new_share_salt: [u8; 32],
         new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
         new_kem_ek: [u8; ml_kem_768::EK_LEN],
@@ -2306,7 +2306,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             new_epoch,
             new_share_coeffs,
             new_blind_coeffs,
-            new_vetkd_payload,
+            new_tkd_payload,
             new_share_salt,
             new_pairwise_seeds,
             new_kem_ek,
@@ -2324,7 +2324,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         new_epoch: u64,
         new_share_coeffs: Vec<u64>,
         new_blind_coeffs: Vec<u64>,
-        new_vetkd_payload: Option<ByteBuf>,
+        new_tkd_payload: Option<ByteBuf>,
         new_share_salt: [u8; 32],
         new_pairwise_seeds: BTreeMap<NodeId, [u8; 32]>,
         new_kem_ek: [u8; ml_kem_768::EK_LEN],
@@ -2334,7 +2334,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         pending_dispute_unlinks: &[ConsumedNonceFrame],
     ) -> Result<(), String> {
         if self.has_scoped_masters()? {
-            return Err("batch handover required for imported vetKD masters".into());
+            return Err("batch handover required for imported TKD masters".into());
         }
         // Build a separate payload. Replacing fields on a clone would drop
         // copies of the retired secrets before SignerVaultData::drop.
@@ -2353,7 +2353,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 .collect(),
             kem_ek: ByteBuf::from(new_kem_ek.to_vec()),
             kem_dk: ByteBuf::from(new_kem_dk.to_vec()),
-            vetkd_mp12_payload: new_vetkd_payload,
+            tkd_mp12_payload: new_tkd_payload,
         };
         self.check_not_poisoned()?;
         if self.data.epoch.checked_add(1) != Some(new_epoch) {
@@ -2389,7 +2389,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
         let pending = rotation.as_ref().and_then(|r| r.pending);
         let mut next = next;
-        slots::provision(&mut self.vetkd_slots, &mut next, Some(&mut self.poisoned)).await?;
+        slots::provision(&mut self.tkd_slots, &mut next, Some(&mut self.poisoned)).await?;
         let next_owner = next.legacy_header_owner()?;
         let enc = encrypt_vault_bytes(&next, passphrase, self.kdf_rounds)?;
         if pending.is_none() {
@@ -2424,11 +2424,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.poisoned = false;
             Ok(())
         } else {
-            self.cached_vetkd_share = None;
+            self.cached_tkd_share = None;
             self.legacy_owner = next_owner;
             self.data = next;
             self.poisoned = false;
-            let res = self.erase_vetkd_epoch(new_epoch - 1).await;
+            let res = self.erase_tkd_epoch(new_epoch - 1).await;
             self.prune_closed_deliveries(|f| f.epoch < new_epoch)?;
             res
         };
