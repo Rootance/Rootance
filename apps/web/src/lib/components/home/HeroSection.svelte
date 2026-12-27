@@ -1,8 +1,6 @@
 <script lang="ts">
-	import { docUrl } from '$lib/brand'
 	import { Button } from '$lib/components/ui'
 	import ArrowRight from '$lib/components/ui/icons/ArrowRight.svelte'
-	import ArrowUpRight from '$lib/components/ui/icons/ArrowUpRight.svelte'
 	import { getI18n } from '$lib/i18n'
 	import {
 		CANONICAL_QUORUM,
@@ -64,7 +62,7 @@
 					'text-bone',
 					locale === 'zh'
 						? 'text-[clamp(2.5rem,4.6vw,4rem)] leading-[1.18] tracking-[-0.035em]'
-						: 'text-[clamp(2.5rem,4.05vw,3.55rem)] leading-[1.09] tracking-[-0.047em]',
+						: 'text-[clamp(2.5rem,4.5vw,4rem)] leading-[1.06] tracking-[-0.04em]',
 					'max-[48rem]:text-[clamp(1.95rem,8.52vw,2.95rem)]'
 				)}
 			>
@@ -78,25 +76,26 @@
 				{m.hero.sub}
 			</p>
 
-			<div class="flex flex-wrap items-center gap-x-[26px] gap-y-3.5 max-[48rem]:gap-3.5">
+			<div class="flex flex-wrap items-center gap-3.5 max-[48rem]:gap-3">
 				<Button
-					href="#quickstart"
+					href="/sandbox/mtc?tab=verifier"
 					variant="gold"
 					size="lg"
 					class="group no-underline hover:no-underline max-[48rem]:px-3.5 max-[48rem]:text-[0.88rem]"
 				>
-					<span>{m.hero.run}</span>
+					<span>{m.hero.verify}</span>
 					<ArrowRight
 						class="size-4 transition-transform duration-200 ease-[var(--ease-detent)] group-hover:translate-x-1 max-[23rem]:hidden"
 					/>
 				</Button>
-				<a
-					href={docUrl('whitepaper', locale)}
-					class="inline-flex items-center gap-1.5 text-[0.955rem] font-[580] text-bone no-underline hover:underline hover:underline-offset-4 max-[48rem]:text-[0.88rem]"
+				<Button
+					href="#quickstart"
+					variant="outline"
+					size="lg"
+					class="no-underline hover:no-underline max-[48rem]:px-3.5 max-[48rem]:text-[0.88rem]"
 				>
-					<span>{m.hero.whitepaper}</span>
-					<ArrowUpRight class="text-slate max-[23rem]:hidden" />
-				</a>
+					{m.hero.run}
+				</Button>
 			</div>
 		</div>
 

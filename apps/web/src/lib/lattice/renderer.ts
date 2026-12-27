@@ -1,3 +1,5 @@
+import { PEN_ORDER } from './quorum'
+
 /* Living Lattice · one renderer shared by OffscreenCanvas worker and main-thread fallback.
  * All times are illustrative. The origin is the centre of the live HTML Quorum grid. */
 
@@ -72,8 +74,6 @@ const ROUND = 2000
 const SEAL = 1360
 const TRAVEL = 340
 const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5] as const
-// Perimeter first, then the two gold contacts on the diagonal.
-const ORDER = [0, 1, 2, 3, 7, 11, 14, 13, 12, 8, 4, 5, 6, 9, 10, 15] as const
 
 const clamp = (n: number) => Math.max(0, Math.min(1, n))
 
@@ -184,7 +184,7 @@ export function attachLatticeRenderer(
 				})
 			}
 		}
-		paths = ORDER.map(trace)
+		paths = PEN_ORDER.map(trace)
 	}
 
 	function field(phase: number) {

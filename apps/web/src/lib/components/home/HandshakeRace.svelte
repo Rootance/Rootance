@@ -1,28 +1,29 @@
 <script lang="ts">
 	import { Button, ToggleGroup } from '$lib/components/ui'
 	import { getI18n } from '$lib/i18n'
-	import { getMotion } from '$lib/motion'
+	import { getMotion, inView } from '$lib/motion'
 	import { cn } from '$lib/utils'
 	import { onDestroy } from 'svelte'
 
-	type ScaleKey = '1k' | '1m' | '100m'
+	type ScaleKey = '65k' | '1m' | '16m'
 	type RacePhase = 'idle' | 'rta-done' | 'stalled' | 'done'
 
-	const RACE_SCALES: Record<ScaleKey, { bytes: number; reduction: string; fillPct: number }> = {
-		'1k': { bytes: 429, reduction: '97.9%', fillPct: 29 },
-		'1m': { bytes: 748, reduction: '96.3%', fillPct: 51 },
-		'100m': { bytes: 960, reduction: '95.2%', fillPct: 66 }
-	}
-
 	const PACKET_SLOTS = 20
+	const PACKET_BYTES = 1460
+	const LEGACY_BYTES = 20_000
 	const LEGACY_PACKETS = 14
-	const RTA_PACKETS = 1
+	const RTA_PACKETS = 2
+
+	// A landmark certificate is ~1,697 B without its proof (measured on the bundled ML-DSA-44
+	// samples) plus the proof sizes in docs/whitepaper.md, section 5.1.
+	const CERT_BASE_BYTES = 1_697
+	const PROOF_BYTES: Record<ScaleKey, number> = { '65k': 556, '1m': 684, '16m': 812 }
 
 	const i18n = getI18n()
 	const m = $derived(i18n.m)
 	const motion = getMotion()
 
-	let scale = $state<ScaleKey>('100m')
+	let scale = $state<ScaleKey>('1m')
 	let phase = $state<RacePhase>('idle')
 	let legacyFilled = $state(LEGACY_PACKETS)
 	let rtaFilled = $state(RTA_PACKETS)
@@ -33,19 +34,23 @@
 	let srToggle = false
 	let timers: Array<ReturnType<typeof setTimeout>> = []
 
-	const cfg = $derived(RACE_SCALES[scale])
+	const proofBytes = $derived(PROOF_BYTES[scale])
+	const certBytes = $derived(CERT_BASE_BYTES + proofBytes)
+	const certLabel = $derived((Math.round(certBytes / 10) * 10).toLocaleString('en-US'))
+	const reductionPct = $derived(Math.floor((1 - certBytes / LEGACY_BYTES) * 100))
+	const lastPacketPct = $derived(Math.round(((certBytes - PACKET_BYTES) / PACKET_BYTES) * 100))
 
 	const scaleItems = $derived([
-		{ value: '1k' as const, label: m.race.scale1k },
+		{ value: '65k' as const, label: m.race.scale65k },
 		{ value: '1m' as const, label: m.race.scale1m },
-		{ value: '100m' as const, label: m.race.scale100m }
+		{ value: '16m' as const, label: m.race.scale16m }
 	])
 
 	const legacyStateLabel = $derived(
 		phase === 'stalled' ? m.race.stalled : phase === 'done' ? m.race.legacyDone : m.race.ready
 	)
 
-	const rtaStateLabel = $derived(phase === 'idle' ? m.race.ready : m.race.qtnDone)
+	const rtaStateLabel = $derived(phase === 'idle' ? m.race.ready : m.race.mtcDone)
 
 	function clearTimers() {
 		for (const id of timers) clearTimeout(id)
@@ -57,18 +62,19 @@
 
 	function announceDone() {
 		srToggle = !srToggle
-		const base = m.race.srDone(cfg.bytes)
+		const base = m.race.srDone(certLabel)
 		srAnnouncement = srToggle ? base : `${base}\u00A0`
 	}
 
-	function play() {
+	/** The scroll-triggered first run passes `announce = false`: only a user's action speaks. */
+	function play(announce = true) {
 		clearTimers()
 
 		if (!motion.enabled) {
 			legacyFilled = LEGACY_PACKETS
 			rtaFilled = RTA_PACKETS
 			phase = 'done'
-			announceDone()
+			if (announce) announceDone()
 			return
 		}
 
@@ -78,15 +84,20 @@
 
 		timers.push(
 			setTimeout(() => {
-				rtaFilled = RTA_PACKETS
+				rtaFilled = 1
 				animatingRta = true
-				if (phase === 'idle') phase = 'rta-done'
 			}, 95)
 		)
 		timers.push(
 			setTimeout(() => {
+				rtaFilled = RTA_PACKETS
+				if (phase === 'idle') phase = 'rta-done'
+			}, 150)
+		)
+		timers.push(
+			setTimeout(() => {
 				animatingRta = false
-			}, 320)
+			}, 340)
 		)
 
 		for (let i = 0; i < LEGACY_PACKETS; i += 1) {
@@ -112,7 +123,7 @@
 					}
 					if (i === LEGACY_PACKETS - 1) {
 						phase = 'done'
-						announceDone()
+						if (announce) announceDone()
 					}
 				}, delay)
 			)
@@ -124,18 +135,23 @@
 		play()
 	}
 
+	function playOnce() {
+		if (motion.enabled && phase === 'idle') play(false)
+	}
+
 	onDestroy(clearTimers)
 </script>
 
 <div
+	{@attach inView(playOnce, 45)}
 	class="overflow-hidden rounded-[var(--radius-rta)] border border-t-2 border-line border-t-gold bg-titanium"
 >
 	<div
 		class="flex flex-wrap items-center justify-between gap-3.5 border-b border-line bg-basalt-deep px-[22px] py-[18px] max-[40rem]:grid max-[40rem]:grid-cols-1 max-[40rem]:p-3.5"
 	>
 		<div class="min-w-0">
-			<h3 class="text-[1.0625rem] font-semibold text-bone">{m.race.title}</h3>
-			<p class="mt-1 text-sm text-silver">{m.race.sub}</p>
+			<h3 class="text-[1.125rem] font-semibold text-bone">{m.race.title}</h3>
+			<p class="mt-1 max-w-[78ch] text-sm text-silver">{m.race.sub}</p>
 		</div>
 
 		<div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -145,7 +161,7 @@
 				onValueChange={onScaleChange}
 				ariaLabel={m.a11y.raceScale}
 			/>
-			<Button variant="gold" size="sm" onclick={play}>
+			<Button variant="gold" size="sm" onclick={() => play()}>
 				{phase === 'done' ? m.race.replay : m.race.play}
 			</Button>
 		</div>
@@ -206,9 +222,9 @@
 			class="grid min-w-0 gap-2.5 rounded-[var(--radius-rta)] border border-gold/45 bg-basalt-deep px-[18px] py-4 max-[40rem]:p-3.5"
 		>
 			<div class="flex flex-wrap items-baseline justify-between gap-2">
-				<span class="text-[0.9375rem] font-semibold text-bone">{m.race.qtnName}</span>
+				<span class="text-[0.9375rem] font-semibold text-bone">{m.race.mtcName}</span>
 				<span class="font-mono text-[0.8125rem] font-semibold text-gold">
-					{m.race.qtnStat(cfg.bytes, cfg.reduction)}
+					{m.race.mtcStat(certLabel, reductionPct)}
 				</span>
 			</div>
 
@@ -219,11 +235,13 @@
 				>
 					{#each Array.from({ length: PACKET_SLOTS }, (_, idx) => idx) as idx (idx)}
 						<span
-							style={idx < rtaFilled ? `--fill-pct: ${cfg.fillPct}%` : undefined}
+							style={idx < rtaFilled
+								? `--fill-pct: ${idx === RTA_PACKETS - 1 ? lastPacketPct : 100}%`
+								: undefined}
 							class={cn(
 								'origin-left rounded-[1px] transition-[background-color,opacity,transform] duration-180',
 								idx < rtaFilled
-									? 'shadow-[inset_0_0_0_1px_rgba(217,164,65,0.55)] [background:linear-gradient(to_right,var(--color-gold)_var(--fill-pct,66%),rgba(217,164,65,0.24)_var(--fill-pct,66%))]'
+									? 'shadow-[inset_0_0_0_1px_rgba(217,164,65,0.55)] [background:linear-gradient(to_right,var(--color-gold)_var(--fill-pct),rgba(217,164,65,0.24)_var(--fill-pct))]'
 									: 'bg-slate/12',
 								idx < rtaFilled && animatingRta && 'scale-y-[1.08]'
 							)}
@@ -239,7 +257,7 @@
 			<div
 				class="flex flex-wrap items-center justify-between gap-2 font-mono text-[0.8125rem] text-slate"
 			>
-				<span class="text-gold">{m.race.qtnOk}</span>
+				<span class="text-gold">{m.race.mtcOk(proofBytes)}</span>
 				<span>{rtaStateLabel}</span>
 			</div>
 		</div>

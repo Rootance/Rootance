@@ -3,7 +3,19 @@
 @plugin '@tailwindcss/forms';
 @plugin '@tailwindcss/typography';
 
-/* Rootance · Basalt, bone silver and gold pin (HSM Monolith × Quorum Q). */
+/* Display face for headings and the wordmark. Latin only: Chinese falls through to the system font. */
+@font-face {
+	font-family: 'Space Grotesk';
+	src: url('/assets/fonts/space-grotesk-latin.woff2') format('woff2');
+	font-weight: 300 700;
+	font-style: normal;
+	font-display: swap;
+	unicode-range:
+		U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC,
+		U+2122, U+2191, U+2193, U+2212, U+2215;
+}
+
+/* Rootance · Basalt, bone silver and gold pin (HSM Monolith × Quorum R). */
 @theme {
 	/* Surfaces */
 	--color-basalt: #0b0d10;
@@ -35,6 +47,9 @@
 	--ease-detent: cubic-bezier(0.2, 0.9, 0.1, 1);
 
 	/* Typography */
+	--font-display:
+		'Space Grotesk', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC',
+		'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
 	--font-sans:
 		-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', 'PingFang SC',
 		'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
@@ -91,6 +106,7 @@
 	h2,
 	h3,
 	h4 {
+		font-family: var(--font-display);
 		font-weight: 600;
 		letter-spacing: -0.024em;
 		color: var(--color-bone);
@@ -164,12 +180,39 @@
 	}
 }
 
-/* Scrollspy: native scroll-target-group with :is() fallback for older browsers */
-.rta-scrollspy-nav {
-	scroll-target-group: auto;
+@utility rta-section {
+	padding-block: clamp(56px, 6.4vw, 100px);
+
+	@media (max-width: 48rem) {
+		padding-block: 48px;
+	}
 }
 
-.rta-scrollspy-nav a:is(:target-current, [aria-current='location']) {
+@utility rta-h2 {
+	font-size: clamp(1.8rem, 3vw, 2.4rem);
+	line-height: 1.22;
+	color: var(--color-bone);
+}
+
+@utility rta-link {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding-block: 5px;
+	font-size: 0.93rem;
+	font-weight: 550;
+	color: var(--color-bone);
+	text-decoration: none;
+
+	&:hover {
+		text-decoration: underline;
+		text-underline-offset: 4px;
+	}
+}
+
+/* Scrollspy: SiteHeader sets aria-current. Native :target-current would mark the first
+   section while the hero is still in view. */
+.rta-scrollspy-nav a[aria-current='location'] {
 	color: var(--color-bone);
 	text-decoration: underline;
 	text-underline-offset: 7px;
@@ -222,7 +265,7 @@ html[data-motion='off'] *::after {
 	}
 }
 
-/* Quorum Q contact & brand hover assembly */
+/* Quorum R contact assembly, drawn in pen order (see PEN_ORDER) */
 @keyframes rta-contact {
 	from {
 		opacity: 0.16;
@@ -251,18 +294,263 @@ html[data-motion='on'] .rta-quorum-plate[data-valid='true'] .rta-lattice-bridge 
 	animation: rta-bridge 180ms var(--ease-detent) 520ms backwards;
 }
 
-.rta-brand-q .q-share,
-.rta-brand-q .q-tail {
-	transform-box: fill-box;
-	transform-origin: center;
+/* Brand hover: the gold leg plugs into the R along its diagonal */
+@keyframes rta-leg {
+	from {
+		clip-path: inset(0 100% 100% 0);
+	}
+	to {
+		clip-path: inset(0);
+	}
 }
 
-html[data-motion='on'] .rta-brand-link:is(:hover, :focus-visible) .q-share {
-	animation: rta-contact 180ms ease-out calc(var(--i, 0) * 28ms) backwards;
+html[data-motion='on'] .rta-brand-link:is(:hover, :focus-visible) .rta-brand-leg {
+	animation: rta-leg 260ms var(--ease-detent) backwards;
 }
 
-html[data-motion='on'] .rta-brand-link:is(:hover, :focus-visible) .q-tail {
-	animation: rta-contact 180ms ease-out 320ms backwards;
+/* Link arrows step one notch in the direction they point */
+html[data-motion='on'] .rta-link svg {
+	transition: translate 160ms var(--ease-detent);
+}
+
+html[data-motion='on'] .rta-link:is(:hover, :focus-visible) {
+	& .rta-arrow-ne {
+		translate: 2px -2px;
+	}
+
+	& .rta-arrow-e {
+		translate: 3px 0;
+	}
+
+	& .rta-arrow-s {
+		translate: 0 3px;
+	}
+}
+
+/* Column rule above each strength. It is drawn on scroll where supported. */
+.rta-rule {
+	position: relative;
+}
+
+.rta-rule::before {
+	content: '';
+	position: absolute;
+	inset: 0 0 auto;
+	height: 1px;
+	background: linear-gradient(to right, var(--color-gold) 0 28px, var(--color-line-strong) 28px);
+}
+
+@keyframes rta-settle {
+	from {
+		opacity: 0.2;
+	}
+}
+
+/* Decorative, so browsers without view timelines simply show the final state. */
+@supports ((animation-timeline: view()) and (animation-range: entry)) {
+	html[data-motion='on'] .rta-reveal {
+		animation: rta-settle linear backwards;
+		animation-timeline: view();
+		animation-range: entry calc(var(--i, 0) * 36px) entry calc(150px + var(--i, 0) * 36px);
+	}
+
+	html[data-motion='on'] .rta-rule::before {
+		animation: rta-bridge linear backwards;
+		animation-timeline: view();
+		animation-range: entry 0px entry 220px;
+	}
+}
+
+/* Accordion and disclosure panels unroll downwards, without animating layout */
+@keyframes rta-unfold {
+	from {
+		clip-path: inset(0 0 100% 0);
+	}
+	to {
+		clip-path: inset(0);
+	}
+}
+
+html[data-motion='on'] .rta-unfold[data-state='open'] {
+	animation: rta-unfold 220ms var(--ease-detent);
+}
+
+/* Entrances keyed on data-inview (src/lib/motion/inview.ts). Everything rests in its final state. */
+html[data-motion='on'] [data-inview='false'] .rta-quorum-cell {
+	opacity: 0.16;
+}
+
+html[data-motion='on'] [data-inview='true'] .rta-quorum-cell {
+	animation: rta-contact 240ms var(--ease-detent) calc(var(--i, 0) * 700ms) backwards;
+}
+
+/* Ledger fork: one shared ledger, two isolated trust roots */
+.rta-fork {
+	--drop: 64px;
+	--mid: calc(var(--drop) / 2);
+	position: relative;
+	height: var(--drop);
+	container-type: inline-size;
+}
+
+.rta-fork-b,
+.rta-fork-a {
+	position: absolute;
+	inset-block: 0;
+	width: 25%;
+
+	&::before,
+	&::after {
+		content: '';
+		position: absolute;
+		border: 0 solid var(--color-gold);
+	}
+
+	&::before {
+		inset-block: 0 50%;
+	}
+
+	&::after {
+		inset: 50% 0 0;
+		border-top-width: 1px;
+	}
+}
+
+.rta-fork-b {
+	left: 25%;
+
+	&::before {
+		right: 0;
+		border-right-width: 1px;
+	}
+
+	&::after {
+		border-left-width: 1px;
+	}
+}
+
+.rta-fork-a {
+	left: 50%;
+
+	&::after {
+		border-right-width: 1px;
+		border-color: var(--color-silver);
+		border-style: dashed;
+	}
+}
+
+.rta-fork-pkt {
+	position: absolute;
+	top: -3px;
+	left: calc(50% - 3px);
+	width: 7px;
+	height: 7px;
+	background: var(--color-gold);
+	opacity: 0;
+}
+
+.rta-fork-pkt-a {
+	background: var(--color-silver);
+}
+
+@media (max-width: 48rem) {
+	.rta-fork {
+		--drop: 28px;
+	}
+
+	.rta-fork-b {
+		left: 0;
+		width: 24px;
+
+		&::before {
+			display: none;
+		}
+
+		&::after {
+			inset: 0;
+			border-top-width: 0;
+			margin-left: 23px;
+		}
+	}
+
+	.rta-fork-a,
+	.rta-fork-pkt {
+		display: none;
+	}
+}
+
+@keyframes rta-fork-b {
+	from {
+		clip-path: inset(0 0 100% 100%);
+	}
+	35% {
+		clip-path: inset(0 0 49% 99%);
+	}
+	75% {
+		clip-path: inset(0 0 49% 0);
+	}
+	to {
+		clip-path: inset(0);
+	}
+}
+
+@keyframes rta-fork-a {
+	from,
+	35% {
+		clip-path: inset(0 100% 49% 0);
+	}
+	75% {
+		clip-path: inset(0 0 49% 0);
+	}
+	to {
+		clip-path: inset(0);
+	}
+}
+
+@keyframes rta-fork-pkt {
+	0% {
+		opacity: 0;
+		translate: 0 0;
+	}
+	10% {
+		opacity: 1;
+	}
+	25% {
+		translate: 0 var(--mid);
+	}
+	75% {
+		translate: var(--run) var(--mid);
+	}
+	90% {
+		opacity: 1;
+	}
+	100% {
+		opacity: 0;
+		translate: var(--run) var(--drop);
+	}
+}
+
+html[data-motion='on'] [data-inview='false'] :is(.rta-fork-a, .rta-fork-b) {
+	visibility: hidden;
+}
+
+html[data-motion='on'] [data-inview='true'] {
+	& .rta-fork-b {
+		animation: rta-fork-b 560ms ease-out backwards;
+	}
+
+	& .rta-fork-a {
+		animation: rta-fork-a 560ms ease-out backwards;
+	}
+
+	& .rta-fork-pkt {
+		--run: -25cqw;
+		animation: rta-fork-pkt 1100ms ease-in-out 620ms 2;
+	}
+
+	& .rta-fork-pkt-a {
+		--run: 25cqw;
+	}
 }
 
 /* One-pass gold inspection hairline when opening a code panel or architecture figure */

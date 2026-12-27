@@ -2,13 +2,13 @@ export const en = {
 	meta: {
 		homeTitle: 'Rootance · Decentralized Post-Quantum Root of Trust',
 		homeDescription:
-			'Building a decentralized root of trust for the digital world. Post-quantum threshold CA, Merkle Tree Certificates, threshold key derivation & trusted time.',
+			'An open-source, post-quantum root of trust. At least 11 of 16 independent nodes must agree before the root key signs. Verify certificates and timestamps offline.',
 		caaTitle: 'DNS CAA generator · Rootance',
 		caaDescription:
 			'Preview a Rootance CAA record for your test domain locally before editing DNS.',
-		mtcSandboxTitle: 'MTC Testnet Sandbox · Rootance',
+		mtcSandboxTitle: 'MTC Sandbox · Rootance',
 		mtcSandboxDescription:
-			'Interactive Merkle Tree Certificates (IETF PLANTS) testnet sandbox for testnet.rootance.net: personalized ACME CLI runbook, live C2SP tile log explorer, 12-step browser ML-DSA-44 verifier, and instant Track B issuance playground.'
+			'Verify a post-quantum Merkle Tree Certificate in your browser, explore its transparency log, and follow a step-by-step ACME runbook. Works offline on a bundled snapshot.'
 	},
 	a11y: {
 		skip: 'Skip to content',
@@ -18,18 +18,18 @@ export const en = {
 		mobileNav: 'Mobile navigation',
 		quorumGrid: '16 independent root signer shares',
 		quorumPlate: 'Root signing simulation',
-		raceScale: 'Active certificates on network',
+		raceScale: 'Certificates covered by one landmark',
 		smtChart:
-			'Inclusion proof byte sizes from 158 bytes at 2-3 certificates to 960 bytes at 100 million certificates'
+			'Inclusion proof size: about 300 bytes for 256 certificates per landmark, 556 bytes for 65,536, 684 bytes for 1 million and 812 bytes for 16.7 million'
 	},
 	nav: {
 		menu: 'Menu',
 		close: 'Close',
-		why: 'Overview',
+		why: 'Why',
 		scenarios: 'Use cases',
 		quickstart: 'Run locally',
 		security: 'Security',
-		roadmap: 'Roadmap',
+		roadmap: 'Status',
 		caa: 'CAA Tool',
 		sandbox: 'MTC Sandbox'
 	},
@@ -48,12 +48,12 @@ export const en = {
 		close: 'Close'
 	},
 	hero: {
-		stage: 'Pre-Testnet Prototype · Testing only',
+		stage: 'Pre-testnet prototype · For evaluation only',
 		line1: 'Trust a quorum,',
 		line2: 'not a key vault.',
-		sub: 'Building a decentralized root of trust for the digital world. Rootance delivers a post-quantum threshold CA, Merkle Tree Certificates, threshold key derivation, and trusted time—requiring at least 11 of 16 independent nodes to sign with the root key.',
+		sub: 'Rootance is an open-source, post-quantum root of trust. The root key is split across 16 independent nodes, and at least 11 must agree before it signs. Anyone can verify the resulting certificates and timestamps offline.',
+		verify: 'Verify a certificate in your browser',
 		run: 'Run locally',
-		whitepaper: 'Read the whitepaper',
 		skipDemo: 'Skip the signing demo'
 	},
 	quorum: {
@@ -66,130 +66,140 @@ export const en = {
 	},
 	why: {
 		title: 'Why Rootance',
+		lead: 'Moving public trust to post-quantum cryptography raises three problems at once. Rootance solves them together.',
+		pqProblem: 'Quantum computers could break today’s RSA and ECDSA signatures.',
 		pq: 'Post-quantum signatures',
 		pqDesc:
-			'Root, issuing CA and subscriber certificates use ML-DSA-65, the lattice signature algorithm standardized in FIPS 204.',
-		shared: 'Threshold root custody',
+			'The root and issuing CA sign with ML-DSA-65. Merkle Tree Certificates use the smaller ML-DSA-44. NIST standardized both in FIPS 204.',
+		sharedProblem: 'A root key kept in one place can be stolen from one place.',
+		shared: 'Split root custody',
 		sharedDesc:
-			'Independent signers co-authorize every signature without assembling the root private key in a single vault.',
-		compact: 'Sub-kilobyte MTC proofs',
+			'Independent nodes each hold one share and sign together. The complete private key is never assembled in any one vault.',
+		compactProblem: 'Post-quantum signatures are large. One certificate chain can reach 15–25 KB.',
+		compact: 'Smaller certificates',
 		compactDesc:
-			'Tiled Merkle Tree Certificates let clients verify inclusion offline in microseconds—about 960 B even at 100M active certificates.',
-		more: 'Explore signing thresholds and proof sizes',
-		params:
-			'The root committee requires 11 of 16 members. The issuing CA and key-derivation committees require 9 of 13. Block finality uses a separate 43-of-64 quorum with monotonic two-second wall slots.'
+			'A Merkle Tree Certificate (MTC) replaces the CA signatures with an inclusion proof under 1 KB. The whole certificate is about 2.5 KB.',
+		whitepaper: 'Read the whitepaper'
 	},
 	race: {
-		title: 'Handshake payload simulation',
-		sub: 'Compare a sample post-quantum X.509 chain with a Rootance MTC inclusion proof at three scales. Estimates exclude other TLS handshake fields and network variance.',
-		scale1k: '1K certs',
+		title: 'Certificate size in one handshake',
+		sub: 'Complete certificate data only, without other TLS fields. MTC figures are estimates that assume the client already trusts the current landmark. A newly issued, self-contained MTC is about 9–10 KB.',
+		scale65k: '65K certs',
 		scale1m: '1M certs',
-		scale100m: '100M certs',
+		scale16m: '16.7M certs',
 		play: 'Run simulation',
 		replay: 'Replay',
-		legacyName: 'Traditional Post-Quantum X.509 Chain (Leaf + Intermediate + SCTs)',
-		legacyStat: '~20,000 B · ~14 TCP packets',
-		legacyWarn: 'Above the assumed initial window of ten packets',
-		legacyDone: 'Chain delivered in 14 packets',
-		iw10: 'IW10 (10 pkts)',
-		qtnName: 'Rootance Merkle Tree Certificate (MTC Inclusion Proof)',
-		qtnStat: (bytes: number, pct: string) => `${bytes} B · 1 single packet (${pct} smaller)`,
-		qtnOk: 'Proof alone fits in one packet in this model',
-		qtnDone: 'Proof delivered in one packet',
-		ready: 'Ready to simulate',
-		stalled: 'Stalled at TCP window (waiting for RTT 2)…',
-		srDone: (bytes: number) =>
-			`Simulation complete: Rootance MTC finished in 1 packet (${bytes} bytes), while traditional post-quantum X.509 required 14 packets and an extra round-trip.`
+		legacyName: 'Post-quantum X.509 chain',
+		legacyStat: '~20,000 B · 14 TCP packets',
+		legacyWarn: 'Exceeds the initial window of 10 packets',
+		legacyDone: 'Delivered in 14 packets, 2 round trips',
+		iw10: 'Initial window: 10',
+		mtcName: 'Rootance Merkle Tree Certificate',
+		mtcStat: (bytes: string, pct: number) => `~${bytes} B · 2 TCP packets · ${pct}% smaller`,
+		mtcOk: (proof: number) => `Includes a ~${proof} B inclusion proof`,
+		mtcDone: 'Delivered in 2 packets, 1 round trip',
+		ready: 'Ready',
+		stalled: 'Window full, waiting for the next round trip…',
+		srDone: (bytes: string) =>
+			`Simulation complete. The Rootance certificate needs about ${bytes} bytes in 2 packets. The post-quantum X.509 chain needs 14 packets and an extra round trip.`
 	},
 	arch: {
 		title: 'Two paths to trust',
-		bTag: 'Track B · Test on Devnet',
+		lead: 'Both roots write to one verifiable ledger. Each enforces its own trust policy.',
+		ledger: 'Shared verifiable ledger',
+		bTag: 'Track B',
+		bStatus: 'Works on a local devnet',
 		b: 'Apps and AI agents',
 		bDesc:
-			'Apps pin the Rootance trust anchor directly to verify service credentials, agent identities, confidential keys, and timestamps.',
+			'Apps pin the Rootance root directly. They can then verify service identities, agent credentials and timestamps offline.',
+		bExample:
+			'Example: encrypt a bootstrap secret for a server before it goes online. The server can decrypt it only after its operator proves control of the domain.',
 		keys: 'Threshold key derivation',
 		time: 'Trusted time',
 		agent: 'Verifiable app state',
-		aTag: 'Track A · Public trust not yet available',
+		aTag: 'Track A',
+		aStatus: 'Not trusted by browsers yet',
 		a: 'Public HTTPS',
 		aDesc:
-			'Test RFC 8555 ACME v2 issuance, IETF PLANTS MTC proofs, and renewal with a local root. Public browser trust requires separate hardware audits and root program approval.',
+			'Test ACME v2 issuance, Merkle Tree Certificates and renewal against a local root. Public browser trust still needs hardware audits and root program approval.',
 		mtc: 'Merkle Tree Certificates',
-		aLink: 'Browser roadmap',
-		diagram: 'Compare the two trust roots',
-		caption:
-			'The application root (left, gold) and the browser root (right, silver) share a verifiable ledger while enforcing isolated trust policies.'
+		aLink: 'Browser trust status'
 	},
 	qs: {
-		title: 'Run a local devnet',
-		lead: 'Use stable Rust, curl, and two terminals to stamp a file with a post-quantum timestamp and verify it offline.',
+		title: 'Run it locally',
+		lead: 'You need stable Rust, curl and two terminals. You will stamp a file with a post-quantum timestamp, then verify it offline.',
 		build: 'Build the simulator and CLI',
 		node: 'Start the local devnet',
-		keep: 'In terminal 1, bind strictly to 127.0.0.1:18880 with isolated local development keys.',
-		cli: 'Anchor a post-quantum timestamp',
-		keys: 'In terminal 2, generate an ML-DSA-65 keypair and anchor the SHA3-256 digest of README.md into a finalized block. The file stays local.',
+		keep: 'In terminal 1, start the node. It listens only on 127.0.0.1:18880 and uses isolated development keys.',
+		cli: 'Create a post-quantum timestamp',
+		keys: 'In terminal 2, generate an ML-DSA-65 key and record the SHA3-256 digest of README.md in a finalized block. The file stays on your machine.',
 		proof: 'Verify the timestamp offline',
 		valid:
-			'Even after stopping the node in terminal 1, offline verification confirms VALID against the pinned consensus key digest.',
+			'Stop the node in terminal 1 first if you like. The verifier still reports VALID, using the consensus key digest you saved.',
 		other: 'Workspace checks and protocol acceptance',
-		checkHelp: 'Bounded-memory verification from the repository root for 16 GB developer machines.'
+		checkHelp: 'Run from the repository root. Memory use is bounded for 16 GB machines.'
 	},
 	safe: {
 		title: 'Security and verification',
-		lock: 'Prevent a downgrade with pq_lock',
+		quorums: 'How many nodes must agree',
+		root: 'Root CA',
+		issuing: 'Issuing CA and key derivation',
+		finality: 'Block finality',
+		of: (t: number, n: number) => `${t} of ${n}`,
+		lock: 'Block algorithm downgrades',
 		lockDesc:
-			'After adding an ML-DSA-65 credential, enable pq_lock to permanently reject classical account signatures. Try it below.',
-		revoke: 'Priority emergency certificate revocation',
+			'Once an account holds an ML-DSA-65 credential, pq_lock permanently rejects its older ES256 signatures. Enable it, then try to sign the old way.',
+		revoke: 'Revoke in an emergency',
 		revokeDesc:
-			'Try revoking an ACME X.509 leaf certificate. The request bypasses rate limits and requires no account balance.',
-		ledger: 'Replay public issuance records',
+			'Revocation takes a priority path and is exempt from rate limits. Try it on a sample certificate.',
+		ledger: 'Replay every issuance',
 		ledgerDesc:
-			'Issuance, key rotation, and revocation are sealed in finalized blocks. Any verifier can replay operations and audit the state commitments.'
+			'Issuance, key rotation and revocation are all recorded in finalized blocks. Anyone can replay them and check the result.'
 	},
 	cap: {
 		caption: 'Core cryptographic services',
 		service: 'Capability',
 		spec: 'Cryptographic design',
 		mtc: 'Merkle Tree Certificates (MTC)',
-		mtcVal: 'IETF PLANTS · < 1 KB offline proof',
+		mtcVal: 'IETF PLANTS · Landmark proof < 1 KB',
 		x509: 'Post-quantum threshold CA',
-		x509Val: 'ACME v2 · 11/16 Root & 9/13 ICA (ML-DSA-65)',
+		x509Val: 'ACME v2 · ML-DSA-65 · 11/16 root · 9/13 issuing CA',
 		tkd: 'Threshold key derivation (PQ-TKD)',
-		tkdVal: 'Offline Module-MP12 PQ-TKD',
+		tkdVal: 'Module-MP12 · Offline encryption',
 		time: 'Trusted time',
 		timeVal: 'Verifiable timestamps · Public UTC timelocks',
 		custody: 'Master key custody',
-		custodyVal: 'Dealerless MPC · Proactive reshare'
+		custodyVal: 'Dealerless MPC · Proactive resharing'
 	},
 	crypto: {
 		lockPolicy: 'Account policy',
-		modeDual: 'TRANSITION MODE',
-		modeLocked: 'PQ-LOCKED',
-		btnEs: 'Legacy ES256',
-		btnMl: 'ML-DSA-65 + pq_lock',
+		modeDual: 'Transition mode',
+		modeLocked: 'PQ locked',
+		btnEs: 'Sign with ES256',
+		btnMl: 'Enable pq_lock',
 		lockIdle: 'Enable pq_lock, then try an ES256 signature.',
-		lockEngaged:
-			'Locked (pq_lock = true)! Now try clicking “Legacy ES256” to test a downgrade attack.',
-		lockRejected: 'Blocked: legacy ES256 signature permanently rejected across all paths.',
+		lockEngaged: 'pq_lock is on. Now try to sign with ES256.',
+		lockRejected: 'Blocked. ES256 signatures are permanently rejected.',
 		lockReset: 'Reset demo',
-		revWallet: 'CHANNEL: EMERGENCY PRIORITY · RATE-LIMIT EXEMPT',
-		revActive: 'CERT ACTIVE',
-		revDoneBadge: 'REVOKED · PRIORITY',
-		revStep1: '1. Priority revoke request',
-		revStep2: '2. Exempt from rate limit',
+		revWallet: 'Priority channel',
+		revActive: 'Certificate active',
+		revDoneBadge: 'Revoked',
+		revStep1: '1. Submit the revocation',
+		revStep2: '2. Skip the rate limit',
 		revStep3: '3. Update the issuing CA’s CRL and ARI',
 		revBtn: 'Simulate revocation',
-		revResetBtn: 'Reset drill',
-		revIdle: 'Ready · never blocked by congestion',
-		revRunning: 'Executing priority emergency revocation…',
-		revComplete: '✓ Revoked in 1 block · CRL and ARI updated',
+		revResetBtn: 'Reset demo',
+		revIdle: 'Ready',
+		revRunning: 'Revoking…',
+		revComplete: 'Revoked in one block. CRL and ARI updated.',
 		auditSummary: 'Cryptography and proof details',
-		smtTitle: 'Logarithmic Merkle Proof Scaling (158 B → 960 B)',
-		smtDesc: 'Example sizes for inclusion proofs across active certificate scales.',
-		smtAxis: 'ACTIVE CERTIFICATES (LOG SCALE)',
-		paramsTitle: 'Auditable Lattice Parameters & Verifiable State Commitments',
+		smtTitle: 'Inclusion proof size',
+		smtDesc:
+			'A proof grows by only 32 B each time the number of certificates under one landmark doubles.',
+		smtAxis: 'CERTIFICATES PER LANDMARK',
+		paramsTitle: 'Parameters and state commitments',
 		paramsDesc:
-			'Finalized blocks commit domain-separated state and transparency roots. Bit-security figures below are internal Core-SVP estimates pending external audit:',
+			'Finalized blocks commit domain-separated state and transparency roots. Bit-security figures are internal Core-SVP estimates that await an external audit.',
 		p1: '11-of-16 Root & 9-of-13 ICA; dealerless Profile P2 active MPC with 128 B fixed-frame WAL tombstones.',
 		p2: 'Multi-host ML-DSA-65 BFT finality with height-8 Merkle Tree Blocks (MTB) and 30-slot Plonky3 STARK landmarks.',
 		p3: '~52 μs offline FO-IBE encryption with RLWE-2048 blinded extraction and MPK-invariant resharing.',
@@ -197,13 +207,23 @@ export const en = {
 		standards: 'IMPLEMENTED STANDARDS'
 	},
 	road: {
-		title: 'Network status',
-		ready: 'Available in repository',
-		readyDesc:
-			'Verify the post-quantum threshold CA (ACME v2), Merkle Tree Certificates, offline Module-MP12 threshold key derivation (PQ-TKD), trusted time, and multi-host Simplex BFT locally.',
-		next: 'Before public production',
-		nextDesc:
-			'Independent cryptographic and consensus audits, multi-vantage MPIC validation, and certified HSM ceremonies remain required.',
+		title: 'Project status',
+		ready: 'Available in the repository',
+		readyItems: [
+			'Post-quantum threshold CA over ACME v2',
+			'Merkle Tree Certificates, verifiable in a browser',
+			'Threshold key derivation (PQ-TKD)',
+			'Trusted timestamps and public timelocks',
+			'Multi-host BFT consensus prototype'
+		],
+		next: 'Required before production',
+		nextItems: [
+			'Public testnet launch and full cross-host acceptance',
+			'Independent cryptographic and consensus audits',
+			'Domain validation from multiple network locations (MPIC)',
+			'Key ceremonies on certified HSMs',
+			'Browser root program approval'
+		],
 		browser: 'Browser trust and Chrome policy',
 		browserDesc:
 			'Track A currently runs in software for testing. Certified FIPS 140-3 Level 3 HSM custody, qualified key-ceremony audits, and Chrome CQRS Mirror-to-CA onboarding remain pending.',
@@ -215,7 +235,7 @@ export const en = {
 		policy: 'Chrome Root Program Policy',
 		cqrpPolicy: 'Chrome Quantum-resistant Root Program Policy (MTC)',
 		notice:
-			'Pre-testnet prototype for development and protocol evaluation only. Do not use for production TLS keys or sensitive secrets.'
+			'Rootance is a pre-testnet prototype for development and evaluation. Do not use it for production TLS keys or sensitive secrets.'
 	},
 	tool: {
 		caa: 'DNS CAA generator',
@@ -257,16 +277,17 @@ export const en = {
 		sandboxCta: 'MTC Sandbox'
 	},
 	sandbox: {
-		eyebrow: 'Testnet Sandbox · IETF PLANTS MTC',
+		eyebrow: 'MTC Sandbox · IETF PLANTS',
 		title: 'Merkle Tree Certificates Sandbox',
-		lead: 'Issue, inspect, and verify post-quantum ML-DSA-44 Merkle Tree Certificates against the Rootance testnet. Explore live C2SP height-8 tiles, verify 12-step inclusion proofs in your browser, or run an instant zero-domain Track B issuance.',
+		lead: 'Verify a post-quantum ML-DSA-44 Merkle Tree Certificate in your browser, explore the C2SP log behind it, or follow the ACME runbook. When a testnet or local devnet is connected, you can also issue certificates without a domain.',
+		noticeLabel: 'Evaluation only',
 		caveat:
-			'Testnet & evaluation environment only. Certificates issued here are not trusted by production browsers—public Chrome CQRP inclusion requires certified FIPS 140-3 Level 3 HSM custody and independent audits.',
-		modeLive: 'Testnet Live',
-		modeLocal: 'Local Devnet',
-		modeOffline: 'Offline Preview Snapshot',
+			'Rootance has not launched its public testnet. Browsers do not trust certificates issued here. Chrome CQRP inclusion still requires certified FIPS 140-3 Level 3 HSM custody and independent audits.',
+		modeLive: 'Testnet connected',
+		modeLocal: 'Local devnet',
+		modeOffline: 'Bundled snapshot',
 		offlineBanner:
-			'Could not reach testnet.rootance.net right now—showing a real cryptographically verifiable ML-DSA-44 snapshot exported from Rootance. Every 12-step verifier and tile check below still runs live in your browser.',
+			'You are viewing a snapshot exported from Rootance, because no testnet is connected. Its ML-DSA-44 signatures and proofs are real, and your browser checks them itself.',
 		refresh: 'Refresh',
 		refreshing: 'Refreshing…',
 		trackLabel: 'MTC Trust Track',
@@ -421,7 +442,7 @@ export const en = {
 			disabledNotice:
 				'Browser issuance is disabled or the required EAB sponsor is unavailable. Log inspection and verification are still available.',
 			offlineNotice:
-				'Live browser issuance requires an active connection to testnet.rootance.net (or a local devnet configured via MTC_TESTNET_ORIGIN). Right now the sandbox is in Offline Preview mode; you can still run the 12-step Verifier and Log Explorer on the real bundled ML-DSA-44 samples.',
+				'Live browser issuance requires an active connection to testnet.rootance.net (or a local devnet configured via MTC_TESTNET_ORIGIN). The sandbox is currently showing the bundled snapshot; you can still run the 12-step Verifier and Log Explorer on the real bundled ML-DSA-44 samples.',
 			labelInput: 'Workload / Agent label',
 			labelHint: 'Appended to rta://<AccountId>/<label> (lowercase letters, digits, hyphens)',
 			labelError: 'Error: Use 1–40 characters: lowercase letters, digits, hyphens, or underscores.',
@@ -443,10 +464,12 @@ export const en = {
 
 type Widen<T> = T extends string
 	? string
-	: T extends (...args: infer A) => string
-		? (...args: A) => string
-		: T extends Record<string, unknown>
-			? { [K in keyof T]: Widen<T[K]> }
-			: T
+	: T extends readonly string[]
+		? readonly string[]
+		: T extends (...args: infer A) => string
+			? (...args: A) => string
+			: T extends Record<string, unknown>
+				? { [K in keyof T]: Widen<T[K]> }
+				: T
 
 export type Messages = Widen<typeof en>

@@ -1,13 +1,13 @@
-Unicode Quorum Seal (default terminal banner):
+Unicode Quorum R (default terminal banner):
 
-  ■ ■ ■ □   Rootance
+  ■ ■ ■ ■   Rootance
   ■ □ □ ■   Decentralized Post-Quantum Root-of-Trust Network
-  ■ □ ◆ ■   FIPS 204 ML-DSA-65 · 11-of-16 Root G1 · COSE -49
-  □ ■ ■ ◆   CAA: 0 issue "rootance.org"
+  ■ ■ ◆ □   FIPS 204 ML-DSA-65 · 11-of-16 Root G1 · COSE -49
+  ■ □ □ ◆   CAA: 0 issue "rootance.org"
 
 Pure ASCII fallback (7-bit terminals / logs):
 
-  # # # .   Rootance
+  # # # #   Rootance
   # . . #   Decentralized Post-Quantum Root-of-Trust Network
-  # . * #   FIPS 204 ML-DSA-65 | 11-of-16 Root G1 | COSE -49
-  . # # *   CAA: 0 issue "rootance.org"
+  # # * .   FIPS 204 ML-DSA-65 | 11-of-16 Root G1 | COSE -49
+  # . . *   CAA: 0 issue "rootance.org"

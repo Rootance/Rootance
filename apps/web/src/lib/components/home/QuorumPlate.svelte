@@ -6,6 +6,7 @@
 		countOnlineShares,
 		isCanonicalQuorum,
 		isTailBridgeActive,
+		PEN_ORDER,
 		type ShareKind
 	} from '$lib/lattice/quorum'
 	import { getMotion } from '$lib/motion'
@@ -129,7 +130,7 @@
 					tabindex={focusedIndex === i ? 0 : -1}
 					aria-pressed={share > 0}
 					aria-label={m.quorum.share(Math.floor(i / 4) + 1, (i % 4) + 1)}
-					style="--i: {i}"
+					style="--i: {PEN_ORDER.indexOf(i)}"
 					onfocus={() => (focusedIndex = i)}
 					onkeydown={(e) => handleKeydown(e, i)}
 					onclick={() => onToggle(i)}

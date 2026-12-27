@@ -9,8 +9,10 @@
 		MtcTrackSlug,
 		MtcVerificationReport
 	} from '$lib/mtc/types'
+	import { getMotion } from '$lib/motion'
 	import { verifyMtcInWorker } from '$lib/mtc/worker-client'
 	import { cn } from '$lib/utils'
+	import { onMount, tick } from 'svelte'
 
 	interface Props {
 		overview: MtcSandboxOverview
@@ -18,6 +20,7 @@
 		incomingPem: string | null
 		incomingTrack: MtcTrackSlug | null
 		incomingSeq?: number
+		verifySampleOnMount?: boolean
 		onTrackChange: (next: MtcTrackSlug) => void
 	}
 
@@ -27,12 +30,14 @@
 		incomingPem,
 		incomingTrack,
 		incomingSeq = 0,
+		verifySampleOnMount = false,
 		onTrackChange
 	}: Props = $props()
 
 	const i18n = getI18n()
 	const m = $derived(i18n.m)
 	const vf = $derived(m.sandbox.verifier)
+	const motion = getMotion()
 
 	let certPem = $state('')
 	let customCaPem = $state('')
@@ -46,6 +51,7 @@
 
 	let running = $state(false)
 	let report = $state<MtcVerificationReport | null>(null)
+	let reportEl = $state<HTMLDivElement | null>(null)
 	let parseError = $state<string | null>(null)
 	const snapshotTime = MTC_OFFLINE_SNAPSHOT.overview.fetchedAtUnix + 10
 	let customNowUnix = $state<number | null>(null)
@@ -123,6 +129,18 @@
 		sampleNote = `Bundled ML-DSA-44 vector · serial 0x${picked.serialHex} (${picked.domainOrUri})`
 		await runVerify(targetTrack)
 	}
+
+	// Visitors who follow "Verify a certificate" from the homepage land on the finished result.
+	async function verifySampleAndReveal() {
+		await loadSample('track-a-landmark')
+		await tick()
+		reportEl?.focus({ preventScroll: true })
+		reportEl?.scrollIntoView({ behavior: motion.enabled ? 'smooth' : 'auto', block: 'start' })
+	}
+
+	onMount(() => {
+		if (verifySampleOnMount && !incomingPem) void verifySampleAndReveal()
+	})
 
 	async function onFileSelected(event: Event) {
 		const input = event.currentTarget as HTMLInputElement
@@ -294,98 +312,102 @@
 	</Card>
 
 	{#if report}
-		<Card class={cn('border-t-2 p-5', report.valid ? 'border-t-gold' : 'border-t-coral')}>
-			<div class="flex flex-wrap items-center justify-between gap-3">
-				<div class="flex flex-wrap items-center gap-2.5">
-					<Badge tone={report.valid ? 'gold' : 'coral'}>
-						{report.valid ? vf.resultValid : vf.resultInvalid}
-					</Badge>
-					{#if report.mode === 'landmark-relative'}
-						<span class="font-mono text-xs text-gold">{vf.modeLandmark}</span>
-					{:else if report.mode === 'standalone-cosigned'}
-						<span class="font-mono text-xs text-bone">{vf.modeStandalone}</span>
-					{:else if report.errorCode}
-						<span class="font-mono text-xs text-coral-soft">{report.errorCode}</span>
+		<div bind:this={reportEl} tabindex="-1">
+			<Card class={cn('border-t-2 p-5', report.valid ? 'border-t-gold' : 'border-t-coral')}>
+				<div class="flex flex-wrap items-center justify-between gap-3">
+					<div class="flex flex-wrap items-center gap-2.5">
+						<Badge tone={report.valid ? 'gold' : 'coral'}>
+							{report.valid ? vf.resultValid : vf.resultInvalid}
+						</Badge>
+						{#if report.mode === 'landmark-relative'}
+							<span class="font-mono text-xs text-gold">{vf.modeLandmark}</span>
+						{:else if report.mode === 'standalone-cosigned'}
+							<span class="font-mono text-xs text-bone">{vf.modeStandalone}</span>
+						{:else if report.errorCode}
+							<span class="font-mono text-xs text-coral-soft">{report.errorCode}</span>
+						{/if}
+					</div>
+					{#if report.serialHex}
+						<span class="font-mono text-xs text-slate">
+							serial 0x{report.serialHex} · {report.subjectSpkiAlg ?? '—'}
+						</span>
 					{/if}
 				</div>
-				{#if report.serialHex}
-					<span class="font-mono text-xs text-slate">
-						serial 0x{report.serialHex} · {report.subjectSpkiAlg ?? '—'}
-					</span>
+
+				{#if report.errorMessage}
+					<p role="alert" class="mt-3 text-sm text-coral-soft">{report.errorMessage}</p>
 				{/if}
-			</div>
 
-			{#if report.errorMessage}
-				<p role="alert" class="mt-3 text-sm text-coral-soft">{report.errorMessage}</p>
-			{/if}
+				<div class="mt-4 grid grid-cols-4 gap-3 max-[48rem]:grid-cols-2">
+					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
+						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricTime}</p>
+						<p class="mt-1 font-mono text-base font-semibold text-gold">{report.durationMs} ms</p>
+					</div>
+					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
+						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricDer}</p>
+						<p class="mt-1 font-mono text-base font-semibold text-bone">
+							{report.certDerBytes.toLocaleString()} B
+						</p>
+					</div>
+					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
+						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricProof}</p>
+						<p class="mt-1 font-mono text-base font-semibold text-bone">
+							{report.proofBytes.toLocaleString()} B
+						</p>
+					</div>
+					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
+						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricSigs}</p>
+						<p class="mt-1 font-mono text-base font-semibold text-bone">
+							{report.mode === 'landmark-relative'
+								? '0 (Landmark fast path)'
+								: report.signatureCount}
+						</p>
+					</div>
+				</div>
 
-			<div class="mt-4 grid grid-cols-4 gap-3 max-[48rem]:grid-cols-2">
-				<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-					<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricTime}</p>
-					<p class="mt-1 font-mono text-base font-semibold text-gold">{report.durationMs} ms</p>
-				</div>
-				<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-					<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricDer}</p>
-					<p class="mt-1 font-mono text-base font-semibold text-bone">
-						{report.certDerBytes.toLocaleString()} B
-					</p>
-				</div>
-				<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-					<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricProof}</p>
-					<p class="mt-1 font-mono text-base font-semibold text-bone">
-						{report.proofBytes.toLocaleString()} B
-					</p>
-				</div>
-				<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-					<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricSigs}</p>
-					<p class="mt-1 font-mono text-base font-semibold text-bone">
-						{report.mode === 'landmark-relative' ? '0 (Landmark fast path)' : report.signatureCount}
-					</p>
-				</div>
-			</div>
+				{#if report.inclusionSteps.length > 0}
+					<div class="mt-5">
+						<h3 class="mb-2 font-mono text-xs text-slate uppercase">{vf.inclusionPathTitle}</h3>
+						<ol class="m-0 flex list-none flex-col gap-1.5 p-0 font-mono text-xs">
+							{#each report.inclusionSteps as s (s.level)}
+								<li
+									class="flex flex-wrap items-center gap-2 rounded-[var(--radius-rta)] border border-line bg-basalt-deep px-3 py-1.5"
+								>
+									<span class="text-gold">L{s.level}</span>
+									<span class="text-slate">[{s.side}]</span>
+									<span class="break-all text-silver">{s.siblingHex}</span>
+								</li>
+							{/each}
+						</ol>
+					</div>
+				{/if}
 
-			{#if report.inclusionSteps.length > 0}
 				<div class="mt-5">
-					<h3 class="mb-2 font-mono text-xs text-slate uppercase">{vf.inclusionPathTitle}</h3>
-					<ol class="m-0 flex list-none flex-col gap-1.5 p-0 font-mono text-xs">
-						{#each report.inclusionSteps as s (s.level)}
+					<h3 class="mb-2.5 font-mono text-xs text-slate uppercase">{vf.stepsTitle}</h3>
+					<ol class="m-0 flex list-none flex-col gap-2 p-0">
+						{#each report.steps as st (st.step)}
 							<li
-								class="flex flex-wrap items-center gap-2 rounded-[var(--radius-rta)] border border-line bg-basalt-deep px-3 py-1.5"
+								class={cn(
+									'rounded-[var(--radius-rta)] border px-3.5 py-2.5',
+									st.status === 'fail'
+										? 'border-coral/50 bg-coral-tint'
+										: 'border-line bg-basalt-deep'
+								)}
 							>
-								<span class="text-gold">L{s.level}</span>
-								<span class="text-slate">[{s.side}]</span>
-								<span class="break-all text-silver">{s.siblingHex}</span>
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<span class="font-mono text-xs font-semibold text-bone">
+										{String(st.step).padStart(2, '0')} · {st.summary}
+									</span>
+									<Badge tone={stepBadge(st.status)}>{st.status.toUpperCase()}</Badge>
+								</div>
+								{#if st.detail}
+									<p class="mt-1 font-mono text-[0.74rem] break-all text-slate">{st.detail}</p>
+								{/if}
 							</li>
 						{/each}
 					</ol>
 				</div>
-			{/if}
-
-			<div class="mt-5">
-				<h3 class="mb-2.5 font-mono text-xs text-slate uppercase">{vf.stepsTitle}</h3>
-				<ol class="m-0 flex list-none flex-col gap-2 p-0">
-					{#each report.steps as st (st.step)}
-						<li
-							class={cn(
-								'rounded-[var(--radius-rta)] border px-3.5 py-2.5',
-								st.status === 'fail'
-									? 'border-coral/50 bg-coral-tint'
-									: 'border-line bg-basalt-deep'
-							)}
-						>
-							<div class="flex flex-wrap items-center justify-between gap-2">
-								<span class="font-mono text-xs font-semibold text-bone">
-									{String(st.step).padStart(2, '0')} · {st.summary}
-								</span>
-								<Badge tone={stepBadge(st.status)}>{st.status.toUpperCase()}</Badge>
-							</div>
-							{#if st.detail}
-								<p class="mt-1 font-mono text-[0.74rem] break-all text-slate">{st.detail}</p>
-							{/if}
-						</li>
-					{/each}
-				</ol>
-			</div>
-		</Card>
+			</Card>
+		</div>
 	{/if}
 </div>

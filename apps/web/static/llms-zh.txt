@@ -10,12 +10,12 @@
 - 证书颁发机构主体（Subject DN）：`O=Rootance Authority, CN=Rootance Root G1` / `CN=Rootance Issuing CA G1`
 - DNS CAA 授权记录：`0 issue "rootance.org"`（ACME 签发完成前 8 小时内强制复核）
 - 英文摘要：`/llms.txt`
-- [本地快速体验](/?lang=zh#quickstart) · [MTC 测试网沙盒](/sandbox/mtc/?lang=zh) · [DNS CAA 记录生成器](/caa/?lang=zh)
+- [本地快速体验](/?lang=zh#quickstart) · [MTC 沙盒](/sandbox/mtc/?lang=zh) · [DNS CAA 记录生成器](/caa/?lang=zh)
 
 ## 核心技术能力
 
 1. **后量子门限 CA（`ML-DSA-65`）**：根 CA 签名须满 16 个独立节点中的至少 11 方协作，签发 CA 与密钥派生委员会采用 9-of-13 门限，根私钥从不在任何单点密钥库中完整拼合。
-2. **默克尔树证书（`IETF PLANTS MTC`）**：高度 8 分片默克尔透明日志结合独立镜像共签地标，在 1 亿张活跃证书规模下仍可提供不足 `1 KB`（约 `960 B`）的微秒级离线包含证明，并支持无门槛优先紧急吊销。
+2. **默克尔树证书（`IETF PLANTS MTC`）**：高度 8 瓦片默克尔透明日志结合独立镜像共签地标，可提供不足 `1 KB` 的离线包含证明（单个地标覆盖 1,670 万张证书时约 `812 B`，整张证书约 `2.5 KB`），并支持优先紧急吊销。
 3. **门限密钥派生（`Module-MP12 PQ-TKD`）**：发送方仅凭主公钥即可在约 `52 μs` 内离线完成加密；合法身份持有人通过盲化传输密钥提取派生分片，全程无中心化私钥托管。
 4. **可信时间（`PQ TSA 与时间锁`）**：依托 2 秒 BFT 物理时隙，支持文档时间戳（`PQ TSA`）、UTC 公开时间锁（`tlock`）、可验证随机信标与应用记录（`QVSP`）。在多主机网络中，客户端验证地标后，可为其覆盖的区块请求紧凑的 CBOR 时间戳证明。本地演示返回的 JSON 凭证体积更大。
 

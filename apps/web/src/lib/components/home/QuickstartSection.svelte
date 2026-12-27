@@ -61,25 +61,19 @@ curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
 python3 -B scripts/accept_threshold_light.py`
 		}
 	])
-
-	const linkCls =
-		'inline-flex items-center gap-1.5 py-[5px] text-[0.93rem] font-[550] text-bone no-underline hover:underline hover:underline-offset-4'
 </script>
 
 <section
 	id="quickstart"
 	tabindex="-1"
 	aria-labelledby="quickstart-title"
-	class="border-t border-line bg-basalt-alt py-[clamp(52px,5.7vw,90px)] max-[48rem]:py-[42px]"
+	class="border-t border-line bg-basalt-alt rta-section"
 >
 	<div
 		class="rta-container grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.4fr)] gap-[clamp(32px,6vw,90px)] max-[62rem]:grid-cols-1"
 	>
 		<div>
-			<h2
-				id="quickstart-title"
-				class="mb-5 text-[clamp(1.8rem,3vw,2.4rem)] leading-[1.22] text-bone"
-			>
+			<h2 id="quickstart-title" class="mb-5 rta-h2">
 				{m.qs.title}
 			</h2>
 			<p class="text-silver">{m.qs.lead}</p>
@@ -87,15 +81,15 @@ python3 -B scripts/accept_threshold_light.py`
 				class="mt-5 flex list-none flex-wrap items-center gap-x-[26px] gap-y-3.5 p-0 max-[48rem]:mt-3"
 			>
 				<li>
-					<a href={docUrl('user-guide', locale)} class={linkCls}>
+					<a href={docUrl('user-guide', locale)} class="rta-link">
 						<span>{m.foot.guide}</span>
-						<ArrowUpRight class="text-slate" />
+						<ArrowUpRight class="rta-arrow-ne text-slate" />
 					</a>
 				</li>
 				<li>
-					<a href={GITHUB_REPO_URL} class={linkCls}>
+					<a href={GITHUB_REPO_URL} class="rta-link">
 						<span>GitHub</span>
-						<ArrowUpRight class="text-slate" />
+						<ArrowUpRight class="rta-arrow-ne text-slate" />
 					</a>
 				</li>
 			</ul>
@@ -132,7 +126,7 @@ python3 -B scripts/accept_threshold_light.py`
 						</Accordion.Trigger>
 					</Accordion.Header>
 
-					<Accordion.Content hiddenUntilFound class="min-w-0">
+					<Accordion.Content hiddenUntilFound class="rta-unfold min-w-0">
 						{#if step.note}
 							<p class="mb-4 max-w-[80ch] text-silver">{step.note}</p>
 						{/if}

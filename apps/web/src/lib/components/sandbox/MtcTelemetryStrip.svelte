@@ -25,7 +25,7 @@
 	])
 
 	const modeBadgeVariant = $derived(
-		overview.mode === 'offline-snapshot' ? ('coral' as const) : ('gold' as const)
+		overview.mode === 'offline-snapshot' ? ('neutral' as const) : ('gold' as const)
 	)
 	const modeLabel = $derived(
 		overview.mode === 'live'
@@ -62,9 +62,6 @@
 						{sb.eyebrow}
 					</span>
 					<Badge tone={modeBadgeVariant}>{modeLabel}</Badge>
-					{#if overview.directory.chainId}
-						<Badge tone="neutral">{overview.directory.chainId}</Badge>
-					{/if}
 				</div>
 				<h1 class="text-[clamp(1.75rem,3.1vw,2.45rem)] leading-[1.18] text-bone">{sb.title}</h1>
 				<p class="mt-3 text-[0.98rem] text-silver">{sb.lead}</p>
@@ -86,14 +83,14 @@
 		<p
 			class="mt-4 rounded-[var(--radius-rta)] border border-line bg-basalt-deep px-3.5 py-2.5 text-[0.84rem] text-silver"
 		>
-			<strong class="font-mono text-xs text-gold uppercase">Testnet Notice · </strong>
+			<strong class="font-mono text-xs text-gold uppercase">{sb.noticeLabel} · </strong>
 			{sb.caveat}
 		</p>
 
 		{#if overview.mode === 'offline-snapshot'}
 			<p
 				role="status"
-				class="mt-3 rounded-[var(--radius-rta)] border border-coral/40 bg-coral-tint px-3.5 py-2.5 text-[0.84rem] text-bone"
+				class="mt-3 rounded-[var(--radius-rta)] border border-line-strong bg-titanium px-3.5 py-2.5 text-[0.84rem] text-bone"
 			>
 				{sb.offlineBanner}
 			</p>

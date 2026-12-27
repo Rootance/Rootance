@@ -39,7 +39,7 @@
 		></span>
 		<span>{summary}</span>
 	</Collapsible.Trigger>
-	<Collapsible.Content hiddenUntilFound class={cn('pt-2', contentClass)}>
+	<Collapsible.Content hiddenUntilFound class={cn('rta-unfold pt-2', contentClass)}>
 		{@render children()}
 	</Collapsible.Content>
 </Collapsible.Root>

@@ -1,18 +1,16 @@
 <script lang="ts">
 	import { docUrl } from '$lib/brand'
 	import { Disclosure } from '$lib/components/ui'
-	import ArrowRight from '$lib/components/ui/icons/ArrowRight.svelte'
 	import ArrowUpRight from '$lib/components/ui/icons/ArrowUpRight.svelte'
 	import { getI18n } from '$lib/i18n'
-	import { Accordion } from 'bits-ui'
 	import PqLockRatchet from './PqLockRatchet.svelte'
+	import QuorumStrip from './QuorumStrip.svelte'
 	import RevokeDrill from './RevokeDrill.svelte'
 
 	const i18n = getI18n()
 	const m = $derived(i18n.m)
 	const locale = $derived(i18n.locale)
 
-	let openPolicies = $state<string[]>([])
 	let auditOpen = $state(false)
 
 	const capabilities = $derived([
@@ -23,63 +21,13 @@
 		{ service: m.cap.custody, spec: m.cap.custodyVal }
 	])
 
+	// Landmark-relative inclusion proofs: 32 B per sibling (docs/whitepaper.md, section 5.1).
 	const smtBars = [
-		{
-			x: 80,
-			y: 129,
-			h: 19,
-			bytes: '158 B',
-			scale: '2-3',
-			fill: '#8B93A3',
-			text: '#F0EFEA',
-			label: '#A4AAB6',
-			bold: false
-		},
-		{
-			x: 146,
-			y: 96,
-			h: 52,
-			bytes: '429 B',
-			scale: '1K',
-			fill: '#8B93A3',
-			text: '#F0EFEA',
-			label: '#A4AAB6',
-			bold: false
-		},
-		{
-			x: 212,
-			y: 58,
-			h: 90,
-			bytes: '748 B',
-			scale: '1M',
-			fill: '#D9A441',
-			text: '#D9A441',
-			label: '#D9A441',
-			bold: true
-		},
-		{
-			x: 278,
-			y: 46,
-			h: 102,
-			bytes: '854 B',
-			scale: '10M',
-			fill: '#F0EFEA',
-			text: '#F0EFEA',
-			label: '#A4AAB6',
-			bold: false
-		},
-		{
-			x: 344,
-			y: 33,
-			h: 115,
-			bytes: '960 B',
-			scale: '100M',
-			fill: '#F0EFEA',
-			text: '#F0EFEA',
-			label: '#A4AAB6',
-			bold: false
-		}
-	] as const
+		{ x: 82, bytes: 300, scale: '256' },
+		{ x: 162, bytes: 556, scale: '65K' },
+		{ x: 242, bytes: 684, scale: '1M' },
+		{ x: 322, bytes: 812, scale: '16.7M' }
+	].map((bar) => ({ ...bar, h: Math.round(bar.bytes * 0.12) }))
 
 	const params = $derived([
 		{ num: '165-bit', gold: true, title: 'QUANTUM MLWE · FIPS 204', note: m.crypto.p1 },
@@ -105,127 +53,84 @@
 	id="security"
 	tabindex="-1"
 	aria-labelledby="security-title"
-	class="border-t border-line py-[clamp(52px,5.7vw,90px)] max-[48rem]:py-[42px]"
+	class="border-t border-line rta-section"
 >
 	<div class="rta-container">
-		<h2 id="security-title" class="mb-8 text-[clamp(1.8rem,3vw,2.4rem)] leading-[1.22] text-bone">
-			{m.safe.title}
-		</h2>
+		<h2 id="security-title" class="mb-8 rta-h2">{m.safe.title}</h2>
 
-		<div class="grid grid-cols-2 gap-[clamp(32px,6vw,90px)] max-[48rem]:grid-cols-1">
-			<!-- Interactive security policies -->
-			<Accordion.Root type="multiple" bind:value={openPolicies} class="min-w-0">
-				<Accordion.Item
-					value="lock"
-					class="min-w-0 border-t border-line-strong data-[state=open]:pb-[1.1rem]"
-				>
-					<Accordion.Header level={3}>
-						<Accordion.Trigger
-							class="group flex min-h-[46px] w-full items-center gap-3 py-4 text-left font-[550] text-bone"
-						>
-							<span
-								aria-hidden="true"
-								class="ml-0.5 inline-block size-[0.42em] flex-none -rotate-45 border-r-[1.5px] border-b-[1.5px] border-current transition-transform duration-150 group-data-[state=open]:-translate-y-0.5 group-data-[state=open]:rotate-45"
-							></span>
-							<span>{m.safe.lock}</span>
-						</Accordion.Trigger>
-					</Accordion.Header>
-					<Accordion.Content hiddenUntilFound class="min-w-0">
-						<p class="mb-4 max-w-[80ch] text-silver">{m.safe.lockDesc}</p>
-						<PqLockRatchet />
-					</Accordion.Content>
-				</Accordion.Item>
+		<QuorumStrip />
 
-				<Accordion.Item
-					value="revoke"
-					class="min-w-0 border-t border-line-strong data-[state=open]:pb-[1.1rem]"
-				>
-					<Accordion.Header level={3}>
-						<Accordion.Trigger
-							class="group flex min-h-[46px] w-full items-center gap-3 py-4 text-left font-[550] text-bone"
-						>
-							<span
-								aria-hidden="true"
-								class="ml-0.5 inline-block size-[0.42em] flex-none -rotate-45 border-r-[1.5px] border-b-[1.5px] border-current transition-transform duration-150 group-data-[state=open]:-translate-y-0.5 group-data-[state=open]:rotate-45"
-							></span>
-							<span>{m.safe.revoke}</span>
-						</Accordion.Trigger>
-					</Accordion.Header>
-					<Accordion.Content hiddenUntilFound class="min-w-0">
-						<p class="mb-4 max-w-[80ch] text-silver">{m.safe.revokeDesc}</p>
-						<RevokeDrill />
-					</Accordion.Content>
-				</Accordion.Item>
+		<div
+			class="mt-12 grid grid-cols-2 grid-rows-[auto_auto_1fr] gap-x-[clamp(28px,4vw,56px)] max-[48rem]:mt-10 max-[48rem]:grid-cols-1 max-[48rem]:grid-rows-none max-[48rem]:gap-y-9"
+		>
+			<article
+				class="row-span-3 grid min-w-0 grid-rows-subgrid gap-y-0 max-[48rem]:row-span-1 max-[48rem]:block"
+			>
+				<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+					{m.safe.lock}
+				</h3>
+				<p class="mt-2.5 mb-5 text-silver">{m.safe.lockDesc}</p>
+				<PqLockRatchet />
+			</article>
+			<article
+				class="row-span-3 grid min-w-0 grid-rows-subgrid gap-y-0 max-[48rem]:row-span-1 max-[48rem]:block"
+			>
+				<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+					{m.safe.revoke}
+				</h3>
+				<p class="mt-2.5 mb-5 text-silver">{m.safe.revokeDesc}</p>
+				<RevokeDrill />
+			</article>
+		</div>
 
-				<Accordion.Item
-					value="ledger"
-					class="min-w-0 border-y border-line-strong data-[state=open]:pb-[1.1rem]"
-				>
-					<Accordion.Header level={3}>
-						<Accordion.Trigger
-							class="group flex min-h-[46px] w-full items-center gap-3 py-4 text-left font-[550] text-bone"
-						>
-							<span
-								aria-hidden="true"
-								class="ml-0.5 inline-block size-[0.42em] flex-none -rotate-45 border-r-[1.5px] border-b-[1.5px] border-current transition-transform duration-150 group-data-[state=open]:-translate-y-0.5 group-data-[state=open]:rotate-45"
-							></span>
-							<span>{m.safe.ledger}</span>
-						</Accordion.Trigger>
-					</Accordion.Header>
-					<Accordion.Content hiddenUntilFound class="min-w-0">
-						<p class="mb-4 max-w-[80ch] text-silver">{m.safe.ledgerDesc}</p>
-						<a
-							href={docUrl('blueprint', locale)}
-							class="inline-flex items-center gap-1.5 py-[5px] text-[0.93rem] font-[550] text-bone no-underline hover:underline hover:underline-offset-4"
-						>
-							<span>{m.foot.blueprint}</span>
-							<ArrowUpRight class="text-slate" />
-						</a>
-					</Accordion.Content>
-				</Accordion.Item>
-			</Accordion.Root>
+		<div
+			class="mt-12 grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.4fr)] gap-[clamp(28px,6vw,90px)] max-[62rem]:grid-cols-1 max-[48rem]:mt-10"
+		>
+			<article>
+				<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+					{m.safe.ledger}
+				</h3>
+				<p class="mt-2.5 mb-3 text-silver">{m.safe.ledgerDesc}</p>
+				<a href={docUrl('blueprint', locale)} class="rta-link">
+					<span>{m.foot.blueprint}</span>
+					<ArrowUpRight class="rta-arrow-ne text-slate" />
+				</a>
+			</article>
 
-			<!-- Capabilities summary table -->
 			<div id="capabilities" class="min-w-0">
 				<table class="w-full border-collapse text-[0.94rem] tabular-nums">
 					<caption class="sr-only">{m.cap.caption}</caption>
-					<thead>
-						<tr>
-							<th
-								scope="col"
-								class="border-b border-line py-2 text-left text-[0.86rem] font-semibold text-silver"
-							>
-								{m.cap.service}
-							</th>
-							<th
-								scope="col"
-								class="border-b border-line py-2 pl-3 text-right font-mono text-[0.86rem] font-semibold text-silver"
-							>
-								{m.cap.spec}
-							</th>
+					<thead class="max-[40rem]:sr-only">
+						<tr class="border-b border-line-strong text-left text-[0.86rem] text-silver">
+							<th scope="col" class="py-2 pr-5 font-semibold">{m.cap.service}</th>
+							<th scope="col" class="py-2 font-semibold">{m.cap.spec}</th>
 						</tr>
 					</thead>
 					<tbody>
 						{#each capabilities as row (row.service)}
-							<tr>
-								<th scope="row" class="border-b border-line py-2 text-left font-normal text-bone">
+							<tr
+								class="border-b border-line transition-colors hover:bg-titanium max-[40rem]:block max-[40rem]:py-2.5"
+							>
+								<th
+									scope="row"
+									class="py-2.5 pr-5 text-left align-top font-medium text-bone max-[40rem]:block max-[40rem]:py-0"
+								>
 									{row.service}
 								</th>
-								<td class="border-b border-line py-2 pl-3 text-right font-mono text-silver">
-									{row.spec}
+								<td
+									class="py-2.5 align-top font-mono text-[0.86rem] text-silver max-[40rem]:block max-[40rem]:py-1"
+								>
+									<!-- Break only between facts, never inside names such as ML-DSA-65. -->
+									<span class="flex flex-wrap gap-x-5">
+										{#each row.spec.split(' · ') as fact (fact)}
+											<span class="whitespace-nowrap">{fact}</span>
+										{/each}
+									</span>
 								</td>
 							</tr>
 						{/each}
 					</tbody>
 				</table>
-
-				<a
-					href="/caa"
-					class="mt-4 inline-flex items-center gap-1.5 py-[5px] text-[0.93rem] font-[550] text-bone no-underline hover:underline hover:underline-offset-4"
-				>
-					<span>{m.tool.caa}</span>
-					<ArrowRight class="size-3.5 text-slate" />
-				</a>
 			</div>
 		</div>
 
@@ -234,7 +139,7 @@
 			id="audit-drawer"
 			bind:open={auditOpen}
 			summary={m.crypto.auditSummary}
-			class="mt-6 max-[48rem]:mt-4"
+			class="mt-8 max-[48rem]:mt-6"
 		>
 			<div
 				class="grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)] items-start gap-6 border-t border-line p-6 max-[960px]:grid-cols-1 max-[40rem]:px-0 max-[40rem]:py-3.5"
@@ -276,27 +181,26 @@
 										class={auditOpen ? 'rta-smt-bar' : undefined}
 										style="--i: {i}"
 										x={bar.x}
-										y={bar.y}
-										width="44"
+										y={148 - bar.h}
+										width="52"
 										height={bar.h}
 										rx="1"
-										fill={bar.fill}
+										fill="#D9A441"
 									/>
 									<text
-										x={bar.x + 22}
-										y={bar.y - 8}
-										fill={bar.text}
+										x={bar.x + 26}
+										y={140 - bar.h}
+										fill="#F0EFEA"
 										font-family="ui-monospace, Menlo, monospace"
 										font-size="13"
-										font-weight={bar.bold ? '700' : undefined}
 										text-anchor="middle"
 									>
-										{bar.bytes}
+										~{bar.bytes} B
 									</text>
 									<text
-										x={bar.x + 22}
+										x={bar.x + 26}
 										y="170"
-										fill={bar.label}
+										fill="#A4AAB6"
 										font-family="ui-monospace, Menlo, monospace"
 										font-size="13"
 										text-anchor="middle"

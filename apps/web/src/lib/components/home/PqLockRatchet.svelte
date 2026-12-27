@@ -78,7 +78,7 @@
 	</div>
 
 	<div
-		class="grid grid-cols-[1fr_auto_1fr] items-center gap-2 max-[40rem]:flex max-[40rem]:flex-col max-[40rem]:items-stretch"
+		class="grid flex-1 grid-cols-[1fr_auto_1fr] items-stretch gap-2 max-[40rem]:flex max-[40rem]:flex-col max-[40rem]:items-stretch"
 	>
 		<button
 			type="button"
@@ -94,7 +94,11 @@
 			{m.crypto.btnEs}
 		</button>
 
-		<span bind:this={arrowEl} aria-hidden="true" class="font-mono text-slate max-[40rem]:hidden">
+		<span
+			bind:this={arrowEl}
+			aria-hidden="true"
+			class="self-center font-mono text-slate max-[40rem]:hidden"
+		>
 			→
 		</span>
 

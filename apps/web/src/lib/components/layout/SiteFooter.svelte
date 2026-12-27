@@ -22,12 +22,7 @@
 		class="rta-container grid grid-cols-[1.7fr_repeat(3,minmax(0,1fr))] gap-[26px] max-[52rem]:grid-cols-2"
 	>
 		<div class="max-[52rem]:col-span-full">
-			<BrandMark
-				href={isHome ? '#top' : '/'}
-				ariaLabel={m.a11y.home}
-				size={28}
-				interactive={false}
-			/>
+			<BrandMark href={isHome ? '#top' : '/'} ariaLabel={m.a11y.home} interactive={false} />
 			<dl class="mt-3.5 max-w-[38ch] space-y-2 text-[0.83rem] leading-[1.58]">
 				<div>
 					<dt class="font-mono text-[0.7rem] tracking-[0.06em] text-slate uppercase">

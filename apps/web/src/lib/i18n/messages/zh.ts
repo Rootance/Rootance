@@ -4,12 +4,12 @@ export const zh: Messages = {
 	meta: {
 		homeTitle: 'Rootance · 去中心化后量子信任根网络',
 		homeDescription:
-			'为数字世界构建去中心化信任根。开源的后量子门限 CA、默克尔树证书（MTC）、门限密钥派生（PQ-TKD）与可信时间。',
+			'开源的后量子信任根。根密钥由 16 个独立节点分片保管，至少 11 个同意才能签名。证书和时间戳都能离线核验。',
 		caaTitle: 'DNS CAA 记录生成器 · Rootance',
 		caaDescription: '在本地预览测试域名的 Rootance CAA 记录。修改 DNS 前请核对现有 CA 授权。',
-		mtcSandboxTitle: 'MTC 测试网沙盒 · Rootance',
+		mtcSandboxTitle: 'MTC 沙盒 · Rootance',
 		mtcSandboxDescription:
-			'基于 testnet.rootance.net 的 IETF PLANTS 默克尔树证书交互沙盒：参数化 ACME 命令手册、C2SP 透明日志与瓦片浏览器、浏览器端 12 步 ML-DSA-44 验签器与 Track B 无域名实时发证演练。'
+			'在浏览器里验证一张后量子默克尔树证书，查看它所在的透明日志，并按步骤完成 ACME 签发。离线时使用内置快照。'
 	},
 	a11y: {
 		skip: '跳至正文',
@@ -19,17 +19,18 @@ export const zh: Messages = {
 		mobileNav: '移动端导航',
 		quorumGrid: '16 个独立根签名节点分片',
 		quorumPlate: '根密钥门限签名模拟',
-		raceScale: '全网活跃证书规模',
-		smtChart: '包含证明体积：2-3 张证书为 158 字节，1 亿张证书为 960 字节'
+		raceScale: '一个地标覆盖的证书数量',
+		smtChart:
+			'包含证明体积：一个地标覆盖 256 张证书时约 300 字节，65,536 张约 556 字节，100 万张约 684 字节，1,670 万张约 812 字节'
 	},
 	nav: {
 		menu: '菜单',
 		close: '关闭',
-		why: '核心架构',
+		why: '为什么',
 		scenarios: '应用场景',
-		quickstart: '本地快速体验',
+		quickstart: '本地运行',
 		security: '安全验证',
-		roadmap: '演进状态',
+		roadmap: '项目状态',
 		caa: 'CAA 工具',
 		sandbox: 'MTC 沙盒'
 	},
@@ -48,12 +49,12 @@ export const zh: Messages = {
 		close: '关闭'
 	},
 	hero: {
-		stage: '测试网前开发原型 · 仅供验证评估',
-		line1: '信任交给门限，',
-		line2: '而非单点密钥库。',
-		sub: '为数字世界构建去中心化信任根。Rootance 提供开源的后量子门限 CA、默克尔树证书、门限密钥派生与可信时间——根密钥须满 16 个独立节点中的至少 11 方达成一致方可签发。',
-		run: '本地快速体验',
-		whitepaper: '阅读白皮书',
+		stage: '公开测试网上线前的原型 · 仅供评估',
+		line1: '没有任何一方，',
+		line2: '能独自动用根密钥。',
+		sub: 'Rootance 是开源的后量子信任根。根密钥由 16 个独立节点分片保管，至少 11 个同意才能签名。签发的证书和时间戳，任何人都能离线核验。',
+		verify: '在浏览器里验证一张证书',
+		run: '本地运行',
 		skipDemo: '跳过根签名演示'
 	},
 	quorum: {
@@ -61,154 +62,174 @@ export const zh: Messages = {
 		reset: '恢复至 11/16',
 		hint: '点选任意节点模拟离线或恢复。可用方向键在节点之间移动。',
 		ok: (n: number) => `模拟 · ${n}/16 在线 · 正常签名`,
-		unmet: (n: number) => `模拟 · ${n}/16 在线 · 故障闭锁停签`,
+		unmet: (n: number) => `模拟 · ${n}/16 在线 · 已停止签名`,
 		share: (r: number, c: number) => `签名节点 (${r},${c})`
 	},
 	why: {
-		title: '为什么选择 Rootance',
-		pq: '全栈后量子签名',
-		pqDesc: '根 CA、签发 CA 与终端证书统一采用 NIST FIPS 204 标准化的 ML-DSA-65 格密码签名。',
-		shared: '门限分散托管根密钥',
-		sharedDesc: '独立签名节点协同完成授权，根私钥从不在任何单点密钥库中完整拼合。',
-		compact: '不足 1 KB 的极速证明',
-		compactDesc:
-			'分片默克尔树证书支持客户端在微秒级离线验签，即便在 1 亿张活跃证书规模下包含证明也仅约 960 B。',
-		more: '查看签名门限与证明体积',
-		params:
-			'根委员会采用 11/16 门限，签发 CA 与密钥派生委员会采用 9/13 门限；区块终局由独立的 43/64 验证委员会按 2 秒单调物理时隙确认。'
+		title: '为什么需要 Rootance',
+		lead: '公共信任体系迁移到后量子密码时，会同时遇到三个问题。Rootance 把它们一起解决。',
+		pqProblem: '量子计算机可能破解今天的 RSA 和 ECDSA 签名。',
+		pq: '后量子签名',
+		pqDesc:
+			'根 CA 和签发 CA 使用 ML-DSA-65 签名，默克尔树证书使用体积更小的 ML-DSA-44。两者都是 NIST FIPS 204 标准算法。',
+		sharedProblem: '根密钥只放在一处，攻破一处就会失守。',
+		shared: '多方保管根密钥',
+		sharedDesc:
+			'每个独立节点只持有一个分片，签名由多方共同完成。完整私钥不会出现在任何一个密钥库里。',
+		compactProblem: '后量子签名体积大，一条证书链可达 15–25 KB。',
+		compact: '更小的证书',
+		compactDesc: '默克尔树证书（MTC）用不足 1 KB 的包含证明取代 CA 签名，整张证书约 2.5 KB。',
+		whitepaper: '阅读白皮书'
 	},
 	race: {
-		title: 'TLS 握手证明体积模拟',
-		sub: '选择活跃证书规模，对比示例后量子 X.509 证书链与 Rootance MTC 包含证明的数据量（不含其他握手字段与网络波动）。',
-		scale1k: '1,000 张规模',
-		scale1m: '100 万张规模',
-		scale100m: '1 亿张规模',
+		title: '一次握手要传多少证书数据',
+		sub: '只比较完整的证书数据，不含其他 TLS 字段。MTC 为估算值，以客户端已信任最新地标为前提。刚签发的自包含 MTC 约 9–10 KB。',
+		scale65k: '6.5 万张',
+		scale1m: '100 万张',
+		scale16m: '1,670 万张',
 		play: '开始模拟',
 		replay: '再次模拟',
-		legacyName: '传统后量子 X.509 多级证书链（终端证书 + 中间 CA + 透明度时间戳）',
-		legacyStat: '~20,000 B · 约需 14 个 TCP 数据包',
-		legacyWarn: '超出 10 个数据包的初始拥塞窗口',
-		legacyDone: '传统证书链需 14 个包传完',
-		iw10: 'IW10 首包窗口 (10 包)',
-		qtnName: 'Rootance 默克尔树证书（MTC 内联包含证明）',
-		qtnStat: (bytes: number, pct: string) => `${bytes} B · 仅需 1 个数据包（体积缩减 ${pct}）`,
-		qtnOk: '单个数据包即可完整容纳包含证明',
-		qtnDone: 'MTC 证明仅用 1 个包传完',
-		ready: '点击上方按钮开始模拟',
-		stalled: '触发 TCP 窗口限流，等待第 2 轮往返…',
-		srDone: (bytes: number) =>
-			`模拟完成。Rootance MTC 包含证明为 ${bytes} 字节，占 1 个数据包。传统后量子 X.509 证书链需要 14 个数据包和一次额外往返。`
+		legacyName: '后量子 X.509 证书链',
+		legacyStat: '约 20,000 B · 14 个 TCP 数据包',
+		legacyWarn: '超出 10 个数据包的初始窗口',
+		legacyDone: '14 个包传完，往返 2 次',
+		iw10: '初始窗口：10 个包',
+		mtcName: 'Rootance 默克尔树证书',
+		mtcStat: (bytes: string, pct: number) => `约 ${bytes} B · 2 个 TCP 数据包 · 小 ${pct}%`,
+		mtcOk: (proof: number) => `其中包含证明约 ${proof} B`,
+		mtcDone: '2 个包传完，往返 1 次',
+		ready: '就绪',
+		stalled: '窗口已满，等待下一次往返…',
+		srDone: (bytes: string) =>
+			`模拟完成。Rootance 证书约 ${bytes} 字节，需要 2 个数据包。后量子 X.509 证书链需要 14 个数据包，并多一次往返。`
 	},
 	arch: {
-		title: '双轨信任路径',
-		bTag: 'Track B · 本地开发网可验证',
+		title: '两条信任路径',
+		lead: '两个信任根写入同一个可验证账本，各自执行独立的信任策略。',
+		ledger: '共享的可验证账本',
+		bTag: 'Track B',
+		bStatus: '可在本地开发网使用',
 		b: '应用与 AI 智能体',
-		bDesc:
-			'应用可直接锚定 Rootance 信任根，离线核验服务证书、AI 智能体身份、机密派生密钥与可信时间戳。',
+		bDesc: '应用直接信任 Rootance 根，之后就能离线核验服务身份、智能体凭证和时间戳。',
+		bExample:
+			'例如：服务器上线前，先为它的域名加密一份初始化凭据。运维方证明域名控制权后，服务器才能解密。',
 		keys: '门限密钥派生 (PQ-TKD)',
 		time: '可信时间',
 		agent: '可验证应用状态 (QVSP)',
-		aTag: 'Track A · 尚未进入公共浏览器根库',
-		a: '公共浏览器与 HTTPS',
+		aTag: 'Track A',
+		aStatus: '浏览器尚未信任',
+		a: '公共 HTTPS',
 		aDesc:
-			'用本地根测试 RFC 8555 ACME v2 自动签发、IETF PLANTS 默克尔树证书与续期。公共浏览器内置信任仍需独立硬件审计与根计划准入。',
+			'用本地根测试 ACME v2 签发、默克尔树证书和续期。要获得浏览器信任，还需通过硬件审计和根计划审批。',
 		mtc: '默克尔树证书 (MTC)',
-		aLink: '浏览器入根路线',
-		diagram: '查看双轨信任根结构',
-		caption:
-			'应用原生根（左，金色）与浏览器公共根（右，银色）共享底层可验证账本，各自严格执行隔离的信任策略。'
+		aLink: '浏览器信任进展'
 	},
 	qs: {
-		title: '本地快速体验',
-		lead: '只需稳定版 Rust 工具链、curl 与两个终端，即可体验抗量子时间戳签发与离线核验。',
-		build: '编译本地模拟器与 CLI',
+		title: '在本地运行',
+		lead: '需要稳定版 Rust、curl 和两个终端。你会给一个文件加盖后量子时间戳，再离线验证它。',
+		build: '编译模拟器和命令行工具',
 		node: '启动本地开发网',
-		keep: '在终端一启动本地节点并严格绑定 127.0.0.1:18880 回环地址（仅使用隔离测试密钥）。',
-		cli: '生成抗量子密钥并加盖可信时间戳',
-		keys: '在终端二生成 ML-DSA-65 密钥，并将本地 README.md 的 SHA3-256 摘要锚定至终局区块（原文件留在本机）。',
-		proof: '离线核验时间戳凭证',
-		valid: '即使停止终端一的节点进程，离线验证器仍可凭已固定的共识公钥摘要核验出 VALID。',
-		other: '工作区编译检查与轻量门限协议验收',
-		checkHelp: '面向 16 GB 内存开发机的有界并发工作区校验与轻量门限验收。'
+		keep: '在终端一启动节点。它只监听 127.0.0.1:18880，并使用隔离的开发密钥。',
+		cli: '创建后量子时间戳',
+		keys: '在终端二生成 ML-DSA-65 密钥，把 README.md 的 SHA3-256 摘要写入已终局的区块。文件始终留在本机。',
+		proof: '离线验证时间戳',
+		valid: '可以先停掉终端一的节点。验证器凭之前保存的共识公钥摘要，仍会给出 VALID。',
+		other: '工作区检查与协议验收',
+		checkHelp: '在仓库根目录运行。内存占用有上限，适合 16 GB 的开发机。'
 	},
 	safe: {
 		title: '安全与可验证性',
-		lock: '用 pq_lock 防止算法降级',
+		quorums: '需要多少节点同意',
+		root: '根 CA',
+		issuing: '签发 CA 与密钥派生',
+		finality: '区块终局',
+		of: (t: number, n: number) => `${t} / ${n}`,
+		lock: '阻止算法降级',
 		lockDesc:
-			'添加 ML-DSA-65 凭证后，开启 pq_lock 即可永久拒绝传统账户签名。下方可交互体验单向棘轮。',
-		revoke: '无门槛优先紧急吊销',
-		revokeDesc:
-			'试着吊销一张通过 ACME 签发的 X.509 叶证书。吊销请求不受常规限流影响，也无需账户余额。',
-		ledger: '逐块重放公开签发记录',
-		ledgerDesc: '每次签发、密钥轮换与吊销均封入终局区块，任何验证者都能独立重放操作并复核状态承诺。'
+			'账户添加 ML-DSA-65 凭证后，开启 pq_lock 会永久拒绝旧的 ES256 签名。先开启它，再试试用旧方式签名。',
+		revoke: '紧急吊销证书',
+		revokeDesc: '吊销走优先通道，不受限流影响。用一张示例证书试试。',
+		ledger: '重放每一次签发',
+		ledgerDesc: '签发、密钥轮换和吊销都记录在已终局的区块里。任何人都能重放并核对结果。'
 	},
 	cap: {
 		caption: '核心密码学能力',
-		service: '核心能力',
-		spec: '密码学架构规格',
+		service: '能力',
+		spec: '密码学设计',
 		mtc: '默克尔树证书 (MTC)',
-		mtcVal: 'IETF PLANTS · < 1 KB 微秒级离线验签',
+		mtcVal: 'IETF PLANTS · 地标证明 < 1 KB',
 		x509: '后量子门限 CA',
-		x509Val: 'ACME v2 · 11/16 根与 9/13 签发 CA (ML-DSA-65)',
+		x509Val: 'ACME v2 · ML-DSA-65 · 根 11/16 · 签发 CA 9/13',
 		tkd: '门限密钥派生 (PQ-TKD)',
-		tkdVal: '离线 Module-MP12 PQ-TKD',
+		tkdVal: 'Module-MP12 · 离线加密',
 		time: '可信时间',
 		timeVal: '可验证时间戳 · UTC 公开时间锁',
-		custody: '无庄家门限主密钥托管',
-		custodyVal: '抗恶意无发牌方 MPC · 跨届主动重分享'
+		custody: '主密钥托管',
+		custodyVal: '无可信分发方的 MPC · 主动重分享'
 	},
 	crypto: {
 		lockPolicy: '账户签名策略',
-		modeDual: '平滑过渡兼容态',
-		modeLocked: '已永久锁定抗量子',
-		btnEs: '传统 ES256 签名',
-		btnMl: 'ML-DSA-65 + 开启 pq_lock',
+		modeDual: '过渡模式',
+		modeLocked: '已锁定后量子',
+		btnEs: '用 ES256 签名',
+		btnMl: '开启 pq_lock',
 		lockIdle: '先开启 pq_lock，再尝试 ES256 签名。',
-		lockEngaged: '已锁定 (pq_lock = true)！现在试着点击左侧「传统 ES256 签名」模拟降级攻击。',
-		lockRejected: '拦截成功：所有状态变更路径已永久拒绝传统 ES256 签名。',
+		lockEngaged: 'pq_lock 已开启。现在试试用 ES256 签名。',
+		lockRejected: '已拦截。ES256 签名被永久拒绝。',
 		lockReset: '重置演示',
-		revWallet: '通道状态：紧急吊销优先队列 · 豁免拥堵限流',
-		revActive: '证书生效中',
-		revDoneBadge: '已紧急吊销 · 优先通道',
-		revStep1: '1. 发起紧急吊销',
-		revStep2: '2. 豁免拥堵限流',
+		revWallet: '优先通道',
+		revActive: '证书有效',
+		revDoneBadge: '已吊销',
+		revStep1: '1. 提交吊销请求',
+		revStep2: '2. 跳过限流',
 		revStep3: '3. 更新签发 CA 的 CRL 和续期信息（ARI）',
-		revBtn: '模拟紧急吊销',
-		revResetBtn: '重置演练',
-		revIdle: '就绪 · 绝不受队列拥堵阻碍',
-		revRunning: '正在通过优先通道执行紧急吊销…',
-		revComplete: '✓ 已在单个区块内完成吊销，CRL 和 ARI 已更新',
-		auditSummary: '密码学参数与证明规格',
-		smtTitle: '默克尔包含证明体积对数增长曲线（158 B → 960 B）',
-		smtDesc: '不同活跃证书规模下的路径压缩包含证明体积示例。',
-		smtAxis: '全网同时活跃证书规模（对数刻度）',
-		paramsTitle: '公开可审计格密码参数与可验证状态承诺',
+		revBtn: '模拟吊销',
+		revResetBtn: '重置演示',
+		revIdle: '就绪',
+		revRunning: '正在吊销…',
+		revComplete: '已在一个区块内吊销，CRL 和 ARI 已更新。',
+		auditSummary: '密码学参数与证明细节',
+		smtTitle: '包含证明体积',
+		smtDesc: '一个地标覆盖的证书数量每翻一倍，证明只增加 32 B。',
+		smtAxis: '每个地标覆盖的证书数',
+		paramsTitle: '参数与状态承诺',
 		paramsDesc:
-			'每个终局区块提交域分离的状态根与透明日志承诺。以下比特安全度为内部 Core-SVP 估算值，待第三方密码学审计：',
-		p1: '根 11-of-16 / 签发 CA 9-of-13；无发牌方抗恶意 Profile P2 MPC 与 128 B 定长 WAL 墓碑日志。',
+			'每个终局区块都提交域分离的状态根与透明日志根。比特安全度是内部 Core-SVP 估算值，尚待第三方审计。',
+		p1: '根 11-of-16 / 签发 CA 9-of-13；无可信分发方的抗恶意 Profile P2 MPC，配合 128 B 定长 WAL 墓碑日志。',
 		p2: '多主机 ML-DSA-65 BFT 终局，配合高度 8 默克尔树区块 (MTB) 与 30 时隙 Plonky3 STARK 地标。',
-		p3: '约 52 μs 离线 FO-IBE 加密，结合 RLWE-2048 盲化提取与主公钥不变跨届重分享。',
+		p3: '约 52 μs 离线 FO-IBE 加密，结合 RLWE-2048 盲化提取与主公钥不变的重分享。',
 		p4: '58 次查询 Proven Johnson-Bound Plonky3 STARK 证明，支撑作恶归因、份额重分配与终局轻客户端校验。',
-		standards: '已实现的国际密码与 PKI 标准'
+		standards: '已实现的标准'
 	},
 	road: {
-		title: '演进状态',
-		ready: '仓库现已提供',
-		readyDesc:
-			'可在本地完整体验后量子门限 CA（ACME v2）、默克尔树证书（MTC）、离线 Module-MP12 门限密钥派生（PQ-TKD）、可信时间与多主机 Simplex BFT 共识。',
-		next: '生产环境上线前',
-		nextDesc:
-			'仍需完成第三方独立密码学与共识审计、多网络视角域名控制权核验（MPIC）及认证硬件密钥仪式。',
-		browser: '浏览器信任与 Chrome 抗量子政策',
+		title: '项目状态',
+		ready: '仓库中已可使用',
+		readyItems: [
+			'基于 ACME v2 的后量子门限 CA',
+			'默克尔树证书，可在浏览器里验证',
+			'门限密钥派生（PQ-TKD）',
+			'可信时间戳与公开时间锁',
+			'多主机 BFT 共识原型'
+		],
+		next: '用于生产前还需完成',
+		nextItems: [
+			'公开测试网上线与完整的跨主机验收',
+			'独立的密码学与共识审计',
+			'多网络位置的域名控制权核验（MPIC）',
+			'在认证 HSM 上完成密钥仪式',
+			'浏览器根计划审批'
+		],
+		browser: '浏览器信任与 Chrome 政策',
 		browserDesc:
-			'Track A 当前以软件原型运行于测试环境。经认证的 FIPS 140-3 Level 3 HSM 硬件托管、合格审计师密钥仪式报告以及 Chrome CQRS 从镜像节点到 MTC CA 的准入均待完成。',
+			'Track A 目前以软件形式运行，仅供测试。经认证的 FIPS 140-3 Level 3 HSM 托管、合格审计师的密钥仪式报告，以及 Chrome CQRS 从镜像节点到 MTC CA 的准入，都尚未完成。',
 		deadline: '2027 年 3 月 15 日 · Chrome 自动化要求',
 		day: '还有 1 天',
 		days: (n: number) => `还有 ${n} 天`,
 		policyNote: '此政策里程碑适用于 Chrome 根库内的 CA。Rootance 尚无确定的入根排期。',
 		policy: 'Chrome 根计划政策',
 		cqrpPolicy: 'Chrome 抗量子根计划政策（MTC）',
-		notice: '当前处于公开测试网启动前的开发阶段，请勿用于生产环境 TLS 私钥或敏感数据托管。'
+		notice:
+			'Rootance 仍是公开测试网上线前的原型，仅供开发与评估。请勿用于生产环境 TLS 私钥或敏感数据。'
 	},
 	tool: {
 		caa: 'DNS CAA 记录生成器',
@@ -247,19 +268,20 @@ export const zh: Messages = {
 		errorBody: '渲染页面时发生了意外错误。',
 		homeCta: '返回 Rootance 首页',
 		caaCta: 'DNS CAA 记录生成器',
-		sandboxCta: 'MTC 测试网沙盒'
+		sandboxCta: 'MTC 沙盒'
 	},
 	sandbox: {
-		eyebrow: '测试网沙盒 · IETF PLANTS MTC',
-		title: '默克尔树证书（MTC）测试网沙盒',
-		lead: '基于 Rootance 测试网签发、浏览并验证后量子 ML-DSA-44 默克尔树证书。你可以实时查看 C2SP 高度 8 瓦片日志，在浏览器内运行 12 步包含证明校验，或免域名体验 Track B 实时发证。',
+		eyebrow: 'MTC 沙盒 · IETF PLANTS',
+		title: '默克尔树证书（MTC）沙盒',
+		lead: '在浏览器里验证一张后量子 ML-DSA-44 默克尔树证书，查看它所在的 C2SP 日志，或按手册完成 ACME 签发。连接测试网或本地开发网后，还可以免域名签发证书。',
+		noticeLabel: '仅供评估',
 		caveat:
-			'仅限测试网开发与协议评估使用。此处签发的测试证书不被生产环境浏览器信任——公共 Chrome CQRP 入根仍需经认证的 FIPS 140-3 Level 3 HSM 硬件托管及独立审计。',
-		modeLive: '测试网实时在线',
+			'Rootance 公开测试网尚未上线，浏览器不信任这里签发的证书。进入 Chrome CQRP 仍需经认证的 FIPS 140-3 Level 3 HSM 托管和独立审计。',
+		modeLive: '已连接测试网',
 		modeLocal: '本地开发网',
-		modeOffline: '离线预览快照',
+		modeOffline: '内置快照',
 		offlineBanner:
-			'当前暂未连接至 testnet.rootance.net，已自动切换为由 Rootance 导出的真实可验证 ML-DSA-44 快照。下方的 12 步验签器与透明日志浏览器仍可在浏览器内完整运行密码学核验。',
+			'当前没有连接测试网，页面展示的是从 Rootance 导出的快照。其中的 ML-DSA-44 签名和证明都是真实数据，由你的浏览器自行核验。',
 		refresh: '刷新状态',
 		refreshing: '刷新中…',
 		trackLabel: 'MTC 信任轨道',
@@ -414,7 +436,7 @@ export const zh: Messages = {
 			disabledNotice:
 				'当前站点已关闭浏览器发证，或尚未配置所需的 EAB 赞助凭据。仍可查看日志并验证证书。',
 			offlineNotice:
-				'浏览器实时发证需要连接到在线的 testnet.rootance.net（或通过环境变量 MTC_TESTNET_ORIGIN 指向本地开发网）。当前处于离线预览模式，你仍可在「实时日志与瓦片」与「12 步浏览器验签」中完整体验真实的 ML-DSA-44 样本。',
+				'浏览器实时发证需要连接到在线的 testnet.rootance.net（或通过环境变量 MTC_TESTNET_ORIGIN 指向本地开发网）。当前展示的是内置快照，你仍可在「实时日志与瓦片」与「12 步浏览器验签」中完整体验真实的 ML-DSA-44 样本。',
 			labelInput: '服务 / 智能体标识名',
 			labelHint: '将拼装为 rta://<AccountId>/<label>（小写字母、数字、连字符）',
 			labelError: '错误：请输入 1–40 位小写字母、数字、连字符或下划线。',

@@ -1,6 +1,6 @@
 # Rootance Web (`apps/web/`)
 
-Bilingual (**English / 简体中文**) SvelteKit web application for `https://rootance.org`, built with **Svelte 5 (runes)**, **Tailwind CSS v4**, and **bits-ui**, deployed on **Cloudflare Pages** (`@sveltejs/adapter-cloudflare`). Implements the **HSM Monolith × Quorum `Q`** brand identity (`../../brand/`).
+Bilingual (**English / 简体中文**) SvelteKit web application for `https://rootance.org`, built with **Svelte 5 (runes)**, **Tailwind CSS v4**, and **bits-ui**, deployed on **Cloudflare Pages** (`@sveltejs/adapter-cloudflare`). Implements the **HSM Monolith × Quorum `R`** brand identity (`../../brand/`).
 
 ## Layout
 
@@ -16,7 +16,7 @@ apps/web/
 ├── static/                   # Copied verbatim into Cloudflare Pages output
 │   ├── llms.txt              # English summary
 │   ├── llms-zh.txt           # Simplified Chinese summary
-│   └── assets/               # Favicons, logo, social card and illustrations
+│   └── assets/               # Favicons, logo and social card (from `brand/build.py`), Space Grotesk
 └── src/
     ├── app.html              # SSR `%lang%` shell & pre-paint motion bootstrap
     ├── app.css               # Tailwind v4 `@theme` Basalt/Gold tokens & keyframes
@@ -27,15 +27,15 @@ apps/web/
     │   ├── +error.svelte     # Bilingual error / 404 boundary
     │   ├── +page.svelte      # Homepage (Hero, Strengths, Scenarios, Quickstart, Security, Roadmap)
     │   ├── caa/+page.svelte  # Local DNS `CAA` record generator (`/caa` and `/caa/`)
-    │   ├── sandbox/          # `/sandbox` → `/sandbox/mtc` redirect + MTC Testnet Sandbox
+    │   ├── sandbox/          # `/sandbox` → `/sandbox/mtc` redirect + MTC Sandbox
     │   └── api/mtc/          # Same-origin Cloudflare Pages BFF proxy for `testnet.rootance.net`
     └── lib/
         ├── brand.ts          # Canonical URLs (`rootance.org`, `testnet.rootance.net`) & doc links
         ├── utils.ts          # `cn()` (`clsx` + `tailwind-merge`) & component ref types
         ├── i18n/             # Typed EN / zh-CN catalogs, context & `LocaleSwitcher`
-        ├── motion/           # WCAG 2.2.2 `MotionState` & `MotionToggle`
+        ├── motion/           # WCAG 2.2.2 `MotionState`, `MotionToggle` & `inView` entrance attachment
         ├── caa/              # Pure DNS validation & RFC 8659 CAA formatting + unit tests
-        ├── lattice/          # Quorum `Q` state math, Living Lattice canvas renderer & Web Worker
+        ├── lattice/          # Quorum `R` state math, Living Lattice canvas renderer & Web Worker
         ├── mtc/              # Pure-TS PLANTS MTC DER/CSR/Merkle/12-step verifier (`ML-DSA-44`), Web Worker & ACME client
         ├── server/           # Cloudflare Pages upstream BFF helpers & optional EAB signer
         └── components/
@@ -48,11 +48,12 @@ apps/web/
 
 ## Features
 
-- **Interactive 11-of-16 Quorum `Q` & Living Lattice**: Roving-tabindex 4 × 4 signer grid paired with an `OffscreenCanvas` Web Worker (with automatic main-thread fallback). Hovering empty hero space reveals a miniature `Q`; clicking sends a gold ripple. Motion automatically halts below quorum, outside the viewport, in background tabs, or when paused via the header motion toggle.
-- **Handshake Payload Race**: Compares a traditional post-quantum X.509 chain (~20 KB / 14 TCP packets, stalling at TCP `IW10`) against a Rootance MTC inclusion proof (`429 B` / `748 B` / `960 B`, 1 packet) across `1K`, `1M`, and `100M` scales.
-- **Interactive Security Drills & Audit Drawer**: `pq_lock` one-way downgrade ratchet demo, 3-step priority emergency revocation drill, logarithmic Merkle proof scaling chart (`158 B → 960 B`), and lattice parameter tiles.
+- **Interactive 11-of-16 Quorum `R` & Living Lattice**: Roving-tabindex 4 × 4 signer grid paired with an `OffscreenCanvas` Web Worker (with automatic main-thread fallback). Hovering empty hero space reveals a miniature `R`; clicking sends a gold ripple. Motion automatically halts below quorum, outside the viewport, in background tabs, or when paused via the header motion toggle.
+- **Certificate Size Race**: Compares a complete post-quantum X.509 chain (~20 KB / 14 TCP packets, stalling at TCP `IW10`) with a complete landmark-relative MTC (~2.3–2.5 KB / 2 packets) at `65K`, `1M` and `16.7M` certificates per landmark. Proof sizes come from section 5.1 of the whitepaper; the remaining ~1,697 B is measured on the bundled samples. Runs once when scrolled into view.
+- **Security Demos & Audit Drawer**: `pq_lock` downgrade demo, priority revocation demo, committee thresholds, inclusion proof size chart (`300 B → 812 B`), and lattice parameter tiles.
+- **Micro-motion**: Entrances are progressive enhancement. Content rests in its final state, and motion plays only under `html[data-motion='on']`, which follows `prefers-reduced-motion` and the header toggle. Scroll-linked effects use CSS view timelines; one-shot entrances use the `inView` attachment.
 - **Local DNS `CAA` Generator (`/caa`)**: Validates domains and formats `issue` / `issuewild` records strictly in the browser without sending input to any server.
-- **Testnet MTC Sandbox (`/sandbox/mtc`)**: Connects via same-origin Cloudflare Pages BFF routes (`/api/mtc/*`, keeping strict `connect-src: 'self'` CSP) to `https://testnet.rootance.net` (or a local `rta-core` devnet via `MTC_TESTNET_ORIGIN`, with graceful fallback to bundled real `ML-DSA-44` snapshots). Includes a live dual-track telemetry bar, personalized ACME CLI Runbook (`rta-cli` / `certbot` / `lego` / `curl`), C2SP signed-note checkpoint & height-8 tile explorer with consistency-proof checking, an in-browser 12-step `ML-DSA-44` PLANTS verifier with tamper drills, and a zero-domain Track B browser issuance & self-revocation playground.
+- **MTC Sandbox (`/sandbox/mtc`)**: `?tab=verifier` opens the verifier and checks a sample certificate on arrival. Connects via same-origin Cloudflare Pages BFF routes (`/api/mtc/*`, keeping strict `connect-src: 'self'` CSP) to `https://testnet.rootance.net` (or a local `rta-core` devnet via `MTC_TESTNET_ORIGIN`, with graceful fallback to bundled real `ML-DSA-44` snapshots). Includes a live dual-track telemetry bar, personalized ACME CLI Runbook (`rta-cli` / `certbot` / `lego` / `curl`), C2SP signed-note checkpoint & height-8 tile explorer with consistency-proof checking, an in-browser 12-step `ML-DSA-44` PLANTS verifier with tamper drills, and a zero-domain Track B browser issuance & self-revocation playground.
 - **SSR Bilingual Support (`?lang=en` / `?lang=zh`)**: Resolves language on the server from `?lang=`, `rta_locale` cookie, or `Accept-Language`, and keeps runtime language switches synced across routes.
 
 ### Sandbox Environment Variables (Cloudflare Pages / Local Dev)

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { page } from '$app/state'
 	import { getI18n } from '$lib/i18n'
 	import type { MtcSandboxOverview, MtcTrackSlug } from '$lib/mtc/types'
 	import { cn } from '$lib/utils'
@@ -10,7 +11,8 @@
 	import MtcTelemetryStrip from './MtcTelemetryStrip.svelte'
 	import MtcVerifierTab from './MtcVerifierTab.svelte'
 
-	type SandboxTab = 'runbook' | 'explorer' | 'verifier' | 'playground'
+	const TABS = ['runbook', 'explorer', 'verifier', 'playground'] as const
+	type SandboxTab = (typeof TABS)[number]
 
 	interface Props {
 		initialOverview: MtcSandboxOverview
@@ -26,7 +28,9 @@
 	let overviewOverride = $state.raw<MtcSandboxOverview | null>(null)
 	const overview = $derived(overviewOverride ?? initialOverview)
 	let track = $state<MtcTrackSlug>('track-a')
-	let activeTab = $state<SandboxTab>('runbook')
+	// `?tab=verifier` deep-links from the homepage and verifies a sample on arrival.
+	const requestedTab = TABS.find((tab) => tab === page.url.searchParams.get('tab'))
+	let activeTab = $state<SandboxTab>(requestedTab ?? 'runbook')
 	let refreshing = $state(false)
 
 	let verifierIncomingPem = $state<string | null>(null)
@@ -162,6 +166,7 @@
 						incomingPem={verifierIncomingPem}
 						incomingTrack={verifierIncomingTrack}
 						incomingSeq={verifierIncomingSeq}
+						verifySampleOnMount={requestedTab === 'verifier'}
 						onTrackChange={(next) => (track = next)}
 					/>
 				</div>

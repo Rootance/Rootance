@@ -1025,10 +1025,10 @@ fn print_help() {
     };
     let version = env!("CARGO_PKG_VERSION");
     println!(
-        "  ■ ■ ■ {dim}□{reset}   {bold}Rootance{reset}  {dim}rta-cli v{version}{reset}\n  \
+        "  ■ ■ ■ ■   {bold}Rootance{reset}  {dim}rta-cli v{version}{reset}\n  \
          ■ {dim}□ □{reset} ■   Sovereign Post-Quantum PKI & Key-Derivation CLI\n  \
-         ■ {dim}□{reset} {gold}◆{reset} ■   {dim}FIPS 204 ML-DSA-65 · 11-of-16 Root G1 · COSE -49{reset}\n  \
-         {dim}□{reset} ■ ■ {gold}◆{reset}   {dim}CAA: 0 issue \"rootance.org\"{reset}\n"
+         ■ ■ {gold}◆{reset} {dim}□{reset}   {dim}FIPS 204 ML-DSA-65 · 11-of-16 Root G1 · COSE -49{reset}\n  \
+         ■ {dim}□ □{reset} {gold}◆{reset}   {dim}CAA: 0 issue \"rootance.org\"{reset}\n"
     );
     println!(
         r#"GLOBAL FLAGS:
