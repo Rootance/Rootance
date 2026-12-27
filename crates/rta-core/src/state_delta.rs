@@ -79,9 +79,13 @@ pub fn tkd_master_state_key(key_id: &Hash256) -> Hash256 {
     state_db_key(NS_TKD_KEY, &id)
 }
 
-/// Hard cap on live (`Active` + `ExtractOnly`) on-chain multi-master `PQ-TKD` keys
-/// so cross-epoch batch resharing stays strictly bounded (`<= 16` masters).
+/// Hard cap on live (`Active` + `ExtractOnly`) unsharded or per-shard `PQ-TKD` masters
+/// so per-committee cross-epoch batch resharing stays strictly bounded (`<= 16` masters).
 pub const MAX_ACTIVE_TKD_MASTERS: usize = 16;
+
+/// Global cap on live entries in `TkdDirectorySummary` across up to `1,024` horizontal
+/// `Purpose::IdentitySharded` shards (`Active` + `ExtractOnly`, `~160 KiB << 1 MiB` `StateDb` cap, `RFC-005` §6.2).
+pub const MAX_TKD_DIRECTORY_MASTERS: usize = 2_048;
 
 // Value-prefix discriminants so `StateDb::stream_range(..)` can losslessly reconstruct
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
@@ -291,15 +295,29 @@ pub fn tkd_reservation_state_key(master_key_id: &Hash256, owner: &AccountId) -> 
     state_db_key(NS_BEACON, &id)
 }
 
-/// Committee-planned successor `PQ-TKD` master DKG intent (`"TKP|" || purpose_tag || generation_be8`).
+/// Committee-planned successor `PQ-TKD` master DKG intent (`"TKP|" || purpose_tag || ... || generation_be8`).
 #[inline]
 pub fn tkd_plan_state_key(purpose: crate::pq_tkd::lifecycle::Purpose, target_generation: u64) -> Hash256 {
+    if let crate::pq_tkd::lifecycle::Purpose::IdentitySharded {
+        shard_prefix_bits,
+        shard_id,
+    } = purpose
+    {
+        let mut id = [0u8; 16];
+        id[..4].copy_from_slice(b"TKP|");
+        id[4] = 6;
+        id[5] = shard_prefix_bits;
+        id[6..8].copy_from_slice(&shard_id.to_be_bytes());
+        id[8..].copy_from_slice(&target_generation.to_be_bytes());
+        return state_db_key(NS_BEACON, &id);
+    }
     let tag: u8 = match purpose {
         crate::pq_tkd::lifecycle::Purpose::Beacon { .. } => 1,
         crate::pq_tkd::lifecycle::Purpose::Utc { .. } => 2,
         crate::pq_tkd::lifecycle::Purpose::Height { .. } => 3,
         crate::pq_tkd::lifecycle::Purpose::Identity => 4,
         crate::pq_tkd::lifecycle::Purpose::UtcLong { .. } => 5,
+        crate::pq_tkd::lifecycle::Purpose::IdentitySharded { .. } => unreachable!(),
     };
     let mut id = [0u8; 13];
     id[..4].copy_from_slice(b"TKP|");
@@ -524,7 +542,7 @@ pub struct TkdDirectoryEntry {
     pub activated_epoch: u64,
 }
 
-/// Authenticated on-chain multi-master `PQ-TKD` directory root (`<= 16` live masters).
+/// Authenticated on-chain multi-master `PQ-TKD` directory root (`<= 16` per shard, `<= 2,048` across shards).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct TkdDirectorySummary {
     #[cbor(key = 1)]
@@ -536,11 +554,65 @@ pub struct TkdDirectorySummary {
     pub active_identity_key: Option<ByteArray<32>>,
     #[cbor(key = 4)]
     pub entries: Vec<TkdDirectoryEntry>,
-    /// Set automatically once the active `Purpose::Identity` master reaches the 60% capacity
+    /// Set automatically once an active identity master reaches the 60% capacity
     /// planning threshold (`MasterBudget::plan_identity_successor`) or via `SystemOp::PlanTkdMaster`.
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_identity_generation: Option<u64>,
+    /// Active horizontally sharded `Purpose::IdentitySharded` master keys indexed by `(shard_prefix_bits, shard_id)` (`RFC-005` §6.2).
+    /// Omitted in CBOR when empty so unsharded directory encodings remain bit-for-bit identical.
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_sharded_identity_keys: BTreeMap<(u8, u16), ByteArray<32>>,
+}
+
+impl TkdDirectorySummary {
+    /// Returns `true` if `rec` is currently the authoritative active encryption master for its
+    /// unsharded or prefix-sharded `Identity` keyspace.
+    pub fn is_active_identity_master(&self, rec: &TkdMasterRecord) -> bool {
+        match rec.purpose {
+            crate::pq_tkd::lifecycle::Purpose::Identity => {
+                self.active_identity_key == Some(rec.master_key_id)
+            }
+            crate::pq_tkd::lifecycle::Purpose::IdentitySharded {
+                shard_prefix_bits,
+                shard_id,
+            } => {
+                self.active_sharded_identity_keys
+                    .get(&(shard_prefix_bits, shard_id))
+                    == Some(&rec.master_key_id)
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolves the active `Identity` / `IdentitySharded` `master_key_id` covering `scope`
+    /// (preferring the finest matching `shard_prefix_bits`, falling back to `active_identity_key`).
+    pub fn active_identity_key_for_scope(
+        &self,
+        scope: &crate::pq_tkd::TkdIdentityScope,
+    ) -> Option<ByteArray<32>> {
+        self.active_sharded_identity_keys
+            .iter()
+            .rev()
+            .find_map(|(&(bits, sid), &key)| {
+                (crate::pq_tkd::lifecycle::tkd_shard_for_scope(scope, bits) == Ok(sid))
+                    .then_some(key)
+            })
+            .or(self.active_identity_key)
+    }
+
+    /// Resolves the active `Identity` / `IdentitySharded` `master_key_id` covering `acct`.
+    pub fn active_identity_key_for_account(&self, acct: &AccountId) -> Option<ByteArray<32>> {
+        self.active_sharded_identity_keys
+            .iter()
+            .rev()
+            .find_map(|(&(bits, sid), &key)| {
+                (crate::pq_tkd::lifecycle::tkd_shard_for_account(acct, bits) == Ok(sid))
+                    .then_some(key)
+            })
+            .or(self.active_identity_key)
+    }
 }
 
 /// Historical draw inputs. Only current keys may authenticate the sampled
@@ -1449,7 +1521,7 @@ pub fn decode_state_db_entry(
             let dir: TkdDirectorySummary =
                 cbor2::from_slice(body).map_err(|e| format!("decode TKD directory: {e}"))?;
             if &tkd_directory_state_key() != expected_key
-                || dir.entries.len() > MAX_ACTIVE_TKD_MASTERS
+                || dir.entries.len() > MAX_TKD_DIRECTORY_MASTERS
             {
                 return Err("corrupt StateDb TKD directory".into());
             }

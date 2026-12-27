@@ -2117,3 +2117,251 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
         assert_eq!(restored_full.v8_state_root(), ref_chain.v8_state_root());
     });
 }
+
+#[test]
+fn rfc005_wave_s3_p16m_fourcap_ten_billion_index_root_and_proof_parity() {
+    use rta_core::chain_kernel::{
+        sign_account_registration_item_pop, sign_passkey_tx_for_chain, AccountRegistrationItem,
+        MAX_BATCH_REGISTER_ACCOUNTS,
+    };
+    use rta_core::pq_tkd::{ENVELOPE_FORMAT, EXACT_SUITE};
+    use rta_core::qvsp::InlinePqAuthAnchor;
+
+    deterministic::Runner::seeded(20261228).start(|context| async move {
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (op_pk, op_sk) = ml_dsa_65::KG::keygen_from_seed(&[0xB3; 32]);
+        let op_pk_bytes = op_pk.into_bytes();
+        let op_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &op_pk_bytes, 0);
+
+        let mut base = make_small_chain(303);
+        base.apply_system_op(SystemOp::RegisterAccount {
+            account: op_acct,
+            credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: "op".to_string(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: ByteBuf::from(op_pk_bytes.to_vec()),
+            },
+            derivation_nonce: 0,
+            pq_lock: true,
+            add_bond_uqtn: 100 * MICRO_QTN,
+            add_liquid_uqtn: 500_000 * MICRO_QTN,
+        })
+        .unwrap();
+        base.pending_system_ops.clear();
+        base.beacon_window_blocks = 0;
+        base.beacon_window_slots = 0;
+        base.genesis_unix_ms = 1_000;
+        base.last_block_timestamp_ms = 1_000;
+
+        let genesis_digest = [0xC3; 32];
+        // Open `P = 3` (`16,777,216` partitions + `FourCap`) AND `P = 2` (`65,536` partitions + `FourCap`):
+        let mut store_p16m = StorageEngine::open(
+            context.child("p16m_open"),
+            "val-p16m",
+            Sequential,
+            StorageProfile::simulation_p16m(),
+        )
+        .await
+        .unwrap();
+        let mut store_p64k = StorageEngine::open(
+            context.child("p64k_open"),
+            "val-p64k",
+            Sequential,
+            StorageProfile::simulation_default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(store_p16m.state_db_partition_count().unwrap(), 16_777_216);
+        assert_eq!(store_p64k.state_db_partition_count().unwrap(), 65_536);
+
+        let a_p16m = store_p16m
+            .seed_genesis_if_empty(&base, genesis_digest)
+            .await
+            .unwrap();
+        let a_p64k = store_p64k
+            .seed_genesis_if_empty(&base, genesis_digest)
+            .await
+            .unwrap();
+        assert_eq!(
+            a_p16m.state_root, a_p64k.state_root,
+            "P=3 (16M partitions) and P=2 (64K partitions) must produce identical genesis StateDb::root()"
+        );
+
+        let gen_snap = base.export_ledger_snapshot();
+        let mut chain = make_small_chain(303);
+        chain.restore_ledger_snapshot(gen_snap).unwrap();
+
+        // Mint Gas + register 32 accounts with `InlinePqAuthAnchor`s via `BatchRegisterAccounts`:
+        let mint_tx = sign_passkey_tx_for_chain(
+            &chain.chain_id,
+            op_acct,
+            "op",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: op_acct,
+                gas_amount: 1_000,
+                max_burn_uqtn: 100_000 * MICRO_QTN,
+            },
+            Some(&op_sk),
+            None,
+        );
+        let mut reg_items = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+        let mut reg_pops = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+        let mut created_ids = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
+        for idx in 0..(MAX_BATCH_REGISTER_ACCOUNTS as u8) {
+            let (upk, usk) = ml_dsa_65::KG::keygen_from_seed(&[idx.wrapping_add(1); 32]);
+            let upk_b = upk.into_bytes();
+            let uid = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &upk_b, idx as u128);
+            created_ids.push(uid);
+            let item = AccountRegistrationItem {
+                new_account_id: uid,
+                initial_cred: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "d0".to_string(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: ByteBuf::from(upk_b.to_vec()),
+                },
+                derivation_nonce: idx as u128,
+                pq_lock: true,
+                initial_bond_uqtn: 0,
+                initial_liquid_uqtn: 0,
+                initial_received_gas: 2,
+                inline_pq_auth_anchor: Some(
+                    InlinePqAuthAnchor::new(
+                        1,
+                        [0x21u8.wrapping_add(idx); 32],
+                        [0x77; 32],
+                        ENVELOPE_FORMAT,
+                        EXACT_SUITE,
+                        vec!["m0".to_string()],
+                    )
+                    .unwrap(),
+                ),
+            };
+            let pop = sign_account_registration_item_pop(&chain.chain_id, &item, Some(&usk), None);
+            reg_items.push(item);
+            reg_pops.push(pop.into());
+        }
+        let batch_tx = sign_passkey_tx_for_chain(
+            &chain.chain_id,
+            op_acct,
+            "op",
+            2,
+            SystemPrimitivePayload::BatchRegisterAccounts {
+                reg_items,
+                reg_initial_pops: reg_pops,
+            },
+            Some(&op_sk),
+            None,
+        );
+
+        let ts1 = chain.last_block_timestamp_ms + 2_000;
+        let out1 = chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer,
+                1,
+                ts1,
+                1,
+                [0xD1; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![mint_tx, batch_tx],
+                false,
+            )
+            .unwrap();
+        assert_eq!(out1.accepted_txs.len(), 2);
+        let (tok_16m, comm_16m) = store_p16m
+            .prepare_speculative_block(genesis_digest, 1, out1.prepared.state_delta())
+            .await
+            .unwrap();
+        let (tok_64k, comm_64k) = store_p64k
+            .prepare_speculative_block(genesis_digest, 1, out1.prepared.state_delta())
+            .await
+            .unwrap();
+        assert_eq!(comm_16m, comm_64k);
+
+        let (blk1, delta1) = out1
+            .prepared
+            .seal_standalone(&chain.chain_id, Some(comm_16m))
+            .unwrap();
+        let sd1 = [0xD2; 32];
+        store_p16m
+            .register_speculative_block(tok_16m, sd1, blk1.header_hash())
+            .unwrap();
+        store_p64k
+            .register_speculative_block(tok_64k, sd1, blk1.header_hash())
+            .unwrap();
+        let sum_16m = store_p16m
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: b"s3-1",
+                    certificate: b"cert",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        let sum_64k = store_p64k
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: b"s3-1",
+                    certificate: b"cert",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum_16m, sum_64k);
+
+        // Verify bit-for-bit identical `KeyValueProof` and `ExclusionProof` bytes!
+        for probe_key in [
+            acct_state_key(&created_ids[0]),
+            acct_state_key(&created_ids[17]),
+            acct_state_key(&created_ids[31]),
+            acct_state_key(&AccountId::from_u128(1u128 << 111)),
+        ] {
+            let (r16, p16) = store_p16m.prove_state_key(&probe_key).await.unwrap();
+            let (r64, p64) = store_p64k.prove_state_key(&probe_key).await.unwrap();
+            assert_eq!(r16, r64);
+            assert_eq!(p16, p64, "KeyValueProof/ExclusionProof bytes must match bit-for-bit");
+            p16.verify(&probe_key, &r16).unwrap();
+        }
+
+        // Verify cold restart on `P = 3` (`16,777,216` partitions) in paged mode!
+        store_p16m.sync().await.unwrap();
+        drop(store_p16m);
+        drop(store_p64k);
+        let mut reopened_p16m = StorageEngine::open(
+            context.child("p16m_reopen"),
+            "val-p16m",
+            Sequential,
+            StorageProfile::simulation_p16m(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened_p16m.state_db_partition_count().unwrap(),
+            16_777_216
+        );
+        let mut restored_paged = make_small_chain(303);
+        let (anchor_opt, _) = reopened_p16m
+            .restore_chain_paged(&mut restored_paged, 64 * 1024, true, false)
+            .await
+            .unwrap();
+        assert_eq!(anchor_opt.unwrap().state_root.as_slice(), &blk1.state_root);
+        assert_eq!(
+            restored_paged.paged_cache_ref().unwrap().total_paged_accounts,
+            32
+        );
+        assert_eq!(restored_paged.resident_non_staker_account_count(), 0);
+    });
+}

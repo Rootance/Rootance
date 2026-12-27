@@ -25,9 +25,117 @@ pub const PULSE_LONG_SECS: u64 = 86_400;
 pub const RETRY_POOL_DEFAULT: u64 = (MASTER_LIMIT * 15) / 100;
 /// Hard ceiling on long-horizon UTC master span in years.
 pub const MAX_UTC_LONG_SPAN_YEARS: u8 = 30;
+/// Maximum bit-prefix depth for consistent-prefix `Purpose::IdentitySharded` routing
+/// (`1..=10` bits => `2..=1,024` parallel shards, `RFC-005` §6.2).
+pub const MAX_TKD_SHARD_PREFIX_BITS: u8 = 10;
 const SECS_PER_DAY: u64 = 86_400;
 const SHORT_HORIZON_SECS: u64 = 365 * SECS_PER_DAY;
 const MEDIUM_HORIZON_SECS: u64 = 5 * 365 * SECS_PER_DAY;
+
+/// Validates a non-zero sharded `PQ-TKD` coordinate (`1 <= shard_prefix_bits <= 10`, `shard_id < 2^b`).
+#[inline]
+pub fn validate_tkd_shard_coordinate(shard_prefix_bits: u8, shard_id: u16) -> Result<(), String> {
+    if !(1..=MAX_TKD_SHARD_PREFIX_BITS).contains(&shard_prefix_bits) {
+        return Err(format!(
+            "INVALID_TKD_SHARD_PREFIX_BITS: {shard_prefix_bits} (expected 1..={MAX_TKD_SHARD_PREFIX_BITS})"
+        ));
+    }
+    if shard_id >= (1u16 << shard_prefix_bits) {
+        return Err(format!(
+            "INVALID_TKD_SHARD_ID: {shard_id} >= {}",
+            1u16 << shard_prefix_bits
+        ));
+    }
+    Ok(())
+}
+
+/// Deterministically maps an [`AccountId`] onto its `PQ-TKD` shard `[0, 2^shard_prefix_bits)` using
+/// the most-significant `shard_prefix_bits` bits of its 128-bit `SHA-256`-derived `AccountId` (`RFC-005` §6.2).
+#[inline]
+pub fn tkd_shard_for_account(
+    acct: &crate::account_id::AccountId,
+    shard_prefix_bits: u8,
+) -> Result<u16, String> {
+    if shard_prefix_bits > MAX_TKD_SHARD_PREFIX_BITS {
+        return Err(format!(
+            "INVALID_TKD_SHARD_PREFIX_BITS: {shard_prefix_bits} > {MAX_TKD_SHARD_PREFIX_BITS}"
+        ));
+    }
+    if shard_prefix_bits == 0 {
+        return Ok(0);
+    }
+    let raw = acct.as_bytes();
+    Ok(u16::from_be_bytes([raw[0], raw[1]]) >> (16 - shard_prefix_bits))
+}
+
+/// Deterministically maps a QVSP [`crate::qvsp::NamespaceOwner`] onto its `PQ-TKD` shard `[0, 2^b)`.
+#[inline]
+pub fn tkd_shard_for_ns_owner(
+    ns_owner: &crate::qvsp::NamespaceOwner,
+    shard_prefix_bits: u8,
+) -> Result<u16, String> {
+    if shard_prefix_bits > MAX_TKD_SHARD_PREFIX_BITS {
+        return Err(format!(
+            "INVALID_TKD_SHARD_PREFIX_BITS: {shard_prefix_bits} > {MAX_TKD_SHARD_PREFIX_BITS}"
+        ));
+    }
+    if shard_prefix_bits == 0 {
+        return Ok(0);
+    }
+    match ns_owner {
+        crate::qvsp::NamespaceOwner::Account { owner_account } => {
+            tkd_shard_for_account(owner_account, shard_prefix_bits)
+        }
+        crate::qvsp::NamespaceOwner::SystemAuthority { authority_slug } => {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(authority_slug.as_bytes());
+            Ok(u16::from_be_bytes([d[0], d[1]]) >> (16 - shard_prefix_bits))
+        }
+    }
+}
+
+/// Deterministically maps any `Purpose::Identity` / `Purpose::IdentitySharded` [`TkdIdentityScope`]
+/// onto its `PQ-TKD` shard `[0, 2^shard_prefix_bits)`.
+pub fn tkd_shard_for_scope(
+    scope: &TkdIdentityScope,
+    shard_prefix_bits: u8,
+) -> Result<u16, String> {
+    if shard_prefix_bits > MAX_TKD_SHARD_PREFIX_BITS {
+        return Err(format!(
+            "INVALID_TKD_SHARD_PREFIX_BITS: {shard_prefix_bits} > {MAX_TKD_SHARD_PREFIX_BITS}"
+        ));
+    }
+    if shard_prefix_bits == 0 {
+        return Ok(0);
+    }
+    match scope {
+        TkdIdentityScope::AccountPrivate { owner } => {
+            tkd_shard_for_account(owner, shard_prefix_bits)
+        }
+        TkdIdentityScope::AppStateGuarded { ns_owner, .. } => {
+            tkd_shard_for_ns_owner(ns_owner, shard_prefix_bits)
+        }
+        TkdIdentityScope::VerifiedDomain { identity_uri } => {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(identity_uri.as_bytes());
+            Ok(u16::from_be_bytes([d[0], d[1]]) >> (16 - shard_prefix_bits))
+        }
+        _ => Err("KEY_SCOPE_MISMATCH".into()),
+    }
+}
+
+/// Returns `true` when two prefix-sharded regions `(bits_a, id_a)` and `(bits_b, id_b)` cover an
+/// overlapping prefix interval (same shard or ancestor/descendant under power-of-2 shard splitting).
+#[inline]
+pub const fn tkd_shards_overlap(bits_a: u8, id_a: u16, bits_b: u8, id_b: u16) -> bool {
+    if bits_a == bits_b {
+        id_a == id_b
+    } else if bits_a > bits_b {
+        (id_a >> (bits_a - bits_b)) == id_b
+    } else {
+        (id_b >> (bits_b - bits_a)) == id_a
+    }
+}
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -128,9 +236,48 @@ pub enum Purpose {
         #[cbor(key = 6)]
         tiered: bool,
     },
+    /// Consistent-prefix horizontally sharded `Identity` master (`RFC-005` §6.2, `1..=10` prefix
+    /// bits => `2..=1,024` independent shards routing by `AccountId` / `NamespaceOwner` prefix).
+    IdentitySharded {
+        #[cbor(key = 7)]
+        shard_prefix_bits: u8,
+        #[cbor(key = 8)]
+        shard_id: u16,
+    },
 }
 
 impl Purpose {
+    #[inline]
+    pub const fn is_identity(self) -> bool {
+        matches!(self, Self::Identity | Self::IdentitySharded { .. })
+    }
+
+    #[inline]
+    pub const fn is_identity_sharded(self) -> bool {
+        matches!(self, Self::IdentitySharded { .. })
+    }
+
+    /// Returns `true` when two identity masters cover overlapping account-prefix keyspaces.
+    #[inline]
+    pub const fn identity_shard_overlaps(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Identity, Self::Identity)
+            | (Self::Identity, Self::IdentitySharded { .. })
+            | (Self::IdentitySharded { .. }, Self::Identity) => true,
+            (
+                Self::IdentitySharded {
+                    shard_prefix_bits: ba,
+                    shard_id: ia,
+                },
+                Self::IdentitySharded {
+                    shard_prefix_bits: bb,
+                    shard_id: ib,
+                },
+            ) => tkd_shards_overlap(ba, ia, bb, ib),
+            _ => false,
+        }
+    }
+
     /// Check against every earlier publication of this purpose, including retired keys.
     pub fn follows(
         self,
@@ -139,13 +286,32 @@ impl Purpose {
         prev_generation: u64,
     ) -> Result<(), String> {
         use Purpose::*;
-        let same = matches!(
-            (self, previous),
-            (Identity, Identity)
-                | (Height { .. }, Height { .. })
-                | (Beacon { .. }, Beacon { .. })
-                | (Utc { .. } | UtcLong { .. }, Utc { .. } | UtcLong { .. })
-        );
+        let same = match (self, previous) {
+            (Identity | IdentitySharded { .. }, Identity | IdentitySharded { .. }) => {
+                if let (
+                    IdentitySharded {
+                        shard_prefix_bits: new_bits,
+                        ..
+                    },
+                    IdentitySharded {
+                        shard_prefix_bits: old_bits,
+                        ..
+                    },
+                ) = (self, previous)
+                {
+                    if self.identity_shard_overlaps(previous) && new_bits < old_bits {
+                        return Err("CANNOT_COARSEN_TKD_SHARD_PREFIX".into());
+                    }
+                } else if matches!((self, previous), (Identity, IdentitySharded { .. })) {
+                    return Err("CANNOT_COARSEN_TKD_SHARD_PREFIX".into());
+                }
+                self.identity_shard_overlaps(previous)
+            }
+            (Height { .. }, Height { .. })
+            | (Beacon { .. }, Beacon { .. })
+            | (Utc { .. } | UtcLong { .. }, Utc { .. } | UtcLong { .. }) => true,
+            _ => false,
+        };
         if same {
             if let (Some(new), Some(old)) = (self.range()?, previous.range()?) {
                 if new.start < old.end {
@@ -163,6 +329,13 @@ impl Purpose {
     pub fn range(self) -> Result<Option<std::ops::Range<u64>>, String> {
         let range = match self {
             Self::Identity => return Ok(None),
+            Self::IdentitySharded {
+                shard_prefix_bits,
+                shard_id,
+            } => {
+                validate_tkd_shard_coordinate(shard_prefix_bits, shard_id)?;
+                return Ok(None);
+            }
             Self::Height { start, end } if start < end => start..end,
             Self::Beacon { first } if first != 0 => {
                 first..first.checked_add(BEACON_ROUNDS).ok_or("ROUND_OVERFLOW")?
@@ -196,6 +369,23 @@ impl Purpose {
             (Self::Height { .. }, TimeLock { unlock_height }) => *unlock_height,
             (Self::Identity, AccountPrivate { .. } | VerifiedDomain { .. }) => return Ok(()),
             (Self::Identity, AppStateGuarded { .. }) => return scope.app_reference().map(|_| ()),
+            (
+                Self::IdentitySharded {
+                    shard_prefix_bits,
+                    shard_id,
+                },
+                AccountPrivate { .. } | VerifiedDomain { .. } | AppStateGuarded { .. },
+            ) => {
+                if matches!(scope, AppStateGuarded { .. }) {
+                    scope.app_reference()?;
+                }
+                validate_tkd_shard_coordinate(shard_prefix_bits, shard_id)?;
+                let target_shard = tkd_shard_for_scope(scope, shard_prefix_bits)?;
+                if target_shard != shard_id {
+                    return Err("TKD_SHARD_ROUTE_MISMATCH".into());
+                }
+                return Ok(());
+            }
             _ => return Err("KEY_SCOPE_MISMATCH".into()),
         };
         if !self.range()?.is_some_and(|r| r.contains(&coordinate)) {
@@ -323,8 +513,7 @@ impl MasterBudget {
         status: MasterLifecycleStatus,
         from_recovery: bool,
     ) -> Source {
-        if from_recovery || (purpose == Purpose::Identity && status != MasterLifecycleStatus::Active)
-        {
+        if from_recovery || (purpose.is_identity() && status != MasterLifecycleStatus::Active) {
             Source::Recovery
         } else {
             Source::Free
@@ -352,7 +541,9 @@ impl MasterBudget {
                     .saturating_mul(ATTEMPTS - 1)
                     .min(RETRY_POOL_DEFAULT);
             }
-            Purpose::Identity => b.recovery = MASTER_LIMIT - IDENTITY_CAP - MAINTENANCE,
+            Purpose::Identity | Purpose::IdentitySharded { .. } => {
+                b.recovery = MASTER_LIMIT - IDENTITY_CAP - MAINTENANCE;
+            }
             Purpose::Height { .. } => {}
         }
         b.free()?;

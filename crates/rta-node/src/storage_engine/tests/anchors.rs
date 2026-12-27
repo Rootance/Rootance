@@ -85,7 +85,7 @@ fn portable_qmdb_matches_native_across_graft_boundaries() {
                     };
                     batch = batch.write(FixedBytes::new(k), Some(bytes));
                 }
-                let batch = batch.merkleize(&db).await.unwrap();
+                let batch = db.merkleize_batch(batch).await.unwrap();
                 store.db = Some(db.apply_batch(batch).await.unwrap());
             }
             for k in keys

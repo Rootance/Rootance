@@ -660,3 +660,225 @@ fn rfc005_wave_s2_pq_ctap_sync_and_256_shard_onboarding_pool() {
         other => panic!("unexpected payload: {other:?}"),
     }
 }
+
+#[test]
+fn rfc005_wave_s3_sharded_tkd_directory_routing_and_silent_extract_only_reseal() {
+    use rta_core::{
+        account_id::AccountId,
+        chain_kernel::SystemPrimitivePayload,
+        pq_tkd::{
+            aggregate_encrypted_tkd_shares, client_recover_and_verify_identity_key,
+            derive_quorum_encrypted_tkd_shares, generate_transport_keypair,
+            lifecycle::{
+                tkd_shard_for_account, MasterBudget, MasterLifecycleStatus, Purpose, IDENTITY_CAP,
+            },
+            run_pq_tkd_dkg, run_pq_tkd_dkg_with_rho, PinnedDirectory, TkdIdentityScope,
+            ValidatedTkdMpk,
+        },
+        state_delta::{TkdDirectoryEntry, TkdDirectorySummary},
+    };
+    use serde_bytes::ByteArray;
+
+    let mut rng = os_seeded_rng();
+    let (k0_raw, _) = run_pq_tkd_dkg(2, 3, &Default::default(), &mut rng);
+    let rho = *k0_raw.rho_a;
+    let k0 = ValidatedTkdMpk::try_new(k0_raw).unwrap();
+    let mut pinned = PinnedDirectory::new(CHAIN, &k0).unwrap();
+
+    // Publish 4 horizontal `IdentitySharded` masters (`shard_prefix_bits = 2`, `shard_id = 0..4`):
+    let mut shard_mpks = Vec::new();
+    let mut shard_reps = Vec::new();
+    let mut dir_entries = Vec::new();
+    let mut active_map = std::collections::BTreeMap::new();
+    for sid in 0..4u16 {
+        let purpose = Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: sid,
+        };
+        let (raw, reps) =
+            run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 4, &Default::default(), rho, &mut rng)
+                .unwrap();
+        let validated = ValidatedTkdMpk::try_new(raw.clone()).unwrap();
+        let kid = validated.master_key_id();
+        pinned
+            .publish(1 + sid as u64, 1, purpose, kid, validated.clone())
+            .unwrap();
+        active_map.insert((2u8, sid), ByteArray::new(kid));
+        dir_entries.push(TkdDirectoryEntry {
+            master_key_id: ByteArray::new(kid),
+            generation: 1,
+            purpose,
+            status: MasterLifecycleStatus::Active,
+            mpk_digest: raw.mpk_digest,
+            activated_epoch: 1,
+        });
+        shard_mpks.push(validated);
+        shard_reps.push(reps);
+    }
+
+    // Create 4 user accounts whose top-2 prefix bits land on shards 0, 1, 2, 3 respectively:
+    let acct_for_shard = |sid: u16| -> AccountId {
+        let mut raw = [0x22u8; 16];
+        raw[0] = ((sid as u8) << 6) | 0x15;
+        let a = AccountId::from_bytes(raw);
+        assert!(!a.is_system_reserved());
+        assert_eq!(tkd_shard_for_account(&a, 2).unwrap(), sid);
+        a
+    };
+    let accts: [AccountId; 4] = core::array::from_fn(|i| acct_for_shard(i as u16));
+
+    // Verify deterministic shard selection and cross-shard rejection (`TKD_SHARD_ROUTE_MISMATCH`):
+    for sid in 0..4usize {
+        let selected = pinned.select_for_account(accts[sid]).unwrap();
+        assert_eq!(selected.master_key_id(), shard_mpks[sid].master_key_id());
+        let wrong_sid = (sid + 1) % 4;
+        let err = pinned
+            .for_extraction(
+                shard_mpks[wrong_sid].master_key_id(),
+                &TkdIdentityScope::AccountPrivate { owner: accts[sid] },
+            )
+            .unwrap_err();
+        assert_eq!(err, "TKD_SHARD_ROUTE_MISMATCH");
+    }
+
+    // Seal each user's Mode-0 inline anchor under their shard's gen-1 MPK:
+    let root = fresh_root(None);
+    let mut anchors = Vec::new();
+    for sid in 0..4usize {
+        let v = Vault {
+            chain: CHAIN,
+            owner: accts[sid],
+            instance: 1,
+            generation: 1,
+        };
+        let wire = v.seal(Object::Root, &shard_mpks[sid], &root[..]).unwrap();
+        anchors.push(v.inline_anchor(&wire, vec!["m0".into()]).unwrap());
+    }
+
+    let mut summary = TkdDirectorySummary {
+        version: 4,
+        rho_a: ByteArray::new(rho),
+        active_identity_key: None,
+        entries: dir_entries,
+        planned_identity_generation: None,
+        active_sharded_identity_keys: active_map,
+    };
+
+    // Before rotation, `reseal_if_extract_only` returns `Ok(None)` for all 4 shards!
+    for sid in 0..4usize {
+        let v = Vault {
+            chain: CHAIN,
+            owner: accts[sid],
+            instance: 1,
+            generation: 1,
+        };
+        assert!(v
+            .reseal_if_extract_only(&anchors[sid], &summary, &shard_mpks[sid], &root)
+            .unwrap()
+            .is_none());
+    }
+
+    // Now rotate ONLY shard 1 (`K_{1,gen1} -> ExtractOnly`, `K_{1,gen2} -> Active`):
+    let (s1_gen2_raw, s1_gen2_reps) =
+        run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 4, &Default::default(), rho, &mut rng).unwrap();
+    let s1_gen2_mpk = ValidatedTkdMpk::try_new(s1_gen2_raw.clone()).unwrap();
+    let s1_gen2_kid = s1_gen2_mpk.master_key_id();
+    let mut drained_s1 = MasterBudget::prepare(
+        shard_mpks[1].master_key_id().into(),
+        Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: 1,
+        },
+    )
+    .unwrap();
+    drained_s1.used_new = IDENTITY_CAP;
+    drained_s1.used = IDENTITY_CAP;
+    pinned
+        .switch_sharded_identity(5, 2, &drained_s1, 2, 1, s1_gen2_kid, s1_gen2_mpk.clone())
+        .unwrap();
+
+    summary.version = 5;
+    summary.entries[1].status = MasterLifecycleStatus::ExtractOnly {
+        sunset_height: 1_000_000,
+    };
+    summary.entries.push(TkdDirectoryEntry {
+        master_key_id: ByteArray::new(s1_gen2_kid),
+        generation: 2,
+        purpose: Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: 1,
+        },
+        status: MasterLifecycleStatus::Active,
+        mpk_digest: s1_gen2_raw.mpk_digest,
+        activated_epoch: 1,
+    });
+    summary
+        .active_sharded_identity_keys
+        .insert((2, 1), ByteArray::new(s1_gen2_kid));
+
+    // Shards 0, 2, 3 STILL return `Ok(None)` (unaffected by shard 1's independent rotation!):
+    for sid in [0usize, 2, 3] {
+        let v = Vault {
+            chain: CHAIN,
+            owner: accts[sid],
+            instance: 1,
+            generation: 1,
+        };
+        assert!(v
+            .reseal_if_extract_only(&anchors[sid], &summary, &shard_mpks[sid], &root)
+            .unwrap()
+            .is_none());
+    }
+
+    // Shard 1 client silently re-seals offline (0 L2 extraction!) and produces a 1-Gas `SetInlinePqAuthAnchor`:
+    let v1 = Vault {
+        chain: CHAIN,
+        owner: accts[1],
+        instance: 1,
+        generation: 1,
+    };
+    let (new_wire, payload) = v1
+        .reseal_if_extract_only(&anchors[1], &summary, &s1_gen2_mpk, &root)
+        .unwrap()
+        .expect("shard 1 must silently re-seal when K_{1,gen1} enters ExtractOnly");
+    let new_anchor = match payload {
+        SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } => inline_anchor,
+        other => panic!("expected SetInlinePqAuthAnchor, got {other:?}"),
+    };
+    assert_eq!(*new_anchor.master_key_id, s1_gen2_kid);
+    assert!(v1
+        .reseal_if_extract_only(&new_anchor, &summary, &s1_gen2_mpk, &root)
+        .unwrap()
+        .is_none());
+
+    // Confirm a new device recovering from `new_anchor` opens `root` cleanly under `s1_gen2_mpk`:
+    let verified_env = v1
+        .resolve_inline(&new_anchor, 50, |_| Ok(new_wire.clone()))
+        .unwrap();
+    let hdr = verified_env.header();
+    let scope_tag = hdr.scope.canonical_scope_for_chain(CHAIN);
+    let (tpk, tsk) = generate_transport_keypair(&mut rng);
+    let (shares, _) = derive_quorum_encrypted_tkd_shares(
+        &s1_gen2_reps,
+        &[1, 2],
+        10,
+        0,
+        &scope_tag,
+        &hdr.identity,
+        None,
+        &tpk,
+        &mut rng,
+    )
+    .unwrap();
+    let agg = aggregate_encrypted_tkd_shares(&shares, 2).unwrap();
+    let sk_id = client_recover_and_verify_identity_key(
+        &s1_gen2_raw,
+        &tsk,
+        &scope_tag,
+        &hdr.identity,
+        &agg,
+    )
+    .unwrap();
+    assert_eq!(verified_env.open(&s1_gen2_mpk, &sk_id).unwrap()[..], root[..]);
+    let _ = shard_reps;
+}

@@ -1297,3 +1297,299 @@ fn rfc005_wave_s2_federated_related_origins_mobile_passkeys_and_dual_bucket_isol
     }
     replay(&mut c, &mut rep, filtered.accepted_txs);
 }
+
+#[test]
+fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_parallelism() {
+    use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
+    use crate::pq_tkd::lifecycle::{
+        tkd_shard_for_account, MasterBudget, MasterLifecycleStatus, Purpose,
+    };
+    use crate::pq_tkd::{
+        generate_transport_keypair, protocol::epoch_pair_commitment, run_pq_tkd_dkg_with_rho,
+        TkdIdentityScope, TransportKeyRef,
+    };
+    use crate::shamir::setup_pairwise_prf_network;
+    use crate::state_delta::TkdMasterRecord;
+    use crate::system_ops::SystemOp;
+    use fips204::traits::{SerDes as _, Signer as _};
+    use rand::RngExt;
+    use std::collections::BTreeMap;
+
+    let (mut c, _) = boot_headless_test_chain();
+    let roster: Vec<User> = (900..945).map(|i| User::fund(&mut c, i)).collect();
+    c.pending_system_ops.clear();
+    c.beacon_window_blocks = 0;
+    c.beacon_window_slots = 0;
+    c.genesis_unix_ms = 1_760_000_000_000;
+    c.last_block_timestamp_ms = c.genesis_unix_ms;
+
+    // Seed a 3-of-4 active `ThresholdKeySlot::Tkd` committee (`f = 1`, `n = 4 >= 3`) on `c`:
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5303_9999);
+    let mpk_cbor = cbor2::to_canonical_vec(&c.tkd_mpk).unwrap();
+    let mut l2_sks = BTreeMap::new();
+    let mut members = BTreeMap::new();
+    let mut share_commitments = BTreeMap::new();
+    for nid in [1u32, 2, 3, 4] {
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed);
+        let (auth_pk, auth_sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+        let pk_bytes = auth_pk.into_bytes();
+        let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+        c.apply_system_op(SystemOp::RegisterAccount {
+            account: acct,
+            add_bond_uqtn: 5_000 * MICRO_QTN,
+            add_liquid_uqtn: 0,
+            credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: format!("l2-s3-{nid}"),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
+            },
+            derivation_nonce: 0,
+            pq_lock: true,
+        })
+        .unwrap();
+        c.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        let ek =
+            rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([nid as u8; 32], [nid as u8; 32]).0;
+        c.l2_signers.insert(
+            acct,
+            L2SignerRegistration {
+                account: acct,
+                auth_pk: ByteArray::new(pk_bytes),
+                kem_ek: ByteBuf::from(ek.to_vec()),
+                endpoint_hint: format!("127.0.0.1:{}", 19100 + nid),
+                registered_height: 0,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+        members.insert(nid, acct);
+        share_commitments.insert(nid, ByteArray::new([nid as u8; 32]));
+        l2_sks.insert(nid, auth_sk);
+    }
+    c.bootstrap_committee_epoch(CommitteeEpochState {
+        key_slot: ThresholdKeySlot::Tkd,
+        epoch: 1,
+        threshold: 3,
+        public_key_bytes: ByteBuf::from(mpk_cbor),
+        members,
+        share_commitments,
+        pending_reshare: None,
+        transport_keys: BTreeMap::new(),
+        pair_versions: BTreeMap::new(),
+        pairwise_seed_commitments: BTreeMap::new(),
+        active_signing_disputes: BTreeMap::new(),
+    })
+    .unwrap();
+    c.pending_system_ops.clear();
+    let mut s = c.export_ledger_snapshot();
+    s.schedule_qvsp(1).unwrap();
+    s.schedule_qvsp_q1(1).unwrap();
+    s.schedule_qvsp_q2(1, true).unwrap();
+    c.restore_ledger_snapshot(s).unwrap();
+
+    let rho = *c.tkd_mpk.rho_a;
+    let prf = setup_pairwise_prf_network(4, &mut rng);
+    let next_h = c.height + 1;
+    let mut shard_keys = [ByteArray::new([0u8; 32]); 4];
+
+    for sid in 0..4u16 {
+        let purpose = Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: sid,
+        };
+        let (mpk, shares) =
+            run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 32, &prf, rho, &mut rng).unwrap();
+        let kid = mpk.master_key_id().unwrap();
+        let anchors: BTreeMap<u32, ByteArray<32>> = shares
+            .iter()
+            .map(|(&nid, sh)| {
+                (
+                    nid,
+                    ByteArray::new(sh.public_anchor.anchor_commitment(1, nid).unwrap()),
+                )
+            })
+            .collect();
+        let pair_roots: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
+            .into_iter()
+            .map(|(i, j)| {
+                (
+                    (i, j),
+                    epoch_pair_commitment(
+                        &c.chain_id,
+                        &kid,
+                        1,
+                        (i, j),
+                        1,
+                        prf[&i].peer_seed(j).unwrap(),
+                    )
+                    .unwrap()
+                    .into(),
+                )
+            })
+            .collect();
+        let rec = TkdMasterRecord {
+            master_key_id: ByteArray::new(kid),
+            generation: 1,
+            purpose,
+            status: MasterLifecycleStatus::Active,
+            mpk,
+            budget: MasterBudget::prepare(kid.into(), purpose).unwrap(),
+            activated_epoch: 1,
+            activated_height: next_h,
+            anchor_commitments: anchors,
+            epoch_slots_used: BTreeMap::new(),
+            epoch_pool_capacity: [(1, 32)].into(),
+            pair_commitments: pair_roots,
+            prior_anchor_generations: BTreeMap::new(),
+            retired_effective_height: None,
+            authority: None,
+            plan_id: ByteArray::new([(sid + 1) as u8; 32]),
+        };
+        let digest = Chain::tkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
+        let sigs: BTreeMap<u32, ByteBuf> = l2_sks
+            .iter()
+            .map(|(&nid, sk)| {
+                (
+                    nid,
+                    ByteBuf::from(
+                        sk.try_sign(&digest, b"QTN-TKD-MASTER-READY-SIG-V1")
+                            .unwrap()
+                            .to_vec(),
+                    ),
+                )
+            })
+            .collect();
+        let op = SystemOp::RegisterTkdMaster {
+            master_record: rec,
+            readiness_signatures: sigs,
+        };
+        c.capture_beacon_op_preflight(&op)
+            .unwrap()
+            .verify(&op)
+            .unwrap();
+        c.apply_system_op(op).unwrap();
+        shard_keys[sid as usize] = ByteArray::new(kid);
+    }
+    c.pending_system_ops.clear();
+    let mut rep = replica(&c);
+
+    let dir = c.tkd_directory.as_ref().unwrap();
+    assert_eq!(dir.active_sharded_identity_keys.len(), 4);
+    for sid in 0..4u16 {
+        assert_eq!(
+            dir.active_sharded_identity_keys.get(&(2, sid)),
+            Some(&shard_keys[sid as usize])
+        );
+    }
+
+    // Group 20 users (`5` per shard across `4` shards = `20 > 16` single-shard Bucket-2 cap!):
+    let mut per_shard_users: [Vec<&User>; 4] = Default::default();
+    for u in &roster[5..] {
+        let sid = tkd_shard_for_account(&u.0, 2).unwrap() as usize;
+        if per_shard_users[sid].len() < 5 {
+            per_shard_users[sid].push(u);
+        }
+    }
+    assert!(
+        per_shard_users.iter().all(|v| v.len() == 5),
+        "40 deterministic users must yield >= 5 users in each of the 4 shards"
+    );
+
+    // 1. Cross-shard `DeriveTkdByKey` MUST be rejected with `TKD_SHARD_ROUTE_MISMATCH`!
+    let (tpk, _) = generate_transport_keypair(&mut rng);
+    let u_s0 = per_shard_users[0][0];
+    assert_eq!(
+        c.select_tkd_master_for_scope(&TkdIdentityScope::AccountPrivate { owner: u_s0.0 })
+            .unwrap()
+            .master_key_id,
+        shard_keys[0]
+    );
+    let wrong_shard_tx = tx(
+        &c,
+        u_s0,
+        P::DeriveTkdByKey {
+            master_key_id: shard_keys[1],
+            scope: TkdIdentityScope::AccountPrivate { owner: u_s0.0 },
+            sub_identity: "pq-auth/vault-v1/g1".into(),
+            transport: TransportKeyRef::Inline { tpk: tpk.clone() },
+            app_read_deps: vec![],
+        },
+    );
+    let h2 = c.height + 1;
+    let ts2 = c.last_block_timestamp_ms + 2_000;
+    let randao2 = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(&c));
+    let bad_out = c
+        .prepare_simplex_block_filtered_with_randao(
+            PROPOSER,
+            h2,
+            ts2,
+            h2,
+            [0x91; 32],
+            randao2,
+            vec![],
+            vec![],
+            vec![],
+            vec![wrong_shard_tx],
+            false,
+        )
+        .unwrap();
+    assert_eq!(bad_out.accepted_txs.len(), 0);
+    assert_eq!(bad_out.rejected_txs.len(), 1);
+    assert!(
+        bad_out.rejected_txs[0]
+            .4
+            .contains("TKD_SHARD_ROUTE_MISMATCH"),
+        "expected TKD_SHARD_ROUTE_MISMATCH, got: {}",
+        bad_out.rejected_txs[0].4
+    );
+
+    // 2. Submit all 20 valid shard-routed `DeriveTkdByKey` orders (`5` per shard * `4` shards = `20 > 16`):
+    //    ALL 20 MUST commit in the same block because Bucket-2 enforces `16` per shard (`20 <= 256`)!
+    let mut parallel_orders = Vec::with_capacity(20);
+    for (sid, users_in_shard) in per_shard_users.iter().enumerate() {
+        for u in users_in_shard {
+            parallel_orders.push(tx(
+                &c,
+                u,
+                P::DeriveTkdByKey {
+                    master_key_id: shard_keys[sid],
+                    scope: TkdIdentityScope::AccountPrivate { owner: u.0 },
+                    sub_identity: "pq-auth/vault-v1/g1".into(),
+                    transport: TransportKeyRef::Inline { tpk: tpk.clone() },
+                    app_read_deps: vec![],
+                },
+            ));
+        }
+    }
+    let randao2 = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(&c));
+    let good_out = c
+        .prepare_simplex_block_filtered_with_randao(
+            PROPOSER,
+            h2,
+            ts2,
+            h2,
+            [0x92; 32],
+            randao2,
+            vec![],
+            vec![],
+            vec![],
+            parallel_orders,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        good_out.accepted_txs.len(),
+        20,
+        "all 20 sharded DeriveTkdByKey orders (5/shard x 4 shards) must commit in parallel in 1 block"
+    );
+    assert!(good_out.rejected_txs.is_empty());
+    replay(&mut c, &mut rep, good_out.accepted_txs);
+}

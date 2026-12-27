@@ -89,7 +89,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     init_conc,
                 )
             }
-            StorageProfile::Simulation { .. } => (
+            StorageProfile::Simulation { .. }
+            | StorageProfile::SimulationTenBillionIndex { .. } => (
                 CacheRef::new(NZU16!(4_096), NZUsize!(256)),
                 ResidentHeight::new(5).expect("valid resident height 5"),
                 NZU64!(256),
@@ -131,13 +132,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 page_cache: page_cache.clone(),
             },
             grafted_metadata_partition: format!("{partition_prefix}-state-grafted-meta"),
-            translator: EightCap,
+            translator: FourCap,
             init_buffer: init_buf,
             init_concurrency,
         };
-        let db = StateDb::<E, S>::init(context.child("state_db"), qmdb_cfg, None)
-            .await
-            .map_err(|e| format!("StateDb init failed: {e}"))?;
+        let db = StateDb::<E, S>::init(
+            profile.uses_p16m_index(),
+            context.child("state_db"),
+            qmdb_cfg,
+            None,
+        )
+        .await
+        .map_err(|e| format!("StateDb init failed: {e}"))?;
 
         let wal_meta: Option<WalCommitMeta> = match db
             .get_metadata()
@@ -642,7 +648,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         StorageProfile::Production { .. } => {
                             (65_536, NZU32!(8_192), 64 * 1024 * 1024)
                         }
-                        StorageProfile::Simulation { .. } => (1_024, NZU32!(256), 1024 * 1024),
+                        StorageProfile::Simulation { .. }
+                        | StorageProfile::SimulationTenBillionIndex { .. } => {
+                            (1_024, NZU32!(256), 1024 * 1024)
+                        }
                     };
                 let arch = ImmutableArchive::init(
                     context.child("block_archive"),

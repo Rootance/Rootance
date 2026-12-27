@@ -99,9 +99,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         for (k, opt_v) in delta.to_kv_writes()? {
             qmdb_unmerkleized = qmdb_unmerkleized.write(FixedBytes::new(k), opt_v);
         }
-        let qmdb_batch = match qmdb_unmerkleized
-            .with_metadata(Some(wal_meta_bytes))
-            .merkleize(self.try_db_ref()?)
+        let qmdb_batch = match self
+            .try_db_ref()?
+            .merkleize_batch(qmdb_unmerkleized.with_metadata(Some(wal_meta_bytes)))
             .await
         {
             Ok(batch) => batch,
@@ -594,9 +594,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 for (k, opt_v) in delta.to_kv_writes()? {
                     batch = batch.write(FixedBytes::new(k), opt_v);
                 }
-                batch
-                    .with_metadata(Some(wal_meta_bytes))
-                    .merkleize(self.try_db_ref()?)
+                self.try_db_ref()?
+                    .merkleize_batch(batch.with_metadata(Some(wal_meta_bytes)))
                     .await
                     .map_err(|e| format!("StateDb merkleize failed: {e}"))?
             }

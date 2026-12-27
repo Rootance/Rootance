@@ -449,6 +449,48 @@ impl Vault<'_> {
             inline_anchor: self.inline_anchor(wire, mirror_hints)?,
         })
     }
+
+    /// Silent zero-extraction client re-sealing (`RFC-005` §6.2, `~52 µs`, `0` L2 `PQ-TKD` order):
+    /// when an active device already holds its `96 B` `root_secret` locally and detects that its
+    /// pinned [`InlinePqAuthAnchor`]'s `master_key_id` is in `ExtractOnly` (or superseded by a
+    /// newer shard master in `directory`), re-encrypts `root_secret` offline under `active_shard_mpk`
+    /// and returns `(new_envelope_wire, SetInlinePqAuthAnchor)` (`1 Gas` lightweight L1 update).
+    ///
+    /// Returns `Ok(None)` if `current_anchor` is already sealed under `self.owner`'s active shard master.
+    pub fn reseal_if_extract_only(
+        self,
+        current_anchor: &InlinePqAuthAnchor,
+        directory: &rta_core::state_delta::TkdDirectorySummary,
+        active_shard_mpk: &ValidatedTkdMpk,
+        root_secret: &[u8; 96],
+    ) -> Result<Option<(Vec<u8>, SystemPrimitivePayload)>, String> {
+        current_anchor.validate()?;
+        if current_anchor.active_gen != self.generation {
+            return Err("inline PQ-Auth generation mismatch".into());
+        }
+        let target_key = directory
+            .active_identity_key_for_account(&self.owner)
+            .ok_or("MASTER_NOT_READY")?;
+        if *target_key != active_shard_mpk.master_key_id()
+            || *directory.rho_a != *active_shard_mpk.raw_mpk().rho_a
+        {
+            return Err("active shard MPK does not match authenticated TkdDirectorySummary".into());
+        }
+        let needs_reseal = current_anchor.master_key_id != target_key
+            || directory.entries.iter().any(|e| {
+                e.master_key_id == current_anchor.master_key_id
+                    && matches!(
+                        e.status,
+                        rta_core::pq_tkd::lifecycle::MasterLifecycleStatus::ExtractOnly { .. }
+                    )
+            });
+        if !needs_reseal {
+            return Ok(None);
+        }
+        let new_wire = self.seal(Object::Root, active_shard_mpk, root_secret)?;
+        let payload = self.set_inline_payload(&new_wire, current_anchor.mirror_hints.clone())?;
+        Ok(Some((new_wire, payload)))
+    }
     fn row(self, view: VerifiedAppView) -> Result<AppStateRecord, String> {
         let s = view.collection.ok_or("missing vault")?;
         let r = view.formal.ok_or("missing vault record")?;

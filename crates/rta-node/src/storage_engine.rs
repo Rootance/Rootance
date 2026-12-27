@@ -50,21 +50,25 @@ use commonware_storage::{
         },
         segmented::variable::{Config as SegmentedJournalConfig, Journal as SegmentedJournal},
     },
+    merkle::Location as MerkleLocation,
     metadata::{Config as MetadataConfig, Metadata},
     mmb,
     qmdb::{
         any::ordered::Update as OrderedUpdate,
         current::{
-            batch::MerkleizedBatch as QmdbMerkleizedBatch,
+            batch::{
+                MerkleizedBatch as QmdbMerkleizedBatch,
+                UnmerkleizedBatch as QmdbUnmerkleizedBatch,
+            },
             ordered::{
                 proof::constant::{ExclusionProof, KeyValueProof},
-                variable::partitioned::p64k::{Config as StateDbConfig, Db as PartitionedDb},
+                variable::partitioned::{Config as PartitionedStateDbConfig, Db as PartitionedDb},
             },
         },
         value::VariableEncoding,
         Error as QmdbError,
     },
-    translator::EightCap,
+    translator::{EightCap, FourCap},
     Context as StorageContext,
 };
 use commonware_utils::{
@@ -329,17 +333,220 @@ fn meta_mtc_aux_key() -> U64 {
     U64::new(META_PREFIX_MTC_AUX, 0)
 }
 
-/// Authoritative active state database (`RFC-002 §2.1 Pillar 3`).
-pub type StateDb<E, S = Sequential> = PartitionedDb<
+/// Production 10-billion-key `StateDb` (`RFC-005` §4.5: `P = 3` = `16,777,216` prefix partitions +
+/// `FourCap` 4-byte `u32` translator = `56-bit` (`7 B`) ordered prefix, `~12 B/key`, saving `40 GB` RAM at 10B keys).
+pub type TenBillionScaleStateDb<E, S = Sequential> = PartitionedDb<
     mmb::Family,
     E,
     FixedBytes<32>,
     Vec<u8>,
     Sha256,
-    EightCap,
+    FourCap,
+    3,
     GRAFT_CHUNK_BYTES,
     S,
 >;
+
+/// Lightweight 65,536-partition (`P = 2` + `FourCap`) `StateDb` used for multi-node in-process
+/// simulation on 16 GB development hosts (`1.5 MiB` partition header table vs `402 MiB` at `P = 3`).
+/// Produces bit-for-bit identical `StateDb::root()`, `KeyValueProof`, and `ExclusionProof` bytes.
+pub type SimPartitionedStateDb<E, S = Sequential> = PartitionedDb<
+    mmb::Family,
+    E,
+    FixedBytes<32>,
+    Vec<u8>,
+    Sha256,
+    FourCap,
+    2,
+    GRAFT_CHUNK_BYTES,
+    S,
+>;
+
+pub type StateDbConfig<C, S> = PartitionedStateDbConfig<FourCap, C, S>;
+
+pub type StateDbUnmerkleizedBatch<S> = QmdbUnmerkleizedBatch<
+    mmb::Family,
+    Sha256,
+    OrderedUpdate<FixedBytes<32>, VariableEncoding<Vec<u8>>>,
+    GRAFT_CHUNK_BYTES,
+    S,
+>;
+
+/// Authoritative active state database (`RFC-002 §2.1 Pillar 3` + `RFC-005 §4.5` `p16m` + `FourCap`).
+pub enum StateDb<E: StorageContext, S: Strategy = Sequential> {
+    /// Production 10-billion-key index (`P = 3`, `16,777,216` partitions, `FourCap` `u32` keys).
+    P16mFourCap(Box<TenBillionScaleStateDb<E, S>>),
+    /// Simulation 65,536-partition index (`P = 2`, `65,536` partitions, `FourCap` `u32` keys).
+    P64kFourCap(Box<SimPartitionedStateDb<E, S>>),
+}
+
+impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
+    pub async fn init(
+        use_p16m: bool,
+        context: E,
+        cfg: StateDbConfig<((), (RangeCfg<usize>, ())), S>,
+        max_size: Option<MerkleLocation<mmb::Family>>,
+    ) -> Result<Self, QmdbError<mmb::Family>> {
+        if use_p16m {
+            Ok(Self::P16mFourCap(Box::new(
+                TenBillionScaleStateDb::<E, S>::init(context, cfg, max_size).await?,
+            )))
+        } else {
+            Ok(Self::P64kFourCap(Box::new(
+                SimPartitionedStateDb::<E, S>::init(context, cfg, max_size).await?,
+            )))
+        }
+    }
+
+    #[inline]
+    pub const fn is_p16m(&self) -> bool {
+        matches!(self, Self::P16mFourCap(_))
+    }
+
+    #[inline]
+    pub const fn partition_count(&self) -> usize {
+        if self.is_p16m() {
+            1usize << 24
+        } else {
+            1usize << 16
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::P16mFourCap(db) => db.is_empty(),
+            Self::P64kFourCap(db) => db.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub fn root(&self) -> Sha256Digest {
+        match self {
+            Self::P16mFourCap(db) => db.root(),
+            Self::P64kFourCap(db) => db.root(),
+        }
+    }
+
+    pub async fn get(&self, key: &FixedBytes<32>) -> Result<Option<Vec<u8>>, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => db.get(key).await,
+            Self::P64kFourCap(db) => db.get(key).await,
+        }
+    }
+
+    pub async fn get_metadata(&self) -> Result<Option<Vec<u8>>, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => db.get_metadata().await,
+            Self::P64kFourCap(db) => db.get_metadata().await,
+        }
+    }
+
+    #[inline]
+    pub fn new_batch(&self) -> StateDbUnmerkleizedBatch<S> {
+        match self {
+            Self::P16mFourCap(db) => db.new_batch(),
+            Self::P64kFourCap(db) => db.new_batch(),
+        }
+    }
+
+    pub async fn merkleize_batch(
+        &self,
+        batch: StateDbUnmerkleizedBatch<S>,
+    ) -> Result<QmdbBatchArc<S>, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => batch.merkleize(db).await,
+            Self::P64kFourCap(db) => batch.merkleize(db).await,
+        }
+    }
+
+    #[inline]
+    pub fn validate_batch(&self, batch: &QmdbBatchArc<S>) -> Result<(), QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => db.validate_batch(batch),
+            Self::P64kFourCap(db) => db.validate_batch(batch),
+        }
+    }
+
+    pub async fn apply_batch(
+        self,
+        batch: QmdbBatchArc<S>,
+    ) -> Result<Self, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => Ok(Self::P16mFourCap(Box::new(db.apply_batch(batch).await?))),
+            Self::P64kFourCap(db) => Ok(Self::P64kFourCap(Box::new(db.apply_batch(batch).await?))),
+        }
+    }
+
+    pub async fn commit(self) -> Result<Self, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => Ok(Self::P16mFourCap(Box::new(db.commit().await?))),
+            Self::P64kFourCap(db) => Ok(Self::P64kFourCap(Box::new(db.commit().await?))),
+        }
+    }
+
+    pub async fn sync(self) -> Result<Self, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => Ok(Self::P16mFourCap(Box::new(db.sync().await?))),
+            Self::P64kFourCap(db) => Ok(Self::P64kFourCap(Box::new(db.sync().await?))),
+        }
+    }
+
+    #[inline]
+    pub fn sync_boundary(&self) -> MerkleLocation<mmb::Family> {
+        match self {
+            Self::P16mFourCap(db) => db.sync_boundary(),
+            Self::P64kFourCap(db) => db.sync_boundary(),
+        }
+    }
+
+    pub async fn prune(
+        self,
+        boundary: MerkleLocation<mmb::Family>,
+    ) -> Result<Self, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => Ok(Self::P16mFourCap(Box::new(db.prune(boundary).await?))),
+            Self::P64kFourCap(db) => Ok(Self::P64kFourCap(Box::new(db.prune(boundary).await?))),
+        }
+    }
+
+    pub async fn key_value_proof(
+        &self,
+        key: &FixedBytes<32>,
+    ) -> Result<(StateKeyValueProof, Vec<u8>), QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => db.key_value_proof(key).await,
+            Self::P64kFourCap(db) => db.key_value_proof(key).await,
+        }
+    }
+
+    pub async fn exclusion_proof(
+        &self,
+        key: &FixedBytes<32>,
+    ) -> Result<StateExclusionProof, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => db.exclusion_proof(key).await,
+            Self::P64kFourCap(db) => db.exclusion_proof(key).await,
+        }
+    }
+
+    pub fn stream_range<'a>(
+        &'a self,
+        range: std::ops::RangeFull,
+    ) -> std::pin::Pin<
+        Box<
+            dyn futures::Stream<
+                    Item = Result<(FixedBytes<32>, Vec<u8>), QmdbError<mmb::Family>>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        match self {
+            Self::P16mFourCap(db) => Box::pin(db.stream_range(range)),
+            Self::P64kFourCap(db) => Box::pin(db.stream_range(range)),
+        }
+    }
+}
 
 /// RFC 9162 inclusion proof over `L1HeaderTiledLog` (`RFC-004` §3.1, zero `commonware-*` proof deps).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -409,6 +616,12 @@ pub enum StorageProfile {
         archive_mode: ArchiveMode,
         prune_interval_blocks: u64,
     },
+    /// Dedicated simulation profile opening the production 10-billion-key `P = 3` (`16,777,216`
+    /// partitions + `FourCap`) `StateDb` index with lightweight simulation journal buffers (`RFC-005` §4.5).
+    SimulationTenBillionIndex {
+        archive_mode: ArchiveMode,
+        prune_interval_blocks: u64,
+    },
 }
 
 impl StorageProfile {
@@ -425,10 +638,19 @@ impl StorageProfile {
         }
     }
 
+    /// Returns `true` when `StateDb` opens with `P = 3` (`16,777,216` partitions + `FourCap`, `RFC-005` §4.5).
+    #[inline]
+    pub const fn uses_p16m_index(&self) -> bool {
+        matches!(
+            self,
+            Self::Production { .. } | Self::SimulationTenBillionIndex { .. }
+        )
+    }
+
     pub fn effective_page_cache_mb(&self) -> usize {
         match *self {
             Self::Production { page_cache_mb, .. } => page_cache_mb.max(16),
-            Self::Simulation { .. } => 1,
+            Self::Simulation { .. } | Self::SimulationTenBillionIndex { .. } => 1,
         }
     }
 
@@ -441,11 +663,20 @@ impl StorageProfile {
         }
     }
 
+    pub fn simulation_p16m() -> Self {
+        Self::SimulationTenBillionIndex {
+            archive_mode: ArchiveMode::ValidatorPrunable {
+                retention_blocks: DEFAULT_VALIDATOR_RETENTION_BLOCKS,
+            },
+            prune_interval_blocks: 64,
+        }
+    }
+
     pub fn archive_mode(&self) -> ArchiveMode {
         match *self {
-            Self::Production { archive_mode, .. } | Self::Simulation { archive_mode, .. } => {
-                archive_mode
-            }
+            Self::Production { archive_mode, .. }
+            | Self::Simulation { archive_mode, .. }
+            | Self::SimulationTenBillionIndex { archive_mode, .. } => archive_mode,
         }
     }
 
@@ -456,6 +687,10 @@ impl StorageProfile {
                 ..
             }
             | Self::Simulation {
+                prune_interval_blocks,
+                ..
+            }
+            | Self::SimulationTenBillionIndex {
                 prune_interval_blocks,
                 ..
             } => prune_interval_blocks.max(1),
@@ -1336,6 +1571,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: HeadMeta handle missing".into())
     }
 
+    /// Returns the number of in-memory `StateDb` prefix partitions (`16,777,216` for `P = 3`
+    /// `TenBillionScaleStateDb`, `65,536` for `P = 2` simulation).
+    pub fn state_db_partition_count(&self) -> Result<usize, String> {
+        Ok(self.try_db_ref()?.partition_count())
+    }
+
     /// Authoritative `StateDb::root()` (`state_root`), returning `Err` if poisoned.
     pub fn try_state_root(&self) -> Result<Sha256Digest, String> {
         Ok(self.try_db_ref()?.root())
@@ -1549,7 +1790,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         for (k, opt_v) in kv_writes {
             batch = batch.write(FixedBytes::new(k), opt_v);
         }
-        let merkleized = match batch.with_metadata(Some(wal_meta_bytes)).merkleize(&db).await {
+        let merkleized = match db
+            .merkleize_batch(batch.with_metadata(Some(wal_meta_bytes)))
+            .await
+        {
             Ok(b) => b,
             Err(e) => {
                 self.db = Some(db);
@@ -1842,9 +2086,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         for (k, opt_v) in delta.to_kv_writes()? {
             batch = batch.write(FixedBytes::new(k), opt_v);
         }
-        let merkleized = batch
-            .with_metadata(Some(wal_meta_bytes))
-            .merkleize(self.try_db_ref()?)
+        let merkleized = self
+            .try_db_ref()?
+            .merkleize_batch(batch.with_metadata(Some(wal_meta_bytes)))
             .await
             .map_err(|e| format!("Window B StateDb merkleize failed: {e}"))?;
         let db = self.take_db()?;

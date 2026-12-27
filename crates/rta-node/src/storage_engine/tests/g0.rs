@@ -133,6 +133,7 @@ fn check_restart(wave: u8) {
                     activated_epoch: 1,
                 }],
                 planned_identity_generation: None,
+                active_sharded_identity_keys: BTreeMap::new(),
             });
             let slot = rta_core::committee::ThresholdKeySlot::Tkd;
             s.committee_epochs.push((

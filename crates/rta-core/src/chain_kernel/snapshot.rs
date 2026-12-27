@@ -539,7 +539,7 @@ impl Chain {
                         for s in slots {
                             if usize::from(s.slot_id) >= MAX_RESERVATION_SLOTS_PER_ACCOUNT
                                 || prev_slot.is_some_and(|p| s.slot_id <= p)
-                                || (s.from_recovery && rec.purpose != Purpose::Identity)
+                                || (s.from_recovery && !rec.purpose.is_identity())
                             {
                                 return Err(
                                     "corrupt snapshot: non-canonical TKD reservation slots".into(),

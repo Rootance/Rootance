@@ -192,7 +192,7 @@ impl BeaconOpPreflight {
     /// Runs full cryptographic signature and state-invariant verification without holding any
     /// consensus state mutex.
     pub fn verify(&self, op: &SystemOp) -> Result<(), String> {
-        use crate::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
+        use crate::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus};
         match (&self.kind, op) {
             (
                 BeaconOpPreflightKind::RegisterBeaconPkBatch {
@@ -368,15 +368,32 @@ impl BeaconOpPreflight {
                     .iter()
                     .filter(|(_, _, _, st, _)| !matches!(st, MasterLifecycleStatus::Retired { .. }))
                     .count();
-                if live_count >= MAX_ACTIVE_TKD_MASTERS {
+                if live_count >= MAX_TKD_DIRECTORY_MASTERS {
+                    return Err(format!(
+                        "TKD_ACTIVE_MASTER_CAP_EXCEEDED: max {MAX_TKD_DIRECTORY_MASTERS} directory masters"
+                    ));
+                }
+                let scoped_live_count = existing_masters
+                    .iter()
+                    .filter(|(_, _, p, st, _)| {
+                        !matches!(st, MasterLifecycleStatus::Retired { .. })
+                            && if rec.purpose.is_identity_sharded() {
+                                rec.purpose.identity_shard_overlaps(*p)
+                            } else {
+                                !p.is_identity_sharded()
+                            }
+                    })
+                    .count();
+                if scoped_live_count >= MAX_ACTIVE_TKD_MASTERS {
                     return Err(format!(
                         "TKD_ACTIVE_MASTER_CAP_EXCEEDED: max {MAX_ACTIVE_TKD_MASTERS} live masters"
                     ));
                 }
                 for (_, generation, purpose, status, budget) in existing_masters {
                     rec.purpose.follows(rec.generation, *purpose, *generation)?;
-                    if rec.purpose == Purpose::Identity
-                        && *purpose == Purpose::Identity
+                    if rec.purpose.is_identity()
+                        && purpose.is_identity()
+                        && rec.purpose.identity_shard_overlaps(*purpose)
                         && *status == MasterLifecycleStatus::Active
                         && !budget.should_switch_identity()?
                     {
@@ -618,8 +635,9 @@ impl BeaconOpPreflight {
                 purpose.range()?;
                 for (generation, existing_purpose, status, budget) in existing_masters {
                     purpose.follows(*target_generation, *existing_purpose, *generation)?;
-                    if *purpose == Purpose::Identity
-                        && *existing_purpose == Purpose::Identity
+                    if purpose.is_identity()
+                        && existing_purpose.is_identity()
+                        && purpose.identity_shard_overlaps(*existing_purpose)
                         && *status == MasterLifecycleStatus::Active
                         && !budget.plan_identity_successor()?
                     {
@@ -1538,29 +1556,31 @@ impl Chain {
     }
 
     fn compute_planned_identity_generation(&self) -> Option<u64> {
-        use crate::pq_tkd::lifecycle::{MasterLifecycleStatus, Purpose};
+        use crate::pq_tkd::lifecycle::MasterLifecycleStatus;
         let max_identity_gen = self
             .tkd_masters
             .values()
-            .filter(|rec| rec.purpose == Purpose::Identity)
+            .filter(|rec| rec.purpose.is_identity())
             .map(|rec| rec.generation)
             .max()
             .unwrap_or(0);
         let auto_planned = self.tkd_masters.values().find_map(|rec| {
-            (rec.purpose == Purpose::Identity
+            (rec.purpose.is_identity()
                 && rec.status == MasterLifecycleStatus::Active
                 && rec.budget.plan_identity_successor() == Ok(true))
-            .then(|| max_identity_gen.saturating_add(1))
+            .then(|| rec.generation.max(max_identity_gen).saturating_add(1))
         });
         let explicit_planned = self
             .beacon_entries
             .values()
             .filter_map(|e| match e {
                 BeaconNamespaceEntry::PlannedTkdMaster {
-                    purpose: Purpose::Identity,
+                    purpose,
                     target_generation,
                     ..
-                } if *target_generation > max_identity_gen => Some(*target_generation),
+                } if purpose.is_identity() && *target_generation > max_identity_gen => {
+                    Some(*target_generation)
+                }
                 _ => None,
             })
             .max();
@@ -1599,6 +1619,7 @@ impl Chain {
             .unwrap_or(0)
             .saturating_add(1);
         let mut active_identity_key = None;
+        let mut active_sharded_identity_keys = BTreeMap::new();
         let mut entries = Vec::new();
         for rec in self.tkd_masters.values() {
             if matches!(
@@ -1607,10 +1628,20 @@ impl Chain {
             ) {
                 continue;
             }
-            if rec.purpose == crate::pq_tkd::lifecycle::Purpose::Identity
-                && rec.status == crate::pq_tkd::lifecycle::MasterLifecycleStatus::Active
-            {
-                active_identity_key = Some(rec.master_key_id);
+            if rec.status == crate::pq_tkd::lifecycle::MasterLifecycleStatus::Active {
+                match rec.purpose {
+                    crate::pq_tkd::lifecycle::Purpose::Identity => {
+                        active_identity_key = Some(rec.master_key_id);
+                    }
+                    crate::pq_tkd::lifecycle::Purpose::IdentitySharded {
+                        shard_prefix_bits,
+                        shard_id,
+                    } => {
+                        active_sharded_identity_keys
+                            .insert((shard_prefix_bits, shard_id), rec.master_key_id);
+                    }
+                    _ => {}
+                }
             }
             entries.push(TkdDirectoryEntry {
                 master_key_id: rec.master_key_id,
@@ -1629,6 +1660,7 @@ impl Chain {
             active_identity_key,
             entries,
             planned_identity_generation,
+            active_sharded_identity_keys,
         });
     }
 
@@ -1722,38 +1754,116 @@ impl Chain {
             .values()
             .filter(|m| !matches!(m.status, MasterLifecycleStatus::Retired { .. }))
             .count();
-        if live_count >= MAX_ACTIVE_TKD_MASTERS {
+        if live_count >= MAX_TKD_DIRECTORY_MASTERS {
+            return Err(format!(
+                "TKD_ACTIVE_MASTER_CAP_EXCEEDED: max {MAX_TKD_DIRECTORY_MASTERS} directory masters"
+            ));
+        }
+        let scoped_live_count = self
+            .tkd_masters
+            .values()
+            .filter(|m| {
+                !matches!(m.status, MasterLifecycleStatus::Retired { .. })
+                    && if rec.purpose.is_identity_sharded() {
+                        rec.purpose.identity_shard_overlaps(m.purpose)
+                    } else {
+                        !m.purpose.is_identity_sharded()
+                    }
+            })
+            .count();
+        if scoped_live_count >= MAX_ACTIVE_TKD_MASTERS {
             return Err(format!(
                 "TKD_ACTIVE_MASTER_CAP_EXCEEDED: max {MAX_ACTIVE_TKD_MASTERS} live masters"
             ));
         }
 
-        // Enforce range non-overlap & identity switch rules.
-        let mut prior_active_identity: Option<Hash256> = None;
+        // Enforce range non-overlap & identity switch rules (including per-shard and split rotations).
+        let mut prior_overlapping_identities: Vec<(Hash256, Purpose)> = Vec::new();
         for (existing_id, existing) in &self.tkd_masters {
             rec.purpose
                 .follows(rec.generation, existing.purpose, existing.generation)?;
-            if rec.purpose == Purpose::Identity
-                && existing.purpose == Purpose::Identity
+            if rec.purpose.is_identity()
+                && existing.purpose.is_identity()
+                && rec.purpose.identity_shard_overlaps(existing.purpose)
                 && existing.status == MasterLifecycleStatus::Active
             {
                 if !existing.budget.should_switch_identity()? {
                     return Err("PREMATURE_IDENTITY_MASTER_SWITCH".into());
                 }
-                prior_active_identity = Some(*existing_id);
+                prior_overlapping_identities.push((*existing_id, existing.purpose));
             }
         }
 
-
-        if let Some(old_id) = prior_active_identity {
-            let sunset = rec.activated_height.saturating_add(43_200 * 365 * 3); // ~3y extract-only grace
-            if let Some(old) = self.tkd_masters.get_mut(&old_id) {
-                old.status = MasterLifecycleStatus::ExtractOnly {
-                    sunset_height: sunset,
-                };
-            }
-            if let Some(d) = dirty.as_deref_mut() {
-                d.tkd_masters.insert(old_id);
+        let new_purpose = rec.purpose;
+        let sunset = rec.activated_height.saturating_add(43_200 * 365 * 3); // ~3y extract-only grace
+        for (old_id, old_purpose) in prior_overlapping_identities {
+            // Same-depth shard / global rotation transitions immediately; a finer split transitions
+            // the coarser parent shard once every sub-shard under `old_purpose` is covered!
+            let fully_covered = match (old_purpose, new_purpose) {
+                (Purpose::Identity, Purpose::Identity) => true,
+                (
+                    Purpose::IdentitySharded {
+                        shard_prefix_bits: ob,
+                        shard_id: os,
+                    },
+                    Purpose::IdentitySharded {
+                        shard_prefix_bits: nb,
+                        shard_id: ns,
+                    },
+                ) if ob == nb && os == ns => true,
+                (
+                    Purpose::Identity,
+                    Purpose::IdentitySharded {
+                        shard_prefix_bits: nb,
+                        shard_id: ns,
+                    },
+                ) => (0..(1u16 << nb)).all(|sub| {
+                    sub == ns
+                        || self.tkd_masters.values().any(|m| {
+                            m.status == MasterLifecycleStatus::Active
+                                && m.purpose
+                                    == (Purpose::IdentitySharded {
+                                        shard_prefix_bits: nb,
+                                        shard_id: sub,
+                                    })
+                        })
+                }),
+                (
+                    Purpose::IdentitySharded {
+                        shard_prefix_bits: ob,
+                        shard_id: os,
+                    },
+                    Purpose::IdentitySharded {
+                        shard_prefix_bits: nb,
+                        shard_id: ns,
+                    },
+                ) if nb > ob => {
+                    let shift = nb - ob;
+                    let start = os << shift;
+                    let end = (os + 1) << shift;
+                    (start..end).all(|sub| {
+                        sub == ns
+                            || self.tkd_masters.values().any(|m| {
+                                m.status == MasterLifecycleStatus::Active
+                                    && m.purpose
+                                        == (Purpose::IdentitySharded {
+                                            shard_prefix_bits: nb,
+                                            shard_id: sub,
+                                        })
+                            })
+                    })
+                }
+                _ => false,
+            };
+            if fully_covered {
+                if let Some(old) = self.tkd_masters.get_mut(&old_id) {
+                    old.status = MasterLifecycleStatus::ExtractOnly {
+                        sunset_height: sunset,
+                    };
+                }
+                if let Some(d) = dirty.as_deref_mut() {
+                    d.tkd_masters.insert(old_id);
+                }
             }
         }
 
@@ -2118,7 +2228,7 @@ impl Chain {
         readiness_signatures: &BTreeMap<NodeId, ByteBuf>,
         mut dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
-        use crate::pq_tkd::lifecycle::{MasterLifecycleStatus, Purpose};
+        use crate::pq_tkd::lifecycle::MasterLifecycleStatus;
         if signed_height == 0
             || executing_height < signed_height
             || executing_height > signed_height.saturating_add(TKD_MASTER_OP_HEIGHT_WINDOW_BLOCKS)
@@ -2135,8 +2245,9 @@ impl Chain {
         }
         for existing in self.tkd_masters.values() {
             purpose.follows(target_generation, existing.purpose, existing.generation)?;
-            if purpose == Purpose::Identity
-                && existing.purpose == Purpose::Identity
+            if purpose.is_identity()
+                && existing.purpose.is_identity()
+                && purpose.identity_shard_overlaps(existing.purpose)
                 && existing.status == MasterLifecycleStatus::Active
                 && !existing.budget.plan_identity_successor()?
             {
@@ -2162,7 +2273,7 @@ impl Chain {
                 registered_height: executing_height,
             },
         );
-        if self.tkd_directory.is_some() || purpose == Purpose::Identity {
+        if self.tkd_directory.is_some() || purpose.is_identity() {
             self.rebuild_tkd_directory_summary();
         }
         if let Some(d) = dirty.as_deref_mut() {
@@ -2314,18 +2425,28 @@ impl Chain {
         &self,
         scope: &TkdIdentityScope,
     ) -> Option<&TkdMasterRecord> {
-        use crate::pq_tkd::lifecycle::{MasterLifecycleStatus, Purpose};
+        use crate::pq_tkd::lifecycle::MasterLifecycleStatus;
+        if let Some(dir) = &self.tkd_directory {
+            if let Some(key) = dir.active_identity_key_for_scope(scope) {
+                if let Some(rec) = self.tkd_masters.get(key.as_ref()) {
+                    if rec.status == MasterLifecycleStatus::Active
+                        && rec.purpose.check_scope(scope).is_ok()
+                    {
+                        return Some(rec);
+                    }
+                }
+            }
+        }
         for rec in self.tkd_masters.values() {
             if rec.status != MasterLifecycleStatus::Active {
                 continue;
             }
             if rec.purpose.check_scope(scope).is_ok() {
-                if rec.purpose == Purpose::Identity
-                    && self
+                if rec.purpose.is_identity()
+                    && !self
                         .tkd_directory
                         .as_ref()
-                        .and_then(|d| d.active_identity_key)
-                        != Some(rec.master_key_id)
+                        .is_some_and(|d| d.is_active_identity_master(rec))
                 {
                     continue;
                 }

@@ -2342,7 +2342,7 @@ impl TkdKeysResponse {
             None => crate::state_delta::TkdDirectorySummary::default(),
             Some(_) => return Err("MISSING_TKD_DIRECTORY".into()),
         };
-        if summary.entries.len() > crate::state_delta::MAX_ACTIVE_TKD_MASTERS {
+        if summary.entries.len() > crate::state_delta::MAX_TKD_DIRECTORY_MASTERS {
             return Err("TKD_DIRECTORY_MISMATCH".into());
         }
         if let Some(reported) = &self.directory {
@@ -2468,7 +2468,7 @@ impl TkdKeysResponse {
             }
         }
         if let Some(usage) = usage {
-            use crate::pq_tkd::lifecycle::{MasterLifecycleStatus, Purpose};
+            use crate::pq_tkd::lifecycle::MasterLifecycleStatus;
             let dir_sub = self
                 .directory_proof
                 .as_ref()
@@ -2484,7 +2484,7 @@ impl TkdKeysResponse {
                 return Err("missing application directory".into());
             };
             if rec.activated_height > height
-                || rec.purpose != Purpose::Identity
+                || !rec.purpose.is_identity()
                 || directory.rho_a != rec.mpk.rho_a
                 || !directory.entries.iter().any(|e| {
                     e.master_key_id == rec.master_key_id
@@ -2499,7 +2499,7 @@ impl TkdKeysResponse {
             }
             match rec.status {
                 MasterLifecycleStatus::Active
-                    if directory.active_identity_key == Some(rec.master_key_id) => {}
+                    if directory.is_active_identity_master(&rec) => {}
                 MasterLifecycleStatus::ExtractOnly { sunset_height }
                     if usage == AppMasterUse::Extract && height.saturating_add(1) < sunset_height =>
                 {}

@@ -306,7 +306,7 @@ impl TkdMasterRecord {
         if matches!(self.status, MasterLifecycleStatus::Retired { .. }) {
             return Err("TKD_MASTER_RETIRED".into());
         }
-        if self.purpose == Purpose::Identity {
+        if self.purpose.is_identity() {
             return Ok(if self.status == MasterLifecycleStatus::Active {
                 RegisteredHold::NewIdentity
             } else {
@@ -410,9 +410,9 @@ pub(crate) fn verify_registered_queue<'a>(
                 rec.purpose,
                 Purpose::Height { .. } | Purpose::Utc { .. } | Purpose::UtcLong { .. }
             ),
-            RegisteredHold::NewIdentity => rec.purpose == Purpose::Identity,
+            RegisteredHold::NewIdentity => rec.purpose.is_identity(),
             RegisteredHold::Recovery => {
-                rec.purpose == Purpose::Identity
+                rec.purpose.is_identity()
                     && matches!(rec.status, MasterLifecycleStatus::ExtractOnly { .. })
             }
             RegisteredHold::Pooled => matches!(rec.purpose, Purpose::UtcLong { .. }),
@@ -426,7 +426,7 @@ pub(crate) fn verify_registered_queue<'a>(
                 !matches!(rec.purpose, Purpose::Beacon { .. })
                     && usize::from(slot)
                         < crate::pq_tkd::lifecycle::MAX_RESERVATION_SLOTS_PER_ACCOUNT
-                    && (!from_recovery || rec.purpose == Purpose::Identity)
+                    && (!from_recovery || rec.purpose.is_identity())
             }
         };
         if !valid_source

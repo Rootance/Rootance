@@ -43,6 +43,7 @@ pub(super) fn register(s: &mut ChainLedgerSnapshot, rho: [u8; 32]) {
             activated_epoch: 1,
         }],
         planned_identity_generation: None,
+        active_sharded_identity_keys: BTreeMap::new(),
     });
     s.tkd_masters.push(TkdMasterRecord {
         master_key_id: id.into(),

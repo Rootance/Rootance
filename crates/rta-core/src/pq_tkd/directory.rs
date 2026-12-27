@@ -1,7 +1,10 @@
 //! Offline routing over locally pinned, already approved MPKs. This is not a
 //! verifier for a remote publication or for a DKG readiness certificate.
 use super::{
-    lifecycle::{tiered_public_pulse, MasterBudget, Purpose},
+    lifecycle::{
+        tiered_public_pulse, tkd_shard_for_account, tkd_shard_for_scope, tkd_shards_overlap,
+        validate_tkd_shard_coordinate, MasterBudget, Purpose,
+    },
     *,
 };
 
@@ -22,6 +25,7 @@ pub struct PinnedDirectory {
     version: u64,
     entries: BTreeMap<Key, Entry>,
     identity: Option<Key>,
+    sharded_identity: BTreeMap<(u8, u16), Key>,
     utc: BTreeMap<u64, Key>,
     height: BTreeMap<u64, Key>,
     beacon: BTreeMap<u64, Key>,
@@ -36,6 +40,7 @@ impl PinnedDirectory {
             version: 0,
             entries: BTreeMap::new(),
             identity: None,
+            sharded_identity: BTreeMap::new(),
             utc: BTreeMap::new(),
             height: BTreeMap::new(),
             beacon: BTreeMap::new(),
@@ -61,23 +66,56 @@ impl PinnedDirectory {
         {
             return Err("INVALID_TKD_MASTER".into());
         }
-        let index = match purpose {
-            Purpose::Utc { .. } | Purpose::UtcLong { .. } => Some(&mut self.utc),
-            Purpose::Beacon { .. } => Some(&mut self.beacon),
-            Purpose::Height { .. } => Some(&mut self.height),
-            Purpose::Identity => None,
-        };
-        if let Some(index) = index {
-            let range = purpose.range()?.ok_or("INVALID_MASTER_RANGE")?;
-            if let Some((_, last)) = index.last_key_value() {
-                let prev = &self.entries[last];
-                purpose.follows(generation, prev.purpose, prev.generation)?;
+        match purpose {
+            Purpose::Utc { .. } | Purpose::UtcLong { .. } => {
+                let range = purpose.range()?.ok_or("INVALID_MASTER_RANGE")?;
+                if let Some((_, last)) = self.utc.last_key_value() {
+                    let prev = &self.entries[last];
+                    purpose.follows(generation, prev.purpose, prev.generation)?;
+                }
+                self.utc.insert(range.start, expected);
             }
-            index.insert(range.start, expected);
-        } else if self.identity.is_some() {
-            return Err("IDENTITY_SWITCH_REQUIRES_BUDGET".into());
-        } else {
-            self.identity = Some(expected);
+            Purpose::Beacon { .. } => {
+                let range = purpose.range()?.ok_or("INVALID_MASTER_RANGE")?;
+                if let Some((_, last)) = self.beacon.last_key_value() {
+                    let prev = &self.entries[last];
+                    purpose.follows(generation, prev.purpose, prev.generation)?;
+                }
+                self.beacon.insert(range.start, expected);
+            }
+            Purpose::Height { .. } => {
+                let range = purpose.range()?.ok_or("INVALID_MASTER_RANGE")?;
+                if let Some((_, last)) = self.height.last_key_value() {
+                    let prev = &self.entries[last];
+                    purpose.follows(generation, prev.purpose, prev.generation)?;
+                }
+                self.height.insert(range.start, expected);
+            }
+            Purpose::Identity => {
+                if self.identity.is_some() || !self.sharded_identity.is_empty() {
+                    return Err("IDENTITY_SWITCH_REQUIRES_BUDGET".into());
+                }
+                self.identity = Some(expected);
+            }
+            Purpose::IdentitySharded {
+                shard_prefix_bits,
+                shard_id,
+            } => {
+                validate_tkd_shard_coordinate(shard_prefix_bits, shard_id)?;
+                if self.identity.is_some()
+                    || self
+                        .sharded_identity
+                        .keys()
+                        .any(|&(b, s)| tkd_shards_overlap(shard_prefix_bits, shard_id, b, s))
+                {
+                    return Err("IDENTITY_SWITCH_REQUIRES_BUDGET".into());
+                }
+                for prev in self.entries.values() {
+                    purpose.follows(generation, prev.purpose, prev.generation)?;
+                }
+                self.sharded_identity
+                    .insert((shard_prefix_bits, shard_id), expected);
+            }
         }
         self.entries.insert(
             expected,
@@ -136,6 +174,68 @@ impl PinnedDirectory {
         Ok(())
     }
 
+    /// Switches a single sharded `IdentitySharded` master (or splits an exhausted parent shard
+    /// into finer sub-shards) once `previous.should_switch_identity()` holds (`RFC-005` §6.2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn switch_sharded_identity(
+        &mut self,
+        version: u64,
+        generation: u64,
+        previous: &MasterBudget,
+        shard_prefix_bits: u8,
+        shard_id: u16,
+        expected: Key,
+        successor: ValidatedTkdMpk,
+    ) -> Result<(), String> {
+        validate_tkd_shard_coordinate(shard_prefix_bits, shard_id)?;
+        let target_purpose = Purpose::IdentitySharded {
+            shard_prefix_bits,
+            shard_id,
+        };
+        let prev_key = *previous.key_id;
+        let Some(prev_entry) = self.entries.get(&prev_key) else {
+            return Err("MASTER_NOT_READY".into());
+        };
+        if !target_purpose.identity_shard_overlaps(prev_entry.purpose)
+            || generation <= prev_entry.generation
+            || !previous.should_switch_identity()?
+        {
+            return Err("PREMATURE_IDENTITY_SWITCH".into());
+        }
+        target_purpose.follows(generation, prev_entry.purpose, prev_entry.generation)?;
+        let saved_identity = self.identity;
+        let saved_shards = self.sharded_identity.clone();
+        match prev_entry.purpose {
+            Purpose::Identity => {
+                if self.identity != Some(prev_key) {
+                    return Err("PREMATURE_IDENTITY_SWITCH".into());
+                }
+                self.identity = None;
+            }
+            Purpose::IdentitySharded {
+                shard_prefix_bits: old_b,
+                shard_id: old_s,
+            } => {
+                if self.sharded_identity.get(&(old_b, old_s)) != Some(&prev_key)
+                    && !self
+                        .entries
+                        .get(&prev_key)
+                        .is_some_and(|e| shard_prefix_bits > old_b && e.purpose == prev_entry.purpose)
+                {
+                    return Err("PREMATURE_IDENTITY_SWITCH".into());
+                }
+                self.sharded_identity.remove(&(old_b, old_s));
+            }
+            _ => return Err("PREMATURE_IDENTITY_SWITCH".into()),
+        }
+        if let Err(e) = self.publish(version, generation, target_purpose, expected, successor) {
+            self.identity = saved_identity;
+            self.sharded_identity = saved_shards;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn for_extraction(
         &self,
         key: Key,
@@ -144,6 +244,22 @@ impl PinnedDirectory {
         let entry = self.entries.get(&key).ok_or("UNKNOWN_MASTER")?;
         entry.purpose.check_scope(scope)?;
         Ok(&entry.mpk)
+    }
+
+    /// Selects the active `ValidatedTkdMpk` covering `acct`'s private namespace (`RFC-005` §6.2).
+    pub fn select_for_account(&self, acct: AccountId) -> Result<&ValidatedTkdMpk, String> {
+        let scope = TkdIdentityScope::AccountPrivate { owner: acct };
+        if let Some((&(_, _), &key)) = self
+            .sharded_identity
+            .iter()
+            .rev()
+            .find(|&(&(bits, sid), _)| tkd_shard_for_account(&acct, bits) == Ok(sid))
+        {
+            return self
+                .for_extraction(key, &scope)
+                .map_err(|_| "MASTER_NOT_READY".into());
+        }
+        self.select(&scope)
     }
 
     pub fn select(&self, scope: &TkdIdentityScope) -> Result<&ValidatedTkdMpk, String> {
@@ -156,7 +272,14 @@ impl PinnedDirectory {
             TkdIdentityScope::BeaconRound { round } => find(&self.beacon, *round),
             TkdIdentityScope::AccountPrivate { .. }
             | TkdIdentityScope::AppStateGuarded { .. }
-            | TkdIdentityScope::VerifiedDomain { .. } => self.identity,
+            | TkdIdentityScope::VerifiedDomain { .. } => self
+                .sharded_identity
+                .iter()
+                .rev()
+                .find_map(|(&(bits, sid), &k)| {
+                    (tkd_shard_for_scope(scope, bits) == Ok(sid)).then_some(k)
+                })
+                .or(self.identity),
         }
         .ok_or("MASTER_NOT_READY")?;
         self.for_extraction(key, scope)

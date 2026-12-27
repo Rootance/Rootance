@@ -90,7 +90,7 @@ pub use crate::state_delta::{
     ExternalBlockCommitments, GenesisStaticAnchor, GlobalEconomicsState, PersistedCertState,
     PublicTimelockKeyRecord, StateDelta, StateTree, StrongBeaconRecord, TimestampAnchorRecord, V8StateProof,
     TkdDirectoryEntry, TkdDirectorySummary, TkdMasterRecord, MAX_ACTIVE_TKD_MASTERS,
-    NS_BEACON, NS_BEACON_BUF,
+    MAX_TKD_DIRECTORY_MASTERS, NS_BEACON, NS_BEACON_BUF,
 };
 use crate::state_tree::TrackedMap;
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};

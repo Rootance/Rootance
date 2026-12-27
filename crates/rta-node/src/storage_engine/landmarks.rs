@@ -155,7 +155,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         self.check_not_poisoned()?;
         let threshold: u64 = match self.profile {
             StorageProfile::Production { .. } => 16_384,
-            StorageProfile::Simulation { .. } => 16,
+            StorageProfile::Simulation { .. }
+            | StorageProfile::SimulationTenBillionIndex { .. } => 16,
         };
         let bounds = self
             .landmark_journal

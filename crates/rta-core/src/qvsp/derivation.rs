@@ -213,8 +213,25 @@ impl<'a> AppDerivation<'a> {
             .ok_or("QVSP Q2 inactive")?;
         match registered {
             Some(r) => {
-                if r.purpose != Purpose::Identity || r.activated_height > height {
+                if !r.purpose.is_identity() || r.activated_height > height {
                     return Err("KEY_SCOPE_MISMATCH".into());
+                }
+                if let Purpose::IdentitySharded {
+                    shard_prefix_bits,
+                    shard_id,
+                } = r.purpose
+                {
+                    crate::pq_tkd::lifecycle::validate_tkd_shard_coordinate(
+                        shard_prefix_bits,
+                        shard_id,
+                    )?;
+                    let expected_shard = crate::pq_tkd::lifecycle::tkd_shard_for_ns_owner(
+                        &self.target.ns_owner,
+                        shard_prefix_bits,
+                    )?;
+                    if expected_shard != shard_id {
+                        return Err("TKD_SHARD_ROUTE_MISMATCH".into());
+                    }
                 }
                 match r.status {
                     MasterLifecycleStatus::Active => Ok(()),
