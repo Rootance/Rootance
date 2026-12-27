@@ -2,7 +2,7 @@
 
 Multi-host BFT consensus, post-quantum hybrid P2P networking, four-pillar Commonware `QMDB Current` / `MMB` / `Archive` storage (`RFC-002`), process-isolated daemon binaries (`rta-validator`, `rta-signer`, `rta-gateway`), `CH_MPC_OFFLINE` Profile P2 runtime, and deterministic `64 L1 + 13 L2` + `storage::faulty` torn-write Byzantine chaos simulator for **Rootance** (`github.com/Rootance/rootance`).
 
-Built on [Commonware](https://commonware.xyz) (`2026.11.0`, `simplex` BFT, `authenticated::lookup` P2P, `qmdb::current`, `mmb::full`, `archive::prunable` / `immutable`, `journal::contiguous::fixed`, `metadata`), `rta-core`, `rta-zk`, and `rta-mpc`.
+Built on [Commonware](https://commonware.xyz) (`2026.12.0`, `simplex` BFT, `authenticated::lookup` P2P, `qmdb::current`, `mmb::full`, `archive::prunable` / `immutable`, `journal::contiguous::fixed`, `metadata`), `rta-core`, `rta-zk`, and `rta-mpc`.
 
 > **Platform & Mainnet Notice**: `rta-node` targets Unix hosts (**Linux** and **macOS**) because `commonware-runtime` uses Unix positioned I/O (`FileExt` / `preadv2` / `io_uring`). **Do not deploy active pre-testnet baseline on mainnet or to hold real funds before external audits**—independent third-party cryptographic audits, multi-ASN domain validation, and certified FIPS 140-3 Level 3 HSM / CCADB compliance remain explicit mainnet gates ([RFC-001](../../docs/multi-node-architecture-rfc.md), [RFC-002](../../docs/storage-architecture-rfc.md)).
 

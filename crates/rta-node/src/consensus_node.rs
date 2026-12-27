@@ -43,7 +43,7 @@ use commonware_consensus::{
     Automaton, CertifiableAutomaton, Relay, Reporter,
 };
 use commonware_cryptography::{
-    certificate::{Scheme as _, Verifier as _},
+    certificate::{Roster as _, Verifier as _},
     sha256::Digest as Sha256Digest,
     Hasher as _, Sha256, Signer as _,
 };
@@ -55,7 +55,7 @@ use commonware_runtime::{
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{
     channel::{fallible::OneshotExt, oneshot},
-    NZU16, NZUsize, NonZeroDuration,
+    NZU16, NZU64, NZUsize, NonZeroDuration,
 };
 use fips204::ml_dsa_65;
 use futures::StreamExt as _;
@@ -2134,7 +2134,7 @@ impl ConsensusState {
 /// Commonware `simplex` `Automaton` + `CertifiableAutomaton` + `Relay` + `Reporter` for one QTN
 /// validator node.
 #[derive(Clone)]
-pub struct SimplexAutomaton<S: P2pSender<PublicKey = MlDsa65PublicKey>> {
+pub struct SimplexAutomaton<S: P2pSender<Name = MlDsa65PublicKey>> {
     pub state: Arc<Mutex<ConsensusState>>,
     backfill_sender: Arc<Mutex<S>>,
     archive: Option<ArchiveSender>,
@@ -2197,14 +2197,14 @@ pub fn start_simplex_engine_with_strategy<E, ST, B, SV, RV, SC, RC, SR, RR, SB>(
 where
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     ST: Strategy,
-    B: Blocker<PublicKey = MlDsa65PublicKey>,
-    SV: P2pSender<PublicKey = MlDsa65PublicKey>,
-    RV: P2pReceiver<PublicKey = MlDsa65PublicKey>,
-    SC: P2pSender<PublicKey = MlDsa65PublicKey>,
-    RC: P2pReceiver<PublicKey = MlDsa65PublicKey>,
-    SR: P2pSender<PublicKey = MlDsa65PublicKey>,
-    RR: P2pReceiver<PublicKey = MlDsa65PublicKey>,
-    SB: P2pSender<PublicKey = MlDsa65PublicKey>,
+    B: Blocker<Name = MlDsa65PublicKey>,
+    SV: P2pSender<Name = MlDsa65PublicKey>,
+    RV: P2pReceiver<Name = MlDsa65PublicKey>,
+    SC: P2pSender<Name = MlDsa65PublicKey>,
+    RC: P2pReceiver<Name = MlDsa65PublicKey>,
+    SR: P2pSender<Name = MlDsa65PublicKey>,
+    RR: P2pReceiver<Name = MlDsa65PublicKey>,
+    SB: P2pSender<Name = MlDsa65PublicKey>,
 {
     let automaton = automaton
         .with_background(context.child("automaton"))
@@ -2223,12 +2223,17 @@ where
         mailbox_size: NZUsize!(1024),
         epoch: Epoch::new(timing.epoch),
         floor: simplex::Floor::Genesis(genesis_digest),
+        // Bound startup peak memory for 43-of-64 ML-DSA-65 certificates (~142 KiB each):
+        // 16 views/section keeps per-section replay buffers under ~5 MiB while reducing file count 16x.
+        views_per_section: NZU64!(16),
         replay_buffer: NZUsize!(256 * 1024),
         write_buffer: NZUsize!(256 * 1024),
         page_cache,
-        leader_timeout: timing.leader_timeout,
+        leader_timeout: NonZeroDuration::new(timing.leader_timeout)
+            .expect("leader_timeout must be non-zero"),
         certification_timeout: timing.certification_timeout,
-        timeout_retry: timing.timeout_retry,
+        timeout_retry: NonZeroDuration::new(timing.timeout_retry)
+            .expect("timeout_retry must be non-zero"),
         view_retention: ViewDelta::new(timing.view_retention),
         skip: SkipPolicy::Enabled {
             timeout: timing.skip_timeout,
@@ -2261,14 +2266,14 @@ pub fn start_simplex_engine<E, B, SV, RV, SC, RC, SR, RR, SB>(
 ) -> Handle<()>
 where
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
-    B: Blocker<PublicKey = MlDsa65PublicKey>,
-    SV: P2pSender<PublicKey = MlDsa65PublicKey>,
-    RV: P2pReceiver<PublicKey = MlDsa65PublicKey>,
-    SC: P2pSender<PublicKey = MlDsa65PublicKey>,
-    RC: P2pReceiver<PublicKey = MlDsa65PublicKey>,
-    SR: P2pSender<PublicKey = MlDsa65PublicKey>,
-    RR: P2pReceiver<PublicKey = MlDsa65PublicKey>,
-    SB: P2pSender<PublicKey = MlDsa65PublicKey>,
+    B: Blocker<Name = MlDsa65PublicKey>,
+    SV: P2pSender<Name = MlDsa65PublicKey>,
+    RV: P2pReceiver<Name = MlDsa65PublicKey>,
+    SC: P2pSender<Name = MlDsa65PublicKey>,
+    RC: P2pReceiver<Name = MlDsa65PublicKey>,
+    SR: P2pSender<Name = MlDsa65PublicKey>,
+    RR: P2pReceiver<Name = MlDsa65PublicKey>,
+    SB: P2pSender<Name = MlDsa65PublicKey>,
 {
     let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(256));
     start_simplex_engine_with_strategy(

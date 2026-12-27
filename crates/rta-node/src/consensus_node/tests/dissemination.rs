@@ -278,7 +278,7 @@ fn requested_batch_is_kept_but_forged_transactions_are_not_indexed() {
 struct Addressed(Vec<MlDsa65PublicKey>);
 
 impl LimitedSender for Addressed {
-    type PublicKey = MlDsa65PublicKey;
+    type Name = MlDsa65PublicKey;
     type Checked<'a> = Addressed;
 
     fn check(
@@ -287,6 +287,13 @@ impl LimitedSender for Addressed {
     ) -> Result<Addressed, std::time::SystemTime> {
         Ok(match recipients {
             Recipients::All => self.clone(),
+            Recipients::AllBut(excluded) => Addressed(
+                self.0
+                    .iter()
+                    .filter(|pk| **pk != excluded)
+                    .cloned()
+                    .collect(),
+            ),
             Recipients::Some(pks) => Addressed(pks),
             Recipients::One(pk) => Addressed(vec![pk]),
         })
@@ -294,7 +301,7 @@ impl LimitedSender for Addressed {
 }
 
 impl CheckedSender for Addressed {
-    type PublicKey = MlDsa65PublicKey;
+    type Name = MlDsa65PublicKey;
 
     fn recipients(&self) -> Vec<MlDsa65PublicKey> {
         self.0.clone()
@@ -601,8 +608,9 @@ fn followers_keep_leader_leftovers_under_full_mempool_and_repackaged_primary_txs
         };
         let proposed_digest = leader_auto.propose(ctx.clone()).await.await.unwrap();
         let verified = follower_auto.verify(ctx, proposed_digest).await;
-        // Assemble immediately on arrival (< 40 ms < 50 ms fetch grace), with 0 pull round-trips!
-        context.sleep(Duration::from_millis(35)).await;
+        // Assemble on arrival (or first 25 ms grace poll) with 0 pull round-trips
+        // (< 15 ms link + 50 ms fetch grace = 65 ms before any pull wave could even be sent).
+        context.sleep(Duration::from_millis(50)).await;
         assert_eq!(
             futures::FutureExt::now_or_never(verified),
             Some(Ok(true)),

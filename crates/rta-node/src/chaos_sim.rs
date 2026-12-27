@@ -133,8 +133,8 @@ fn spawn_byzantine_equivocator<E, S, R>(
 ) -> Handle<()>
 where
     E: Spawner,
-    S: P2pSender<PublicKey = MlDsa65PublicKey>,
-    R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+    S: P2pSender<Name = MlDsa65PublicKey>,
+    R: P2pReceiver<Name = MlDsa65PublicKey>,
 {
     context.spawn(move |_| async move {
         let mut equivocated_views = std::collections::BTreeSet::new();

@@ -1,4 +1,4 @@
-//! Clean-Slate Four-Pillar Storage Engine on Commonware `2026.11.0` (`RFC-002`).
+//! Clean-Slate Four-Pillar Storage Engine on Commonware `2026.12.0` (`RFC-002`).
 //!
 //! Generic over any Commonware storage runtime `E: commonware_storage::Context + Spawner + Supervisor`
 //! and parallelization strategy `S: commonware_parallel::Strategy` (`commonware_parallel::Rayon`
@@ -69,7 +69,7 @@ use commonware_storage::{
 };
 use commonware_utils::{
     sequence::{prefixed_u64::U64, FixedBytes},
-    NZU16, NZU64, NZUsize,
+    NZU16, NZU32, NZU64, NZU8, NZUsize,
 };
 use futures::{pin_mut, StreamExt};
 use rta_core::{
@@ -357,7 +357,7 @@ pub type StateExclusionProof = ExclusionProof<
 type QmdbBatchArc<S> = Arc<
     QmdbMerkleizedBatch<
         mmb::Family,
-        Sha256Digest,
+        Sha256,
         OrderedUpdate<FixedBytes<32>, VariableEncoding<Vec<u8>>>,
         GRAFT_CHUNK_BYTES,
         S,

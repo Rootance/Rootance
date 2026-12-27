@@ -465,11 +465,13 @@ fn run_batch_handover(case: HandoverCase) {
             return;
         }
         if case == HandoverCase::SyncFailure {
-            let faults = ctx.storage_fault_config();
+            let storage = ctx.storage();
             BEFORE_UNLINK_MARKER_SYNC.with(|hook| {
                 hook.replace(Some(Box::new(move || {
-                    *faults.write() = commonware_runtime::deterministic::FaultConfig::default()
-                        .sync(commonware_utils::probability!(1.0));
+                    storage.set_config(
+                        commonware_runtime::deterministic::FaultConfig::default()
+                            .sync(commonware_utils::probability!(1.0)),
+                    );
                 })));
             });
         }
@@ -485,7 +487,8 @@ fn run_batch_handover(case: HandoverCase) {
                 .contains("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED"));
             assert_eq!(v.data.epoch, 2);
             assert!(v.is_poisoned());
-            *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+            ctx.storage()
+                .set_config(deterministic::FaultConfig::default());
             drop(v);
             let reopened = IsolatedSignerVault::open_with_rounds(
                 ctx.child("reopen_after_sync"),

@@ -1240,8 +1240,8 @@ pub fn spawn_micro_batch_actor<E, S, R>(
 ) -> Handle<()>
 where
     E: Spawner + Clock + Supervisor,
-    S: P2pSender<PublicKey = MlDsa65PublicKey>,
-    R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+    S: P2pSender<Name = MlDsa65PublicKey>,
+    R: P2pReceiver<Name = MlDsa65PublicKey>,
 {
     let (outbox_tx, mut outbox_rx) = futures::channel::mpsc::unbounded::<BatchMessage>();
     let (batch_store, auth_handle, template, scheme, view_cursor, participants, my_idx_opt) = {

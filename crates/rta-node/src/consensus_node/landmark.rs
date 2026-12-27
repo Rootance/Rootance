@@ -93,8 +93,8 @@ pub fn spawn_landmark_wots_actor<E, S, R>(
 ) -> Handle<()>
 where
     E: Spawner + Clock + commonware_runtime::Metrics,
-    S: P2pSender<PublicKey = MlDsa65PublicKey>,
-    R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+    S: P2pSender<Name = MlDsa65PublicKey>,
+    R: P2pReceiver<Name = MlDsa65PublicKey>,
 {
     let (mut lm_rx, mut cfg_rx, initial_participants) = {
         let mut st = state.lock().unwrap();

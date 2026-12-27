@@ -33,8 +33,8 @@ impl<S> CertificateGossip<S> {
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> LimitedSender for CertificateGossip<S> {
-    type PublicKey = MlDsa65PublicKey;
+impl<S: P2pSender<Name = MlDsa65PublicKey>> LimitedSender for CertificateGossip<S> {
+    type Name = MlDsa65PublicKey;
     type Checked<'a> = S::Checked<'a>;
 
     fn check(

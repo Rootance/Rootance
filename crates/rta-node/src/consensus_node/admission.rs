@@ -285,7 +285,7 @@ impl ConsensusState {
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
+impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
     /// Fetches the block that `digest` is waiting for, unless it arrives by itself within `grace`.
     ///
     /// Asks `holder` first and a few other peers later: every answer is a whole block, so asking

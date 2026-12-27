@@ -431,7 +431,7 @@ fn multi_master_unsynced_tail_cannot_release_a_slot_or_erase_another_binding() {
             (*f, b.clone(), *tail)
         });
     deterministic::Runner::from(snapshot).start(|ctx| async move {
-        *ctx.storage_fault_config().write() = FaultConfig::default();
+        ctx.storage().set_config(FaultConfig::default());
         let mut v =
             IsolatedSignerVault::open_with_rounds(ctx.child("reader"), "torn", b"pass", 50)
                 .await

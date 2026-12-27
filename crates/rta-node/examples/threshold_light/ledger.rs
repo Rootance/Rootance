@@ -6,7 +6,11 @@ use commonware_consensus::{
     simplex::types::{Proposal, Subject},
     types::{Epoch, Round, View},
 };
-use commonware_cryptography::{certificate::Scheme as _, sha256::Digest, Signer as _};
+use commonware_cryptography::{
+    certificate::{Attester as _, Signer as _},
+    sha256::Digest,
+    Signer as _,
+};
 use commonware_parallel::Sequential;
 use commonware_utils::{iter::NonEmpty, ordered::Set, TryCollect};
 use rta_core::{

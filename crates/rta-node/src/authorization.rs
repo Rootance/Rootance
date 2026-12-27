@@ -10,7 +10,7 @@ use crate::{
 };
 use cbor2::Cbor;
 use commonware_cryptography::{
-    certificate::Scheme as _, sha256::Digest as Sha256Digest, Verifier as _,
+    certificate::Roster as _, sha256::Digest as Sha256Digest, Verifier as _,
 };
 use rta_core::{
     chain_kernel::{bft_quorum, QueuedThresholdSyscall, ThresholdSyscallReceipt},

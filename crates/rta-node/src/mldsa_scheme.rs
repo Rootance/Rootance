@@ -19,14 +19,17 @@ use commonware_codec::{
 use commonware_consensus::{
     simplex::{
         scheme::Namespace as SimplexNamespace,
-        types::{Activity, Attributable, Finalize, Notarize, Nullify, Subject as SimplexSubject},
+        types::{Activity, Finalize, Notarize, Nullify, Subject as SimplexSubject},
     },
+    types::Attributable,
     Epochable, Viewable,
 };
 use commonware_cryptography::{
     certificate::{
-        AssemblyError, Attestation, Membership, Namespace as CertificateNamespace,
-        Scheme as CertificateScheme, Signers, Subject as CertificateSubject, Verification,
+        AssemblyError, Attestation, Attester as CertificateAttester, Membership,
+        Namespace as CertificateNamespace, Roster as CertificateRoster,
+        Signer as CertificateSigner, Signers, Subject as CertificateSubject,
+        UnboundedCodec as CertificateUnboundedCodec, Verification,
         Verifier as CertificateVerifier,
     },
     Digest, PrivateKey as CwPrivateKey, PublicKey as CwPublicKey, Signature as CwSignature,
@@ -495,7 +498,6 @@ impl MlDsa65SimplexScheme {
 impl CertificateVerifier for MlDsa65SimplexScheme {
     type Subject<'a, D: Digest> = SimplexSubject<'a, D>;
     type Faults = N3f1;
-    type PublicKey = MlDsa65PublicKey;
     type Certificate = MlDsa65Certificate;
 
     fn verify_certificate<R, D>(
@@ -512,27 +514,20 @@ impl CertificateVerifier for MlDsa65SimplexScheme {
         self.verify_cert_inner(subject, certificate, strategy)
     }
 
-    fn verify_certificates<'a, R, D, I>(
+    fn verify_certificates<'a, R, D>(
         &self,
         _rng: &mut R,
-        certificates: NonEmpty<I>,
+        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
-    ) -> bool
+    ) -> Vec<bool>
     where
         R: CryptoRng,
         D: Digest,
-        I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
     {
-        for (subject, cert) in certificates {
-            if !self.verify_cert_inner(subject, cert, strategy) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn is_batchable() -> bool {
-        false
+        certificates
+            .iter()
+            .map(|(subject, cert)| self.verify_cert_inner(subject.clone(), cert, strategy))
+            .collect()
     }
 
     fn max_certificate_size(participants: u32) -> usize {
@@ -543,14 +538,16 @@ impl CertificateVerifier for MlDsa65SimplexScheme {
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
         self.participants.len()
     }
+}
 
+impl CertificateUnboundedCodec for MlDsa65SimplexScheme {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         u32::MAX as usize
     }
 }
 
-impl CertificateScheme for MlDsa65SimplexScheme {
-    type Signature = MlDsa65Signature;
+impl CertificateRoster for MlDsa65SimplexScheme {
+    type Name = MlDsa65PublicKey;
 
     fn me(&self) -> Option<Membership> {
         self.signer
@@ -559,18 +556,13 @@ impl CertificateScheme for MlDsa65SimplexScheme {
             .or(self.member.map(Membership::Member))
     }
 
-    fn participants(&self) -> &Set<Self::PublicKey> {
+    fn participants(&self) -> &Set<Self::Name> {
         &self.participants
     }
+}
 
-    fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
-        let (index, sk) = self.signer.as_ref()?;
-        let sig = sk.sign_deterministic(subject.namespace(&self.namespace), &subject.message());
-        Some(Attestation {
-            signer: *index,
-            signature: sig.into(),
-        })
-    }
+impl CertificateAttester for MlDsa65SimplexScheme {
+    type Signature = MlDsa65Signature;
 
     fn verify_attestation<R, D>(
         &self,
@@ -603,7 +595,6 @@ impl CertificateScheme for MlDsa65SimplexScheme {
         R: CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: Send,
     {
         let namespace = subject.namespace(&self.namespace);
         let message = subject.message();
@@ -644,9 +635,8 @@ impl CertificateScheme for MlDsa65SimplexScheme {
         R: CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: ExactSizeIterator + Send,
+        I::IntoIter: ExactSizeIterator,
         J: IntoIterator<Item = &'a Attestation<Self>>,
-        J::IntoIter: Send,
     {
         commonware_cryptography::certificate::verify_then_assemble(
             self, rng, subject, pending, verified, strategy,
@@ -659,7 +649,7 @@ impl CertificateScheme for MlDsa65SimplexScheme {
         _strategy: &impl Strategy,
     ) -> Result<Self::Certificate, AssemblyError>
     where
-        I: Iterator<Item = Attestation<Self>> + Send,
+        I: Iterator<Item = Attestation<Self>>,
     {
         let mut entries = Vec::new();
         for Attestation { signer, signature } in attestations {
@@ -690,6 +680,21 @@ impl CertificateScheme for MlDsa65SimplexScheme {
 
     fn is_attributable() -> bool {
         true
+    }
+
+    fn is_batchable() -> bool {
+        false
+    }
+}
+
+impl CertificateSigner for MlDsa65SimplexScheme {
+    fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
+        let (index, sk) = self.signer.as_ref()?;
+        let sig = sk.sign_deterministic(subject.namespace(&self.namespace), &subject.message());
+        Some(Attestation {
+            signer: *index,
+            signature: sig.into(),
+        })
     }
 }
 

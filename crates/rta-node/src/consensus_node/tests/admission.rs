@@ -385,7 +385,7 @@ fn earlier_deferred_finalization_stays_awaited_when_newer_view_finalizes() {
             certificate: cert2,
         };
         automaton.report(Activity::Finalization(fin1));
-        context.sleep(Duration::from_millis(120)).await;
+        context.sleep(Duration::from_millis(150)).await;
         assert_eq!(peers.requests(leader1), [d1]);
         automaton.report(Activity::Finalization(fin2));
 

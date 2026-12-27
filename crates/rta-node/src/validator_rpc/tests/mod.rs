@@ -14,7 +14,9 @@ use commonware_consensus::{
     types::{Epoch, Round, View},
 };
 use commonware_cryptography::{
-    certificate::Scheme as _, sha256::Digest as Sha256Digest, Signer as _,
+    certificate::{Attester as _, Signer as _},
+    sha256::Digest as Sha256Digest,
+    Signer as _,
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};

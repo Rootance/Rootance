@@ -267,6 +267,7 @@ fn finalization_certificate(
     block: &SimplexBlock,
     digest: Sha256Digest,
 ) -> MlDsa65Certificate {
+    use commonware_cryptography::certificate::{Attester as _, Signer as _};
     let round = Round::new(Epoch::new(block.epoch), View::new(block.view));
     let proposal = Proposal::new(round, View::new(block.parent_view), digest);
     let votes: Vec<_> = schemes[..3]

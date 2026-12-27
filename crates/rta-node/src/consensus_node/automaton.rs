@@ -6,7 +6,7 @@ use super::*;
 /// lost to a finalized one and no longer matters.
 const STORAGE_ERROR: &str = "storage: ";
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
+impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
     pub fn new(
         state: Arc<Mutex<ConsensusState>>,
         backfill_sender: S,
@@ -831,7 +831,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<S> {
+impl<S: P2pSender<Name = MlDsa65PublicKey>> Automaton for SimplexAutomaton<S> {
     type Context = SimplexContext<Sha256Digest, MlDsa65PublicKey>;
     type Digest = Sha256Digest;
 
@@ -856,7 +856,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Automaton for SimplexAutomaton<
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
+impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
     /// Runs `work` as its own task when [`Self::with_background`] is set, or to completion.
     async fn run(&self, work: impl Future<Output = ()> + Send + 'static) {
         match &self.background {
@@ -1210,7 +1210,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> SimplexAutomaton<S> {
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for SimplexAutomaton<S> {
+impl<S: P2pSender<Name = MlDsa65PublicKey>> CertifiableAutomaton for SimplexAutomaton<S> {
     async fn certify(&mut self, round: Round, payload: Self::Digest) -> oneshot::Receiver<bool> {
         let (tx, rx) = oneshot::channel();
         let this = self.clone();
@@ -1220,9 +1220,9 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> CertifiableAutomaton for Simple
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for SimplexAutomaton<S> {
+impl<S: P2pSender<Name = MlDsa65PublicKey>> Relay for SimplexAutomaton<S> {
     type Digest = Sha256Digest;
-    type PublicKey = MlDsa65PublicKey;
+    type Name = MlDsa65PublicKey;
     type Plan = Plan<MlDsa65PublicKey>;
 
     fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback {
@@ -1246,7 +1246,7 @@ impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Relay for SimplexAutomaton<S> {
     }
 }
 
-impl<S: P2pSender<PublicKey = MlDsa65PublicKey>> Reporter for SimplexAutomaton<S> {
+impl<S: P2pSender<Name = MlDsa65PublicKey>> Reporter for SimplexAutomaton<S> {
     type Activity = Activity<MlDsa65SimplexScheme, Sha256Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {

@@ -502,7 +502,7 @@ fn signer_vault_survives_faulty_torn_writes_and_crash_recovery_with_zero_nonce_r
     // Run 2: recover after torn-write crash, assert EVERY synced nonce tombstone & rotated epoch
     // share survived intact with zero nonce reuse, and continue appending new frames cleanly!
     deterministic::Runner::from(ckpt1).start(|context| async move {
-        *context.storage_fault_config().write() = FaultConfig::default();
+        context.storage().set_config(FaultConfig::default());
         let mut vault = IsolatedSignerVault::open_with_rounds(
             context.child("v2"),
             "faulty-signer-7",
@@ -632,11 +632,13 @@ fn signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_wri
         vault.consume_bundle(1).await.unwrap();
 
         // Inject 100% write failures so the next WAL sync MUST fail cleanly without panicking.
-        *context.storage_fault_config().write() = FaultConfig::default().write(WriteConfig {
-            failure_rate: probability!(1.0),
-            retention_rate: probability!(0.0),
-            mode: PartialWriteMode::Subset,
-        });
+        context
+            .storage()
+            .set_config(FaultConfig::default().write(WriteConfig {
+                failure_rate: probability!(1.0),
+                retention_rate: probability!(0.0),
+                mode: PartialWriteMode::Subset,
+            }));
         let mut hit_err = false;
         for b in 2..=10u64 {
             if let Err(e) = vault.consume_bundle(b).await {
@@ -659,7 +661,7 @@ fn signer_vault_refuses_overwrite_supports_independent_sub_slots_and_handles_wri
 
     // Clear faults and reopen cleanly: durable bundle 1 survived!
     deterministic::Runner::from(ckpt).start(|context| async move {
-        *context.storage_fault_config().write() = FaultConfig::default();
+        context.storage().set_config(FaultConfig::default());
         let mut recovered = IsolatedSignerVault::open_with_rounds(
             context.child("vf_recover"),
             "signer-io-err",

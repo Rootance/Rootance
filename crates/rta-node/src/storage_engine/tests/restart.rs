@@ -674,7 +674,8 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         }
         assert_eq!(third.landmark_journal_len(), 132);
         assert!(third.compact_landmark_journal_if_needed().await.unwrap());
-        assert_eq!(third.landmark_journal_len(), 5);
+        // Exact live pruning (`commonware-storage` >= 2026.12.0) hides pruned dead frames immediately.
+        assert_eq!(third.landmark_journal_len(), 2);
         assert_eq!(third.landmarks_list().await, vec![landmark(1), landmark(2)]);
         assert_eq!(third.covering_landmark(1, 0), Some(1));
         assert_eq!(third.covering_landmark(2, 0), None);

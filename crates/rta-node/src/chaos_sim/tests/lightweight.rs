@@ -1067,7 +1067,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         });
 
     deterministic::Runner::from(ckpt).start(|context| {
-        *context.storage_fault_config().write() = FaultConfig::default();
+        context.storage().set_config(FaultConfig::default());
         let sim_template = sim_template.clone();
         async move {
             let reopened = StorageEngine::open(

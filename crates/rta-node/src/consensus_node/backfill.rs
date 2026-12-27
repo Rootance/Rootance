@@ -73,8 +73,8 @@ pub fn spawn_backfill_actor<E, S, R>(
 ) -> Handle<()>
 where
     E: Spawner + Clock + Supervisor,
-    S: P2pSender<PublicKey = MlDsa65PublicKey>,
-    R: P2pReceiver<PublicKey = MlDsa65PublicKey>,
+    S: P2pSender<Name = MlDsa65PublicKey>,
+    R: P2pReceiver<Name = MlDsa65PublicKey>,
 {
     let automaton = automaton.with_background(context.child("fetch"));
     let in_flight_sync_peers: Arc<Mutex<BTreeSet<MlDsa65PublicKey>>> =

@@ -132,7 +132,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             },
             grafted_metadata_partition: format!("{partition_prefix}-state-grafted-meta"),
             translator: EightCap,
-            init_cache: Some(NZUsize!(8_192)),
             init_buffer: init_buf,
             init_concurrency,
         };
@@ -640,8 +639,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             ArchiveMode::FullImmutable => {
                 let (freezer_table_initial_size, freezer_table_resize_chunk_size, freezer_value_target_size) =
                     match profile {
-                        StorageProfile::Production { .. } => (65_536, 8_192, 64 * 1024 * 1024),
-                        StorageProfile::Simulation { .. } => (1_024, 256, 1024 * 1024),
+                        StorageProfile::Production { .. } => {
+                            (65_536, NZU32!(8_192), 64 * 1024 * 1024)
+                        }
+                        StorageProfile::Simulation { .. } => (1_024, NZU32!(256), 1024 * 1024),
                     };
                 let arch = ImmutableArchive::init(
                     context.child("block_archive"),
@@ -649,7 +650,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         metadata_partition: format!("{partition_prefix}-imm-archive-meta"),
                         freezer_table_partition: format!("{partition_prefix}-imm-freezer-table"),
                         freezer_table_initial_size,
-                        freezer_table_resize_frequency: 4,
+                        freezer_table_resize_frequency: NZU8!(4),
                         freezer_table_resize_chunk_size,
                         freezer_key_partition: format!("{partition_prefix}-imm-freezer-key"),
                         freezer_key_page_cache: page_cache.clone(),

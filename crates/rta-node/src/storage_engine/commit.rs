@@ -44,7 +44,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             let f = parent.post_header_log_frontier;
             (
-                parent.qmdb_batch.new_batch::<Sha256>(),
+                parent.qmdb_batch.new_batch(),
                 parent.post_mtc_frontier,
                 parent.post_ct_journal_ordinals,
                 f,

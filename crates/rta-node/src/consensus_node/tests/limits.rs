@@ -273,18 +273,20 @@ fn storage_failure_stops_the_validator_and_a_restart_continues() {
         assert!(height(archive.clone()).await.is_some());
         assert!(futures::FutureExt::now_or_never(&mut stopped).is_none());
 
-        *context.storage_fault_config().write() = FaultConfig::default().write(WriteConfig {
-            failure_rate: probability!(1.0),
-            retention_rate: probability!(0.0),
-            mode: PartialWriteMode::Subset,
-        });
+        context
+            .storage()
+            .set_config(FaultConfig::default().write(WriteConfig {
+                failure_rate: probability!(1.0),
+                retention_rate: probability!(0.0),
+                mode: PartialWriteMode::Subset,
+            }));
         archive
             .unbounded_send(ArchiveRequest::Commit(Box::new(entry), Box::new(delta)))
             .unwrap();
         assert_eq!(stopped.await, "storage");
         assert!(height(archive).await.is_none());
 
-        *context.storage_fault_config().write() = FaultConfig::default();
+        context.storage().set_config(FaultConfig::default());
         let node = context.child("restarted");
         let (mut state, mut store) =
             open_node(node, "failing", &template, schemes[0].clone()).await;

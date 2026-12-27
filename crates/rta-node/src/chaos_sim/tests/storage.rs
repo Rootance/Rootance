@@ -309,11 +309,11 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
     // =========================================================================
     let (b4_expected_root, ckpt2) =
         deterministic::Runner::from(ckpt1).start_and_recover(|context| {
-            context.storage_fault_config().write().write_rate = Some(WriteConfig {
+            context.storage().set_write_faults(Some(WriteConfig {
                 failure_rate: probability!(0.0),
                 retention_rate: probability!(0.4),
                 mode: PartialWriteMode::Subset,
-            });
+            }));
             let template = template.clone();
             let cert_serial = cert_serial.clone();
             let mtc_entry_tls = mtc_entry_tls.clone();
@@ -524,7 +524,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
     // alignment across all 4 pillars at Height #4 + KeyValueProof & ExclusionProof!
     // =========================================================================
     deterministic::Runner::from(ckpt2).start(|context| {
-        *context.storage_fault_config().write() = FaultConfig::default();
+        context.storage().set_config(FaultConfig::default());
         let template = template.clone();
         async move {
             let store = StorageEngine::open(
@@ -705,12 +705,13 @@ fn four_pillar_storage_survives_nonzero_write_failure_rate_without_panicking() {
                 )
                 .unwrap();
             let (blk2, delta2) = chain.finalize_prepared_simplex_block(prep2, None).unwrap();
-            *context.storage_fault_config().write() =
-                FaultConfig::default().write(WriteConfig {
+            context
+                .storage()
+                .set_config(FaultConfig::default().write(WriteConfig {
                     failure_rate: probability!(1.0),
                     retention_rate: probability!(0.0),
                     mode: PartialWriteMode::Subset,
-                });
+                }));
             let err = store
                 .commit_block(
                     FinalizedBlockArchive {
@@ -741,7 +742,7 @@ fn four_pillar_storage_survives_nonzero_write_failure_rate_without_panicking() {
 
     // Clear faults and reopen cleanly: durable Block #1 survived intact!
     deterministic::Runner::from(ckpt).start(|context| {
-        *context.storage_fault_config().write() = FaultConfig::default();
+        context.storage().set_config(FaultConfig::default());
         let template = template.clone();
         async move {
             let reopened = StorageEngine::open(

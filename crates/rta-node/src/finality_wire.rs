@@ -8,7 +8,7 @@ use crate::{
 };
 use cbor2::Cbor;
 use commonware_codec::{Decode, Encode};
-use commonware_cryptography::{certificate::Scheme as _, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{certificate::Roster as _, sha256::Digest as Sha256Digest};
 use rta_core::{
     block::{FinalizedBlockSummary, FinalizedPublicBlock, ServiceStakedPosSeal},
     chain_kernel::ThresholdSyscallReceipt,
