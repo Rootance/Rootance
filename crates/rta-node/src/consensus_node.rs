@@ -2,7 +2,7 @@
 //! (`RFC-001` §4.1).
 //!
 //! - Uses [`MlDsa65SimplexScheme`] (attributable independent FIPS 204 `ML-DSA-65` signatures)
-//!   under the `N3f1` fault model (`43-of-64` quorum on QTN's 64-validator L1 committee).
+//!   under the `N3f1` fault model (`43-of-64` quorum on RTA's 64-validator L1 committee).
 //! - Wires [`SimplexAutomaton`] as Commonware's `Automaton`, `CertifiableAutomaton`, `Relay`,
 //!   and `Reporter`:
 //!   - `propose(context)` executes queued mempool transactions deterministically via
@@ -388,7 +388,7 @@ impl GenesisTemplate {
         validator_accounts: BTreeMap<MlDsa65PublicKey, AccountId>,
     ) -> Self {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
-        let (ica_transcript, _) = run_distributed_keygen("qtn-simplex-ica", 2, 3, &mut rng);
+        let (ica_transcript, _) = run_distributed_keygen("rta-simplex-ica", 2, 3, &mut rng);
         let ica_transcript = Arc::new(ica_transcript);
         let prf = setup_pairwise_prf_network(3, &mut rng);
         let (tkd_mpk, _) = run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng)
@@ -417,7 +417,7 @@ impl GenesisTemplate {
     /// `pending_system_ops` so genesis state setup is baked into height 0 rather than re-emitted
     /// inside block #1.
     pub fn set_genesis_state_from_chain(&mut self, chain: &mut Chain) {
-        chain.pending_system_ops.clear();
+        chain.clear_genesis_system_ops();
         self.genesis_snapshot = chain.export_ledger_snapshot();
     }
 
@@ -494,7 +494,7 @@ impl GenesisTemplate {
             return Sha256Digest::from(t.digest);
         }
         Sha256::hash(&[
-            b"QTN-SIMPLEX-GENESIS-V1|",
+            b"RTA-SIMPLEX-GENESIS-V1|",
             self.chain_id.as_bytes(),
             self.genesis_snapshot.last_block_header_hash.as_ref(),
         ])
@@ -637,7 +637,7 @@ impl SimplexBlock {
     }
 
     /// Deterministic SHA-256 commitment used as the Commonware `simplex` voting payload digest:
-    /// signs `SimplexHeader::simplex_digest()` (`"QTN-SIMPLEX-HEADER|" || cbor`, `RFC-004` §3.2).
+    /// signs `SimplexHeader::simplex_digest()` (`"RTA-SIMPLEX-HEADER|" || cbor`, `RFC-004` §3.2).
     pub fn digest(&self) -> Sha256Digest {
         Sha256Digest::from(self.effective_simplex_header().simplex_digest())
     }
@@ -1104,7 +1104,7 @@ pub struct ConsensusStatusSummary {
     pub beacon_window_slots: u64,
     pub beacon_buffer_count: usize,
     pub proposal_lag_warnings_total: u64,
-    pub total_supply_uqtn: u64,
+    pub total_supply_urta: u64,
     pub total_gas_supply: u64,
     pub observed_equivocations: usize,
     pub last_storage_commit: Option<StorageCommitSummary>,
@@ -1742,7 +1742,7 @@ impl ConsensusState {
             proposal_lag_warnings_total: self
                 .proposal_lag_warnings_total
                 .load(std::sync::atomic::Ordering::Relaxed),
-            total_supply_uqtn: self.canonical_chain.total_liquid_and_locked_supply_uqtn,
+            total_supply_urta: self.canonical_chain.total_liquid_and_locked_supply_urta,
             total_gas_supply: self.canonical_chain.total_gas_supply,
             observed_equivocations: self.equivocations.len(),
             last_storage_commit: self.last_storage_commit.clone(),
@@ -1779,7 +1779,7 @@ impl ConsensusState {
     }
 
     /// Attaches a monotonic wall-clock source (unix ms) for proposal timestamp selection and live
-    /// `+5s` (`MAX_FUTURE_CLOCK_SKEW_MS`) future-skew vote gating (`QTN-BFT-CLOCK-BEACON-V1` §2.1).
+    /// `+5s` (`MAX_FUTURE_CLOCK_SKEW_MS`) future-skew vote gating (`RTA-BFT-CLOCK-BEACON-V1` §2.1).
     pub fn set_wall_clock(&mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
         self.wall_clock_ms = Some(Arc::new(clock));
     }
@@ -2043,7 +2043,7 @@ impl ConsensusState {
     /// stateless-seed `RANDAO` (`r_k`, `C_{k+1}`) and set `block_entropy = fast_beacon_h`.
     fn fallback_proposal_entropy(&self, epoch: u64, view: u64, parent: &Sha256Digest) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-SIMPLEX-ENTROPY-V2|");
+        h.update(b"RTA-SIMPLEX-ENTROPY-V2|");
         h.update(*self.randao_master_seed);
         h.update(epoch.to_be_bytes());
         h.update(view.to_be_bytes());
@@ -2135,7 +2135,7 @@ impl ConsensusState {
 
 }
 
-/// Commonware `simplex` `Automaton` + `CertifiableAutomaton` + `Relay` + `Reporter` for one QTN
+/// Commonware `simplex` `Automaton` + `CertifiableAutomaton` + `Relay` + `Reporter` for one RTA
 /// validator node.
 #[derive(Clone)]
 pub struct SimplexAutomaton<S: P2pSender<Name = MlDsa65PublicKey>> {
@@ -2154,7 +2154,7 @@ pub struct SimplexAutomaton<S: P2pSender<Name = MlDsa65PublicKey>> {
     announced: Arc<Mutex<Option<Sha256Digest>>>,
 }
 
-/// Tuning parameters for a QTN Commonware `simplex` L1 validator engine.
+/// Tuning parameters for a RTA Commonware `simplex` L1 validator engine.
 #[derive(Clone, Debug)]
 pub struct SimplexTimingConfig {
     pub epoch: u64,
@@ -2167,7 +2167,7 @@ pub struct SimplexTimingConfig {
 }
 
 impl Default for SimplexTimingConfig {
-    /// Production defaults matching QTN's `2.0 s` slot budget (`RFC-001` §4.1).
+    /// Production defaults matching RTA's `2.0 s` slot budget (`RFC-001` §4.1).
     fn default() -> Self {
         Self {
             epoch: 0,

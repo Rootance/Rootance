@@ -1,6 +1,6 @@
 //! Hardware-accelerated carry-less multiplication in `GF(2^128) = F_2[u]/(u^128 + u^7 + u^2 + u + 1)`
 //! (`0x87`) and 128-way bit-sliced 24-bit unsigned comparators, adders, and popcount trees for
-//! online private FIPS 204 `ML-DSA-65` rejection evaluation (`QTN-REFACTOR-TSS-V3` §4.2).
+//! online private FIPS 204 `ML-DSA-65` rejection evaluation (`RTA-REFACTOR-TSS-V3` §4.2).
 //!
 //! - `aarch64`: Native `PMULL` (`core::arch::aarch64::vmull_p64`) via Karatsuba 3-mul + 2-shift XOR reduction.
 //! - `x86_64`: Native `PCLMULQDQ` (`core::arch::x86_64::_mm_clmulepi64_si128`) via Karatsuba 3-mul + 2-shift XOR reduction.

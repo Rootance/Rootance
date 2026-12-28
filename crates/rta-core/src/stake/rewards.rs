@@ -10,7 +10,7 @@ pub struct RewardCursor {
     #[cbor(key = 2)]
     pub fraction: u64,
     #[cbor(key = 3)]
-    pub earned_uqtn: u64,
+    pub earned_urta: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Cbor)]
@@ -20,7 +20,7 @@ pub struct F1Pool {
     #[cbor(key = 2)]
     pub division_remainder: u64,
     #[cbor(key = 3)]
-    pub outstanding_uqtn: u64,
+    pub outstanding_urta: u64,
     #[cbor(key = 4)]
     pub weight: u64,
     #[cbor(key = 5)]
@@ -34,7 +34,7 @@ fn split(n: u128) -> [u64; 2] {
 }
 
 impl F1Pool {
-    pub(super) fn change(&mut self, before: u64, after: u64) -> Result<(), String> {
+    pub(crate) fn change(&mut self, before: u64, after: u64) -> Result<(), String> {
         self.weight = add(sub(self.weight, before)?, after)?;
         self.holders = add(
             sub(self.holders, u64::from(before != 0))?,
@@ -42,6 +42,7 @@ impl F1Pool {
         )?;
         Ok(())
     }
+
     pub(crate) fn advance(&mut self, inflow: u64, carry: &mut u64) -> Result<(), String> {
         if self.weight == 0 {
             *carry = add(*carry, inflow)?;
@@ -49,17 +50,33 @@ impl F1Pool {
         }
         let release = (*carry).min(inflow.max(self.holders));
         let amount = add(inflow, release)?;
-        // division_remainder is denominated in 2^-64 uQTN and may be
-        // larger than the new denominator after a weight change.
+        // division_remainder is denominated in 2^-64 units and is strictly < 2^64.
         let numerator = ((amount as u128) << 64) | self.division_remainder as u128;
         let w = self.weight as u128;
         let index = join(self.index_x64)
             .checked_add(numerator / w)
             .ok_or("F1 index overflow")?;
-        self.outstanding_uqtn = add(self.outstanding_uqtn, amount)?;
+        self.outstanding_urta = add(self.outstanding_urta, amount)?;
         self.index_x64 = split(index);
         self.division_remainder = (numerator % w) as u64;
         *carry -= release;
+        Ok(())
+    }
+
+    /// Recycles a zero-stake account's sub-micro fractional remainder (`< 1` unit) back into
+    /// `division_remainder`, rolling any full `2^64` carry unit back into `carry` while keeping
+    /// `(outstanding << 64) == division_remainder + sum(holder_debts)` exact to 1 ULP.
+    pub(crate) fn recycle_fraction(&mut self, fraction: u64, carry: &mut u64) -> Result<(), String> {
+        if fraction == 0 {
+            return Ok(());
+        }
+        let sum = (self.division_remainder as u128) + (fraction as u128);
+        let recycled_whole = (sum >> 64) as u64;
+        self.division_remainder = sum as u64;
+        if recycled_whole > 0 {
+            self.outstanding_urta = sub(self.outstanding_urta, recycled_whole)?;
+            *carry = add(*carry, recycled_whole)?;
+        }
         Ok(())
     }
 }
@@ -69,7 +86,7 @@ impl RewardCursor {
         self == &Self::default()
     }
 
-    pub(super) fn settle(&mut self, pool: &F1Pool, weight: u64) -> Result<(), String> {
+    pub(crate) fn settle(&mut self, pool: &F1Pool, weight: u64) -> Result<(), String> {
         let delta = join(pool.index_x64)
             .checked_sub(join(self.paid_x64))
             .ok_or("F1 cursor ahead")?;
@@ -79,119 +96,140 @@ impl RewardCursor {
             whole.checked_mul(weight).ok_or("F1 credit overflow")?,
             (scaled >> 64) as u64,
         )?;
-        self.earned_uqtn = add(self.earned_uqtn, credit)?;
+        self.earned_urta = add(self.earned_urta, credit)?;
         self.fraction = scaled as u64;
         self.paid_x64 = pool.index_x64;
         Ok(())
     }
 }
-impl StakeSheet {
-    pub(super) fn settle(&mut self, h: &G0Header, w: [u64; 2]) -> Result<(), String> {
+
+impl AccountStakeState {
+    pub(crate) fn settle(&mut self, h: &StakeHeader, w: [u64; 2]) -> Result<(), String> {
         self.validator.settle(&h.validator, w[0])?;
         self.signer.settle(&h.signer, w[1])
     }
-    pub(crate) fn pending(
-        &self,
-        h: &G0Header,
-        role: bool,
-        mut old: StakingRewardBalance,
-    ) -> Result<StakingRewardBalance, String> {
-        let [v, s] = self.weights(role)?;
+
+    pub(crate) fn pending(&self, h: &StakeHeader) -> Result<StakingRewardBalance, String> {
+        let [v, s] = self.weights()?;
         let mut vc = self.validator;
         let mut sc = self.signer;
         vc.settle(&h.validator, v)?;
         sc.settle(&h.signer, s)?;
-        old.validator_uqtn = add(old.validator_uqtn, vc.earned_uqtn)?;
-        old.signer_uqtn = add(old.signer_uqtn, sc.earned_uqtn)?;
-        old.total().ok_or("reward overflow")?;
-        Ok(old)
+        let bal = StakingRewardBalance {
+            validator_urta: vc.earned_urta,
+            signer_urta: sc.earned_urta,
+        };
+        bal.total().ok_or("reward overflow")?;
+        Ok(bal)
     }
 }
-impl G0Header {
-    pub(super) fn reweight(&mut self, old: [u64; 2], new: [u64; 2]) -> Result<(), String> {
+
+impl StakeHeader {
+    pub(crate) fn reweight(&mut self, old: [u64; 2], new: [u64; 2]) -> Result<(), String> {
         self.validator.change(old[0], new[0])?;
         self.signer.change(old[1], new[1])
     }
-    pub(crate) fn claim(
+
+    pub(crate) fn collapse_account_if_empty(
         &mut self,
         a: &mut AccountState,
-        old: StakingRewardBalance,
-    ) -> Result<StakingRewardBalance, String> {
-        let sheet = a.stake_sheet.as_mut().ok_or("missing stake sheet")?;
-        let bal = sheet.pending(self, a.is_l2_signer, old)?;
-        sheet.settle(self, sheet.weights(a.is_l2_signer)?)?;
-        self.validator.outstanding_uqtn = sub(
-            self.validator.outstanding_uqtn,
-            std::mem::take(&mut sheet.validator.earned_uqtn),
-        )?;
-        self.signer.outstanding_uqtn = sub(
-            self.signer.outstanding_uqtn,
-            std::mem::take(&mut sheet.signer.earned_uqtn),
-        )?;
+        validator_carry: &mut u64,
+        signer_carry: &mut u64,
+    ) -> Result<(), String> {
+        if a.stake.as_ref().is_some_and(|s| s.is_collapsible()) {
+            let s = a.stake.take().unwrap();
+            self.validator
+                .recycle_fraction(s.validator.fraction, validator_carry)?;
+            self.signer
+                .recycle_fraction(s.signer.fraction, signer_carry)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn claim(&mut self, a: &mut AccountState) -> Result<StakingRewardBalance, String> {
+        let Some(sheet) = a.stake.as_mut() else {
+            return Ok(StakingRewardBalance::default());
+        };
+        let w = sheet.weights()?;
+        sheet.settle(self, w)?;
+        let bal = StakingRewardBalance {
+            validator_urta: std::mem::take(&mut sheet.validator.earned_urta),
+            signer_urta: std::mem::take(&mut sheet.signer.earned_urta),
+        };
+        bal.total().ok_or("reward overflow")?;
+        self.validator.outstanding_urta =
+            sub(self.validator.outstanding_urta, bal.validator_urta)?;
+        self.signer.outstanding_urta = sub(self.signer.outstanding_urta, bal.signer_urta)?;
         Ok(bal)
     }
+
     /// Counters describe the parent until all elapsed emissions are indexed.
-    /// A changed position is then paid at its parent weight up to this fence.
+    /// A changed position is then paid at its parent weight up to this fence,
+    /// and any position that has completely exited collapses back to `stake = None`.
     pub(crate) fn finish_block(
         &mut self,
         chain: &Chain,
         accounts: &mut OverlayMap<'_, AccountId, AccountState>,
         dirty: &BTreeSet<AccountId>,
+        validator_carry: &mut u64,
+        signer_carry: &mut u64,
     ) -> Result<(), String> {
         for id in dirty {
             if id.is_system_reserved() {
                 continue;
             }
             let Some(a) = accounts.get(id) else { continue };
-            let s = a.stake_sheet.as_ref().ok_or("missing G0 account")?;
-            let new = s.weights(a.is_l2_signer)?;
-            let old = match chain.accounts.get(id) {
+            let new = match &a.stake {
+                Some(s) => s.weights()?,
                 None => [0, 0],
-                Some(parent) => match &parent.stake_sheet {
-                    Some(sheet) => {
-                        let mut weights = sheet.weights(parent.is_l2_signer)?;
-                        if let Some(change) = sheet.pending_system {
-                            weights[0] = change.parent_l1;
-                        }
-                        weights
+            };
+            let old = match chain.accounts.get(id).and_then(|p| p.stake.as_ref()) {
+                None => [0, 0],
+                Some(sheet) => {
+                    let mut weights = sheet.weights()?;
+                    if let Some(change) = sheet.pending_system {
+                        weights[0] = change.parent_l1;
                     }
-                    None => chain
-                        .g0_cutover
-                        .as_ref()
-                        .ok_or("missing G0 cutover")?
-                        .opening_weights(parent)?,
-                },
+                    weights
+                }
             };
             if old != new {
-                accounts
-                    .get_mut(id)
-                    .unwrap()
-                    .stake_sheet
-                    .as_mut()
-                    .unwrap()
-                    .settle(self, old)?;
+                let acct = accounts.get_mut(id).unwrap();
+                acct.ensure_stake(self).settle(self, old)?;
                 self.reweight(old, new)?;
+            }
+            if accounts
+                .get(id)
+                .and_then(|acct| acct.stake.as_ref())
+                .is_some_and(|s| s.is_collapsible())
+            {
+                let acct = accounts.get_mut(id).unwrap();
+                self.collapse_account_if_empty(acct, validator_carry, signer_carry)?;
             }
         }
         if self.validator.weight != self.global.principal {
-            return Err("G0 validator total mismatch".into());
+            return Err("validator total stake weight mismatch".into());
         }
         Ok(())
     }
 }
+
 impl Chain {
     pub fn staking_reward_balance(&self, id: &AccountId) -> Result<StakingRewardBalance, String> {
-        let old = self
-            .staking_rewards
-            .pending
+        let acct = self
+            .accounts
             .get(id)
-            .copied()
-            .unwrap_or_default();
-        let acct = self.accounts.get(id).ok_or("unknown reward owner")?;
-        match (&self.staking_rewards.g0, &acct.stake_sheet) {
-            (Some(h), Some(s)) => s.pending(h, acct.is_l2_signer, old),
-            (Some(_), None) if !id.is_system_reserved() => Err("missing stake sheet".into()),
-            _ => Ok(old),
+            .or_else(|| {
+                self.paged_cache
+                    .as_ref()?
+                    .account_cache
+                    .peek(id)
+                    .and_then(Option::as_ref)
+            })
+            .ok_or("unknown reward owner")?;
+        match &acct.stake {
+            Some(s) => s.pending(&self.staking_rewards.header),
+            None => Ok(StakingRewardBalance::default()),
         }
     }
 }

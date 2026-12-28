@@ -272,7 +272,7 @@ impl OrgTemplate {
 
     pub fn id(&self, operator: AccountId) -> Result<ByteArray<32>, String> {
         let mut hash = Sha3_256::new();
-        hash.update(b"QTN-ORG-CLAIMS-TEMPLATE-V1|");
+        hash.update(b"RTA-ORG-CLAIMS-TEMPLATE-V1|");
         hash.update(encode(&(
             1u8,
             operator,

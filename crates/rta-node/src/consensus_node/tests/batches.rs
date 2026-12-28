@@ -20,8 +20,8 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
             chain
                 .apply_system_op(SystemOp::RegisterAccount {
                     account: alice_acct,
-                    add_bond_uqtn: 50 * rta_core::chain_kernel::MICRO_QTN,
-                    add_liquid_uqtn: 50 * rta_core::chain_kernel::MICRO_QTN,
+                    add_bond_urta: 50 * rta_core::chain_kernel::MICRO_RTA,
+                    add_liquid_urta: 50 * rta_core::chain_kernel::MICRO_RTA,
                     credential: rta_core::chain_kernel::PasskeyCredential {
                         webauthn_rp_id_sha256: None,
                         cred_id: "alice-w4".into(),
@@ -32,7 +32,7 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
                     pq_lock: true,
                 })
                 .unwrap();
-            mint_rate = chain.next_block_gas_mint_rate_uqtn();
+            mint_rate = chain.next_block_gas_mint_rate_urta();
             template.set_genesis_state_from_chain(&mut chain);
         }
 
@@ -137,10 +137,10 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
             alice_acct,
             "alice-w4",
             1,
-            rta_core::chain_kernel::SystemPrimitivePayload::BurnQtnForGas {
+            rta_core::chain_kernel::SystemPrimitivePayload::BurnRtaForGas {
                 recipient: alice_acct,
                 gas_amount: 10,
-                max_burn_uqtn: 15 * mint_rate,
+                max_burn_urta: 15 * mint_rate,
             },
             Some(&alice_fips_sk),
             None,

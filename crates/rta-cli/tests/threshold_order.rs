@@ -42,7 +42,7 @@ fn invalid_order_arguments_never_submit_a_signed_order() {
     };
     let bytes = cbor2::to_canonical_vec(&order).unwrap();
     let path =
-        std::env::temp_dir().join(format!("qtn-threshold-order-{}.cbor", std::process::id()));
+        std::env::temp_dir().join(format!("rta-threshold-order-{}.cbor", std::process::id()));
     fs::write(&path, &bytes).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

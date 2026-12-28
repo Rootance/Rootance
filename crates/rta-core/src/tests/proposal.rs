@@ -29,8 +29,8 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: alice,
             opening: Some(alice_open),
-            add_bond_uqtn: 10 * MICRO_QTN,
-            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_bond_urta: 10 * MICRO_RTA,
+            add_liquid_urta: 100 * MICRO_RTA,
             add_gas: 51,
         })
         .unwrap();
@@ -38,8 +38,8 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: bob,
             opening: Some(bob_open),
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 100 * MICRO_RTA,
             add_gas: 1,
         })
         .unwrap();
@@ -76,28 +76,28 @@ fn test_wave_l1_1_single_pass_propose_filter_savepoint_and_gateway_order_exhaust
         Some(&alice_sk),
         None,
     );
-    // Tx 2 (invalid, must roll back via 3-state MapSavepoint): Alice tries TransferQtn with 0 Gas!
+    // Tx 2 (invalid, must roll back via 3-state MapSavepoint): Alice tries TransferRta with 0 Gas!
     let tx2_bad = crate::chain_kernel::sign_passkey_tx_for_chain(
         &chain_id,
         alice,
         "alice-pq",
         2,
-        SystemPrimitivePayload::TransferQtn {
+        SystemPrimitivePayload::TransferRta {
             to: bob,
-            amount_uqtn: 5 * MICRO_QTN,
+            amount_urta: 5 * MICRO_RTA,
         },
         Some(&alice_sk),
         None,
     );
-    // Tx 3 (valid): Bob spends 1 received_gas (from Tx 1!) to transfer 2 QTN back to Alice.
+    // Tx 3 (valid): Bob spends 1 received_gas (from Tx 1!) to transfer 2 RTA back to Alice.
     let tx3 = crate::chain_kernel::sign_passkey_tx_for_chain(
         &chain_id,
         bob,
         "bob-pq",
         1,
-        SystemPrimitivePayload::TransferQtn {
+        SystemPrimitivePayload::TransferRta {
             to: alice,
-            amount_uqtn: 2 * MICRO_QTN,
+            amount_urta: 2 * MICRO_RTA,
         },
         Some(&bob_sk),
         None,
@@ -254,8 +254,8 @@ fn test_filtered_proposal_recorded_journal_order_fails_closed() {
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: alice,
             opening: Some(alice_open),
-            add_bond_uqtn: 10 * MICRO_QTN,
-            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_bond_urta: 10 * MICRO_RTA,
+            add_liquid_urta: 100 * MICRO_RTA,
             add_gas: 51,
         })
         .unwrap();
@@ -263,8 +263,8 @@ fn test_filtered_proposal_recorded_journal_order_fails_closed() {
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: bob,
             opening: Some(bob_open),
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 100 * MICRO_RTA,
             add_gas: 1,
         })
         .unwrap();
@@ -429,8 +429,8 @@ fn test_wave_l1_1_thousand_mldsa65_txs_single_pass_parallel_filter_and_strict_pa
             .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
                 account: id,
                 opening: Some(open),
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: 500 * MICRO_QTN,
+                add_bond_urta: 0,
+                add_liquid_urta: 500 * MICRO_RTA,
                 add_gas: 500,
             })
             .unwrap();
@@ -457,15 +457,15 @@ fn test_wave_l1_1_thousand_mldsa65_txs_single_pass_parallel_filter_and_strict_pa
         for step in 0..TXS_PER_ACCOUNT {
             if step == 7 {
                 // Inject 1 invalid tx per account (50 total invalid txs across the 1,000 batch):
-                // excessive QTN transfer (`999_999 QTN`) that fails balance check and triggers savepoint rollback!
+                // excessive RTA transfer (`999_999 RTA`) that fails balance check and triggers savepoint rollback!
                 candidates.push(crate::chain_kernel::sign_passkey_tx_for_chain(
                     &chain_id,
                     *acct,
                     &active_cred,
                     nonce,
-                    SystemPrimitivePayload::TransferQtn {
+                    SystemPrimitivePayload::TransferRta {
                         to: recipient,
-                        amount_uqtn: 999_999 * MICRO_QTN,
+                        amount_urta: 999_999 * MICRO_RTA,
                     },
                     Some(active_sk),
                     None,
@@ -502,9 +502,9 @@ fn test_wave_l1_1_thousand_mldsa65_txs_single_pass_parallel_filter_and_strict_pa
                 *acct,
                 &active_cred,
                 nonce,
-                SystemPrimitivePayload::TransferQtn {
+                SystemPrimitivePayload::TransferRta {
                     to: target,
-                    amount_uqtn: 1_000,
+                    amount_urta: 1_000,
                 },
                 Some(active_sk),
                 None,
@@ -605,8 +605,8 @@ fn test_wave_l1_2_surgical_pq_segwit_mixed_block_witness_free_replay_and_active_
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: alice,
             opening: Some(alice_open),
-            add_bond_uqtn: 20 * MICRO_QTN,
-            add_liquid_uqtn: 200 * MICRO_QTN,
+            add_bond_urta: 20 * MICRO_RTA,
+            add_liquid_urta: 200 * MICRO_RTA,
             add_gas: 500,
         })
         .unwrap();
@@ -614,8 +614,8 @@ fn test_wave_l1_2_surgical_pq_segwit_mixed_block_witness_free_replay_and_active_
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: sponsor,
             opening: Some(sponsor_open),
-            add_bond_uqtn: 10 * MICRO_QTN,
-            add_liquid_uqtn: 200 * MICRO_QTN,
+            add_bond_urta: 10 * MICRO_RTA,
+            add_liquid_urta: 200 * MICRO_RTA,
             add_gas: 500,
         })
         .unwrap();
@@ -719,8 +719,8 @@ fn test_wave_l1_2_surgical_pq_segwit_mixed_block_witness_free_replay_and_active_
             derivation_nonce: charlie_nonce,
             initial_pop: charlie_pop.into(),
             pq_lock: true,
-            initial_bond_uqtn: 10 * MICRO_QTN,
-            initial_liquid_uqtn: 5 * MICRO_QTN,
+            initial_bond_urta: 10 * MICRO_RTA,
+            initial_liquid_urta: 5 * MICRO_RTA,
         },
         Some(&alice_sk),
         None,

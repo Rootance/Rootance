@@ -47,7 +47,7 @@ fn test_revocation_inputs_block_time_and_crl_reason_encoding() {
             0,
             true,
             0,
-            MICRO_QTN,
+            MICRO_RTA,
         )
         .unwrap();
     chain.accounts.get_mut(&user).unwrap().minted_gas = 50;
@@ -106,7 +106,7 @@ fn test_revocation_inputs_block_time_and_crl_reason_encoding() {
         .unwrap();
     let key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
         &chain.ica_ski,
-        crate::mtc_plants::QTN_DEFAULT_PEN,
+        crate::mtc_plants::RTA_DEFAULT_PEN,
         &serial,
     );
     let stored = parse_x509_time(&chain.cert_registry.revocation_dates[&key]).unwrap();
@@ -160,7 +160,7 @@ fn test_identity_registry_blocks_impersonation_and_supersedes_rotations() {
                 0,
                 true,
                 0,
-                MICRO_QTN,
+                MICRO_RTA,
             )
             .unwrap();
         chain.accounts.get_mut(&id).unwrap().minted_gas = 100;
@@ -309,12 +309,12 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
             },
             0,
             true,
-            50 * MICRO_QTN,
-            100 * MICRO_QTN + 100 * INITIAL_GAS_MINT_RATE_UQTN,
+            50 * MICRO_RTA,
+            100 * MICRO_RTA + 100 * INITIAL_GAS_MINT_RATE_URTA,
         )
         .unwrap();
     chain
-        .mint_gas_by_burning_qtn(alice, alice, 100, 100 * INITIAL_GAS_MINT_RATE_UQTN)
+        .mint_gas_by_burning_rta(alice, alice, 100, 100 * INITIAL_GAS_MINT_RATE_URTA)
         .unwrap();
 
     // 1. Direct registration & faucet MUST reject system reserved IDs (0..=u32::MAX)
@@ -390,8 +390,8 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
             derivation_nonce: b_nonce,
             initial_pop: vec![].into(),
             pq_lock: true,
-            initial_bond_uqtn: 0,
-            initial_liquid_uqtn: MICRO_QTN,
+            initial_bond_urta: 0,
+            initial_liquid_urta: MICRO_RTA,
         },
         Some(&a_sk),
         None,
@@ -421,8 +421,8 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
             derivation_nonce: b_nonce,
             initial_pop: wrong_pop.into(),
             pq_lock: true,
-            initial_bond_uqtn: 0,
-            initial_liquid_uqtn: MICRO_QTN,
+            initial_bond_urta: 0,
+            initial_liquid_urta: MICRO_RTA,
         },
         Some(&a_sk),
         None,
@@ -452,8 +452,8 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
             derivation_nonce: b_nonce,
             initial_pop: flipped_pop.into(),
             pq_lock: true,
-            initial_bond_uqtn: 0,
-            initial_liquid_uqtn: MICRO_QTN,
+            initial_bond_urta: 0,
+            initial_liquid_urta: MICRO_RTA,
         },
         Some(&a_sk),
         None,
@@ -474,8 +474,8 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
             derivation_nonce: b_nonce + 1,
             initial_pop: vec![1, 2, 3].into(),
             pq_lock: true,
-            initial_bond_uqtn: 0,
-            initial_liquid_uqtn: MICRO_QTN,
+            initial_bond_urta: 0,
+            initial_liquid_urta: MICRO_RTA,
         },
         Some(&a_sk),
         None,
@@ -505,8 +505,8 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
             derivation_nonce: b_nonce,
             initial_pop: valid_pop.into(),
             pq_lock: true,
-            initial_bond_uqtn: 10 * MICRO_QTN,
-            initial_liquid_uqtn: MICRO_QTN,
+            initial_bond_urta: 10 * MICRO_RTA,
+            initial_liquid_urta: MICRO_RTA,
         },
         Some(&a_sk),
         None,
@@ -518,9 +518,9 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
     chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![c_rt])
         .unwrap();
-    assert_eq!(chain.accounts[&bob].liquid_uqtn, MICRO_QTN);
+    assert_eq!(chain.accounts[&bob].liquid_urta, MICRO_RTA);
 
-    // 4. Decision 3: TransferQtn, SetGuardianRecovery, DelegateStake MUST reject system reserved IDs
+    // 4. Decision 3: TransferRta, SetGuardianRecovery, DelegateStake MUST reject system reserved IDs
     for pool in [
         AccountId::ZERO,
         AccountId::SIGNER_POOL,
@@ -532,9 +532,9 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
             alice,
             "alice-pq",
             2,
-            SystemPrimitivePayload::TransferQtn {
+            SystemPrimitivePayload::TransferRta {
                 to: pool,
-                amount_uqtn: MICRO_QTN,
+                amount_urta: MICRO_RTA,
             },
             Some(&a_sk),
             None,
@@ -565,7 +565,7 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
         2,
         SystemPrimitivePayload::DelegateStake {
             validator_account: AccountId::SIGNER_POOL,
-            amount_uqtn: MICRO_QTN,
+            amount_urta: MICRO_RTA,
         },
         Some(&a_sk),
         None,

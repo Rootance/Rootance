@@ -352,7 +352,7 @@ pub struct PortalRelease {
 }
 impl PortalRelease {
     pub fn schema() -> ByteArray<32> {
-        Hash256::from(Sha256::digest(b"QTN-PQAUTH-PORTAL-V1")).into()
+        Hash256::from(Sha256::digest(b"RTA-PQAUTH-PORTAL-V1")).into()
     }
     pub fn record(&self, expires_at_unix_ms: u64) -> Result<RecordInput, String> {
         let body = encode(self)?;

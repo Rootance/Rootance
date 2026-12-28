@@ -8,7 +8,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
 
     let mut template = GenesisTemplate::deterministic(
-        "qtn-wave-l1-3-rpc",
+        "rta-wave-l1-3-rpc",
         0x3133,
         1_750_000_000_000,
         BTreeMap::from([(pk.clone(), val_acct)]),
@@ -19,8 +19,8 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
     genesis_chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: val_acct,
-            add_bond_uqtn: 1_000 * MICRO_QTN,
-            add_liquid_uqtn: 500 * MICRO_QTN,
+            add_bond_urta: 1_000 * MICRO_RTA,
+            add_liquid_urta: 500 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "val-0".into(),
@@ -54,7 +54,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
 
     let gw = spawn_gateway_edge_server(GatewayEdgeConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
-        public_base_url: "https://edge.wave3.qtn".into(),
+        public_base_url: "https://edge.wave3.rta".into(),
         upstream_validators: vec![rpc_addr.clone()],
         acme_upstream: None,
         upstream_timeout: Duration::from_secs(2),
@@ -63,7 +63,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
     let gw_addr = gw.local_addr.to_string();
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "qtn_wave_l1_3_rpc_test_{}",
+        "rta_wave_l1_3_rpc_test_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -92,10 +92,10 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
             val_acct,
             "val-0",
             1,
-            rta_core::chain_kernel::SystemPrimitivePayload::BurnQtnForGas {
+            rta_core::chain_kernel::SystemPrimitivePayload::BurnRtaForGas {
                 recipient: val_acct,
                 gas_amount: 8,
-                max_burn_uqtn: 40 * MICRO_QTN,
+                max_burn_urta: 40 * MICRO_RTA,
             },
             Some(&fips_sk),
             None,

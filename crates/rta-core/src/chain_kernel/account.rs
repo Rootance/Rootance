@@ -10,7 +10,7 @@ pub enum CosePasskeyAlg {
     Es256Classical = -7,
     /// Post-Quantum WebAuthn / Hardware Passkey `ML-DSA-65` (COSE alg `-49`, IETF **RFC 9964**).
     MlDsa65PostQuantum = -49,
-    /// QTN-private policy. Both a UV WebAuthn assertion and an ML-DSA-65
+    /// Rootance-private policy. Both a UV WebAuthn assertion and an ML-DSA-65
     /// signature are mandatory. This is not an ACME JWS algorithm.
     HybridBiometricPq = -65570,
 }
@@ -39,7 +39,7 @@ impl PasskeyCredential {
         let mut key = CoseKey::new();
         key.set_kid(self.cred_id.as_bytes().to_vec());
         if self.webauthn_rp_id_sha256.is_some() {
-            return Err("RP-bound credentials require the QTN credential encoding".into());
+            return Err("RP-bound credentials require the RTA credential encoding".into());
         }
         match self.alg {
             CosePasskeyAlg::HybridBiometricPq => {
@@ -147,8 +147,29 @@ impl PasskeyCredential {
     }
 }
 
+/// Optional L1 proposer stateless-seed RANDAO commitment state.
+/// Allocated exclusively on active L1 validator accounts; `None` for ordinary users.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Cbor)]
+pub struct ValidatorConsensusState {
+    /// Monotonic validator stateless-seed RANDAO reveal counter `k`.
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub randao_nonce: u64,
+    /// Active stateless-seed RANDAO commitment `C_k`.
+    #[cbor(key = 2)]
+    #[serde(default)]
+    pub randao_commit: ByteArray<32>,
+}
+
+impl ValidatorConsensusState {
+    pub fn is_empty(&self) -> bool {
+        self.randao_nonce == 0 && *self.randao_commit == [0u8; 32]
+    }
+}
+
 /// Unified On-Chain Account Abstraction State with Irreversible Quantum Ratchet (`pq_lock`),
-/// Pure-BME One-Hop `Gas` Balances (`minted_gas` + `received_gas`), and 14-Day PoS Unbonding Queue.
+/// Pure-BME One-Hop `Gas` Balances (`minted_gas` + `received_gas`), and On-Demand Cold Extensions
+/// (`stake`, `vesting`, `recovery`, `validator_consensus`).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AccountState {
     #[cbor(key = 1)]
@@ -163,82 +184,104 @@ pub struct AccountState {
     pub key_epoch: u64,
     #[cbor(key = 5)]
     pub tx_nonce: u64,
-    /// Active self-bonded PoS stake securing consensus & slashing (14-day cooldown; does NOT mint free `Gas`).
+    /// Optional inline PQ-Auth root ciphertext anchor (`RFC-005` §5.2, zero extra `StateDb` keys).
     #[cbor(key = 6)]
-    pub locked_bond_uqtn: u64,
-    /// Active stake delegated to L1 PoS-BFT validators (earns staking yield, 14-day unbond cooldown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_pq_auth_anchor: Option<crate::records::InlinePqAuthAnchor>,
+    /// Transferable, accumulable liquid native token balance.
     #[cbor(key = 7)]
-    #[serde(default)]
-    pub delegated_uqtn: u64,
-    /// Stake currently cooling down for 14 days.
-    #[cbor(key = 8)]
-    pub unbonding_uqtn: u64,
-    #[cbor(key = 9)]
-    pub unbond_unlock_height: u64,
-    /// Transferable, accumulable `QTN` balance.
-    #[cbor(key = 10)]
-    pub liquid_uqtn: u64,
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub liquid_urta: u64,
     /// One-hop transferable, non-redeemable `Gas` minted directly into this account via
-    /// `BurnQtnForGas` (self-mint or third-party top-up). May be consumed or transferred ONCE
+    /// `BurnRtaForGas` (self-mint or third-party top-up). May be consumed or transferred ONCE
     /// via `TransferGas` (landing in the recipient's `received_gas`).
-    #[cbor(key = 11)]
-    #[serde(default)]
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub minted_gas: u64,
     /// Zero-hop (non-transferable, non-redeemable) `Gas` received via `TransferGas`.
     /// Consumed **before** `minted_gas` and cannot be re-transferred (blocks multi-hop DEX pools).
-    #[cbor(key = 12)]
-    #[serde(default)]
-    pub received_gas: u64,
-    /// Optional recovery guardian account (protects `pq_lock` users against sole-device loss).
-    #[cbor(key = 13)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_account: Option<AccountId>,
-    #[cbor(key = 28)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_policy_ref: Option<crate::records::GuardianPolicyRef>,
-    #[cbor(key = 29)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_recovery: Option<Box<crate::records::PendingAccountRecovery>>,
-    #[cbor(key = 30)]
+    #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
-    pub recovery_frozen_until_unix_ms: u64,
-    /// When `true`, this account serves in the L2 threshold `ML-DSA-65` / HSM signer tier and is
-    /// subject to the longer **28-day** unbonding cooldown (`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS`).
-    #[cbor(key = 14)]
-    #[serde(default)]
-    pub is_l2_signer: bool,
-    /// Monotonic validator stateless-seed RANDAO reveal counter `k`.
-    #[cbor(key = 24)]
-    #[serde(default)]
-    pub randao_nonce: u64,
-    /// Active stateless-seed RANDAO commitment `C_k = SHA3-256("QTN-RANDAO-COMMIT-V1|" || ... || r_k)`.
-    #[cbor(key = 25)]
-    #[serde(default)]
-    pub randao_commit: ByteArray<32>,
-    /// BFT consensus wall-clock unbond unlock timestamp (UNIX ms; drift-immune across variable block pace).
-    #[cbor(key = 26)]
-    #[serde(default)]
-    pub unbond_unlock_unix_ms: u64,
-    /// Escrowed storage bonds. Only liquid Gas can pay fees or transfers.
-    #[cbor(key = 27)]
+    pub received_gas: u64,
+    /// Escrowed verifiable-record storage bonds. Only liquid Gas can pay fees or transfers.
+    #[cbor(key = 10)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub locked_storage_gas: u64,
-    #[cbor(key = 31)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stake_sheet: Option<Box<crate::stake::StakeSheet>>,
-    #[cbor(key = 32)]
+    /// Escrowed governance proposal & ballot bonds.
+    #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub locked_governance_gas: u64,
-    /// Optional inline PQ-Auth root ciphertext anchor (`RFC-005` §5.2, zero extra `StateDb` keys).
-    #[cbor(key = 33)]
+    /// On-demand per-source stake, delegations, unbonding tranches & lazy Q64.64 F1 reward cursors.
+    /// Automatically collapses back to `None` when all principals, tranches, and earned units reach `0`.
+    #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_pq_auth_anchor: Option<crate::records::InlinePqAuthAnchor>,
+    pub stake: Option<Box<crate::stake::AccountStakeState>>,
+    /// Optional cliff + linear vesting lockup floor (`own_total >= unvested_floor(now_ms)`).
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vesting: Option<Box<crate::stake::VestingSchedule>>,
+    /// Optional guardian / policy recovery configuration & pending recovery state.
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Box<crate::records::AccountRecoveryState>>,
+    /// Optional L1 block-proposer stateless-seed RANDAO commitment state.
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_consensus: Option<Box<ValidatorConsensusState>>,
 }
 
 /// Compatibility alias for [`AccountState`].
 pub type PasskeyAccountState = AccountState;
 
 impl AccountState {
+    pub fn empty_system_pool(account_id: AccountId) -> Self {
+        Self {
+            account_id,
+            credentials: BTreeMap::new(),
+            pq_lock: true,
+            key_epoch: 1,
+            tx_nonce: 0,
+            inline_pq_auth_anchor: None,
+            liquid_urta: 0,
+            minted_gas: 0,
+            received_gas: 0,
+            locked_storage_gas: 0,
+            locked_governance_gas: 0,
+            stake: None,
+            vesting: None,
+            recovery: None,
+            validator_consensus: None,
+        }
+    }
+
+    pub fn randao_nonce(&self) -> u64 {
+        self.validator_consensus
+            .as_ref()
+            .map_or(0, |v| v.randao_nonce)
+    }
+
+    pub fn randao_commit(&self) -> [u8; 32] {
+        self.validator_consensus
+            .as_ref()
+            .map_or([0u8; 32], |v| *v.randao_commit)
+    }
+
+    pub fn set_randao(&mut self, nonce: u64, commit: [u8; 32]) {
+        if nonce == 0 && commit == [0u8; 32] {
+            self.validator_consensus = None;
+        } else {
+            self.validator_consensus = Some(Box::new(ValidatorConsensusState {
+                randao_nonce: nonce,
+                randao_commit: ByteArray::new(commit),
+            }));
+        }
+    }
+
+    pub fn set_randao_commit(&mut self, commit: [u8; 32]) {
+        let nonce = self.randao_nonce();
+        self.set_randao(nonce, commit);
+    }
+
     /// Validate a non-system account against the same checkpoint in both restore modes.
     pub fn validate_restored_credentials(
         &self,
@@ -246,6 +289,19 @@ impl AccountState {
         q4: Option<crate::records::Q4Schedule>,
     ) -> Result<(), String> {
         self.validate_recovery(now, q4)?;
+        if self
+            .validator_consensus
+            .as_ref()
+            .is_some_and(|v| v.is_empty())
+        {
+            return Err("non-canonical empty ValidatorConsensusState".into());
+        }
+        if let Some(v) = &self.vesting {
+            v.validate()?;
+            if self.own_total_urta()? < v.unvested_floor(now) {
+                return Err("account balance is below active vesting floor".into());
+            }
+        }
         if let Some(anchor) = &self.inline_pq_auth_anchor {
             anchor.validate()?;
         }
@@ -282,26 +338,16 @@ impl AccountState {
     /// Canonical account digest reported alongside the authenticated account row.
     pub fn canonical_hash(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-ACCT-V6|");
+        sha3::Digest::update(&mut h, b"RTA-ACCT-V6|");
         sha3::Digest::update(&mut h, self.account_id.as_bytes());
         sha3::Digest::update(&mut h, [u8::from(self.pq_lock)]);
         sha3::Digest::update(&mut h, self.key_epoch.to_be_bytes());
         sha3::Digest::update(&mut h, self.tx_nonce.to_be_bytes());
-        sha3::Digest::update(&mut h, self.locked_bond_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, self.delegated_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, self.unbonding_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, self.unbond_unlock_height.to_be_bytes());
-        sha3::Digest::update(&mut h, self.liquid_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, self.liquid_urta.to_be_bytes());
         sha3::Digest::update(&mut h, self.minted_gas.to_be_bytes());
         sha3::Digest::update(&mut h, self.received_gas.to_be_bytes());
-        sha3::Digest::update(&mut h, [u8::from(self.is_l2_signer)]);
-        match self.guardian_account {
-            Some(g) => {
-                sha3::Digest::update(&mut h, [1u8]);
-                sha3::Digest::update(&mut h, g);
-            }
-            None => sha3::Digest::update(&mut h, [0u8]),
-        }
+        sha3::Digest::update(&mut h, self.locked_storage_gas.to_be_bytes());
+        sha3::Digest::update(&mut h, self.locked_governance_gas.to_be_bytes());
         sha3::Digest::update(&mut h, (self.credentials.len() as u32).to_be_bytes());
         for (cid, cred) in &self.credentials {
             sha3::Digest::update(&mut h, (cid.len() as u32).to_be_bytes());
@@ -312,41 +358,40 @@ impl AccountState {
             sha3::Digest::update(&mut h, (cred.public_key_bytes.len() as u32).to_be_bytes());
             sha3::Digest::update(&mut h, &cred.public_key_bytes);
             if let Some(rp) = cred.webauthn_rp_id_sha256 {
-                sha3::Digest::update(&mut h, b"QTN-RP-V1|");
+                sha3::Digest::update(&mut h, b"RTA-RP-V1|");
                 sha3::Digest::update(&mut h, *rp);
             }
         }
-        sha3::Digest::update(&mut h, self.randao_nonce.to_be_bytes());
-        sha3::Digest::update(&mut h, self.randao_commit.as_slice());
-        sha3::Digest::update(&mut h, self.unbond_unlock_unix_ms.to_be_bytes());
-        if self.locked_storage_gas != 0 {
-            sha3::Digest::update(&mut h, self.locked_storage_gas.to_be_bytes());
-        }
-        if self.locked_governance_gas != 0 {
-            sha3::Digest::update(&mut h, b"QTN-GOV-LOCK-V1|");
-            sha3::Digest::update(&mut h, self.locked_governance_gas.to_be_bytes());
-        }
-        if let Some(sheet) = &self.stake_sheet {
-            sha3::Digest::update(&mut h, b"QTN-G0-SHEET-V1|");
-            hash_ordered_cbor(&mut h, sheet);
-        }
-        if self.guardian_policy_ref.is_some()
-            || self.pending_recovery.is_some()
-            || self.recovery_frozen_until_unix_ms != 0
-        {
-            sha3::Digest::update(&mut h, b"QTN-ACCOUNT-RECOVERY-V1|");
-            hash_ordered_cbor(
-                &mut h,
-                &(
-                    self.guardian_policy_ref,
-                    &self.pending_recovery,
-                    self.recovery_frozen_until_unix_ms,
-                ),
-            );
-        }
         if let Some(anchor) = &self.inline_pq_auth_anchor {
-            sha3::Digest::update(&mut h, b"QTN-INLINE-PQ-AUTH-V1|");
+            sha3::Digest::update(&mut h, [1u8]);
             hash_ordered_cbor(&mut h, anchor);
+        } else {
+            sha3::Digest::update(&mut h, [0u8]);
+        }
+        if let Some(stake) = &self.stake {
+            sha3::Digest::update(&mut h, [1u8]);
+            hash_ordered_cbor(&mut h, stake);
+        } else {
+            sha3::Digest::update(&mut h, [0u8]);
+        }
+        if let Some(vesting) = &self.vesting {
+            sha3::Digest::update(&mut h, [1u8]);
+            hash_ordered_cbor(&mut h, vesting);
+        } else {
+            sha3::Digest::update(&mut h, [0u8]);
+        }
+        if let Some(recovery) = &self.recovery {
+            sha3::Digest::update(&mut h, [1u8]);
+            hash_ordered_cbor(&mut h, recovery);
+        } else {
+            sha3::Digest::update(&mut h, [0u8]);
+        }
+        if let Some(vc) = &self.validator_consensus {
+            sha3::Digest::update(&mut h, [1u8]);
+            sha3::Digest::update(&mut h, vc.randao_nonce.to_be_bytes());
+            sha3::Digest::update(&mut h, vc.randao_commit.as_slice());
+        } else {
+            sha3::Digest::update(&mut h, [0u8]);
         }
         sha3::Digest::finalize(h).into()
     }
@@ -428,10 +473,7 @@ pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
         }
     }
     if (acct.pq_lock || acct.inline_pq_auth_anchor.is_some())
-        && !acct
-            .credentials
-            .values()
-            .any(|c| c.alg.is_pq())
+        && !acct.credentials.values().any(|c| c.alg.is_pq())
     {
         return Err(
             "LOCKOUT_GUARD: pq_lock or an inline anchor requires a PQ credential".into(),
@@ -443,29 +485,20 @@ pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
 /// Returns `true` iff `acct` holds consensus/staking/system-pool state that must remain permanently
 /// resident in `Chain.accounts` in QMDB paged mode (`RFC-005` §4.2).
 ///
-/// Ordinary `PQ-Auth` / `ACME` / `record` user accounts (`99.99%+` of billion-user populations) have
-/// `is_resident_core_account == false` and are served on demand from `StateDb` + `PagedChainCache`.
+/// Ordinary `PQ-Auth` / `ACME` / `record` user accounts (`99.99%+` of billion-user populations) —
+/// as well as former stakers whose stake & rewards have returned to `0` (`acct.stake == None`) —
+/// have `is_resident_core_account == false` and are served on demand from `StateDb` + `PagedChainCache`.
 pub fn is_resident_core_account(acct: &AccountState) -> bool {
     acct.account_id.is_system_reserved()
-        || crate::rewards::validator_weight(acct) > 0
-        || crate::rewards::signer_weight(acct) > 0
-        || acct.locked_bond_uqtn > 0
-        || acct.delegated_uqtn > 0
-        || acct.unbonding_uqtn > 0
-        || acct.is_l2_signer
+        || acct.stake.is_some()
         || acct.locked_governance_gas > 0
-        || acct
-            .stake_sheet
-            .as_deref()
-            .is_some_and(|s| *s != crate::stake::StakeSheet::default())
+        || acct.validator_consensus.is_some()
 }
 
-/// Derived reward index. Only the account map is serialized. Restrict mutable
-/// access so direct genesis edits, speculative commits and undo all update it.
+/// Authenticated account map tracking dirty keys for incremental `StateTree` updates.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexedAccounts {
     entries: TrackedMap<AccountId, AccountState>,
-    active_stakers: BTreeSet<AccountId>,
 }
 
 pub(super) type AccountDelta = crate::mtc_plants::OverlayMapDelta<AccountId, AccountState>;
@@ -475,58 +508,29 @@ impl IndexedAccounts {
         self.entries.stop_tracking_changes();
     }
 
-    fn reindex(active: &mut BTreeSet<AccountId>, id: AccountId, account: Option<&AccountState>) {
-        if account.is_some_and(|a| {
-            crate::rewards::validator_weight(a) > 0 || crate::rewards::signer_weight(a) > 0
-        }) {
-            active.insert(id);
-        } else {
-            active.remove(&id);
-        }
-    }
-
     pub(super) fn insert(&mut self, id: AccountId, value: AccountState) -> Option<AccountState> {
-        Self::reindex(&mut self.active_stakers, id, Some(&value));
         self.entries.insert(id, value)
     }
 
     pub(super) fn remove(&mut self, id: &AccountId) -> Option<AccountState> {
-        self.active_stakers.remove(id);
         self.entries.remove(id)
     }
 
-    pub fn get_mut(&mut self, id: &AccountId) -> Option<AccountEdit<'_>> {
-        Some(AccountEdit {
-            id: *id,
-            account: self.entries.get_mut(id)?,
-            active: &mut self.active_stakers,
-        })
+    pub fn get_mut(&mut self, id: &AccountId) -> Option<&mut AccountState> {
+        self.entries.get_mut(id)
     }
 
     pub(super) fn apply(&mut self, delta: AccountDelta) {
-        for (&id, value) in delta.changes() {
-            Self::reindex(&mut self.active_stakers, id, value);
-        }
         delta.apply(&mut self.entries);
     }
 
     pub(super) fn apply_reversible(&mut self, delta: AccountDelta) -> AccountDelta {
-        for (&id, value) in delta.changes() {
-            Self::reindex(&mut self.active_stakers, id, value);
-        }
         delta.apply_reversible(&mut self.entries)
     }
 
     /// See [`TrackedMap::take_changes`].
     pub(super) fn take_changes(&self, cursor: &mut u64) -> Option<BTreeSet<AccountId>> {
         self.entries.take_changes(cursor)
-    }
-
-    pub(crate) fn active_len(&self) -> usize {
-        self.active_stakers.len()
-    }
-    pub(crate) fn stakers(&self) -> impl Iterator<Item = &AccountState> {
-        self.active_stakers.iter().map(|id| &self.entries[id])
     }
 }
 
@@ -556,39 +560,41 @@ impl MapRead<AccountId, AccountState> for IndexedAccounts {
     }
 }
 
-pub struct AccountEdit<'a> {
-    id: AccountId,
-    account: &'a mut AccountState,
-    active: &'a mut BTreeSet<AccountId>,
-}
-
-impl std::ops::Deref for AccountEdit<'_> {
-    type Target = AccountState;
-    fn deref(&self) -> &Self::Target {
-        self.account
-    }
-}
-impl std::ops::DerefMut for AccountEdit<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.account
-    }
-}
-impl Drop for AccountEdit<'_> {
-    fn drop(&mut self) {
-        IndexedAccounts::reindex(self.active, self.id, Some(self.account));
-    }
-}
-
 impl Chain {
     /// Registers a new user account while strictly verifying `derive_account_id(alg, pk, derivation_nonce)`.
+    #[cfg(test)]
     pub(crate) fn register_derived_account(
         &mut self,
         account_id: AccountId,
         initial_cred: PasskeyCredential,
         derivation_nonce: u128,
         pq_lock: bool,
-        locked_bond_uqtn: u64,
-        initial_liquid_uqtn: u64,
+        l1_bond_urta: u64,
+        initial_liquid_urta: u64,
+    ) -> Result<(), String> {
+        self.register_derived_account_inner(
+            account_id,
+            initial_cred,
+            derivation_nonce,
+            pq_lock,
+            l1_bond_urta,
+            initial_liquid_urta,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_derived_account_inner(
+        &mut self,
+        account_id: AccountId,
+        initial_cred: PasskeyCredential,
+        derivation_nonce: u128,
+        pq_lock: bool,
+        l1_bond_urta: u64,
+        initial_liquid_urta: u64,
+        journaled: bool,
+        dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
         validate_passkey_credential(&initial_cred)?;
         verify_user_account_derivation(
@@ -598,29 +604,15 @@ impl Chain {
             derivation_nonce,
         )
         .map_err(|e| e.to_string())?;
-        self.register_passkey_account(
+        self.register_passkey_account_inner(
             account_id,
             initial_cred,
             pq_lock,
-            locked_bond_uqtn,
-            initial_liquid_uqtn,
+            l1_bond_urta,
+            initial_liquid_urta,
+            journaled,
+            dirty,
         )
-    }
-
-    /// Marks or clears an account's L2 threshold-HSM signer tier (`28-day` unbond cooldown vs `14-day` L1).
-    /// Test helper only: the prototype has no transaction for joining the L2 signer tier yet.
-    #[cfg(test)]
-    pub(crate) fn set_l2_signer_status(
-        &mut self,
-        account_id: AccountId,
-        is_l2_signer: bool,
-    ) -> Result<(), String> {
-        let mut acct = self
-            .accounts
-            .get_mut(&account_id)
-            .ok_or("unknown account")?;
-        acct.is_l2_signer = is_l2_signer;
-        Ok(())
     }
 
     /// ACME `keyChange` (RFC 8555 §7.3.5) credential rotation with the SAME guardrails as the

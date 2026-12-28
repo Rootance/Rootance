@@ -110,8 +110,8 @@ fn register(
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account,
-            add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
-            add_liquid_uqtn: 0,
+            add_bond_urta: MIN_L2_SIGNER_BOND_URTA,
+            add_liquid_urta: 0,
             derivation_nonce: 0,
             pq_lock: true,
             credential: PasskeyCredential {
@@ -158,8 +158,9 @@ pub(crate) async fn certified_worker(
     let proposer = register(&mut chain, &sk);
     let seed = rta_core::chain_kernel::derive_validator_randao_master_seed(sk.seed_bytes());
     let randao = rta_core::chain_kernel::derive_randao_step(&seed, &genesis.chain_id, proposer, 0);
-    chain.accounts.get_mut(&proposer).unwrap().randao_commit =
-        crate::genesis::initial_validator_randao_commit(&genesis.chain_id, proposer, &sk).into();
+    chain.accounts.get_mut(&proposer).unwrap().set_randao_commit(
+        crate::genesis::initial_validator_randao_commit(&genesis.chain_id, proposer, &sk),
+    );
     let mut members = BTreeMap::new();
     for &node in records[0].anchor_commitments.keys() {
         let key = MlDsa65PrivateKey::from_seed_bytes(if node == next.node_id {
@@ -168,6 +169,12 @@ pub(crate) async fn certified_worker(
             [node as u8; 32]
         });
         let account = register(&mut chain, &key);
+        chain
+            .move_genesis_l1_bond_to_l2_signer(
+                account,
+                rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA,
+            )
+            .unwrap();
         let kem_ek = if node == next.node_id {
             next.kem_ek.clone()
         } else {

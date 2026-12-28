@@ -1,5 +1,5 @@
 //! Height-8 (`8,192 B` immutable tile) `C2SP tlog-tiles@v1.0.0` + `C2SP mtc-tlog@v0.2.0`
-//! Dual-Track Append-Only Tiled Issuance Log Engine (`QTN-REFACTOR-MTC-V3` §4.2 / `MT-03`, `MT-04`, `MT-08`).
+//! Dual-Track Append-Only Tiled Issuance Log Engine (`RTA-REFACTOR-MTC-V3` §4.2 / `MT-03`, `MT-04`, `MT-08`).
 //!
 //! ## Key Architectural Properties
 //! - **Bounded Memory (`O(log N)` Frontier + Unsealed Tails + LRU `8 KiB` Tile Cache, `MT-03`)**:
@@ -23,7 +23,7 @@ use super::subtree::{
 use super::verify::{MtcVerifierContext, RevokedSerialRange, TrustedLandmarkSubtree};
 use super::{
     encode_mtc_serial, CosignedSubtree, MtcCaTrack, MtcCosignature, MtcCosignerSigAlg, MtcLogEntry,
-    MtcLogEntryPayload, TrustAnchorId, MTC_MAX_LOG_ENTRY_BYTES, MTC_MAX_TREE_SIZE, QTN_DEFAULT_PEN,
+    MtcLogEntryPayload, TrustAnchorId, MTC_MAX_LOG_ENTRY_BYTES, MTC_MAX_TREE_SIZE, RTA_DEFAULT_PEN,
     TRACK_A_INITIAL_LOG_NUMBER, TRACK_A_MAX_LOG_NUMBER, TRACK_B_INITIAL_LOG_NUMBER,
     TRACK_B_MAX_LOG_NUMBER,
 };
@@ -896,7 +896,7 @@ pub struct MtcPublicationDelta {
 pub(super) fn checkpoint_publication_digest(cp: &MtcCheckpoint) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(b"QTN-MTC-CP-MARK-V1|");
+    h.update(b"RTA-MTC-CP-MARK-V1|");
     h.update((cp.ca_id.as_bytes().len() as u32).to_be_bytes());
     h.update(cp.ca_id.as_bytes());
     h.update(cp.log_number.to_be_bytes());
@@ -974,7 +974,7 @@ mod frontier_tests {
 
         let now = 1_780_000_000;
         let track = MtcCaTrack::TrackAPublicWebPki;
-        let ca = track.ca_id(QTN_DEFAULT_PEN);
+        let ca = track.ca_id(RTA_DEFAULT_PEN);
         let ids = [
             ca.clone(),
             TrustAnchorId::from_arcs(&[32_473, 1]).unwrap(),
@@ -1121,7 +1121,7 @@ mod frontier_tests {
 
     #[test]
     fn mtc_sealed_header_hint_restores_upper_tiles_and_rejects_torn_data() {
-        let dir = std::env::temp_dir().join(format!("qtn-frontier-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rta-frontier-{}", std::process::id()));
         let mut log = L1HeaderTiledLog::with_tile_dir(Some(dir.clone())).unwrap();
         for i in 0u64..768 {
             log.append_header_digest(&mtc_leaf_hash(&i.to_be_bytes()))
@@ -1193,7 +1193,7 @@ mod frontier_tests {
     #[test]
     fn dual_track_frontier_matches_tiled_store_and_bounds_disk_memory_and_fsync() {
         let mut store = MtcDualTrackTiledStore::default_in_memory();
-        let mut frontier = MtcDualTrackFrontier::default_qtn();
+        let mut frontier = MtcDualTrackFrontier::default_rta();
         assert_eq!(store.ct_commitment_root(), [0u8; 32]);
         assert_eq!(frontier.ct_commitment_root(), [0u8; 32]);
 
@@ -1207,7 +1207,7 @@ mod frontier_tests {
             let entry = match track {
                 MtcCaTrack::TrackAPublicWebPki => {
                     let tbs = TbsCertLogEntryParams {
-                        issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+                        issuer_ca_id: track.ca_id(RTA_DEFAULT_PEN),
                         track,
                         not_before_unix: now,
                         not_after_unix: now + 7 * 86_400 - 1,
@@ -1228,14 +1228,14 @@ mod frontier_tests {
                 }
                 MtcCaTrack::TrackBSovereignAgent => {
                     let tbs = TbsCertLogEntryParams {
-                        issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+                        issuer_ca_id: track.ca_id(RTA_DEFAULT_PEN),
                         track,
                         not_before_unix: now,
                         not_after_unix: now + 30 * 86_400 - 1,
                         common_name: String::new(),
                         dns_sans: vec![],
                         ip_sans: vec![],
-                        uri_sans: vec![format!("urn:qtn:agent:{i}")],
+                        uri_sans: vec![format!("urn:rta:agent:{i}")],
                         email_sans: vec![],
                         spki_alg_tlv: crate::mtc_plants::DER_ALG_ID_ML_DSA_65.to_vec(),
                         spki_sha256: [((i & 0xFF) as u8) ^ 0xA5; 32],
@@ -1259,14 +1259,14 @@ mod frontier_tests {
 
         // Verify disk-backed mode bounds uncached resident entries (< 256) and uses 1 fsync per non-sealing batch (`MT-03`, `MT-04`):
         let tmp = std::env::temp_dir().join(format!(
-            "qtn-mt03-mt04-{}",
+            "rta-mt03-mt04-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
         let mut dlog = MtcTiledIssuanceLog::new(
-            MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
+            MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN),
             MtcCaTrack::TrackAPublicWebPki,
             1,
             Some(tmp.clone()),
@@ -1275,7 +1275,7 @@ mod frontier_tests {
         let mut batch300 = Vec::with_capacity(300);
         for i in 0..300u64 {
             let tbs = TbsCertLogEntryParams {
-                issuer_ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
+                issuer_ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN),
                 track: MtcCaTrack::TrackAPublicWebPki,
                 not_before_unix: now,
                 not_after_unix: now + 7 * 86_400 - 1 - i.abs_diff(150),
@@ -1300,7 +1300,7 @@ mod frontier_tests {
         };
         let mut wrong_issuer = second.clone();
         wrong_issuer.issuer_tlv = MtcCaTrack::TrackBSovereignAgent
-            .ca_id(QTN_DEFAULT_PEN)
+            .ca_id(RTA_DEFAULT_PEN)
             .to_pkix_dn_der()
             .into();
         let mut missing_extensions = second.clone();
@@ -1337,14 +1337,14 @@ mod frontier_tests {
     fn mtc_journaled_rotation_checkpoints_retiring_generation_for_anchor_reopen() {
         let track = MtcCaTrack::TrackAPublicWebPki;
         let tmp = std::env::temp_dir().join(format!(
-            "qtn-mtc-journaled-rotate-{}-{}",
+            "rta-mtc-journaled-rotate-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, RTA_DEFAULT_PEN).unwrap();
         store
             .append_journaled(&vec![MtcLogEntry::null_entry(); 5], &[])
             .unwrap();
@@ -1376,14 +1376,14 @@ mod frontier_tests {
     fn mtc_anchor_reopen_restores_generation_dropped_by_unfinished_prune() {
         let track = MtcCaTrack::TrackAPublicWebPki;
         let tmp = std::env::temp_dir().join(format!(
-            "qtn-mtc-torn-prune-{}-{}",
+            "rta-mtc-torn-prune-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, RTA_DEFAULT_PEN).unwrap();
         store
             .append_journaled(&vec![MtcLogEntry::null_entry(); 5], &[])
             .unwrap();
@@ -1411,10 +1411,10 @@ mod frontier_tests {
     #[test]
     fn disk_anchor_stays_small_and_reopens_published_state() {
         let track = MtcCaTrack::TrackAPublicWebPki;
-        let tmp = std::env::temp_dir().join(format!("qtn-mtc-slim-anchor-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("rta-mtc-slim-anchor-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
-        let ca = track.ca_id(QTN_DEFAULT_PEN);
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, RTA_DEFAULT_PEN).unwrap();
+        let ca = track.ca_id(RTA_DEFAULT_PEN);
         let sign = |sub: &CosignedSubtree| {
             Ok(vec![MtcCosignature {
                 cosigner_id: sub.cosigner_id.clone(),
@@ -1447,7 +1447,7 @@ mod frontier_tests {
         assert!(reopened.current_log(track).latest_checkpoint.is_none());
         drop(reopened);
 
-        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+        let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, RTA_DEFAULT_PEN).unwrap();
         let log = store.current_log_mut(track);
         let cp = log.mint_checkpoint(1_780_000_100, sign).unwrap();
         assert_eq!((cp.tree_size, &cp.ca_id), (4, &ca));
@@ -1462,10 +1462,10 @@ mod frontier_tests {
 
     #[test]
     fn wal_replay_replaces_a_stale_sealed_tile() {
-        let tmp = std::env::temp_dir().join(format!("qtn-mtc-stale-tile-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("rta-mtc-stale-tile-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let track = MtcCaTrack::TrackAPublicWebPki;
-        let ca = track.ca_id(QTN_DEFAULT_PEN);
+        let ca = track.ca_id(RTA_DEFAULT_PEN);
         let mut log = MtcTiledIssuanceLog::new(ca, track, 1, Some(tmp.clone())).unwrap();
         log.append_entries(&vec![MtcLogEntry::null_entry(); MTC_TILE_WIDTH])
             .unwrap();

@@ -126,7 +126,7 @@ Rootance pairs active MPC with **Plonky3 post-quantum STARK proofs** over the 31
 - **Public-Key-Invariant Resharing (`ReshareDealAir` & `ReshareAccAir`)**: Outgoing committee members re-split their secret shares to the incoming `(t', n')` roster and attach a zero-knowledge STARK proof (`HidingFriPcs`) showing that the re-dealt shares interpolate to the exact same CA key and stay strictly bounded (zero norm growth across arbitrarily many rotations).
 - **Deterministic Delivery Dispute Resolution**: Sub-shares are encrypted under each receiver's `FIPS 203 ML-KEM-768` transport key. If a dishonest dealer sends invalid ciphertext and blames the receiver, the on-chain judge deterministically replays `ML-KEM-768 Encaps_internal` against the committed ciphertext and slashes the dishonest party automatically.
 - **Dispute evidence.** A normal signed header commits to the message digest and contains an empty proof. A ciphertext complaint or carry failure can trigger a separately signed `SignAndShareAir` proof while the witness is live. Two contradictory signed broadcast digests for a single locked round can establish equivocation. A missing proof or a timeout carries no penalty.
-- **Mandatory Epoch Self-Test**: An incoming committee roster gains authority to sign live certificates *only* after passing an on-chain self-test (`QTN-RESHARE-SELFTEST-V1|`) verified against the unchanged CA public key.
+- **Mandatory Epoch Self-Test**: An incoming committee roster gains authority to sign live certificates *only* after passing an on-chain self-test (`RTA-RESHARE-SELFTEST-V1|`) verified against the unchanged CA public key.
 
 ---
 

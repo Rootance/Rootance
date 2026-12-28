@@ -2,7 +2,7 @@
 //! (`q = 8,380,417`, `L = 5` polynomials = `1,280` coeffs/share) over 31-bit `KoalaBear` +
 //! quintic extension (`Challenge`, `p^5 ≈ 2^154.94`) + LogUp (`Range13` + `Poseidon2Perm16` Bus).
 //!
-//! Block & trace geometry (`QTN-REFACTOR-TSS-V3` §3.2):
+//! Block & trace geometry (`RTA-REFACTOR-TSS-V3` §3.2):
 //! - **Main trace width**: **`130` columns** (`MLDSA_TRACE_WIDTH = 130`).
 //! - **Rows per block**: **`168` rows** (`MLDSA_ROWS_PER_BLOCK = 168`, Rate-8 absorption:
 //!   `DkgBind` `7` blocks -> `2,048` rows; `NonceBind` `22..=24` blocks -> `4,096` rows;

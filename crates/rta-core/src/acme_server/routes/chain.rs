@@ -14,7 +14,7 @@ pub(in crate::acme_server) fn status(
     };
     let st = shared_state.lock().unwrap();
     let c = &st.chain;
-    let vote_median = c.current_reserve_vote_median_uqtn();
+    let vote_median = c.current_reserve_vote_median_urta();
     let next_reserve = c.gas_rate.next_epoch_reserve_rate(vote_median);
     let active_slot = if c.genesis_unix_ms > 0 {
         crate::clock::wall_slot(
@@ -27,19 +27,19 @@ pub(in crate::acme_server) fn status(
     let next_window_slot = (c.gas_rate.window_index + 1).saturating_mul(GAS_RATE_WINDOW_BLOCKS);
     let projected = c.projected_gas_rate();
     let gas_json = json!({
-        "mintRateUqtn": c.gas_rate.mint_rate_uqtn,
-        "nextBlockMintRateUqtn": c.next_block_gas_mint_rate_uqtn(),
+        "mintRateUrta": c.gas_rate.mint_rate_urta,
+        "nextBlockMintRateUrta": c.next_block_gas_mint_rate_urta(),
         "quotedAtSlot": active_slot,
-        "projectedNextWindowRateUqtn": projected.next_window_rate(c.liquid_gas_supply()),
-        "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
-        "currentVoteMedianUqtn": vote_median,
-        "projectedNextReserveRateUqtn": next_reserve,
+        "projectedNextWindowRateUrta": projected.next_window_rate(c.liquid_gas_supply()),
+        "reserveRateUrta": c.gas_rate.reserve_rate_urta,
+        "currentVoteMedianUrta": vote_median,
+        "projectedNextReserveRateUrta": next_reserve,
         "reserveEpoch": c.gas_rate.reserve_epoch,
         "nextReserveEpochSlot": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
         "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
         "reserveVoteCount": c.reserve_rate_votes.len(),
-        "minMintRateUqtn": MIN_GAS_MINT_RATE_UQTN,
-        "maxMintRateUqtn": MAX_GAS_MINT_RATE_UQTN,
+        "minMintRateUrta": MIN_GAS_MINT_RATE_URTA,
+        "maxMintRateUrta": MAX_GAS_MINT_RATE_URTA,
         "windowIndex": c.gas_rate.window_index,
         "windowBlocks": GAS_RATE_WINDOW_BLOCKS,
         "nextWindowSlot": next_window_slot,
@@ -71,15 +71,15 @@ pub(in crate::acme_server) fn status(
         },
     });
     let emission_json = json!({
-        "baseBlockRewardUqtn": block_base_emission_uqtn(active_slot),
-        "baseEmissionPerSlotUqtn": block_base_emission_uqtn(active_slot),
-        "burnRecycledPerBlockUqtn": c.emission_ema.per_block_recycle_uqtn(),
-        "initialBlockRewardUqtn": INITIAL_BLOCK_REWARD_UQTN,
-        "tailBlockRewardUqtn": TAIL_BLOCK_REWARD_UQTN,
+        "baseBlockRewardUrta": block_base_emission_urta(active_slot),
+        "baseEmissionPerSlotUrta": block_base_emission_urta(active_slot),
+        "burnRecycledPerBlockUrta": c.emission_ema.per_block_recycle_urta(),
+        "initialBlockRewardUrta": INITIAL_BLOCK_REWARD_URTA,
+        "tailBlockRewardUrta": TAIL_BLOCK_REWARD_URTA,
         "decayStepBlocks": EMISSION_DECAY_STEP_BLOCKS,
         "burnRecycleBps": BURN_RECYCLE_BPS,
-        "emaDailyBurnedUqtn": c.emission_ema.ema_daily_burned_uqtn,
-        "epochBurnedUqtn": c.emission_ema.epoch_burned_uqtn,
+        "emaDailyBurnedUrta": c.emission_ema.ema_daily_burned_urta,
+        "epochBurnedUrta": c.emission_ema.epoch_burned_urta,
         "poolSharesBps": {
             "validator": POOL_SHARE_VALIDATOR_BPS,
             "signer": POOL_SHARE_SIGNER_BPS,
@@ -93,20 +93,20 @@ pub(in crate::acme_server) fn status(
     let (pending_v, pending_s) = c.staking_rewards.pending_totals();
     let pools_json = json!({
         "validatorPoolAccount": c.validator_pool_account,
-        "validatorPoolUqtn": c.accounts.get(&c.validator_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
-        "validatorRewardsPendingUqtn": pending_v,
-        "validatorRewardsCarryUqtn": c.staking_rewards.validator_carry_uqtn,
-        "signerRewardsPendingUqtn": pending_s,
-        "signerRewardsCarryUqtn": c.staking_rewards.signer_carry_uqtn,
+        "validatorPoolUrta": c.accounts.get(&c.validator_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
+        "validatorRewardsPendingUrta": pending_v,
+        "validatorRewardsCarryUrta": c.staking_rewards.validator_carry_urta,
+        "signerRewardsPendingUrta": pending_s,
+        "signerRewardsCarryUrta": c.staking_rewards.signer_carry_urta,
         "signerPoolAccount": c.signer_pool_account,
-        "signerPoolUqtn": c.accounts.get(&c.signer_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+        "signerPoolUrta": c.accounts.get(&c.signer_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
         "archivePoolAccount": c.archive_pool_account,
-        "archivePoolUqtn": c.accounts.get(&c.archive_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+        "archivePoolUrta": c.accounts.get(&c.archive_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
         "insurancePoolAccount": c.insurance_pool_account,
-        "insurancePoolUqtn": c.accounts.get(&c.insurance_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
-        "insurancePoolCapUqtn": c.insurance_pool_cap_uqtn(),
+        "insurancePoolUrta": c.accounts.get(&c.insurance_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
+        "insurancePoolCapUrta": c.insurance_pool_cap_urta(),
         "treasuryPoolAccount": c.treasury_pool_account,
-        "treasuryPoolUqtn": c.accounts.get(&c.treasury_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+        "treasuryPoolUrta": c.accounts.get(&c.treasury_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
     });
     let beacon_json = json!({
         "fastBeaconHex": hex::encode(c.fast_beacon),
@@ -139,10 +139,10 @@ pub(in crate::acme_server) fn status(
         "ctMmbRootHex": hex::encode(c.cert_registry.root()),
         "lastBlockHeaderHashHex": hex::encode(c.last_block_header_hash),
         "mtcWindowId": st.mtc_window_id,
-        "totalSupplyUqtn": c.total_liquid_and_locked_supply_uqtn,
-        "cumulativeBurnedUqtn": c.cumulative_burned_uqtn,
-        "cumulativeSlashedUqtn": c.cumulative_slashed_uqtn,
-        "totalActiveStakeUqtn": c.total_active_stake_uqtn(),
+        "totalSupplyUrta": c.total_liquid_and_locked_supply_urta,
+        "cumulativeBurnedUrta": c.cumulative_burned_urta,
+        "cumulativeSlashedUrta": c.cumulative_slashed_urta,
+        "totalActiveStakeUrta": c.total_active_stake_urta(),
         "gas": gas_json,
         "emission": emission_json,
         "accountCount": c.accounts.len(),
@@ -175,27 +175,27 @@ pub(in crate::acme_server) fn reserve_votes(
     };
     let st = shared_state.lock().unwrap();
     let c = &st.chain;
-    let vote_median = c.current_reserve_vote_median_uqtn();
+    let vote_median = c.current_reserve_vote_median_urta();
     let next_reserve = c.gas_rate.next_epoch_reserve_rate(vote_median);
     let votes: Vec<Value> = c
         .reserve_rate_votes
         .iter()
-        .map(|(validator, &vote_uqtn)| {
+        .map(|(validator, &vote_urta)| {
             json!({
                 "validator": validator,
-                "voteUqtn": vote_uqtn,
-                "effectiveStakeUqtn": c.effective_validator_stake_uqtn(validator),
+                "voteUrta": vote_urta,
+                "effectiveStakeUrta": c.effective_validator_stake_urta(validator),
             })
         })
         .collect();
     let payload = json!({
-        "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
+        "reserveRateUrta": c.gas_rate.reserve_rate_urta,
         "reserveEpoch": c.gas_rate.reserve_epoch,
         "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
-        "currentVoteMedianUqtn": vote_median,
-        "projectedNextReserveRateUqtn": next_reserve,
-        "minMintRateUqtn": MIN_GAS_MINT_RATE_UQTN,
-        "maxMintRateUqtn": MAX_GAS_MINT_RATE_UQTN,
+        "currentVoteMedianUrta": vote_median,
+        "projectedNextReserveRateUrta": next_reserve,
+        "minMintRateUrta": MIN_GAS_MINT_RATE_URTA,
+        "maxMintRateUrta": MAX_GAS_MINT_RATE_URTA,
         "voteCount": votes.len(),
         "votes": votes,
     });
@@ -641,8 +641,8 @@ pub(in crate::acme_server) fn faucet(
             ops: vec![SystemOp::FaucetCredit {
                 account: acct_id,
                 opening,
-                add_bond_uqtn: freq.add_bond_uqtn,
-                add_liquid_uqtn: freq.add_liquid_uqtn,
+                add_bond_urta: freq.add_bond_urta,
+                add_liquid_urta: freq.add_liquid_urta,
                 add_gas: freq.add_gas,
             }],
             ..Default::default()
@@ -783,7 +783,7 @@ pub(in crate::acme_server) fn submit(
                     let cert_id = format!("onchain-{serial_u64:016x}");
                     let key = leaf_or_mtc_cert_smt_key(
                         &st.chain.ica_ski,
-                        QTN_DEFAULT_PEN,
+                        RTA_DEFAULT_PEN,
                         &serial_u64.to_be_bytes(),
                     );
                     let not_after_unix = st.chain.cert_registry.records[&key].expires_at_unix_secs;
@@ -911,7 +911,7 @@ mod tests {
 
     #[test]
     fn disabled_faucet_rejects_with_403_before_parsing_request_body() {
-        let (_addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+        let (_addr, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
         shared.lock().unwrap().config.devnet_faucet_enabled = false;
 
         for (accept, content_type, expected_fmt) in [

@@ -172,7 +172,7 @@ impl SealedDelivery {
     fn cipher(context: &Hash, ss: &Hash, kem_ct: &[u8]) -> ChaCha20Poly1305 {
         use sha3::{Digest, Sha3_256};
         let mut kdf = Sha3_256::new();
-        kdf.update(b"QTN-OFFLINE-AEAD-KEY-21|");
+        kdf.update(b"RTA-OFFLINE-AEAD-KEY-21|");
         kdf.update(context);
         kdf.update(ss);
         kdf.update(kem_ct);
@@ -1795,7 +1795,7 @@ mod tests {
             assert_eq!(distributed.plan.proving_parallelism as usize, full_n);
             let mut local = all_vaults.remove(&1).unwrap();
             local.offline = Some(StoredKey {
-                chain: "qtn-testnet".into(),
+                chain: "rta-testnet".into(),
                 key_id,
                 transcript_root: Id::new([0x22; 32]),
                 roster: stored_roster,
@@ -1814,7 +1814,7 @@ mod tests {
                     .map(|&id| (id, all_peers[&id].clone()))
                     .collect();
                 let plan = Plan {
-                    chain: "qtn-testnet".into(),
+                    chain: "rta-testnet".into(),
                     slot,
                     key: key_id,
                     epoch: 1,

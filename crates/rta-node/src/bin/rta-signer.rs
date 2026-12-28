@@ -46,7 +46,7 @@ OPTIONS:
   --vault-dir <DIR>            Directory holding Commonware Metadata vault & fixed::Journal Nonce WAL (default: ./rta-signer-vault)
   --passphrase-file <PATH>     Read vault passphrase from a 0600/0400 file, FIFO, or systemd credential path (recommended)
   --passphrase-stdin           Read single-line vault passphrase from stdin (not compatible with --worker)
-  --passphrase-env <ENV>       [Deprecated] Environment variable containing vault passphrase (default fallback: QTN_SIGNER_PASSPHRASE)
+  --passphrase-env <ENV>       [Deprecated] Environment variable containing vault passphrase (default fallback: RTA_SIGNER_PASSPHRASE)
   --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in encrypted Commonware Metadata vault
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
   --mpc-self-test              Run the 3-of-5 self-test (requires --features simulation)
@@ -532,7 +532,7 @@ fn main() {
         std::process::exit(2);
     }
     let resolved_passphrase_src =
-        passphrase_src.unwrap_or_else(|| PassphraseSource::Env("QTN_SIGNER_PASSPHRASE".to_string()));
+        passphrase_src.unwrap_or_else(|| PassphraseSource::Env("RTA_SIGNER_PASSPHRASE".to_string()));
     let passphrase = read_passphrase(&resolved_passphrase_src);
     let vault_dir_display = vault_dir.display().to_string();
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(vault_dir);

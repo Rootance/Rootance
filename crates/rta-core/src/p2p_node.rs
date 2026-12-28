@@ -103,11 +103,11 @@ pub use wal::*;
 mod wire;
 pub use wire::*;
 
-const RPC_AUTH_CTX: &[u8] = b"qtn-p2p-rpc-auth-v3";
-const TKD_SHARE_SIG_CTX: &[u8] = b"qtn-tkd-share-auth-v3";
-const THRESHOLD_SIG_SHARE_COSE_CTX: &[u8] = b"qtn-threshold-sig-share-v1";
-const DISPUTED_SLOT_MASK_COSE_CTX: &[u8] = b"qtn-disputed-slot-mask-v1";
-const PAIRWISE_SLOT_MASK_COSE_CTX: &[u8] = b"qtn-pairwise-slot-mask-v1";
+const RPC_AUTH_CTX: &[u8] = b"rta-p2p-rpc-auth-v3";
+const TKD_SHARE_SIG_CTX: &[u8] = b"rta-tkd-share-auth-v3";
+const THRESHOLD_SIG_SHARE_COSE_CTX: &[u8] = b"rta-threshold-sig-share-v1";
+const DISPUTED_SLOT_MASK_COSE_CTX: &[u8] = b"rta-disputed-slot-mask-v1";
+const PAIRWISE_SLOT_MASK_COSE_CTX: &[u8] = b"rta-pairwise-slot-mask-v1";
 const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HTTP01_RESPONSE_BYTES: u64 = 8 * 1024;
 const MAX_REPLICA_CONNS: usize = 64;
@@ -215,7 +215,7 @@ pub struct AuthenticatedP2pRpcEnvelope {
 impl AuthenticatedP2pRpcEnvelope {
     fn external_aad(rpc_nonce: u64) -> [u8; 24] {
         let mut aad = [0u8; 24];
-        aad[..16].copy_from_slice(b"QTN-P2P-COSE-V3|");
+        aad[..16].copy_from_slice(b"RTA-P2P-COSE-V3|");
         aad[16..24].copy_from_slice(&rpc_nonce.to_be_bytes());
         aad
     }
@@ -228,7 +228,7 @@ impl AuthenticatedP2pRpcEnvelope {
         let payload_cbor = cbor2::to_canonical_vec(req).map_err(|e| e.to_string())?;
         let aad = Self::external_aad(rpc_nonce);
         let signer = MlDsa65CoseSigner {
-            kid: b"qtn-coordinator-g1",
+            kid: b"rta-coordinator-g1",
             ctx: RPC_AUTH_CTX,
             sk_bytes: coordinator_sk_bytes,
         };
@@ -761,7 +761,7 @@ pub fn dacme_statement_bytes(
     key_auth: &str,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(128);
-    out.extend_from_slice(b"QTN-DACME-ATTEST-V3|");
+    out.extend_from_slice(b"RTA-DACME-ATTEST-V3|");
     out.extend_from_slice(&node_id.to_be_bytes());
     out.extend_from_slice(&(order_id.len() as u32).to_be_bytes());
     out.extend_from_slice(order_id.as_bytes());
@@ -1567,7 +1567,7 @@ mod tests {
         use rand::SeedableRng;
 
         let dir = std::env::temp_dir().join(format!(
-            "qtn-wal-t10-v01-{}-{}",
+            "rta-wal-t10-v01-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1667,14 +1667,14 @@ mod tests {
         cluster.configure_tkd_verifier(mpk.clone(), 1, anchors, 0);
         let (tpk, _tsk) = generate_transport_keypair(&mut rng);
         assert!(cluster
-            .derive_tkd_with_live_quorum_optional_ct(1, "chain:qtn|s", "id1", 2, None, &tpk)
+            .derive_tkd_with_live_quorum_optional_ct(1, "chain:rta|s", "id1", 2, None, &tpk)
             .is_ok());
         assert!(cluster
-            .derive_tkd_with_live_quorum_optional_ct(2, "chain:qtn|s", "id2", 2, None, &tpk)
+            .derive_tkd_with_live_quorum_optional_ct(2, "chain:rta|s", "id2", 2, None, &tpk)
             .is_ok());
         // 3rd call (slot_id = 2 >= pool_slots = 2) MUST fail closed with zero modulo wrap-around!
         let exhausted = cluster
-            .derive_tkd_with_live_quorum_optional_ct(3, "chain:qtn|s", "id3", 2, None, &tpk)
+            .derive_tkd_with_live_quorum_optional_ct(3, "chain:rta|s", "id3", 2, None, &tpk)
             .unwrap_err();
         assert!(
             exhausted.contains("TKD_QUORUM_UNREACHABLE")
@@ -1842,7 +1842,7 @@ mod tests {
         let agg_b = cluster_b
             .derive_tkd_with_live_quorum_optional_ct(
                 10,
-                "chain:qtn|v06",
+                "chain:rta|v06",
                 "alice",
                 2,
                 None,
@@ -1865,13 +1865,13 @@ mod tests {
         let sk_recovered = crate::pq_tkd::client_recover_and_verify_identity_key(
             &mpk_b,
             &tsk_b,
-            "chain:qtn|v06",
+            "chain:rta|v06",
             "alice",
             &agg_b,
         )
         .expect("retried honest quorum {2, 3} must produce a valid identity key");
         let ct_v06 =
-            crate::pq_tkd::tkd_ibe_encrypt(&mpk_b, "chain:qtn|v06", "alice", b"v06-ok", &mut rng);
+            crate::pq_tkd::tkd_ibe_encrypt(&mpk_b, "chain:rta|v06", "alice", b"v06-ok", &mut rng);
         assert_eq!(
             crate::pq_tkd::tkd_ibe_decrypt(&mpk_b, &sk_recovered, &ct_v06).unwrap(),
             b"v06-ok"
@@ -1883,7 +1883,7 @@ mod tests {
     #[test]
     fn ts09_wal_recovery_linear_time_and_atomic_compaction() {
         let dir = std::env::temp_dir().join(format!(
-            "qtn-wal-ts09-{}-{}",
+            "rta-wal-ts09-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1932,10 +1932,10 @@ pub fn sign_threshold_vote(
     sk: &[u8; ml_dsa_65::SK_LEN],
 ) -> Result<ByteBuf, String> {
     let aad = rta_zk::threshold::hash("IdentityVote", &(21u8, id, purpose))?;
-    let kid = format!("qtn-replica-{id}");
+    let kid = format!("rta-replica-{id}");
     let signer = MlDsa65CoseSigner {
         kid: kid.as_bytes(),
-        ctx: b"qtn-threshold-21",
+        ctx: b"rta-threshold-21",
         sk_bytes: sk,
     };
     Sign1Message::new(Some(digest.to_vec()))
@@ -1956,7 +1956,7 @@ pub fn verify_threshold_vote(
     }
     let aad = rta_zk::threshold::hash("IdentityVote", &(21u8, id, purpose))?;
     let verifier = MlDsa65CoseVerifier {
-        ctx: b"qtn-threshold-21",
+        ctx: b"rta-threshold-21",
         pk_bytes: pk,
     };
     let msg = Sign1Message::verify_and_decode(&verifier, signature, Some(&aad))
@@ -1967,7 +1967,7 @@ pub fn verify_threshold_vote(
     // COSE stores kid outside the signed header. Rebuild the exact wire
     // message for this voter to reject modified or additional metadata.
     let mut expected = Sign1Message::new(Some(digest.to_vec()));
-    let kid = format!("qtn-replica-{id}");
+    let kid = format!("rta-replica-{id}");
     expected
         .prepare_signature(
             Some(cose_iana::AlgorithmML_DSA_65.into()),

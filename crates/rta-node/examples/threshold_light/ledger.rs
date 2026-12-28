@@ -143,8 +143,8 @@ pub(super) fn order(
     for key in keys.iter().chain([wallet]) {
         chain.apply_system_op(SystemOp::RegisterAccount {
             account: account(key),
-            add_bond_uqtn: 100_000_000,
-            add_liquid_uqtn: 10_000_000,
+            add_bond_urta: 100_000_000,
+            add_liquid_urta: 10_000_000,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "light".into(),
@@ -168,10 +168,10 @@ pub(super) fn order(
         |nonce, tx| sign_passkey_tx_for_chain(CHAIN, caller, "light", nonce, tx, Some(&sk), None);
     let mint = sign(
         1,
-        Tx::BurnQtnForGas {
+        Tx::BurnRtaForGas {
             recipient: caller,
             gas_amount: 100,
-            max_burn_uqtn: 5_000_000,
+            max_burn_urta: 5_000_000,
         },
     );
     let request = sign(

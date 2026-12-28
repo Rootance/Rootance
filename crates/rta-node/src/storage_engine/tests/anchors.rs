@@ -5,7 +5,7 @@ fn mtc_large_anchor_round_trips_and_removes_old_chunks() {
     deterministic::Runner::seeded(9961).start(|context| async move {
         let config = || MetadataConfig {
             partition: "large-anchor".into(),
-            codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
+            codec_config: ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ()),
         };
         let mut meta = Metadata::<_, U64, Vec<u8>>::init(context.child("write"), config())
             .await
@@ -44,25 +44,16 @@ fn portable_qmdb_matches_native_across_graft_boundaries() {
             pq_lock: false,
             key_epoch: 1,
             tx_nonce: 7,
-            locked_bond_uqtn: 0,
-            delegated_uqtn: 0,
-            unbonding_uqtn: 0,
-            unbond_unlock_height: 0,
-            liquid_uqtn: 42,
+            liquid_urta: 42,
             minted_gas: 5,
             received_gas: 0,
-            guardian_account: None,
-            guardian_policy_ref: None,
-            pending_recovery: None,
-            recovery_frozen_until_unix_ms: 0,
-            is_l2_signer: false,
-            randao_nonce: 0,
-            randao_commit: [0; 32].into(),
-            unbond_unlock_unix_ms: 0,
-            stake_sheet: None,
-            locked_governance_gas: 0,
             locked_storage_gas: 0,
+            locked_governance_gas: 0,
             inline_pq_auth_anchor: None,
+            stake: None,
+            vesting: None,
+            recovery: None,
+            validator_consensus: None,
         };
         let key = acct_state_key(&account.account_id);
         let value = rta_core::state_delta::encode_acct_value(&account).unwrap();
@@ -124,19 +115,19 @@ fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or
     let mut g = GlobalEconomicsState {
         height: 10,
         last_block_timestamp_ms: 20_000,
-        total_liquid_and_locked_supply_uqtn: 0,
-        cumulative_burned_uqtn: 0,
-        cumulative_slashed_uqtn: 0,
+        total_liquid_and_locked_supply_urta: 0,
+        cumulative_burned_urta: 0,
+        cumulative_slashed_urta: 0,
         total_gas_supply: 0,
-        g0: None,
+        stake_header: Default::default(),
         records: None,
         cumulative_gas_minted: 0,
         cumulative_gas_consumed: 0,
         cumulative_gas_refunded: 0,
         gas_rate: GasRateState::genesis(0),
         emission_ema: EmissionEmaState::genesis(0),
-        validator_reward_carry_uqtn: 0,
-        signer_reward_carry_uqtn: 0,
+        validator_reward_carry_urta: 0,
+        signer_reward_carry_urta: 0,
         next_call_id: 1,
         threshold_accounting: Accounting {
             master: MasterUsage {

@@ -18,7 +18,7 @@ fn test_rfc002_patricia_smt_and_v8_state_delta_roundtrip() {
         let key = cert_smt_key(&ski, &serial);
         let rec = CtCertRecord {
             serial_bytes: ByteBuf::from(serial.to_vec()),
-            subject_dn: format!("CN=node-{i}.qtn.test"),
+            subject_dn: format!("CN=node-{i}.rta.test"),
             spki_sha256: ByteArray::new([i; 32]),
             logged_at_height: 1,
             updated_at_height: 1,
@@ -40,25 +40,25 @@ fn test_rfc002_patricia_smt_and_v8_state_delta_roundtrip() {
     let mut rng = ChaCha20Rng::seed_from_u64(20_261_209);
     let (mut chain, _) = boot_headless_test_chain();
     let proposer = AccountId::GATEWAY_PROPOSER;
-    let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "alice-v8", 100 * MICRO_QTN);
+    let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "alice-v8", 100 * MICRO_RTA);
     chain
         .apply_system_ops_atomic(vec![crate::system_ops::SystemOp::FaucetCredit {
             account: alice,
             opening: None,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 500 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 500 * MICRO_RTA,
             add_gas: 0,
         }])
         .unwrap();
-    let quote = chain.gas_rate.quote_burn_uqtn(50).unwrap();
+    let quote = chain.gas_rate.quote_burn_urta(50).unwrap();
     let tx = sign_passkey_tx(
         alice,
         "alice-v8",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: alice,
             gas_amount: 50,
-            max_burn_uqtn: quote,
+            max_burn_urta: quote,
         },
         Some(&alice_sk),
         None,
@@ -68,8 +68,8 @@ fn test_rfc002_patricia_smt_and_v8_state_delta_roundtrip() {
     let credit = |amount| crate::system_ops::SystemOp::FaucetCredit {
         account: alice,
         opening: None,
-        add_bond_uqtn: 0,
-        add_liquid_uqtn: amount,
+        add_bond_urta: 0,
+        add_liquid_urta: amount,
         add_gas: 0,
     };
     assert!(chain

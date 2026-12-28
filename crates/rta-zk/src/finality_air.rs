@@ -55,7 +55,7 @@ pub const WOTS_SLOTS_PER_EPOCH: usize = 1usize << WOTS_SLOT_TREE_DEPTH;
 pub const DOMAIN_WOTS_STEP: u32 = ascii_tag4(b"WST3");
 /// 28-bit ASCII domain tag for WOTS-C public key sponge header (`"WPK3"`).
 pub const DOMAIN_WOTS_PK: u32 = ascii_tag4(b"WPK3");
-/// Domain tag for checkpoint message digest (`"QTN_FCK2"`).
+/// Domain tag for checkpoint message digest (`"RTA_FCK2"`).
 pub const DOMAIN_FINALITY_CKPT: u64 = 0x5154_4E5F_4643_4B32;
 
 const P2_POST_OFFSET: usize = P2_KOALA16_NUM_COLS - P2_WIDTH;
@@ -439,7 +439,7 @@ pub fn wots_keygen_from_seed(
     checkpoint_slot: u64,
 ) -> (WotsCheckpointSecretKey, WotsCheckpointPublicKey) {
     let mut prefix = Sha3_256::new();
-    prefix.update(b"QTN-WOTS-SEED-V3-KB|");
+    prefix.update(b"RTA-WOTS-SEED-V3-KB|");
     prefix.update(seed);
     prefix.update(validator_id.to_be_bytes());
     prefix.update(checkpoint_slot.to_be_bytes());
@@ -492,7 +492,7 @@ pub fn compute_landmark_checkpoint_digest(
     validator_set_root: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-LANDMARK-CKPT-MSG-V2|");
+    h.update(b"RTA-LANDMARK-CKPT-MSG-V2|");
     h.update(DOMAIN_FINALITY_CKPT.to_be_bytes());
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
@@ -578,7 +578,7 @@ pub fn compute_finality_checkpoint_digest(
     validator_set_root: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-FINALITY-CKPT-MSG-V1|");
+    h.update(b"RTA-FINALITY-CKPT-MSG-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update(epoch.to_be_bytes());
@@ -596,7 +596,7 @@ pub fn derive_wots_digits(
     salt: u64,
 ) -> [u8; WOTS_CHAINS] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-WOTS-TARGET-SUM-V1|");
+    h.update(b"RTA-WOTS-TARGET-SUM-V1|");
     h.update(checkpoint_digest);
     h.update(validator_set_root);
     h.update(salt.to_be_bytes());
@@ -700,7 +700,7 @@ pub fn compute_wots_validator_set_anchor(
     validator_count: u32,
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-WOTS-VSET-ANCHOR-V1|");
+    h.update(b"RTA-WOTS-VSET-ANCHOR-V1|");
     h.update(validator_merkle_root);
     h.update(validator_count.to_be_bytes());
     h.finalize().into()
@@ -801,7 +801,7 @@ fn prepare_finality_params(
 
     // Derive 6 independent `KoalaBear` RLC challenges bound to the entire checkpoint statement.
     let mut h = Sha3_256::new();
-    h.update(b"QTN-FINALITY-RLC-V3-KB|");
+    h.update(b"RTA-FINALITY-RLC-V3-KB|");
     h.update(DOMAIN_FINALITY_CKPT.to_be_bytes());
     h.update(*stmt.validator_set_root);
     h.update(*stmt.checkpoint_digest);
@@ -1855,7 +1855,7 @@ mod tests {
             build_validator_merkle_tree(&epoch_roots).unwrap();
         assert_eq!(val_tree_depth, 2);
         let ckpt_digest = compute_landmark_checkpoint_digest(
-            "qtn-mainnet-1",
+            "rta-mainnet-1",
             epoch,
             landmark_id,
             epoch_landmark_idx,
@@ -2014,7 +2014,7 @@ fn finality_packed_epoch_root_and_openings_match_scalar() {
         advance_chains(&mut opened, 3, slot, &[0; WOTS_CHAINS], &digits);
         let endpoints: [[Val; 8]; WOTS_CHAINS] = core::array::from_fn(|k| {
             let mut h = Sha3_256::new();
-            h.update(b"QTN-WOTS-SEED-V3-KB|");
+            h.update(b"RTA-WOTS-SEED-V3-KB|");
             h.update(seed);
             h.update(3u32.to_be_bytes());
             h.update(slot.to_be_bytes());

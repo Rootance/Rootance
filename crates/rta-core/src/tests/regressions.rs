@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn test_crls_refresh_before_next_update_with_monotonic_numbers() {
-    let (_addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19998, 1, true);
+    let (_addr, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19998, 1, true);
     let mut st = shared.lock().unwrap();
     let (crl0, root0, n0) = (st.latest_crl_der.clone(), st.latest_root_crl_der.clone(), st.last_crl_number);
     assert!(!crl0.is_empty() && !root0.is_empty() && n0 > 1_700_000_000);
@@ -186,10 +186,9 @@ fn test_audit_fixes_fastplane_mask_did_web_dns_caa_and_smt_monotonicity() {
 fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
     use crate::chain_kernel::{
         GatewayOperation, PasskeyCredential, SystemPrimitivePayload,
-        ACCOUNT_STAKE_BOND_UQTN, GAS_COST_THRESHOLD_X509, MAX_PASSKEY_CREDENTIALS,
+        ACCOUNT_STAKE_BOND_URTA, GAS_COST_THRESHOLD_X509, MAX_PASSKEY_CREDENTIALS,
     };
     use crate::light_client::verify_account_proof_json;
-    use crate::rewards::StakingRewardBalance;
     use crate::system_ops::{SystemOp, MAX_PENDING_SYSTEM_OPS};
     use crate::x509::encode_spki_ml_dsa_65;
     use serde_bytes::ByteBuf;
@@ -203,36 +202,36 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
     for _ in 0..5 {
         chain.produce_and_finalize_block(proposer, vec![]).unwrap();
     }
-    let carry_after_empty = chain.staking_rewards.validator_carry_uqtn;
+    let carry_after_empty = chain.staking_rewards.validator_carry_urta;
     assert!(carry_after_empty > 0);
     assert_reward_pools_solvent(&chain);
 
     let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
     chain
-        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
+        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_RTA, 2_000)
         .unwrap();
     // Same-block BondStake MUST NOT earn rewards from the block in which it bonds.
     let bond_tx = sign_passkey_tx(
         alice,
         "a1",
         1,
-        SystemPrimitivePayload::BondStake { amount_uqtn: 1 },
+        SystemPrimitivePayload::BondStake { amount_urta: 1 },
         Some(&alice_sk),
         None,
     );
     let b_bond = chain.produce_and_finalize_block(proposer, vec![bond_tx]).unwrap();
     assert_eq!(
-        chain.staking_rewards.pending.get(&alice).copied().unwrap_or_default().validator_uqtn,
+        chain.staking_reward_balance(&alice).unwrap().validator_urta,
         0,
         "same-block BondStake must not capture rewards from that block"
     );
     assert_reward_pools_solvent(&chain);
-    // Next block: 1 uQTN staker cannot sweep all 6 blocks of historical carry at once!
+    // Next block: 1 uRTA staker cannot sweep all 6 blocks of historical carry at once!
     let b_next = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
-    let earned = chain.staking_rewards.pending[&alice].validator_uqtn;
-    assert!(earned > 0 && earned <= b_next.validator_pool_uqtn * 2);
+    let earned = chain.staking_reward_balance(&alice).unwrap().validator_urta;
+    assert!(earned > 0 && earned <= b_next.validator_pool_urta * 2);
     assert!(
-        chain.staking_rewards.validator_carry_uqtn > 0,
+        chain.staking_rewards.validator_carry_urta > 0,
         "historical empty-pool carry must drip gradually rather than swept in 1 block"
     );
     assert_reward_pools_solvent(&chain);
@@ -243,7 +242,7 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
         alice,
         "a1",
         99,
-        SystemPrimitivePayload::DelegateStake { validator_account: alice, amount_uqtn: 0 },
+        SystemPrimitivePayload::DelegateStake { validator_account: alice, amount_urta: 0 },
         Some(&alice_sk),
         None,
     ).signing_digest();
@@ -251,7 +250,7 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
 
     // 3. System pool accounts cannot be burned from, sponsored from, rotated, or set as identity owner.
     assert!(chain
-        .mint_gas_by_burning_qtn(AccountId::VALIDATOR_POOL, alice, 1, u64::MAX)
+        .mint_gas_by_burning_rta(AccountId::VALIDATOR_POOL, alice, 1, u64::MAX)
         .unwrap_err()
         .contains("SYSTEM_RESERVED"));
     assert!(chain
@@ -288,9 +287,13 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
         .contains("user account"));
 
     // 4. 1-for-1 rotate_credential_from_gateway succeeds even at MAX_PASSKEY_CREDENTIALS (16).
-    let (bob, _bob_sk) = open_test_staker(&mut chain, &mut rng, "b0", 10 * ACCOUNT_STAKE_BOND_UQTN);
+    let (bob, _bob_sk) = open_test_staker(&mut chain, &mut rng, "b0", 10 * ACCOUNT_STAKE_BOND_URTA);
+    let mut b1_sk = None;
     for i in 1..MAX_PASSKEY_CREDENTIALS {
-        let (pk, _) = keygen_ml_dsa_65(&mut rng);
+        let (pk, sk) = keygen_ml_dsa_65(&mut rng);
+        if i == 1 {
+            b1_sk = Some(sk);
+        }
         let cid = format!("b{i}");
         chain.accounts.get_mut(&bob).unwrap().credentials.insert(
             cid.clone(),
@@ -326,7 +329,7 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
         .find(|a| a.account_id == AccountId::VALIDATOR_POOL)
         .unwrap()
         .clone();
-    fake_pool.liquid_uqtn = 0;
+    fake_pool.liquid_urta = 0;
     dup_snap.accounts.push(fake_pool);
     assert!(chain
         .restore_ledger_snapshot(dup_snap)
@@ -341,14 +344,8 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
         .contains("missing required system pool"));
 
     let mut ovf_snap = snap_ok.clone();
-    ovf_snap.staking_rewards.pending.insert(
-        AccountId::from_bytes([0xE1; 16]),
-        StakingRewardBalance { validator_uqtn: u64::MAX, signer_uqtn: 0 },
-    );
-    ovf_snap.staking_rewards.pending.insert(
-        AccountId::from_bytes([0xE2; 16]),
-        StakingRewardBalance { validator_uqtn: 1, signer_uqtn: 0 },
-    );
+    assert!(ovf_snap.staking_rewards.header.validator.outstanding_urta > 0);
+    ovf_snap.staking_rewards.validator_carry_urta = u64::MAX;
     assert!(chain
         .restore_ledger_snapshot(ovf_snap)
         .unwrap_err()
@@ -371,14 +368,37 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
         .replay_block(&after_restore, &chain.fast_consensus.pk)
         .unwrap();
 
-    // 6. slash_validator spills into unbonding_uqtn AND journals SystemOp::SlashValidator for replay.
-    let parent_snap = chain.export_ledger_snapshot();
-    chain.accounts.get_mut(&bob).unwrap().locked_bond_uqtn = 100;
-    chain.accounts.get_mut(&bob).unwrap().unbonding_uqtn = 200;
+    // 6. slash_validator spills into unbonding_urta AND journals SystemOp::SlashValidator for replay.
+    let unbond_bob = sign_passkey_tx(
+        bob,
+        "b1",
+        1,
+        SystemPrimitivePayload::InitiateUnbond {
+            amount_urta: 8 * ACCOUNT_STAKE_BOND_URTA,
+        },
+        b1_sk.as_ref(),
+        None,
+    );
+    let _ = chain
+        .produce_and_finalize_block(proposer, vec![unbond_bob])
+        .unwrap();
+    assert_eq!(
+        chain.accounts[&bob].validator_bond(),
+        2 * ACCOUNT_STAKE_BOND_URTA
+    );
+    assert_eq!(
+        chain.accounts[&bob].unbonding_total(),
+        8 * ACCOUNT_STAKE_BOND_URTA
+    );
     let slash_snap = chain.export_ledger_snapshot();
-    chain.slash_validator(bob, 250).unwrap();
-    assert_eq!(chain.accounts[&bob].locked_bond_uqtn, 0);
-    assert_eq!(chain.accounts[&bob].unbonding_uqtn, 50);
+    chain
+        .slash_validator(bob, 5 * ACCOUNT_STAKE_BOND_URTA)
+        .unwrap();
+    assert_eq!(chain.accounts[&bob].validator_bond(), 0);
+    assert_eq!(
+        chain.accounts[&bob].unbonding_total(),
+        5 * ACCOUNT_STAKE_BOND_URTA
+    );
     let b_slash = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
     assert!(b_slash
         .system_ops
@@ -389,7 +409,6 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
     r_slash
         .replay_block(&b_slash, &chain.fast_consensus.pk)
         .unwrap();
-    let _ = parent_snap;
 
     // 7. Tampered pos_seal / per-block gas_consumed rejected by verify_finalized_block (accounting_root).
     let mut bad_hdr = b_bond.clone();
@@ -543,7 +562,7 @@ fn test_audit_fixes_gateway_genesis_tamper_and_crl_persistence() {
     };
 
     let dir = std::env::temp_dir().join(format!(
-        "qtn-audit-gw-{}-{}",
+        "rta-audit-gw-{}-{}",
         std::process::id(),
         crate::clock::unix_now_ms()
     ));

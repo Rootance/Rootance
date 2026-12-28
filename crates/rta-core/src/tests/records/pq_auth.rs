@@ -90,7 +90,7 @@ fn setup() -> (Box<Chain>, Vec<User>) {
     let users = (600..607)
         .map(|i| User::fund(&mut c, i))
         .collect::<Vec<_>>();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     c.beacon_window_blocks = 0;
     c.beacon_window_slots = 0;
     c.genesis_unix_ms = 1_750_000_000_000;
@@ -143,8 +143,8 @@ fn stage(c: &Chain, t: AccountId, guardian: &User, d: &Device) -> SignedPasskeyT
             recovery: Box::new(RecoveryRequest {
                 target: t,
                 target_key_epoch: a.key_epoch,
-                guardian_account: a.guardian_account,
-                policy_ref: a.guardian_policy_ref,
+                guardian_account: a.guardian_account(),
+                policy_ref: a.guardian_policy_ref(),
                 proposed_credentials: vec![d.cred.clone()],
                 enable_pq_lock: true,
                 projection: Default::default(),
@@ -182,8 +182,8 @@ fn records_q4_hybrid_registration_addition_and_webauthn() {
                 derivation_nonce: 0,
                 initial_pop,
                 pq_lock: true,
-                initial_bond_uqtn: 0,
-                initial_liquid_uqtn: 0,
+                initial_bond_urta: 0,
+                initial_liquid_urta: 0,
             },
         )
     };
@@ -303,7 +303,7 @@ fn records_q4_all_devices_lost_veto_freeze_execute_and_pruned_replay() {
     let veto = tx(&c, owner, veto);
     replay(&mut c, &mut r, vec![veto]);
     assert_eq!(c.accounts[&owner.0].total_gas(), gas);
-    let freeze = c.accounts[&owner.0].recovery_frozen_until_unix_ms;
+    let freeze = c.accounts[&owner.0].recovery_frozen_until_unix_ms();
     assert_eq!(freeze, c.last_block_timestamp_ms + RECOVERY_FREEZE_MS);
     let second = stage(&c, owner.0, guardian, &d);
     let (canonical, w) = second.split_witness();
@@ -312,8 +312,7 @@ fn records_q4_all_devices_lost_veto_freeze_execute_and_pruned_replay() {
     assert!(at(&mut c, freeze - 1, vec![second.clone()]).is_err());
     at(&mut c, freeze, vec![second]).unwrap();
     let after = c.accounts[&owner.0]
-        .pending_recovery
-        .as_ref()
+        .pending_recovery()
         .unwrap()
         .executable_after_unix_ms;
     assert_eq!(after, freeze + RECOVERY_DELAY_MS);
@@ -374,7 +373,7 @@ fn records_q4_all_devices_lost_veto_freeze_execute_and_pruned_replay() {
     replay(&mut c, &mut r, vec![first, execute, new, co]);
     let a = &c.accounts[&owner.0];
     assert_eq!(a.key_epoch, epoch + 2);
-    assert!(a.pq_lock && a.pending_recovery.is_none());
+    assert!(a.pq_lock && a.pending_recovery().is_none());
     assert_eq!(a.credentials["k"], d.cred);
     assert_eq!(
         c.accounts[&guardian.0].total_gas(),
@@ -436,7 +435,7 @@ fn records_q4_pinned_guardian_policy_stale_version_never_executes() {
         .contains("binding"));
     let clear = tx(&c, a, set_guard(None, None));
     step(&mut c, vec![clear]).unwrap();
-    assert!(c.accounts[&a.0].pending_recovery.is_none());
+    assert!(c.accounts[&a.0].pending_recovery().is_none());
 }
 
 #[test]
@@ -1126,7 +1125,7 @@ fn rfc005_wave_s2_federated_related_origins_mobile_passkeys_and_dual_bucket_isol
     let (mut c, users) = boot_headless_test_chain();
     let _ = users;
     let roster: Vec<User> = (700..735).map(|i| User::fund(&mut c, i)).collect();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     c.beacon_window_blocks = 0;
     c.beacon_window_slots = 0;
     c.genesis_unix_ms = 1_750_000_000_000;
@@ -1165,8 +1164,8 @@ fn rfc005_wave_s2_federated_related_origins_mobile_passkeys_and_dual_bucket_isol
             derivation_nonce: 0,
             initial_pop: android_pop,
             pq_lock: true,
-            initial_bond_uqtn: 0,
-            initial_liquid_uqtn: 0,
+            initial_bond_urta: 0,
+            initial_liquid_urta: 0,
         },
     );
     let feed_tx = tx(
@@ -1317,7 +1316,7 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
 
     let (mut c, _) = boot_headless_test_chain();
     let roster: Vec<User> = (900..945).map(|i| User::fund(&mut c, i)).collect();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     c.beacon_window_blocks = 0;
     c.beacon_window_slots = 0;
     c.genesis_unix_ms = 1_760_000_000_000;
@@ -1337,8 +1336,8 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
         let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
         c.apply_system_op(SystemOp::RegisterAccount {
             account: acct,
-            add_bond_uqtn: 5_000 * MICRO_QTN,
-            add_liquid_uqtn: 0,
+            add_bond_urta: 5_000 * MICRO_RTA,
+            add_liquid_urta: 0,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: format!("l2-s3-{nid}"),
@@ -1349,7 +1348,8 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
             pq_lock: true,
         })
         .unwrap();
-        c.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        c.move_genesis_l1_bond_to_l2_signer(acct, 5_000 * MICRO_RTA)
+            .unwrap();
         let ek =
             rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([nid as u8; 32], [nid as u8; 32]).0;
         c.l2_signers.insert(
@@ -1382,7 +1382,7 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
         active_signing_disputes: BTreeMap::new(),
     })
     .unwrap();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     let mut s = c.export_ledger_snapshot();
     s.schedule_records(1).unwrap();
     s.schedule_records_q1(1).unwrap();
@@ -1454,7 +1454,7 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
                 (
                     nid,
                     ByteBuf::from(
-                        sk.try_sign(&digest, b"QTN-TKD-MASTER-READY-SIG-V1")
+                        sk.try_sign(&digest, b"RTA-TKD-MASTER-READY-SIG-V1")
                             .unwrap()
                             .to_vec(),
                     ),
@@ -1472,7 +1472,7 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
         c.apply_system_op(op).unwrap();
         shard_keys[sid as usize] = ByteArray::new(kid);
     }
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     let mut rep = replica(&c);
 
     let dir = c.tkd_directory.as_ref().unwrap();
@@ -1600,26 +1600,26 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
     let faucet_op = SystemOp::FaucetCredit {
         account: roster[0].0,
         opening: None,
-        add_bond_uqtn: 0,
-        add_liquid_uqtn: 500 * MICRO_QTN,
+        add_bond_urta: 0,
+        add_liquid_urta: 500 * MICRO_RTA,
         add_gas: 0,
     };
     c.apply_system_op(faucet_op.clone()).unwrap();
     rep.apply_system_op(faucet_op).unwrap();
-    c.pending_system_ops.clear();
-    rep.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
+    rep.clear_genesis_system_ops();
     let burn_tx = tx(
         &c,
         &roster[0],
-        P::BurnQtnForGas {
+        P::BurnRtaForGas {
             recipient: roster[0].0,
             gas_amount: big_mint,
-            max_burn_uqtn: u64::MAX,
+            max_burn_urta: u64::MAX,
         },
     );
     replay(&mut c, &mut rep, vec![burn_tx]);
     assert!(c.gas_rate.window_gas_minted >= big_mint);
-    c.mint_gas_by_burning_qtn(roster[0].0, roster[0].0, 1, u64::MAX)
+    c.mint_gas_by_burning_rta(roster[0].0, roster[0].0, 1, u64::MAX)
         .expect("gateway burn shares the transaction window");
     let slot = crate::chain_kernel::GAS_RATE_WINDOW_BLOCKS;
     let mut projected = c.gas_rate;
@@ -1627,12 +1627,12 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
         slot,
         c.height + 1,
         c.liquid_gas_supply(),
-        c.current_reserve_vote_median_uqtn(),
+        c.current_reserve_vote_median_urta(),
         4,
     );
     assert_eq!(
         c.gas_mint_rate_at_timestamp_ms(c.genesis_unix_ms + slot * 2_000),
-        projected.mint_rate_uqtn
+        projected.mint_rate_urta
     );
 }
 
@@ -1654,7 +1654,7 @@ fn rfc005_review_guards_inline_anchor_last_pq_revoke_and_recovery_prefetch() {
     c.accounts.get_mut(&owner_u.0).unwrap().pq_lock = false;
     let guardian_u = User::fund(&mut c, 961);
     let cosigner_u = User::fund(&mut c, 962);
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
 
     // Add a classical ES256 credential on an unlocked account (`pq_lock = false`), attach an
     // `inline_pq_auth_anchor`, then verify `RevokePasskey` refuses revoking the last PQ credential
@@ -1773,7 +1773,7 @@ fn rfc005_review_guards_inline_anchor_last_pq_revoke_and_recovery_prefetch() {
     assert!(r1.app_keys.contains(&policy_col_key));
 
     let mut target_acct = c.accounts[&owner_u.0].clone();
-    target_acct.pending_recovery = Some(Box::new(PendingAccountRecovery {
+    target_acct.set_pending_recovery(Box::new(PendingAccountRecovery {
         proposer: guardian_u.0,
         proposed_credentials: vec![],
         staged_at_unix_ms: ts,
@@ -1951,7 +1951,7 @@ fn rfc005_asymmetric_and_interleaved_tkd_shard_split_transitions_covered_parents
     use std::collections::BTreeMap;
 
     let (mut c, _) = boot_headless_test_chain();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
 
     let mut rng = ChaCha20Rng::seed_from_u64(0x55AA_7788);
     let mpk_cbor = cbor2::to_canonical_vec(&c.tkd_mpk).unwrap();
@@ -1966,8 +1966,8 @@ fn rfc005_asymmetric_and_interleaved_tkd_shard_split_transitions_covered_parents
         let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
         c.apply_system_op(SystemOp::RegisterAccount {
             account: acct,
-            add_bond_uqtn: 5_000 * MICRO_QTN,
-            add_liquid_uqtn: 0,
+            add_bond_urta: 5_000 * MICRO_RTA,
+            add_liquid_urta: 0,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: format!("l2-asym-{nid}"),
@@ -1978,7 +1978,8 @@ fn rfc005_asymmetric_and_interleaved_tkd_shard_split_transitions_covered_parents
             pq_lock: true,
         })
         .unwrap();
-        c.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        c.move_genesis_l1_bond_to_l2_signer(acct, 5_000 * MICRO_RTA)
+            .unwrap();
         let ek =
             rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([nid as u8; 32], [nid as u8; 32]).0;
         c.l2_signers.insert(
@@ -2011,7 +2012,7 @@ fn rfc005_asymmetric_and_interleaved_tkd_shard_split_transitions_covered_parents
         active_signing_disputes: BTreeMap::new(),
     })
     .unwrap();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
 
     let rho = *c.tkd_mpk.rho_a;
     let prf = setup_pairwise_prf_network(4, &mut rng);
@@ -2072,7 +2073,7 @@ fn rfc005_asymmetric_and_interleaved_tkd_shard_split_transitions_covered_parents
                     (
                         nid,
                         ByteBuf::from(
-                            sk.try_sign(&digest, b"QTN-TKD-MASTER-READY-SIG-V1")
+                            sk.try_sign(&digest, b"RTA-TKD-MASTER-READY-SIG-V1")
                                 .unwrap()
                                 .to_vec(),
                         ),
@@ -2088,7 +2089,7 @@ fn rfc005_asymmetric_and_interleaved_tkd_shard_split_transitions_covered_parents
                 .verify(&op)
                 .unwrap();
             c.apply_system_op(op).unwrap();
-            c.pending_system_ops.clear();
+            c.clear_genesis_system_ops();
             kid
         };
 

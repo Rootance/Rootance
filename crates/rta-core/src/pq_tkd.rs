@@ -1,5 +1,5 @@
 //! Module-MP12 Lattice Trapdoor Offline Identity-Based Encryption & Verifiable Threshold Key
-//! Extraction (`PQ-TKD` V3 / `QTN-REFACTOR-TKD-V3`).
+//! Extraction (`PQ-TKD` V3 / `RTA-REFACTOR-TKD-V3`).
 //!
 //! ## Cryptographic Architecture
 //! 1. **True Offline Identity-Based Encryption (`tkd_ibe_encrypt` / `tkd_ibe_decrypt`)**:
@@ -307,7 +307,7 @@ pub fn expand_mp12_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> 
 
 fn build_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
     let mut h0 = Shake256::default();
-    h0.update(b"QTN-TKD-MP12-A0-V3|");
+    h0.update(b"RTA-TKD-MP12-A0-V3|");
     h0.update(rho_a);
     let mut xof0 = h0.finalize_xof();
 
@@ -326,7 +326,7 @@ fn build_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
     let mut counter = 0u32;
     loop {
         let mut hb = Shake256::default();
-        hb.update(b"QTN-TKD-MP12-ABIND-V3|");
+        hb.update(b"RTA-TKD-MP12-ABIND-V3|");
         hb.update(rho_a);
         hb.update(&counter.to_le_bytes());
         let mut xofb = hb.finalize_xof();
@@ -356,7 +356,7 @@ fn build_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
     }
 
     let mut hp = Shake256::default();
-    hp.update(b"QTN-TKD-MP12-APAD-V3|");
+    hp.update(b"RTA-TKD-MP12-APAD-V3|");
     hp.update(rho_a);
     let mut xofp = hp.finalize_xof();
     let mut a_pad = box_array([[0u32; 256]; TKD_M1_MP12]);
@@ -409,7 +409,7 @@ fn expand_a0_only(rho_a: &[u8; 32]) -> Arc<CachedA0> {
     });
     Arc::clone(cell.get_or_init(|| {
         let mut h0 = Shake256::default();
-        h0.update(b"QTN-TKD-MP12-A0-V3|");
+        h0.update(b"RTA-TKD-MP12-A0-V3|");
         h0.update(rho_a);
         let mut xof0 = h0.finalize_xof();
         let mut a0_t_mont_centered = box_array([[0i32; MP12_N]; TKD_K_MP12]);
@@ -625,7 +625,7 @@ fn get_cached_mpk_ntt(mpk: &TkdIbeMasterPublicKeyV3) -> Result<Arc<CachedMpkNtt>
 
 pub fn compute_mpk_digest(rho_a: &[u8; 32], b_packed: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-MPK-V3|");
+    h.update(b"RTA-TKD-MPK-V3|");
     h.update(rho_a);
     h.update((b_packed.len() as u64).to_be_bytes());
     h.update(b_packed);
@@ -633,7 +633,7 @@ pub fn compute_mpk_digest(rho_a: &[u8; 32], b_packed: &[u8]) -> [u8; 32] {
 }
 
 /// Global immutable Module-MP12 `PQ-TKD` Master Public Key (`MPK = (rho_A, B)`),
-/// preserved bit-for-bit across unlimited committee rotations (`QTN-REFACTOR-TKD-V3` §6).
+/// preserved bit-for-bit across unlimited committee rotations (`RTA-REFACTOR-TKD-V3` §6).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct TkdIbeMasterPublicKeyV3 {
     #[cbor(key = 1)]
@@ -737,7 +737,7 @@ pub const TKD_PACKED_SK_20BIT_BYTES: usize = (TKD_SK_POLYS_MP12 * MP12_N * 20) /
 /// Compatibility alias for [`TKD_PACKED_SK_20BIT_BYTES`] (`26,880 B`).
 pub const TKD_PACKED_SK_22BIT_BYTES: usize = TKD_PACKED_SK_20BIT_BYTES;
 
-/// Hierarchical identity namespace enforced on-chain before key extraction (`QTN-REFACTOR-TKD-V3` §6).
+/// Hierarchical identity namespace enforced on-chain before key extraction (`RTA-REFACTOR-TKD-V3` §6).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum TkdIdentityScope {
     /// Account-private namespace: only `owner` may authorize extraction; anyone may encrypt offline.
@@ -853,7 +853,7 @@ impl TkdIdentityScope {
     pub fn scope_digest_for_chain(&self, chain_id: &str) -> [u8; 32] {
         let s = self.canonical_scope_for_chain(chain_id);
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-SCOPE-V3|");
+        h.update(b"RTA-TKD-SCOPE-V3|");
         h.update((s.len() as u32).to_be_bytes());
         h.update(s.as_bytes());
         h.finalize()
@@ -1173,7 +1173,7 @@ impl ReplicaEncryptedTkdShare {
 
     pub fn signing_bytes(&self, enforced_scope: &str, enforced_identity: &str) -> Vec<u8> {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-SHARE-SIG-V3|");
+        h.update(b"RTA-TKD-SHARE-SIG-V3|");
         h.update(self.node_id.to_be_bytes());
         h.update(self.session_id.to_be_bytes());
         h.update(self.slot_id.to_be_bytes());
@@ -1317,7 +1317,7 @@ fn finalize_anchor_commitment_from_slots_root(
     slots_root: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-ANCHOR-V3|");
+    h.update(b"RTA-TKD-ANCHOR-V3|");
     h.update(epoch.to_be_bytes());
     h.update(node_id.to_be_bytes());
     h.update((yr_packed.len() as u64).to_be_bytes());
@@ -1327,7 +1327,7 @@ fn finalize_anchor_commitment_from_slots_root(
     h.update(epoch_pad_commitment);
     h.update(slots_root);
     let raw: [u8; 32] = h.finalize();
-    pair::derive(b"QTN-TKD-ANCHOR-POSEIDON2-V3-----", &raw)
+    pair::derive(b"RTA-TKD-ANCHOR-POSEIDON2-V3-----", &raw)
 }
 
 impl TkdAnchorSlotOpeningV3 {
@@ -1663,7 +1663,7 @@ pub fn hash_identity_to_syndrome_mp12(
     identity: &str,
 ) -> [PolyMp12; TKD_K_MP12] {
     let mut h = Shake256::default();
-    h.update(b"QTN-TKD-IBE-V3|");
+    h.update(b"RTA-TKD-IBE-V3|");
     h.update(mpk_digest);
     h.update(&(canister_scope.len() as u32).to_be_bytes());
     h.update(canister_scope.as_bytes());
@@ -1767,11 +1767,11 @@ mod tests {
         let other_ct = tkd_ibe_encrypt(&mpk, scope, "inbox/other", b"x", &mut rng);
         assert!(tkd_ibe_decrypt(&mpk, &sk_id, &other_ct).is_err());
 
-        let scope_chain_a = tkd_bind_chain_scope("qtn-mainnet-1", scope).unwrap();
-        let scope_chain_b = tkd_bind_chain_scope("qtn-testnet-1", scope).unwrap();
+        let scope_chain_a = tkd_bind_chain_scope("rta-mainnet-1", scope).unwrap();
+        let scope_chain_b = tkd_bind_chain_scope("rta-testnet-1", scope).unwrap();
         assert_ne!(scope_chain_a, scope_chain_b);
-        assert!(tkd_verify_scope_chain("qtn-mainnet-1", &scope_chain_a).is_ok());
-        assert!(tkd_verify_scope_chain("qtn-testnet-1", &scope_chain_a).is_err());
+        assert!(tkd_verify_scope_chain("rta-mainnet-1", &scope_chain_a).is_ok());
+        assert!(tkd_verify_scope_chain("rta-testnet-1", &scope_chain_a).is_err());
         let cross_chain_ct = tkd_ibe_encrypt(&mpk, &scope_chain_b, identity, b"x", &mut rng);
         assert!(tkd_ibe_decrypt(&mpk, &sk_id, &cross_chain_ct).is_err());
     }
@@ -1939,7 +1939,7 @@ mod tests {
             run_pq_tkd_dkg_with_ids(1, 9, &epoch1_ids, 4, &prf1, &mut rng).unwrap();
 
         // Encrypt ciphertext in Epoch 1 BEFORE committee rotation!
-        let scope = "dacme:https://vault.qtn.network";
+        let scope = "dacme:https://vault.rta.network";
         let identity = "epoch1-sealed-record";
         let ct_epoch1 =
             tkd_ibe_encrypt(&mpk1, scope, identity, b"cross-epoch-mp12-secret", &mut rng);
@@ -2169,7 +2169,7 @@ mod tests {
         // 2. `VK-03`: Start with 8 slots, attach disk spill dir, replenish +40 slots (`48` total, `> 40`),
         //    and run 45 sequential threshold extractions while keeping in-RAM `perturbation_pool.len() <= 16`!
         let spill_root = std::env::temp_dir().join(format!(
-            "qtn_tkd_spill_test_{}",
+            "rta_tkd_spill_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&spill_root);

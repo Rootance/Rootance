@@ -273,20 +273,20 @@ pub(in crate::acme_server) fn new_account(
         let do_welcome_burn =
             auto_fund && st.chain.projected_gas_rate().remaining_mint_capacity() >= welcome_gas;
         let gas_burn_seed = if do_welcome_burn {
-            st.chain.gas_rate.quote_burn_uqtn(welcome_gas).unwrap_or(0)
+            st.chain.gas_rate.quote_burn_urta(welcome_gas).unwrap_or(0)
         } else {
             0
         };
         let init_liquid = if auto_fund {
-            (50 * MICRO_QTN).saturating_add(gas_burn_seed)
+            (50 * MICRO_RTA).saturating_add(gas_burn_seed)
         } else {
             0
         };
         let cid = "acme-1".to_string();
         let mut ops = vec![SystemOp::RegisterAccount {
             account: acct_id,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: init_liquid,
+            add_bond_urta: 0,
+            add_liquid_urta: init_liquid,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: cid.clone(),
@@ -303,7 +303,7 @@ pub(in crate::acme_server) fn new_account(
                 payer: acct_id,
                 recipient: acct_id,
                 gas_amount: welcome_gas,
-                max_burn_uqtn: gas_burn_seed,
+                max_burn_urta: gas_burn_seed,
             });
         }
         // Seal immediately only when the wall clock has already advanced past `chain.height`;

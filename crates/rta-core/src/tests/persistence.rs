@@ -53,25 +53,25 @@ fn test_bounded_state_replay_window_retention_caps_and_checked_slashing() {
             },
             0,
             true,
-            10 * MICRO_QTN,
+            10 * MICRO_RTA,
             0,
         )
         .unwrap();
-    let supply0 = chain.total_liquid_and_locked_supply_uqtn;
-    let ins0 = chain.accounts[&chain.insurance_pool_account].liquid_uqtn;
-    assert!(chain.slash_validator(v, 10 * MICRO_QTN + 1).is_err());
-    assert_eq!(chain.total_liquid_and_locked_supply_uqtn, supply0);
-    assert_eq!(chain.accounts[&v].locked_bond_uqtn, 10 * MICRO_QTN);
-    let (burned, to_ins) = chain.slash_validator(v, 3 * MICRO_QTN + 1).unwrap();
-    assert_eq!(burned + to_ins, 3 * MICRO_QTN + 1);
-    assert_eq!(chain.total_liquid_and_locked_supply_uqtn, supply0 - burned);
-    assert_eq!(chain.accounts[&chain.insurance_pool_account].liquid_uqtn, ins0 + to_ins);
+    let supply0 = chain.total_liquid_and_locked_supply_urta;
+    let ins0 = chain.accounts[&chain.insurance_pool_account].liquid_urta;
+    assert!(chain.slash_validator(v, 10 * MICRO_RTA + 1).is_err());
+    assert_eq!(chain.total_liquid_and_locked_supply_urta, supply0);
+    assert_eq!(chain.accounts[&v].validator_bond(), 10 * MICRO_RTA);
+    let (burned, to_ins) = chain.slash_validator(v, 3 * MICRO_RTA + 1).unwrap();
+    assert_eq!(burned + to_ins, 3 * MICRO_RTA + 1);
+    assert_eq!(chain.total_liquid_and_locked_supply_urta, supply0 - burned);
+    assert_eq!(chain.accounts[&chain.insurance_pool_account].liquid_urta, ins0 + to_ins);
     let sum_all: u64 = chain
         .accounts
         .values()
-        .map(|a| a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn)
+        .map(|a| a.own_total_urta().unwrap())
         .sum();
-    assert_eq!(sum_all, chain.total_liquid_and_locked_supply_uqtn);
+    assert_eq!(sum_all, chain.total_liquid_and_locked_supply_urta);
 }
 
 #[test]
@@ -131,11 +131,10 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
                 true,
             );
             st.chain
-                .faucet_credit_devnet(u_acct, Some(u_open), 40 * MICRO_QTN, 25 * MICRO_QTN, 50)
+                .faucet_credit_devnet(u_acct, Some(u_open), 40 * MICRO_RTA, 25 * MICRO_RTA, 50)
                 .unwrap();
-            st.chain.set_l2_signer_status(u_acct, true).unwrap();
             st.chain.reserve_rate_votes.insert(u_acct, 12_500);
-            st.chain.emission_ema.epoch_burned_uqtn = 777_000;
+            st.chain.emission_ema.epoch_burned_urta = 777_000;
             st.chain
                 .settle_gateway_operation(
                     AccountId::GATEWAY_PROPOSER,
@@ -202,18 +201,17 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
             assert_eq!(st.mtc_window_id, mtc_win_1);
             assert!(st.chain.next_bundle_id >= next_bid_1);
             let restored = &st.chain.accounts[&u_acct];
-            assert_eq!(restored.locked_bond_uqtn, 40 * MICRO_QTN);
-            assert_eq!(restored.liquid_uqtn, 25 * MICRO_QTN);
+            assert_eq!(restored.validator_bond(), 40 * MICRO_RTA);
+            assert_eq!(restored.liquid_urta, 25 * MICRO_RTA);
             assert_eq!(restored.minted_gas, 45);
             assert_eq!(restored.received_gas, 0);
-            assert!(restored.is_l2_signer);
             assert_eq!(st.chain.total_gas_supply, 45);
             assert_eq!(st.chain.cumulative_gas_minted, 50);
             assert_eq!(st.chain.cumulative_gas_consumed, GAS_COST_MTC_ENTRY);
-            assert_eq!(st.chain.gas_rate.mint_rate_uqtn, INITIAL_GAS_MINT_RATE_UQTN);
-            assert_eq!(st.chain.gas_rate.reserve_rate_uqtn, INITIAL_GAS_MINT_RATE_UQTN);
+            assert_eq!(st.chain.gas_rate.mint_rate_urta, INITIAL_GAS_MINT_RATE_URTA);
+            assert_eq!(st.chain.gas_rate.reserve_rate_urta, INITIAL_GAS_MINT_RATE_URTA);
             assert_eq!(st.chain.reserve_rate_votes.get(&u_acct), Some(&12_500));
-            assert_eq!(st.chain.emission_ema.epoch_burned_uqtn, 777_000);
+            assert_eq!(st.chain.emission_ema.epoch_burned_urta, 777_000);
             // Check replicas actually loaded WAL mode
             let health = st.chain.p2p_cluster.query_cluster_health();
             assert!(health.iter().all(|h| h.persistent_tombstone_wal));
@@ -232,8 +230,8 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
                         ops: vec![crate::system_ops::SystemOp::FaucetCredit {
                             account: u_acct,
                             opening: None,
-                            add_bond_uqtn: 0,
-                            add_liquid_uqtn: 3 * MICRO_QTN,
+                            add_bond_urta: 0,
+                            add_liquid_urta: 3 * MICRO_RTA,
                             add_gas: 20,
                         }],
                         ..Default::default()
@@ -270,7 +268,7 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
             assert_eq!(st2.chain.height, height_2);
             assert_eq!(st2.chain.last_block_header_hash, hdr_2);
             assert!(st2.chain.next_bundle_id >= next_bid_2);
-            assert_eq!(st2.chain.accounts[&u_acct].liquid_uqtn, 28 * MICRO_QTN);
+            assert_eq!(st2.chain.accounts[&u_acct].liquid_urta, 28 * MICRO_RTA);
             assert_eq!(st2.chain.accounts[&u_acct].minted_gas, 60);
         }
         shutdown_2.stop();
@@ -292,37 +290,37 @@ fn test_faucet_pop_gate_blocks_account_takeover() {
 
     // 1. A NEW account can not be opened without a credential + PoP.
     assert!(chain
-        .faucet_credit_devnet(victim, None, 0, MICRO_QTN, 0)
+        .faucet_credit_devnet(victim, None, 0, MICRO_RTA, 0)
         .unwrap_err()
         .contains("FAUCET_POP_REQUIRED"));
     // 2. The attacker's key does not derive the victim's AccountId.
     let wrong_key = test_faucet_opening(&chain_id, victim, "evil", &a_pk_bytes, &a_sk, true);
-    assert!(chain.faucet_credit_devnet(victim, Some(wrong_key), 0, MICRO_QTN, 0).is_err());
+    assert!(chain.faucet_credit_devnet(victim, Some(wrong_key), 0, MICRO_RTA, 0).is_err());
     // 3. The victim's public key with a PoP signed by somebody else is rejected.
     let mut forged = test_faucet_opening(&chain_id, victim, "v-pq", &v_pk_bytes, &v_sk, true);
     forged.pop_cose_sign1 =
         sign_account_registration_pop(&chain_id, victim, 0, "v-pq", true, Some(&a_sk), None).into();
-    assert!(chain.faucet_credit_devnet(victim, Some(forged), 0, MICRO_QTN, 0).is_err());
+    assert!(chain.faucet_credit_devnet(victim, Some(forged), 0, MICRO_RTA, 0).is_err());
     // 4. A PoP minted for another chain id can not be replayed here.
-    let foreign = test_faucet_opening("qtn-other-devnet", victim, "v-pq", &v_pk_bytes, &v_sk, true);
-    assert!(chain.faucet_credit_devnet(victim, Some(foreign), 0, MICRO_QTN, 0).is_err());
+    let foreign = test_faucet_opening("rta-other-devnet", victim, "v-pq", &v_pk_bytes, &v_sk, true);
+    assert!(chain.faucet_credit_devnet(victim, Some(foreign), 0, MICRO_RTA, 0).is_err());
     assert!(!chain.accounts.contains_key(&victim));
 
     // 5. The legitimate owner opens the account.
     let ok = test_faucet_opening(&chain_id, victim, "v-pq", &v_pk_bytes, &v_sk, true);
-    chain.faucet_credit_devnet(victim, Some(ok), 0, MICRO_QTN, 5).unwrap();
+    chain.faucet_credit_devnet(victim, Some(ok), 0, MICRO_RTA, 5).unwrap();
 
     // 6. Faucet calls against an EXISTING account only top up balances: any attached
     //    opening is ignored, so keys can never be injected into somebody else's account.
     let a_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &a_pk_bytes, 0);
     let takeover = test_faucet_opening(&chain_id, a_id, "evil", &a_pk_bytes, &a_sk, false);
     let acct = chain
-        .faucet_credit_devnet(victim, Some(takeover), 0, MICRO_QTN, 0)
+        .faucet_credit_devnet(victim, Some(takeover), 0, MICRO_RTA, 0)
         .unwrap();
     assert_eq!(acct.credentials.len(), 1);
     assert!(acct.credentials.contains_key("v-pq"));
     assert!(acct.pq_lock);
-    assert_eq!(acct.liquid_uqtn, 2 * MICRO_QTN);
+    assert_eq!(acct.liquid_urta, 2 * MICRO_RTA);
     assert_eq!(acct.minted_gas, 5);
 }
 
@@ -346,12 +344,12 @@ fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
             },
             0,
             true,
-            25 * MICRO_QTN,
-            MICRO_QTN + 60 * INITIAL_GAS_MINT_RATE_UQTN,
+            25 * MICRO_RTA,
+            MICRO_RTA + 60 * INITIAL_GAS_MINT_RATE_URTA,
         )
         .unwrap();
     chain
-        .mint_gas_by_burning_qtn(caller, caller, 60, 60 * INITIAL_GAS_MINT_RATE_UQTN)
+        .mint_gas_by_burning_rta(caller, caller, 60, 60 * INITIAL_GAS_MINT_RATE_URTA)
         .unwrap();
     let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{}:inbox/1", caller);

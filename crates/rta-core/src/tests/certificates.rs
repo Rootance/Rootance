@@ -20,16 +20,16 @@ fn test_onchain_tkd_timelock_and_cross_module_zk_rejection() {
             },
             0,
             true,
-            25 * MICRO_QTN,
-            1 * MICRO_QTN + 60 * INITIAL_GAS_MINT_RATE_UQTN,
+            25 * MICRO_RTA,
+            1 * MICRO_RTA + 60 * INITIAL_GAS_MINT_RATE_URTA,
         )
         .unwrap();
     chain
-        .mint_gas_by_burning_qtn(bidder, bidder, 60, 60 * INITIAL_GAS_MINT_RATE_UQTN)
+        .mint_gas_by_burning_rta(bidder, bidder, 60, 60 * INITIAL_GAS_MINT_RATE_URTA)
         .unwrap();
 
     let timelock_scope = compute_kernel_tkd_scope("timelock-seal");
-    let sealed_bid = b"SealedBid:1250000_QTN_for_RootDomain";
+    let sealed_bid = b"SealedBid:1250000_RTA_for_RootDomain";
     let ct = pq_tkd_encrypt(&chain.tkd_mpk, &timelock_scope, "unlock_height:4", sealed_bid, &mut rng);
     let (tpk, tsk) = generate_transport_keypair(&mut rng);
 
@@ -110,14 +110,14 @@ fn test_chrome_cqrp_mtc_committed_expiry_cbor_and_cosignatures() {
         MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg,
         MtcCosignature, MtcLogEntry, MtcVerifierContext, MtcVerifyError, TbsCertLogEntryParams,
         TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL,
-        QTN_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
+        RTA_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
     };
     use fips204::ml_dsa_44;
     let mut rng = ChaCha20Rng::seed_from_u64(2027_03_15);
     let mut chain = PkiBlockchain::genesis(&mut rng);
     let now_unix = 1_800_000_000u64;
     let track = MtcCaTrack::TrackAPublicWebPki;
-    let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+    let ca_id = track.ca_id(RTA_DEFAULT_PEN);
     let mut ca_seed = [0u8; 32];
     rng.fill(&mut ca_seed);
     let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&ca_seed);

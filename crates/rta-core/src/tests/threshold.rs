@@ -32,7 +32,7 @@ fn test_9_of_13_threshold_mldsa65_poseidon_binding_and_fips204() {
         signer_set.sort_unstable();
 
         let tbs_cert = format!("X509v3-TBS|serial={}|CN=api.dmsg.net", cert_serial);
-        let ctx = b"qtn-pki/x509-tbs-v3";
+        let ctx = b"rta-pki/x509-tbs-v3";
 
         let mut accepted = None;
         for slot in 0..pub_bundle.bundle_width {
@@ -139,7 +139,7 @@ fn test_committee_reshare_preserves_public_key_and_new_quorum_signs() {
         );
         let (pub_bundle, nonce_shares) = stash.consume_bundle().unwrap();
         let msg = b"X509v3-TBS|reshared-committee";
-        let ctx = b"qtn-pki/x509-tbs-v3";
+        let ctx = b"rta-pki/x509-tbs-v3";
         for slot in 0..pub_bundle.bundle_width {
             let shares: Vec<_> = signer_set
                 .iter()

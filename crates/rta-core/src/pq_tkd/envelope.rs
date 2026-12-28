@@ -50,7 +50,7 @@ pub enum TransportKeyRef {
 /// [`PqTransportPublicKey`] under `NS_TPK` (`TransportKeyRef::Registered`).
 pub fn compute_transport_key_id(tpk: &PqTransportPublicKey) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-TPK-ID-V1|");
+    h.update(b"RTA-TKD-TPK-ID-V1|");
     h.update(*tpk.rho_tpk);
     h.update((tpk.b_tpk_packed.len() as u64).to_be_bytes());
     h.update((**tpk.b_tpk_packed).as_slice());

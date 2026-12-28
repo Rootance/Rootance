@@ -174,7 +174,6 @@ impl Chain {
                     Some(pf) => OverlayMap::with_resident_and_prefetched(&self.accounts, &pf.accounts),
                     None => OverlayMap::new(&self.accounts),
                 },
-                delegations: OverlayMap::new(&self.delegations),
                 smt: CertRegistryOverlay::new(&self.cert_registry),
                 cert_owners: OverlayMap::new(&self.cert_owners),
                 identities: OverlayMap::new(&self.identity_registry),
@@ -292,30 +291,24 @@ impl Chain {
             timestamp_ms: timestamp_unix_ms,
             clocked: self.genesis_unix_ms != 0,
         };
-        self.activate_g0(
-            new_height,
+        self.stage_system_stake(
+            &mut staged.maps.rewards.header,
             &mut staged.maps.accounts,
-            &mut staged.maps.delegations,
-            &mut staged.maps.stake,
-            &mut staged.maps.rewards,
-            &mut tx_dirty,
+            &mut tx_dirty.accounts,
+            timestamp_unix_ms,
         )?;
-        if let Some(h) = staged.maps.rewards.g0.as_mut() {
-            self.stage_system_stake(
-                h,
-                &mut staged.maps.accounts,
-                &mut tx_dirty.accounts,
+        if let Some(pf) = prefetch {
+            staged.maps.rewards.header.cleanup_prefetched(
+                &pf.expired_checkpoints,
+                &mut staged.maps.stake,
                 timestamp_unix_ms,
             )?;
-            if let Some(pf) = prefetch {
-                h.cleanup_prefetched(
-                    &pf.expired_checkpoints,
-                    &mut staged.maps.stake,
-                    timestamp_unix_ms,
-                )?;
-            } else {
-                h.cleanup(&self.stake_rows, &mut staged.maps.stake, timestamp_unix_ms)?;
-            }
+        } else {
+            staged.maps.rewards.header.cleanup(
+                &self.stake_rows,
+                &mut staged.maps.stake,
+                timestamp_unix_ms,
+            )?;
         }
         // Block time: stamped into revocation dates (never taken from transaction payloads).
         let block_time_utc = format_x509_time_from_unix(timestamp_unix_ms / 1_000);
@@ -479,7 +472,6 @@ impl Chain {
         }
         let vote_median = Self::reserve_vote_median_overlay(
             &staged.maps.accounts,
-            &staged.maps.delegations,
             &staged.maps.reserve_votes,
         );
         let active_tkd_shards = self.active_tkd_shard_count();
@@ -492,8 +484,8 @@ impl Chain {
                 vote_median,
                 active_tkd_shards,
             );
-        let active_rate = staged.gas_rate.mint_rate_uqtn;
-        let active_reserve = staged.gas_rate.reserve_rate_uqtn;
+        let active_rate = staged.gas_rate.mint_rate_urta;
+        let active_reserve = staged.gas_rate.reserve_rate_urta;
 
         let block = BlockContext {
             proposer_account,
@@ -803,19 +795,30 @@ impl Chain {
             &mut staged.maps.accounts,
             &mut staged_ema,
             &mut staged.maps.rewards,
-            Some(&mut tx_dirty.staking_rewards),
             effective_slot,
             emission_slots,
-            staged.amounts.gas_mint_burned_uqtn,
-            staged.amounts.slash_burned_uqtn,
+            staged.amounts.gas_mint_burned_urta,
+            staged.amounts.slash_burned_urta,
         ) {
             Ok(v) => v,
             Err(e) => {
                 return Err(e);
             }
         };
-        if let Some(h) = staged.maps.rewards.g0.as_mut() {
-            h.finish_block(self, &mut staged.maps.accounts, &tx_dirty.accounts)?;
+        {
+            let RewardLedgerOverlay {
+                ref mut header,
+                ref mut validator_carry_urta,
+                ref mut signer_carry_urta,
+                ..
+            } = staged.maps.rewards;
+            header.finish_block(
+                self,
+                &mut staged.maps.accounts,
+                &tx_dirty.accounts,
+                validator_carry_urta,
+                signer_carry_urta,
+            )?;
         }
         if let Some(pf) = prefetch {
             let acct_misses = pf.accounts.missed_count();
@@ -828,8 +831,8 @@ impl Chain {
             }
         }
         let new_cum_slashed = match self
-            .cumulative_slashed_uqtn
-            .checked_add(staged.amounts.slashed_uqtn)
+            .cumulative_slashed_urta
+            .checked_add(staged.amounts.slashed_urta)
         {
             Some(v) => v,
             None => {
@@ -879,7 +882,6 @@ impl Chain {
         } = staged;
         let smt_delta = maps.smt.detach();
         let accounts_delta = maps.accounts.detach();
-        let delegations_delta = maps.delegations.detach();
         let cert_owners_delta = maps.cert_owners.detach();
         let identities_delta = maps.identities.detach();
         let used_dacme_delta = maps.used_dacme.detach();
@@ -915,7 +917,6 @@ impl Chain {
             let (pending_mtc, smt_undo) = smt_delta.apply_reversible(&mut self.cert_registry)?;
             tx_dirty.mtc_entries.extend(pending_mtc);
             let accounts_undo = self.accounts.apply_reversible(accounts_delta);
-            let delegations_undo = delegations_delta.apply_reversible(&mut self.delegations);
             let cert_owners_undo = cert_owners_delta.apply_reversible(&mut self.cert_owners);
             let identities_undo = identities_delta.apply_reversible(&mut self.identity_registry);
             let used_dacme_undo =
@@ -940,14 +941,14 @@ impl Chain {
             let prev_cum_refunded =
                 std::mem::replace(&mut self.cumulative_gas_refunded, new_cum_gas_refunded);
             let prev_cum_slashed =
-                std::mem::replace(&mut self.cumulative_slashed_uqtn, new_cum_slashed);
+                std::mem::replace(&mut self.cumulative_slashed_urta, new_cum_slashed);
             let prev_syscalls = std::mem::replace(&mut self.pending_syscalls, queued);
             let prev_supply = std::mem::replace(
-                &mut self.total_liquid_and_locked_supply_uqtn,
+                &mut self.total_liquid_and_locked_supply_urta,
                 settlement.new_total_supply,
             );
             let prev_cum_burned =
-                std::mem::replace(&mut self.cumulative_burned_uqtn, settlement.new_cum_burned);
+                std::mem::replace(&mut self.cumulative_burned_urta, settlement.new_cum_burned);
             let rewards_undo = rewards_delta.apply_reversible(&mut self.staking_rewards);
             let beacon_buffer_undo = beacon_buffer_delta.apply_reversible(&mut self.beacon_buffer);
             let beacon_entries_undo =
@@ -1007,7 +1008,6 @@ impl Chain {
                 masters_undo: masters_delta.apply_reversible(&mut self.tkd_masters),
                 smt_undo,
                 accounts_undo,
-                delegations_undo,
                 cert_owners_undo,
                 identities_undo,
                 used_dacme_undo,
@@ -1049,7 +1049,6 @@ impl Chain {
             let pending_mtc = smt_delta.apply(&mut self.cert_registry)?;
             tx_dirty.mtc_entries.extend(pending_mtc);
             self.accounts.apply(accounts_delta);
-            delegations_delta.apply(&mut self.delegations);
             cert_owners_delta.apply(&mut self.cert_owners);
             identities_delta.apply(&mut self.identity_registry);
             used_dacme_delta.apply(&mut self.used_dacme_attestations);
@@ -1080,10 +1079,10 @@ impl Chain {
             self.cumulative_gas_minted = new_cum_gas_minted;
             self.cumulative_gas_consumed = new_cum_gas_consumed;
             self.cumulative_gas_refunded = new_cum_gas_refunded;
-            self.cumulative_slashed_uqtn = new_cum_slashed;
+            self.cumulative_slashed_urta = new_cum_slashed;
             self.pending_syscalls = queued;
-            self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
-            self.cumulative_burned_uqtn = settlement.new_cum_burned;
+            self.total_liquid_and_locked_supply_urta = settlement.new_total_supply;
+            self.cumulative_burned_urta = settlement.new_cum_burned;
             rewards_delta.apply(&mut self.staking_rewards);
             beacon_buffer_delta.apply(&mut self.beacon_buffer);
             beacon_entries_delta.apply(&mut self.beacon_entries);
@@ -1145,9 +1144,9 @@ impl Chain {
             gas_minted: amounts.gas_minted,
             gas_consumed: amounts.gas_consumed,
             gas_refunded: amounts.gas_refunded,
-            gas_mint_burned_uqtn: amounts.gas_mint_burned_uqtn,
-            gas_mint_rate_uqtn: active_rate,
-            reserve_rate_uqtn: active_reserve,
+            gas_mint_burned_urta: amounts.gas_mint_burned_urta,
+            gas_mint_rate_urta: active_rate,
+            reserve_rate_urta: active_reserve,
             emission_slots,
             settlement,
             randao_reveal,

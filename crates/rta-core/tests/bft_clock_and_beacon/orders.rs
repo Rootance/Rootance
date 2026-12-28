@@ -85,16 +85,16 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         }
     }
     let (alice, _, sk) =
-        register_pq_account(&mut c, &mut rng, "alice", 5_000 * MICRO_QTN, MICRO_QTN);
+        register_pq_account(&mut c, &mut rng, "alice", 5_000 * MICRO_RTA, MICRO_RTA);
     c.apply_system_op(SystemOp::FaucetCredit {
         account: alice,
         opening: None,
-        add_bond_uqtn: 0,
-        add_liquid_uqtn: 0,
+        add_bond_urta: 0,
+        add_liquid_urta: 0,
         add_gas: 1_000,
     })
     .unwrap();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     c.threshold_accounting.tkd_policy = Some(TkdPolicy::at_height(1).unwrap());
     c.threshold_accounting.signed_genesis = true;
     c.threshold_accounting.master.used = rta_core::threshold::MASTER_LIMIT;
@@ -109,7 +109,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     let randao_seed = [42; 32];
     let reveal = derive_randao_step(&randao_seed, &c.chain_id, alice, 0).0;
     let initial = compute_randao_commit(&c.chain_id, alice, 0, &reveal);
-    c.accounts.get_mut(&alice).unwrap().randao_commit = initial.into();
+    c.accounts.get_mut(&alice).unwrap().set_randao_commit(initial);
     let books = setup_pairwise_prf_network(4, &mut rng);
     let (mpk, shares) =
         run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 2, &books, *c.tkd_mpk.rho_a, &mut rng)
@@ -169,7 +169,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                 ByteBuf::from(
                     ml_dsa_65::KG::keygen_from_seed(&seeds[&i])
                         .1
-                        .try_sign(&h, b"QTN-TKD-MASTER-READY-SIG-V1")
+                        .try_sign(&h, b"RTA-TKD-MASTER-READY-SIG-V1")
                         .unwrap()
                         .to_vec(),
                 ),
@@ -189,7 +189,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             &randao_seed,
             &c.chain_id,
             alice,
-            c.accounts[&alice].randao_nonce,
+            c.accounts[&alice].randao_nonce(),
         );
         let projected = if !ops.is_empty() || !txs.is_empty() {
             let before = c.v8_state_root();
@@ -517,7 +517,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                     &randao_seed,
                     &c.chain_id,
                     alice,
-                    c.accounts[&alice].randao_nonce,
+                    c.accounts[&alice].randao_nonce(),
                 )),
                 vec![authorize.clone()],
                 vec![],
@@ -682,7 +682,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                         ByteBuf::from(
                             ml_dsa_65::KG::keygen_from_seed(&seeds[&i])
                                 .1
-                                .try_sign(&digest, b"QTN-TKD-MASTER-STATUS-SIG-V1")
+                                .try_sign(&digest, b"RTA-TKD-MASTER-STATUS-SIG-V1")
                                 .unwrap()
                                 .to_vec(),
                         ),
@@ -837,7 +837,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             &randao_seed,
             &c.chain_id,
             alice,
-            c.accounts[&alice].randao_nonce,
+            c.accounts[&alice].randao_nonce(),
         );
         let outcome = c
             .prepare_simplex_block_filtered_with_randao(

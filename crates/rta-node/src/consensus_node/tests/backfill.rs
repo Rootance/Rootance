@@ -299,8 +299,8 @@ fn cold_restart_bounds_mempool_and_resilient_sync_guards() {
     genesis_chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: alice,
-            add_bond_uqtn: 100 * MICRO_QTN,
-            add_liquid_uqtn: 50 * MICRO_QTN,
+            add_bond_urta: 100 * MICRO_RTA,
+            add_liquid_urta: 50 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "alice-pq".into(),
@@ -312,7 +312,7 @@ fn cold_restart_bounds_mempool_and_resilient_sync_guards() {
         })
         .unwrap();
     template.set_genesis_state_from_chain(&mut genesis_chain);
-    let mint_rate = genesis_chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = genesis_chain.next_block_gas_mint_rate_urta();
     let alice_fips_sk =
         fips204::ml_dsa_65::PrivateKey::try_from_bytes(*alice_sk.raw_sk_bytes()).unwrap();
     let burn = |nonce: u64, gas_amount: u64| {
@@ -320,10 +320,10 @@ fn cold_restart_bounds_mempool_and_resilient_sync_guards() {
             alice,
             "alice-pq",
             nonce,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: alice,
                 gas_amount,
-                max_burn_uqtn: 30 * mint_rate,
+                max_burn_urta: 30 * mint_rate,
             },
             Some(&alice_fips_sk),
             None,
@@ -814,8 +814,8 @@ fn committer_auth_accounts_at_serves_read_queue_and_preempting_commits() {
         gen_chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: cold_acct,
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: 0,
+                add_bond_urta: 0,
+                add_liquid_urta: 0,
                 credential: cold_cred,
                 derivation_nonce: 0,
                 pq_lock: true,
@@ -825,8 +825,8 @@ fn committer_auth_accounts_at_serves_read_queue_and_preempting_commits() {
             .apply_system_op(SystemOp::FaucetCredit {
                 account: cold_acct,
                 opening: None,
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: 0,
+                add_bond_urta: 0,
+                add_liquid_urta: 0,
                 add_gas: 10,
             })
             .unwrap();

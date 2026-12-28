@@ -158,13 +158,13 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     chain
         .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: k1_rec,
-            readiness_signatures: sign_quorum(&d1, b"QTN-TKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&d1, b"RTA-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     chain
         .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: k2_rec,
-            readiness_signatures: sign_quorum(&d2, b"QTN-TKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&d2, b"RTA-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     blocks.push(
@@ -192,7 +192,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         chain
             .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: overlap_rec,
-                readiness_signatures: sign_quorum(&do_ov, b"QTN-TKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&do_ov, b"RTA-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
         "OVERLAPPING_TKD_MASTER_RANGE"
@@ -205,7 +205,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         chain
             .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: stale.clone(),
-                readiness_signatures: sign_quorum(&valid, b"QTN-TKD-MASTER-READY-SIG-V1")
+                readiness_signatures: sign_quorum(&valid, b"RTA-TKD-MASTER-READY-SIG-V1")
             })
             .unwrap_err(),
         "STALE_TKD_DIRECTORY"
@@ -218,7 +218,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         chain
             .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: stale,
-                readiness_signatures: sign_quorum(&valid, b"QTN-TKD-MASTER-READY-SIG-V1")
+                readiness_signatures: sign_quorum(&valid, b"RTA-TKD-MASTER-READY-SIG-V1")
             })
             .unwrap_err(),
         "OVERLAPPING_TKD_MASTER_RANGE"
@@ -230,7 +230,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         chain
             .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: k3_rec.clone(),
-                readiness_signatures: sign_quorum(&d3, b"QTN-TKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&d3, b"RTA-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
         "PREMATURE_IDENTITY_MASTER_SWITCH"
@@ -254,7 +254,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         chain
             .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: bad_rho_rec,
-                readiness_signatures: sign_quorum(&d_bad, b"QTN-TKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&d_bad, b"RTA-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
         "TKD_MASTER_KEY_OR_RHO_MISMATCH"
@@ -288,7 +288,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             target_master_key_id: ByteArray::new(k2_id),
             new_status: extract_only,
             height: next_h2,
-            readiness_signatures: sign_quorum(&t_digest, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
+            readiness_signatures: sign_quorum(&t_digest, b"RTA-TKD-MASTER-STATUS-SIG-V1"),
         })
         .unwrap();
     // K2 in ExtractOnly is still permitted for extraction!
@@ -303,7 +303,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     chain
         .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: k3_rec,
-            readiness_signatures: sign_quorum(&d3, b"QTN-TKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&d3, b"RTA-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     blocks.push(
@@ -395,9 +395,9 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 master_anchors: full_anchors.clone(),
                 master_pairs: pairs.clone(),
                 master_capacities: capacities.clone(),
-                outgoing_signatures: sign_quorum(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
+                outgoing_signatures: sign_quorum(&dh, b"RTA-TKD-HANDOVER-OUTGOING-V1"),
                 test_keys: BTreeMap::new(),
-                readiness_signatures: sign_quorum(&dh, b"QTN-TKD-BATCH-HANDOVER-SIG-V1"),
+                readiness_signatures: sign_quorum(&dh, b"RTA-TKD-BATCH-HANDOVER-SIG-V1"),
             })
             .unwrap_err(),
         "INVALID_HANDOVER_EPOCH"
@@ -417,7 +417,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             target_master_key_id: k2_id.into(),
             new_status: premature_retirement,
             height: sunset_h,
-            readiness_signatures: sign_quorum(&digest, b"QTN-TKD-MASTER-STATUS-SIG-V1")
+            readiness_signatures: sign_quorum(&digest, b"RTA-TKD-MASTER-STATUS-SIG-V1")
         })
         .is_err());
     // Replay the epoch-one prefix before installing a fixture for the independently activated target committee.
@@ -440,9 +440,9 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             master_anchors: full_anchors.clone(),
             master_pairs: pairs.clone(),
             master_capacities: capacities.clone(),
-            outgoing_signatures: sign_quorum(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_quorum(&dh, b"RTA-TKD-HANDOVER-OUTGOING-V1"),
             test_keys: BTreeMap::new(),
-            readiness_signatures: sign_quorum(&dh, b"QTN-TKD-BATCH-HANDOVER-SIG-V1"),
+            readiness_signatures: sign_quorum(&dh, b"RTA-TKD-BATCH-HANDOVER-SIG-V1"),
         })
         .is_err());
     let (_, mut extra, _) = make_master(
@@ -487,9 +487,9 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 master_anchors: partial_anchors,
                 master_pairs: pairs.clone(),
                 master_capacities: capacities.clone(),
-                outgoing_signatures: sign_quorum(&dp, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
+                outgoing_signatures: sign_quorum(&dp, b"RTA-TKD-HANDOVER-OUTGOING-V1"),
                 test_keys: BTreeMap::new(),
-                readiness_signatures: sign_quorum(&dp, b"QTN-TKD-BATCH-HANDOVER-SIG-V1"),
+                readiness_signatures: sign_quorum(&dp, b"RTA-TKD-BATCH-HANDOVER-SIG-V1"),
             })
             .unwrap_err(),
         "INCOMPLETE_TKD_BATCH_HANDOVER"
@@ -525,9 +525,9 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         master_anchors: full_anchors.clone(),
         master_pairs: pairs.clone(),
         master_capacities: capacities.clone(),
-        outgoing_signatures: sign_three(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
+        outgoing_signatures: sign_three(&dh, b"RTA-TKD-HANDOVER-OUTGOING-V1"),
         test_keys,
-        readiness_signatures: sign_quorum(&ready, b"QTN-TKD-BATCH-HANDOVER-SIG-V2"),
+        readiness_signatures: sign_quorum(&ready, b"RTA-TKD-BATCH-HANDOVER-SIG-V2"),
     };
     assert!(!chain.is_beacon_pool_op_stale(&handover));
     let mut stale = handover.clone();
@@ -543,20 +543,25 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .unwrap()
         .members[&1]
         .0;
-    let bond = chain.accounts[&outgoing].locked_bond_uqtn;
+    let bond = chain.accounts[&outgoing].signer_bond();
+    let saved_stake = chain.accounts[&outgoing].stake.clone();
     {
-        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
-        a.locked_bond_uqtn = 0;
-        a.unbonding_uqtn += bond;
+        let s = chain
+            .accounts
+            .get_mut(&outgoing)
+            .unwrap()
+            .stake
+            .as_mut()
+            .unwrap();
+        s.l2_signer_bond_urta = 0;
+        s.unbonding = vec![rta_core::stake::UnbondTranche {
+            source: rta_core::stake::UnbondSource::L2SignerSelf,
+            amount_urta: rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA,
+            unlock_height: u64::MAX,
+            unlock_unix_ms: u64::MAX,
+            previous: None,
+        }];
     }
-    let old_deadlines = {
-        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
-        let original = (a.unbond_unlock_height, a.unbond_unlock_unix_ms, a.unbonding_uqtn);
-        a.unbond_unlock_height = u64::MAX;
-        a.unbond_unlock_unix_ms = u64::MAX;
-        a.unbonding_uqtn = rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN;
-        original
-    };
     let (_, outgoing_sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&1]);
     let claim = sign_passkey_tx(
         outgoing,
@@ -572,10 +577,6 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![claim])
         .unwrap_err();
     assert!(err.contains("TKD_HANDOVER_BOND_LOCKED"), "{err}");
-    {
-        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
-        (a.unbond_unlock_height, a.unbond_unlock_unix_ms, a.unbonding_uqtn) = old_deadlines;
-    }
     // Pending authority also pins the registration after the signer exits
     // the active roster and its ordinary key-change cooldown has elapsed.
     let member = chain
@@ -600,11 +601,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         Some(&outgoing_sk),
         None,
     );
-    {
-        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
-        a.locked_bond_uqtn = bond;
-        a.unbonding_uqtn -= bond;
-    }
+    chain.accounts.get_mut(&outgoing).unwrap().stake = saved_stake.clone();
     let err = chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![rotate])
         .unwrap_err();
@@ -620,12 +617,17 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     // withdrawable) MUST NOT count as a slashable outgoing handover endorser; once within the
     // cooldown/grace window, `handover_reserve` protects their stake and endorsement succeeds.
     {
-        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
+        let a = chain.accounts.get_mut(&outgoing).unwrap();
         a.minted_gas = before_gas;
-        a.locked_bond_uqtn = 0;
-        a.unbonding_uqtn += bond;
-        a.unbond_unlock_height = 0;
-        a.unbond_unlock_unix_ms = 0;
+        let s = a.stake.as_mut().unwrap();
+        s.l2_signer_bond_urta = 0;
+        s.unbonding = vec![rta_core::stake::UnbondTranche {
+            source: rta_core::stake::UnbondSource::L2SignerSelf,
+            amount_urta: bond,
+            unlock_height: 0,
+            unlock_unix_ms: 0,
+            previous: None,
+        }];
     }
     let pending_exit = handover.clone();
     assert!(
@@ -637,21 +639,22 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         "expired-grace unbonding signer must not endorse handover with zero handover_reserve"
     );
     {
-        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
-        a.unbond_unlock_height = u64::MAX;
-        a.unbond_unlock_unix_ms = u64::MAX;
+        let s = chain
+            .accounts
+            .get_mut(&outgoing)
+            .unwrap()
+            .stake
+            .as_mut()
+            .unwrap();
+        s.unbonding[0].unlock_height = u64::MAX;
+        s.unbonding[0].unlock_unix_ms = u64::MAX;
     }
     chain
         .capture_beacon_op_preflight(&pending_exit)
         .unwrap()
         .verify(&pending_exit)
         .unwrap();
-    {
-        let mut a = chain.accounts.get_mut(&outgoing).unwrap();
-        a.locked_bond_uqtn = bond;
-        a.unbonding_uqtn -= bond;
-        (a.unbond_unlock_height, a.unbond_unlock_unix_ms, _) = old_deadlines;
-    }
+    chain.accounts.get_mut(&outgoing).unwrap().stake = saved_stake;
     let mut invalid = handover.clone();
     if let SystemOp::CompleteTkdBatchHandover {
         outgoing_signatures,
@@ -675,7 +678,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         ..
     } = &mut stale_readiness
     {
-        *readiness_signatures = sign_quorum(&dh, b"QTN-TKD-BATCH-HANDOVER-SIG-V2");
+        *readiness_signatures = sign_quorum(&dh, b"RTA-TKD-BATCH-HANDOVER-SIG-V2");
     }
     assert!(chain
         .capture_beacon_op_preflight(&stale_readiness)
@@ -743,7 +746,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 target_master_key_id: ByteArray::new(k2_id),
                 new_status: retired_stale,
                 height: stale_h,
-                readiness_signatures: sign_quorum(&stale_digest, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
+                readiness_signatures: sign_quorum(&stale_digest, b"RTA-TKD-MASTER-STATUS-SIG-V1"),
             })
             .unwrap_err(),
         "INVALID_TRANSITION_HEIGHT"
@@ -774,7 +777,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 target_master_key_id: ByteArray::new(k2_id),
                 new_status: backdated_retired,
                 height: signed_retire_h,
-                readiness_signatures: sign_quorum(&backdated_d, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
+                readiness_signatures: sign_quorum(&backdated_d, b"RTA-TKD-MASTER-STATUS-SIG-V1"),
             })
             .unwrap_err(),
         "TKD_MASTER_BEFORE_SUNSET"
@@ -795,7 +798,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             target_master_key_id: ByteArray::new(k2_id),
             new_status: retired_status,
             height: signed_retire_h,
-            readiness_signatures: sign_quorum(&r_digest, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
+            readiness_signatures: sign_quorum(&r_digest, b"RTA-TKD-MASTER-STATUS-SIG-V1"),
         })
         .unwrap();
     // `[P1-8]` & `[P2-12]`: Retired master preserves read-only `mpk.b_packed` for historical
@@ -830,7 +833,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
                 anchor_commitments: bad_poseidon_anchors,
                 readiness_signatures: sign_quorum(
                     &bad_repl_d,
-                    b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
+                    b"RTA-TKD-MASTER-REPLENISH-SIG-V1",
                 ),
             })
             .unwrap_err(),
@@ -856,7 +859,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             anchor_commitments: repl_anchors.clone(),
             readiness_signatures: sign_quorum(
                 &repl_digest,
-                b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
+                b"RTA-TKD-MASTER-REPLENISH-SIG-V1",
             ),
         })
         .unwrap();
@@ -883,7 +886,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         chain
             .apply_system_op(SystemOp::RegisterTkdMaster {
                 master_record: bad_pair_rec,
-                readiness_signatures: sign_quorum(&bad_pair_d, b"QTN-TKD-MASTER-READY-SIG-V1"),
+                readiness_signatures: sign_quorum(&bad_pair_d, b"RTA-TKD-MASTER-READY-SIG-V1"),
             })
             .unwrap_err(),
         "INVALID_TKD_MASTER_PAIR_ROOTS"
@@ -1000,18 +1003,22 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
     let d4 = Chain::tkd_master_readiness_digest(&chain.chain_id, &k4_rec).unwrap();
     let reg_k4_op = SystemOp::RegisterTkdMaster {
         master_record: k4_rec,
-        readiness_signatures: sign_quorum(&d4, b"QTN-TKD-MASTER-READY-SIG-V1"),
+        readiness_signatures: sign_quorum(&d4, b"RTA-TKD-MASTER-READY-SIG-V1"),
     };
     let proposer = *chain
         .accounts
         .keys()
         .find(|id| !id.is_system_reserved())
         .unwrap();
-    let prev_randao_commit = chain.accounts[&proposer].randao_commit;
-    let randao_nonce = chain.accounts[&proposer].randao_nonce;
+    let prev_vc = chain.accounts[&proposer].validator_consensus.clone();
+    let randao_nonce = chain.accounts[&proposer].randao_nonce();
     let randao_reveal = [0x55; 32];
     let randao_c0 = compute_randao_commit(&chain.chain_id, proposer, randao_nonce, &randao_reveal);
-    chain.accounts.get_mut(&proposer).unwrap().randao_commit = ByteArray::new(randao_c0);
+    chain
+        .accounts
+        .get_mut(&proposer)
+        .unwrap()
+        .set_randao_commit(randao_c0);
     let prev_signed_gen = chain.threshold_accounting.signed_genesis;
     chain.threshold_accounting.signed_genesis = true;
     let filt = chain
@@ -1030,7 +1037,11 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
         )
         .unwrap();
     chain.threshold_accounting.signed_genesis = prev_signed_gen;
-    chain.accounts.get_mut(&proposer).unwrap().randao_commit = prev_randao_commit;
+    chain
+        .accounts
+        .get_mut(&proposer)
+        .unwrap()
+        .validator_consensus = prev_vc;
     assert!(
         filt.rejected_pre_sys_ops.is_empty(),
         "Simplex filter must accept RegisterTkdMaster under signed_genesis=true"
@@ -1148,7 +1159,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     let err = chain
         .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: rec1.clone(),
-            readiness_signatures: sign_subset(&[1, 2, 3], &d1, b"QTN-TKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_subset(&[1, 2, 3], &d1, b"RTA-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap_err();
     assert!(err.contains("INCOMPLETE_TKD_ANCHOR_CONSENT"), "{err}");
@@ -1156,7 +1167,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     chain
         .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: rec1,
-            readiness_signatures: sign_subset(&[1, 2, 3, 4], &d1, b"QTN-TKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_subset(&[1, 2, 3, 4], &d1, b"RTA-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     chain
@@ -1185,7 +1196,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &forged_dig,
-                b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
+                b"RTA-TKD-MASTER-REPLENISH-SIG-V1",
             ),
         })
         .unwrap_err();
@@ -1212,7 +1223,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &sub_dig,
-                b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
+                b"RTA-TKD-MASTER-REPLENISH-SIG-V1",
             ),
         })
         .unwrap();
@@ -1223,17 +1234,17 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     let pre_order_snap = chain.export_ledger_snapshot();
     {
         let (alice, _, alice_sk) =
-            register_pq_account(&mut chain, &mut rng, "alice-tpk", 5_000 * MICRO_QTN, MICRO_QTN);
+            register_pq_account(&mut chain, &mut rng, "alice-tpk", 5_000 * MICRO_RTA, MICRO_RTA);
         chain
             .apply_system_op(SystemOp::FaucetCredit {
                 account: alice,
                 opening: None,
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: 0,
+                add_bond_urta: 0,
+                add_liquid_urta: 0,
                 add_gas: 5_000,
             })
             .unwrap();
-        chain.pending_system_ops.clear();
+        chain.clear_genesis_system_ops();
         chain.threshold_accounting.tkd_policy =
             Some(rta_core::threshold::TkdPolicy::at_height(1).unwrap());
         chain.threshold_accounting.signed_genesis = true;
@@ -1259,7 +1270,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
         let randao_seed = [0x42; 32];
         let r0 = derive_randao_step(&randao_seed, &chain.chain_id, alice, 0).0;
         let c0 = compute_randao_commit(&chain.chain_id, alice, 0, &r0);
-        chain.accounts.get_mut(&alice).unwrap().randao_commit = ByteArray::new(c0);
+        chain.accounts.get_mut(&alice).unwrap().set_randao_commit(c0);
 
         let seal_simplex = |c: &mut Chain, txs: Vec<rta_core::chain_kernel::SignedPasskeyTx>| {
             let h = c.height + 1;
@@ -1267,7 +1278,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
                 &randao_seed,
                 &c.chain_id,
                 alice,
-                c.accounts[&alice].randao_nonce,
+                c.accounts[&alice].randao_nonce(),
             );
             c.execute_simplex_block_with_randao(
                 alice,
@@ -1370,7 +1381,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
                 readiness_signatures: sign_subset(
                     &[1, 2, 3],
                     &plan_dig,
-                    b"QTN-TKD-MASTER-PLAN-SIG-V1",
+                    b"RTA-TKD-MASTER-PLAN-SIG-V1",
                 ),
             })
             .unwrap_err(),
@@ -1392,7 +1403,7 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &plan_dig,
-                b"QTN-TKD-MASTER-PLAN-SIG-V1",
+                b"RTA-TKD-MASTER-PLAN-SIG-V1",
             ),
         })
         .unwrap();
@@ -1479,13 +1490,13 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
                 outgoing_signatures: sign_subset(
                     &[1, 2, 3],
                     &dh_active,
-                    b"QTN-TKD-HANDOVER-OUTGOING-V1",
+                    b"RTA-TKD-HANDOVER-OUTGOING-V1",
                 ),
                 test_keys: empty_tests.clone(),
                 readiness_signatures: sign_subset(
                     &[1, 2, 3, 4],
                     &ready_active,
-                    b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
+                    b"RTA-TKD-BATCH-HANDOVER-SIG-V2",
                 ),
             })
             .unwrap_err();
@@ -1535,12 +1546,12 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             master_anchors: full_anchors.clone(),
             master_pairs: full_pairs.clone(),
             master_capacities: full_caps.clone(),
-            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"RTA-TKD-HANDOVER-OUTGOING-V1"),
             test_keys: empty_tests.clone(),
             readiness_signatures: sign_subset(
                 &[1, 2, 3],
                 &ready,
-                b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
+                b"RTA-TKD-BATCH-HANDOVER-SIG-V2",
             ),
         })
         .unwrap_err();
@@ -1553,12 +1564,12 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
             master_anchors: full_anchors,
             master_pairs: full_pairs,
             master_capacities: full_caps,
-            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_subset(&[1, 2, 3], &dh, b"RTA-TKD-HANDOVER-OUTGOING-V1"),
             test_keys: empty_tests,
             readiness_signatures: sign_subset(
                 &[1, 2, 3, 4],
                 &ready,
-                b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
+                b"RTA-TKD-BATCH-HANDOVER-SIG-V2",
             ),
         })
         .unwrap();
@@ -1660,7 +1671,7 @@ fn tkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
     chain
         .apply_system_op(SystemOp::RegisterTkdMaster {
             master_record: rec,
-            readiness_signatures: sign_all(&d_reg, b"QTN-TKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_all(&d_reg, b"RTA-TKD-MASTER-READY-SIG-V1"),
         })
         .unwrap();
     chain
@@ -1668,21 +1679,21 @@ fn tkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
         .unwrap();
 
     let (alice, _, alice_sk) =
-        register_pq_account(&mut chain, &mut rng, "alice-lim", 20_000 * MICRO_QTN, MICRO_QTN);
+        register_pq_account(&mut chain, &mut rng, "alice-lim", 20_000 * MICRO_RTA, MICRO_RTA);
     let (bob, _, bob_sk) =
-        register_pq_account(&mut chain, &mut rng, "bob-lim", 20_000 * MICRO_QTN, MICRO_QTN);
+        register_pq_account(&mut chain, &mut rng, "bob-lim", 20_000 * MICRO_RTA, MICRO_RTA);
     for acct in [alice, bob] {
         chain
             .apply_system_op(SystemOp::FaucetCredit {
                 account: acct,
                 opening: None,
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: 0,
+                add_bond_urta: 0,
+                add_liquid_urta: 0,
                 add_gas: 50_000,
             })
             .unwrap();
     }
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
     chain.threshold_accounting.tkd_policy =
         Some(rta_core::threshold::TkdPolicy::at_height(1).unwrap());
     chain.threshold_accounting.signed_genesis = true;
@@ -1708,7 +1719,7 @@ fn tkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
     let randao_seed = [0x77; 32];
     let r0 = derive_randao_step(&randao_seed, &chain.chain_id, alice, 0).0;
     let c0 = compute_randao_commit(&chain.chain_id, alice, 0, &r0);
-    chain.accounts.get_mut(&alice).unwrap().randao_commit = ByteArray::new(c0);
+    chain.accounts.get_mut(&alice).unwrap().set_randao_commit(c0);
 
     let seal_at = |c: &mut Chain,
                    ts_ms: u64,
@@ -1719,7 +1730,7 @@ fn tkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             &randao_seed,
             &c.chain_id,
             alice,
-            c.accounts[&alice].randao_nonce,
+            c.accounts[&alice].randao_nonce(),
         );
         let prepared = c.prepare_simplex_block_with_randao(
             alice,
@@ -2102,7 +2113,7 @@ fn tkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
                 sunset_height: sunset_h,
             },
             height: h_eo,
-            readiness_signatures: sign_all(&d_eo, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
+            readiness_signatures: sign_all(&d_eo, b"RTA-TKD-MASTER-STATUS-SIG-V1"),
         };
         let ts = chain.last_block_timestamp_ms + 2_000;
         seal_at(&mut chain, ts, vec![op_eo], vec![]).unwrap();
@@ -2200,7 +2211,7 @@ fn tkd_tpk_and_reservation_limits_expiry_renewal_retirement_and_replay() {
             retired_height: h_ret,
         },
         height: h_ret,
-        readiness_signatures: sign_all(&d_ret, b"QTN-TKD-MASTER-STATUS-SIG-V1"),
+        readiness_signatures: sign_all(&d_ret, b"RTA-TKD-MASTER-STATUS-SIG-V1"),
     };
     let ts_ret = chain.last_block_timestamp_ms + 2_000;
     seal_at(&mut chain, ts_ret, vec![op_ret], vec![]).unwrap();

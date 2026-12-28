@@ -37,7 +37,7 @@ fn test_ica_threshold_signing_routes_around_unreachable_replicas() {
     let proposer = AccountId::GATEWAY_PROPOSER;
     let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
     chain
-        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
+        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_RTA, 2_000)
         .unwrap();
     let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
     let sub_pk_b = sub_pk.into_bytes();
@@ -141,7 +141,7 @@ fn test_tkd_derivation_routes_around_unreachable_replicas() {
     let proposer = AccountId::GATEWAY_PROPOSER;
     let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
     chain
-        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
+        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_RTA, 2_000)
         .unwrap();
     let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{}:inbox/1", alice);
@@ -280,7 +280,7 @@ fn test_tkd_session_and_call_id_reject_retry_bit_overlap() {
     let (mut chain, _) = boot_test_sovereign_chain();
     let proposer = AccountId::GATEWAY_PROPOSER;
     let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
-    chain.faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000).unwrap();
+    chain.faucet_credit_devnet(alice, None, 0, 500 * MICRO_RTA, 2_000).unwrap();
 
     let scope = compute_kernel_tkd_scope("dmsg-vault");
     let identity = format!("{}:inbox/1", alice);

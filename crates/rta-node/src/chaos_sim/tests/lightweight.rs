@@ -33,7 +33,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Verifier as DsaVerifier};
     use rta_core::{
         chain_kernel::{
-            compute_kernel_tkd_scope, sign_passkey_tx_for_chain, MIN_L2_SIGNER_BOND_UQTN,
+            compute_kernel_tkd_scope, sign_passkey_tx_for_chain, MIN_L2_SIGNER_BOND_URTA,
         },
         committee::compute_tkd_share_commitment,
         mtc_plants::{
@@ -43,7 +43,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             MtcCaCertificateParams, MtcCaTrack, MtcCosignature, MtcCosignerPolicy,
             MtcCosignerSigAlg, MtcLeafCertParams, MtcLogEntry, MtcVerifierContext,
             MtcVerifyError, TbsCertLogEntryParams, TrustAnchorId, DER_ALG_ID_ML_DSA_65,
-            MTC_MIN_SERIAL, QTN_DEFAULT_PEN, TRACK_A_MAX_CERT_LIFETIME_SECS,
+            MTC_MIN_SERIAL, RTA_DEFAULT_PEN, TRACK_A_MAX_CERT_LIFETIME_SECS,
             TRACK_A_MAX_SERIAL, TRACK_A_SHORTLIVED_LIFETIME_SECS, TRACK_B_INITIAL_LOG_NUMBER,
         },
         p2p_node::sign_threshold_vote,
@@ -72,7 +72,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     let mut rng = ChaCha20Rng::seed_from_u64(0x5150_2026);
     let committee_ids = [1u32, 2, 3, 4, 5]; // 3-of-5 (`f = 2`, lightweight `< 200 MB` RAM)
     let dkg =
-        run_profile_p2_dkg_for_ids("qtn-v3-chaos-3of5", 2, 3, &committee_ids, &mut rng)
+        run_profile_p2_dkg_for_ids("rta-v3-chaos-3of5", 2, 3, &committee_ids, &mut rng)
             .unwrap();
     let pre = ProfileP2NoncePreprocessor::new(2);
     let mut bundles = Vec::with_capacity(8);
@@ -94,13 +94,13 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // Signing -> Automatic 1-Retry `ExcludeSilent` + `0` False Slashing!
     // =====================================================================
     let msg = b"v3-chaos-threshold-x509-tbs";
-    let ctx = b"qtn-v3-chaos";
+    let ctx = b"rta-v3-chaos";
     let silent_faults = OnlineFaultInjection {
         silent_nodes: BTreeSet::from([1u32, 2u32]),
         ..Default::default()
     };
     let (sign_outcome, excluded_silent) = run_aead_online_sign_with_fault_isolation(
-        "qtn-v3-chaos",
+        "rta-v3-chaos",
         1,
         &dkg.transcript,
         &dkg.replicas,
@@ -158,7 +158,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             .collect();
         let (equiv_out, equiv_wal) =
             rta_mpc::online::run_aead_online_sign_attempt_with_identities(
-                "qtn-v3-chaos",
+                "rta-v3-chaos",
                 1,
                 attempt_idx as u8,
                 &dkg.transcript,
@@ -205,7 +205,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         ..Default::default()
     };
     let (poison_out, poison_wal) = run_aead_online_sign_attempt(
-        "qtn-v3-chaos",
+        "rta-v3-chaos",
         1,
         0,
         &dkg.transcript,
@@ -237,7 +237,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // (`0` False Slashing) + Poisoned Share On-Chain `ReportThresholdFraud`
     // (`50%` Culprit Slashing, `100%` Honest Bond Preservation)!
     // =====================================================================
-    let chain_id = "qtn-v3-tkd-chaos";
+    let chain_id = "rta-v3-tkd-chaos";
     let ts = 1_785_000_000_000u64;
     let mut books: BTreeMap<NodeId, PairwisePrfBook> = committee_ids
         .iter()
@@ -282,8 +282,8 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         leader
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
-                add_liquid_uqtn: 5_000_000,
+                add_bond_urta: MIN_L2_SIGNER_BOND_URTA,
+                add_liquid_urta: 5_000_000,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "pass".into(),
@@ -294,7 +294,9 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
                 pq_lock: true,
             })
             .unwrap();
-        leader.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        leader
+            .move_genesis_l1_bond_to_l2_signer(acct, MIN_L2_SIGNER_BOND_URTA)
+            .unwrap();
         let ek = rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([seed; 32], [seed; 32]).0;
         leader.l2_signers.insert(
             acct,
@@ -379,10 +381,10 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
             vec![
                 sign_tx(
                     1,
-                    SystemPrimitivePayload::BurnQtnForGas {
+                    SystemPrimitivePayload::BurnRtaForGas {
                         recipient: caller,
                         gas_amount: 120,
-                        max_burn_uqtn: 5_000_000,
+                        max_burn_urta: 5_000_000,
                     },
                 ),
                 sign_tx(
@@ -544,8 +546,8 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // Verify silent nodes `{1, 2}` suffered 0 false slashing across Attempt 0 close + Attempt 1 retry!
     for silent_id in [1u32, 2u32] {
         assert_eq!(
-            leader.accounts[&members[&silent_id]].locked_bond_uqtn,
-            MIN_L2_SIGNER_BOND_UQTN
+            leader.accounts[&members[&silent_id]].signer_bond(),
+            MIN_L2_SIGNER_BOND_URTA
         );
     }
 
@@ -653,14 +655,14 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
         .unwrap();
     follower.replay_simplex_block(&b5).unwrap();
     assert_eq!(
-        leader.accounts[&culprit_acct].locked_bond_uqtn,
-        MIN_L2_SIGNER_BOND_UQTN / 2,
+        leader.accounts[&culprit_acct].signer_bond(),
+        MIN_L2_SIGNER_BOND_URTA / 2,
         "poisoned PQ-TKD signer #4 must be slashed by exactly 50% on-chain"
     );
     for honest_id in [1u32, 2, 3, 5] {
         assert_eq!(
-            leader.accounts[&members[&honest_id]].locked_bond_uqtn,
-            MIN_L2_SIGNER_BOND_UQTN,
+            leader.accounts[&members[&honest_id]].signer_bond(),
+            MIN_L2_SIGNER_BOND_URTA,
             "honest / silent L2 signer #{honest_id} bond must stay 100% untouched"
         );
     }
@@ -670,7 +672,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     // Cosigner -> Rejected by Clock-Anchored 12-Step `verify_mtc_certificate`!
     // =====================================================================
     let base_t = 1_785_000_000u64;
-    let ca_a_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
+    let ca_a_id = MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN);
     let (ca_pk, ca_sk) = fips204::ml_dsa_44::KG::keygen_from_seed(&[0xC1; 32]);
     let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
         ca_id: ca_a_id.clone(),
@@ -780,7 +782,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x73; 32]).public_key();
     let proposer = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0);
     let sim_template = GenesisTemplate::deterministic(
-        "qtn-v3-faulty-dual-mtc",
+        "rta-v3-faulty-dual-mtc",
         0x5353_2026,
         1_785_000_000_000,
         BTreeMap::from([(val_pk, proposer)]),
@@ -795,12 +797,12 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     };
     let entry_a = MtcLogEntry::new_tbs_cert(
         (TbsCertLogEntryParams {
-            issuer_ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN),
             track: MtcCaTrack::TrackAPublicWebPki,
             not_before_unix: base_t,
             not_after_unix: base_t + 7 * 86_400 - 1,
-            common_name: "faulty-a.qtn.network".into(),
-            dns_sans: vec!["faulty-a.qtn.network".into()],
+            common_name: "faulty-a.rta.network".into(),
+            dns_sans: vec!["faulty-a.rta.network".into()],
             ip_sans: vec![],
             uri_sans: vec![],
             email_sans: vec![],
@@ -815,7 +817,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     );
     let entry_b = MtcLogEntry::new_tbs_cert(
         (TbsCertLogEntryParams {
-            issuer_ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(RTA_DEFAULT_PEN),
             track: MtcCaTrack::TrackBSovereignAgent,
             not_before_unix: base_t,
             not_after_unix: base_t + 30 * 86_400 - 1,
@@ -835,12 +837,12 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     );
     let entry_uncommitted = MtcLogEntry::new_tbs_cert(
         (TbsCertLogEntryParams {
-            issuer_ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN),
             track: MtcCaTrack::TrackAPublicWebPki,
             not_before_unix: base_t,
             not_after_unix: base_t + 7 * 86_400 - 1,
-            common_name: "torn-a2.qtn.network".into(),
-            dns_sans: vec!["torn-a2.qtn.network".into()],
+            common_name: "torn-a2.rta.network".into(),
+            dns_sans: vec!["torn-a2.rta.network".into()],
             ip_sans: vec![],
             uri_sans: vec![],
             email_sans: vec![],
@@ -912,12 +914,12 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
                     .to_vec();
                 let key_a = rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(
                     &chain.ica_ski,
-                    QTN_DEFAULT_PEN,
+                    RTA_DEFAULT_PEN,
                     &serial_a,
                 );
                 let key_b = rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(
                     &chain.ica_ski,
-                    QTN_DEFAULT_PEN,
+                    RTA_DEFAULT_PEN,
                     &serial_b,
                 );
                 let prep1 = chain
@@ -937,7 +939,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
                                 height: 1,
                                 record: CtCertRecord {
                                     serial_bytes: serial_a.into(),
-                                    subject_dn: "CN=faulty-a.qtn.network".into(),
+                                    subject_dn: "CN=faulty-a.rta.network".into(),
                                     spki_sha256: ByteArray::new([0xA1; 32]),
                                     logged_at_height: 1,
                                     updated_at_height: 1,
@@ -998,7 +1000,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
                 let serial_a2 = encode_mtc_serial(1, 1).unwrap().to_be_bytes().to_vec();
                 let key_a2 = rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(
                     &chain.ica_ski,
-                    QTN_DEFAULT_PEN,
+                    RTA_DEFAULT_PEN,
                     &serial_a2,
                 );
                 let prep2 = chain
@@ -1017,7 +1019,7 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
                             height: 2,
                             record: CtCertRecord {
                                 serial_bytes: serial_a2.into(),
-                                subject_dn: "CN=torn-a2.qtn.network".into(),
+                                subject_dn: "CN=torn-a2.rta.network".into(),
                                 spki_sha256: ByteArray::new([0xC3; 32]),
                                 logged_at_height: 2,
                                 updated_at_height: 2,

@@ -1,4 +1,4 @@
-//! Threshold `ML-DSA-65` Key Transcript & `Poseidon2KoalaBear` Share Commitments (`QTN-REFACTOR-TSS-V3`).
+//! Threshold `ML-DSA-65` Key Transcript & `Poseidon2KoalaBear` Share Commitments (`RTA-REFACTOR-TSS-V3`).
 //!
 //! Ring-Pedersen commitments have been replaced by 128-bit binding `Poseidon2KoalaBear` share
 //! commitments (`s1_poseidon_commitments`) opened and verified inside `MlDsaKoalaAir` across

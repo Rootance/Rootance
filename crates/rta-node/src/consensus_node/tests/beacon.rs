@@ -80,8 +80,8 @@ fn proposer_builds_ephemeral_seeds_and_orders_beacon_pool_ops() {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: user,
-            add_bond_uqtn: rta_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN,
-            add_liquid_uqtn: MICRO_QTN,
+            add_bond_urta: rta_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_URTA,
+            add_liquid_urta: MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "validator-0".into(),
@@ -233,8 +233,8 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
         st.canonical_chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN,
-                add_liquid_uqtn: 0,
+                add_bond_urta: rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA,
+                add_liquid_urta: 0,
                 credential: rta_core::chain_kernel::PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: format!("l2-{id}"),
@@ -244,6 +244,12 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
                 derivation_nonce: u128::from(id),
                 pq_lock: true,
             })
+            .unwrap();
+        st.canonical_chain
+            .move_genesis_l1_bond_to_l2_signer(
+                acct,
+                rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA,
+            )
             .unwrap();
         st.canonical_chain.l2_signers.insert(
             acct,
@@ -276,7 +282,7 @@ fn submit_beacon_op_rejects_unverified_multimaster_and_round_squatting() {
             active_signing_disputes: BTreeMap::new(),
         })
         .unwrap();
-    st.canonical_chain.pending_system_ops.clear();
+    st.canonical_chain.clear_genesis_system_ops();
     let mut rng = ChaCha20Rng::seed_from_u64(0xB00F_0001);
     let (manifest, pks, vaults) = run_beacon_batch_keygen(
         &st.canonical_chain.chain_id,
@@ -516,8 +522,8 @@ fn ephemeral_seed_cache_and_same_block_switch_respect_batch_id() {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: user,
-            add_bond_uqtn: rta_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN,
-            add_liquid_uqtn: MICRO_QTN,
+            add_bond_urta: rta_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_URTA,
+            add_liquid_urta: MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "val-cache".into(),

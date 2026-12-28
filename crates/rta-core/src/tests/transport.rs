@@ -194,7 +194,7 @@ fn test_p2p_zero_rejected_z_leakage_and_zk_byzantine_culprit_attribution() {
     let coord_sk_bytes = coord_sk.into_bytes();
 
     let dir = std::env::temp_dir().join(format!(
-        "qtn-p2p-private-mpc-{}-{}",
+        "rta-p2p-private-mpc-{}-{}",
         std::process::id(),
         crate::clock::unix_now_ms()
     ));

@@ -28,7 +28,7 @@ use commonware_utils::{
 use rta_core::{
     account_id::AccountId,
     chain_kernel::{
-        derive_account_id, CosePasskeyAlg, PasskeyCredential, DEFAULT_CHAIN_ID, MICRO_QTN,
+        derive_account_id, CosePasskeyAlg, PasskeyCredential, DEFAULT_CHAIN_ID, MICRO_RTA,
     },
     system_ops::SystemOp,
 };
@@ -65,18 +65,15 @@ USAGE:
   rta-validator [OPTIONS]
 
 OPTIONS:
-  --key-seed <64-HEX>              Dev only. Use QTN_VALIDATOR_SEED for deployed validators.
+  --key-seed <64-HEX>              Dev only. Use RTA_VALIDATOR_SEED for deployed validators.
   --p2p-bind <IP:PORT>             Authenticated PQ-hybrid P2P listen address (default: 127.0.0.1:26656)
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
   --data-dir <DIR>                 StorageEngine + Simplex journal directory (default: ./rta-validator-data)
   --mtc-trust <FILE>               Pin a local JSON CA and mirror roster (repeat for each track)
   --genesis <FILE>                  Quorum-signed public protocol 21 genesis (canonical CBOR)
-  --g0-cutover <FILE>              Install an approved G0 envelope on the exact durable H-1
-  --withdraw-g0 <DIGEST>           Withdraw that approval only while still on H-1
-  --sign-g0 <DIGEST> <VOTE-FILE>   Sign a reviewed approval digest offline and exit
   --dev                             Loopback only. With --genesis allow 4..63 signed test validators
-  --chain-id <ID>                  Ledger chain_id (default: qtn-sovereign-devnet-5)
+  --chain-id <ID>                  Ledger chain_id (default: rta-sovereign-devnet-5)
   --epoch <U64>                    Simplex consensus epoch (default: 0). Later epochs need a --genesis
                                    file whose validator votes cover the epoch start block
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
@@ -86,7 +83,7 @@ OPTIONS:
   --threads <N>                    Rayon parallel worker threads for StateDb/MMB merkleization & ML-DSA-65 batch verify
   --verify-threshold-status        Verify a local CLI status proof on stdin and exit
   --print-pubkey                   Derive and print this validator's ML-DSA-65 public key hex & AccountId, then exit
-                                   With --peers and QTN_LANDMARK_WOTS_SEED, also print the --epoch WOTS root
+                                   With --peers and RTA_LANDMARK_WOTS_SEED, also print the --epoch WOTS root
   -V, --version                    Print version
   -h, --help                       Show this help message
 ";
@@ -124,9 +121,9 @@ fn load_mtc_trust(
         .map(str::to_string)
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::env::var("QTN_MTC_OPERATOR_TOKEN")
+            std::env::var("RTA_MTC_OPERATOR_TOKEN")
                 .ok()
-                .or_else(|| std::env::var("QTN_OPERATOR_TOKEN").ok())
+                .or_else(|| std::env::var("RTA_OPERATOR_TOKEN").ok())
                 .filter(|s| !s.is_empty())
         });
     let min_landmark_interval_secs = doc["minLandmarkIntervalSecs"].as_u64().unwrap_or(0);
@@ -210,7 +207,7 @@ fn main() {
         return;
     }
     let mut seed_argument = false;
-    let mut key_seed_hex: Option<String> = std::env::var("QTN_VALIDATOR_SEED").ok();
+    let mut key_seed_hex: Option<String> = std::env::var("RTA_VALIDATOR_SEED").ok();
     let mut p2p_bind: SocketAddr = "127.0.0.1:26656".parse().unwrap();
     let mut rpc_bind: SocketAddr = "127.0.0.1:26657".parse().unwrap();
     let mut peers_spec = String::new();
@@ -226,18 +223,6 @@ fn main() {
         .unwrap_or(4);
     let mut print_pubkey = false;
     let mut genesis_file = None;
-    let mut g0_import = None;
-    let mut g0_withdraw = None;
-    let mut g0_vote = None;
-    let parse_digest = |s: &str| -> [u8; 32] {
-        hex::decode(s)
-            .ok()
-            .and_then(|v| v.try_into().ok())
-            .unwrap_or_else(|| {
-                eprintln!("expected 32-byte G0 approval digest");
-                std::process::exit(2);
-            })
-    };
     let mut mtc_trust = BTreeMap::new();
     let mut dev = false;
 
@@ -266,29 +251,6 @@ fn main() {
                     std::process::exit(2)
                 }
                 idx += 2;
-            }
-            "--g0-cutover" | "--withdraw-g0" | "--sign-g0" => {
-                let sign = args[idx] == "--sign-g0";
-                if g0_import.is_some()
-                    || g0_withdraw.is_some()
-                    || g0_vote.is_some()
-                    || args.len() <= idx + 1 + usize::from(sign)
-                {
-                    eprintln!("choose exactly one G0 operation with its arguments");
-                    std::process::exit(2);
-                }
-                let value = &args[idx + 1];
-                if sign {
-                    g0_vote = Some((parse_digest(value), PathBuf::from(&args[idx + 2])));
-                } else if args[idx] == "--withdraw-g0" {
-                    g0_withdraw = Some(parse_digest(value));
-                } else {
-                    g0_import = Some(std::fs::read(value).unwrap_or_else(|e| {
-                        eprintln!("cannot read G0 approval: {e}");
-                        std::process::exit(2);
-                    }));
-                }
-                idx += 2 + usize::from(sign);
             }
             "--genesis" => {
                 genesis_file = Some(PathBuf::from(args.get(idx + 1).unwrap_or_else(|| {
@@ -443,7 +405,7 @@ fn main() {
     }
 
     if seed_argument && !dev {
-        eprintln!("--key-seed requires --dev. Supply QTN_VALIDATOR_SEED for a validator.");
+        eprintln!("--key-seed requires --dev. Supply RTA_VALIDATOR_SEED for a validator.");
         std::process::exit(2);
     }
     let seed = match key_seed_hex {
@@ -452,7 +414,7 @@ fn main() {
             std::process::exit(2);
         }),
         None => {
-            eprintln!("error: --key-seed <64-hex> (or QTN_VALIDATOR_SEED) is required");
+            eprintln!("error: --key-seed <64-hex> (or RTA_VALIDATOR_SEED) is required");
             std::process::exit(2);
         }
     };
@@ -494,16 +456,16 @@ fn main() {
         .position(|p| p == &pk)
         .expect("local peer") as u32;
     let wots_seed = || {
-        let raw = Zeroizing::new(std::env::var("QTN_LANDMARK_WOTS_SEED").unwrap_or_default());
+        let raw = Zeroizing::new(std::env::var("RTA_LANDMARK_WOTS_SEED").unwrap_or_default());
         parse_seed_hex(&raw).unwrap_or_else(|_| {
-            eprintln!("expected a dedicated 32-byte QTN_LANDMARK_WOTS_SEED in hex");
+            eprintln!("expected a dedicated 32-byte RTA_LANDMARK_WOTS_SEED in hex");
             std::process::exit(2)
         })
     };
     if print_pubkey {
         println!("account_id={acct}");
         println!("ml_dsa_65_pk_hex={}", hex::encode(pk.as_array()));
-        if std::env::var_os("QTN_LANDMARK_WOTS_SEED").is_some() {
+        if std::env::var_os("RTA_LANDMARK_WOTS_SEED").is_some() {
             let tree = rta_zk::ValidatorWotsEpochTree::build_from_seed(
                 &wots_seed(),
                 local_idx,
@@ -574,8 +536,8 @@ fn main() {
             genesis_chain
                 .apply_system_op(SystemOp::RegisterAccount {
                     account: v_acct,
-                    add_bond_uqtn: 1_000 * MICRO_QTN,
-                    add_liquid_uqtn: 50 * MICRO_QTN,
+                    add_bond_urta: 1_000 * MICRO_RTA,
+                    add_liquid_urta: 50 * MICRO_RTA,
                     credential: PasskeyCredential {
                         webauthn_rp_id_sha256: None,
                         cred_id: format!("val-{i}"),
@@ -631,32 +593,6 @@ fn main() {
         .as_ref()
         .try_into()
         .expect("32-byte genesis digest");
-
-    if let Some((digest, file)) = g0_vote {
-        use std::io::Write;
-        let vote = rta_core::p2p_node::sign_threshold_vote(
-            local_idx + 1,
-            rta_core::stake::G0Approval::PURPOSE,
-            &digest,
-            sk.raw_sk_bytes(),
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("G0 approval failed: {e}");
-            std::process::exit(1)
-        });
-        std::fs::File::create_new(file)
-            .and_then(|mut f| f.write_all(&vote))
-            .unwrap_or_else(|e| {
-                eprintln!("cannot save G0 vote: {e}");
-                std::process::exit(1)
-            });
-        println!(
-            "G0 voter={} approval={}",
-            local_idx + 1,
-            hex::encode(digest)
-        );
-        return;
-    }
 
     let epoch_start = template.epoch_start(epoch).unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -720,7 +656,7 @@ fn main() {
     runner.start(|context| async move {
         let p2p_cfg = LookupConfig::local(
             pq_hybrid_upgrader(sk),
-            b"QTN-P2P-VALIDATOR-V21",
+            b"RTA-P2P-VALIDATOR-V21",
             p2p_bind,
             NZUsize!(participants.len().max(4)),
             4 * 1024 * 1024,
@@ -766,20 +702,10 @@ fn main() {
             .instantiate_chain(&template.genesis_snapshot)
             .expect("instantiate base chain for cold-boot recovery");
         state.lock().unwrap().on_durable_upgrade(stop_for_upgrade);
-        let voters: Vec<_> = template.validator_accounts.keys().map(|pk| *pk.as_array()).collect();
         let app_cache_bytes = app_cache_mb.saturating_mul(1024 * 1024);
         let recovered = if app_cache_bytes > 0 {
             match store
-                .restore_validator_state_paged(
-                    &mut restored_chain,
-                    genesis_digest_bytes,
-                    &voters,
-                    g0_import.as_deref(),
-                    g0_withdraw,
-                    app_cache_bytes,
-                    true,
-                    false,
-                )
+                .restore_chain_paged(&mut restored_chain, app_cache_bytes, true, false)
                 .await
             {
                 Ok((Some(anchor), _)) => Ok(Some(anchor)),
@@ -792,31 +718,14 @@ fn main() {
                             std::process::exit(1);
                         });
                     store
-                        .restore_validator_state_paged(
-                            &mut restored_chain,
-                            genesis_digest_bytes,
-                            &voters,
-                            g0_import.as_deref(),
-                            g0_withdraw,
-                            app_cache_bytes,
-                            true,
-                            false,
-                        )
+                        .restore_chain_paged(&mut restored_chain, app_cache_bytes, true, false)
                         .await
                         .map(|(a, _)| a)
                 }
                 Err(e) => Err(e),
             }
         } else {
-            store
-                .restore_validator_state(
-                    &mut restored_chain,
-                    genesis_digest_bytes,
-                    &voters,
-                    g0_import.as_deref(),
-                    g0_withdraw,
-                )
-                .await
+            store.restore_chain_state(&mut restored_chain).await
         };
         match recovered {
             Ok(Some(anchor)) => {
@@ -920,7 +829,7 @@ fn main() {
         let simplex_page_cache = CacheRef::new(NZU16!(16_384), NZUsize!(256));
         let engine_handle = start_simplex_engine_with_strategy(
             context.child("simplex"),
-            format!("qtn-simplex-epoch-{epoch}"),
+            format!("rta-simplex-epoch-{epoch}"),
             scheme,
             rayon,
             simplex_page_cache,

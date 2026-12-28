@@ -6,7 +6,7 @@ use super::*;
 /// [`Chain::apply_system_ops_atomic`]: captures ONLY the pre-images of keys referenced
 /// by `ops`, plus dual-track MTC log sizes (`O(|ops|)` instead of full-table `.clone()`).
 pub(super) struct LedgerUndo {
-    g0: Option<Box<G0Header>>,
+    stake_header: StakeHeader,
     stake_keys: BTreeMap<StakeKey, Option<StakeRow>>,
     accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     cert_records: BTreeMap<Hash256, Option<CtCertRecord>>,
@@ -119,7 +119,7 @@ impl LedgerUndo {
                             &mut revocation_dates,
                             crate::mtc_plants::leaf_or_mtc_cert_smt_key(
                                 &c.ica_ski,
-                                QTN_DEFAULT_PEN,
+                                RTA_DEFAULT_PEN,
                                 &sb,
                             ),
                         );
@@ -307,9 +307,9 @@ impl LedgerUndo {
                 .capture_dual_track_undo(touch_mtc_a, touch_mtc_b)
         });
         let mut stake_keys = BTreeMap::new();
-        if let Some(h) = &c.staking_rewards.g0 {
+        {
             use crate::stake::StakeObject;
-            for w in &h.windows {
+            for w in &c.staking_rewards.header.windows {
                 for object in std::iter::once(StakeObject::Global).chain(
                     accounts
                         .keys()
@@ -321,7 +321,7 @@ impl LedgerUndo {
             }
         }
         Self {
-            g0: c.staking_rewards.g0.clone(),
+            stake_header: c.staking_rewards.header.clone(),
             stake_keys,
             accounts,
             cert_records,
@@ -357,9 +357,9 @@ impl LedgerUndo {
             gas_rate: c.gas_rate.clone(),
             emission_ema: c.emission_ema.clone(),
             totals: [
-                c.total_liquid_and_locked_supply_uqtn,
-                c.cumulative_burned_uqtn,
-                c.cumulative_slashed_uqtn,
+                c.total_liquid_and_locked_supply_urta,
+                c.cumulative_burned_urta,
+                c.cumulative_slashed_urta,
                 c.total_gas_supply,
                 c.cumulative_gas_minted,
                 c.cumulative_gas_consumed,
@@ -370,7 +370,7 @@ impl LedgerUndo {
     }
 
     pub(super) fn restore(self, c: &mut Chain) {
-        c.staking_rewards.g0 = self.g0;
+        c.staking_rewards.header = self.stake_header;
         for (k, row) in self.stake_keys {
             if let Some(v) = row {
                 c.stake_rows.insert(k, v);
@@ -495,9 +495,9 @@ impl LedgerUndo {
         c.gas_rate = self.gas_rate;
         c.emission_ema = self.emission_ema;
         [
-            c.total_liquid_and_locked_supply_uqtn,
-            c.cumulative_burned_uqtn,
-            c.cumulative_slashed_uqtn,
+            c.total_liquid_and_locked_supply_urta,
+            c.cumulative_burned_urta,
+            c.cumulative_slashed_urta,
             c.total_gas_supply,
             c.cumulative_gas_minted,
             c.cumulative_gas_consumed,

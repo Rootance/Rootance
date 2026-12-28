@@ -664,7 +664,7 @@ impl Chain {
         if let Some(v) = verdict {
             let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
             Self::slash_account_on_staged(
-                staged.maps.rewards.g0.as_deref_mut(),
+                &mut staged.maps.rewards.header,
                 &mut staged.maps.stake,
                 stake_time,
                 true,
@@ -673,8 +673,8 @@ impl Chain {
                 self.insurance_pool_account,
                 v.culprit,
                 v.bps,
-                &mut staged.amounts.slashed_uqtn,
-                &mut staged.amounts.slash_burned_uqtn,
+                &mut staged.amounts.slashed_urta,
+                &mut staged.amounts.slash_burned_urta,
             )?;
             tx_dirty
                 .accounts

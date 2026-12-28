@@ -60,7 +60,6 @@ impl Chain {
         let ica_pk_digest: Hash256 =
             <Sha256 as sha2::Digest>::digest(&self.ica_transcript.pk_bytes).into();
         GenesisStaticAnchor {
-            g0_cutover: self.g0_cutover.clone(),
             chain_id: self.chain_id.clone(),
             validator_pool_account: self.validator_pool_account,
             signer_pool_account: self.signer_pool_account,
@@ -94,21 +93,21 @@ impl Chain {
     /// Export the economics header committed under GLOBAL.
     pub fn export_global_economics_state(&self) -> GlobalEconomicsState {
         GlobalEconomicsState {
-            g0: self.staking_rewards.g0.clone(),
+            stake_header: self.staking_rewards.header.clone(),
             records: self.records,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
-            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: self.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
+            cumulative_slashed_urta: self.cumulative_slashed_urta,
             total_gas_supply: self.total_gas_supply,
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             gas_rate: self.gas_rate,
             emission_ema: self.emission_ema.clone(),
-            validator_reward_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
-            signer_reward_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
+            validator_reward_carry_urta: self.staking_rewards.validator_carry_urta,
+            signer_reward_carry_urta: self.staking_rewards.signer_carry_urta,
             next_call_id: self.next_call_id,
             threshold_accounting: self.threshold_accounting.clone(),
             // Local single-host `PresigCoordinator` prefetch water-marks (`self.next_bundle_id`,
@@ -205,12 +204,6 @@ impl Chain {
             app_rows: BTreeMap::new(),
             accounts: BTreeMap::new(),
             newly_created_accounts: BTreeSet::new(),
-            delegations: self
-                .delegations
-                .iter()
-                .filter(|(_, &amt)| amt > 0)
-                .map(|(k, &v)| (*k, Some(v)))
-                .collect(),
             reserve_rate_votes: self
                 .reserve_rate_votes
                 .iter()
@@ -235,13 +228,6 @@ impl Chain {
                 .map(|(k, v)| (*k, Some(v.clone())))
                 .collect(),
             new_fraud_slashes: self.processed_fraud_proofs.clone(),
-            staking_rewards: self
-                .staking_rewards
-                .pending
-                .iter()
-                .filter(|(_, b)| b.validator_uqtn > 0 || b.signer_uqtn > 0)
-                .map(|(k, &b)| (*k, Some(b)))
-                .collect(),
             pending_syscalls: self
                 .pending_syscalls
                 .iter()
@@ -427,8 +413,6 @@ impl Chain {
                     cache.tree.insert(key, bytes);
                 }
                 None => {
-                    // During G0 cutover rollback, removing `StakeKey::Edge` shares `deleg_state_key`
-                    // with the restored legacy `delegations` entry in `cache.untracked`.
                     if let Some(untracked_val) = cache.untracked.get(&key) {
                         cache.tree.insert(key, untracked_val.clone());
                     } else {
@@ -466,7 +450,7 @@ impl Chain {
         Ok(())
     }
 
-    /// Unified Clean-Slate `V8` active state root committing all 10 `QTN-STATE-V8|<NS>|` namespaces.
+    /// Unified Clean-Slate `V8` active state root committing all 10 `RTA-STATE-V8|<NS>|` namespaces.
     pub fn v8_state_root(&self) -> Hash256 {
         self.v8_state_tree()
             .expect("valid in-memory ledger state encodes to V8 KV map")
@@ -487,7 +471,7 @@ impl Chain {
     }
 
     /// Generates a unified `V8StateProof` (`Inclusion` or `Exclusion`) for any
-    /// `QTN-STATE-V8|<NS>|` hashed key in single-host mode.
+    /// `RTA-STATE-V8|<NS>|` hashed key in single-host mode.
     pub fn v8_state_proof(&self, state_key: &Hash256) -> Result<V8StateProof, String> {
         Ok(self.v8_state_tree()?.prove(state_key))
     }
@@ -578,7 +562,6 @@ impl Chain {
         }
         let mut global_opt: Option<GlobalEconomicsState> = None;
         let mut accounts: Vec<PasskeyAccountState> = Vec::new();
-        let mut delegations: Vec<(AccountId, AccountId, u64)> = Vec::new();
         let mut reserve_rate_votes: Vec<(AccountId, u64)> = Vec::new();
         let mut cert_owners: Vec<(ByteBuf, AccountId)> = Vec::new();
         let mut smt_records: Vec<(ByteArray<32>, CtCertRecord)> = Vec::new();
@@ -589,7 +572,6 @@ impl Chain {
         let mut threshold_history = crate::threshold_history::History::default();
         let mut committee_epochs: Vec<(ThresholdKeySlot, CommitteeEpochState)> = Vec::new();
         let mut processed_fraud_proofs: Vec<(ThresholdKeySlot, u64, u32, AccountId)> = Vec::new();
-        let mut reward_pending: BTreeMap<AccountId, StakingRewardBalance> = BTreeMap::new();
         let mut pending_syscalls: Vec<QueuedThresholdSyscall> = Vec::new();
         let mut completed_receipts: Vec<(u64, ThresholdSyscallReceipt)> = Vec::new();
         let mut pending_sysops: Vec<(u64, SystemOp)> = Vec::new();
@@ -644,15 +626,10 @@ impl Chain {
                     }
                 }
                 DecodedStateEntry::Account(acct) => accounts.push(acct),
-                DecodedStateEntry::Delegation {
-                    delegator,
-                    validator,
-                    amount_uqtn,
-                } => delegations.push((delegator, validator, amount_uqtn)),
                 DecodedStateEntry::ReserveVote {
                     validator,
-                    rate_uqtn,
-                } => reserve_rate_votes.push((validator, rate_uqtn)),
+                    rate_urta,
+                } => reserve_rate_votes.push((validator, rate_urta)),
                 DecodedStateEntry::Certificate { smt_key, state } => {
                     if let Some(owner) = state.owner {
                         cert_owners.push((state.record.serial_bytes.clone(), owner));
@@ -680,9 +657,6 @@ impl Chain {
                     slot_idx,
                     culprit,
                 } => processed_fraud_proofs.push((slot, bundle_id, slot_idx, culprit)),
-                DecodedStateEntry::StakingReward { account, balance } => {
-                    reward_pending.insert(account, balance);
-                }
                 DecodedStateEntry::PendingSyscall(call) => pending_syscalls.push(call),
                 DecodedStateEntry::CompletedReceipt(receipt) => {
                     completed_receipts.push((receipt.call_id(), receipt));
@@ -749,24 +723,21 @@ impl Chain {
         self.insurance_pool_account = anchor.insurance_pool_account;
 
         let staking_rewards = StakingRewardLedger {
-            g0: g.g0,
-            pending: reward_pending,
-            validator_carry_uqtn: g.validator_reward_carry_uqtn,
-            signer_carry_uqtn: g.signer_reward_carry_uqtn,
+            header: g.stake_header,
+            validator_carry_urta: g.validator_reward_carry_urta,
+            signer_carry_urta: g.signer_reward_carry_urta,
         };
         let synthetic = ChainLedgerSnapshot {
-            g0_cutover: anchor.g0_cutover.clone(),
             stake_rows: Vec::new(),
             governed_dacme,
             records: g.records,
             app_rows: Vec::new(),
             chain_id: anchor.chain_id.clone(),
             height: g.height,
-            total_liquid_and_locked_supply_uqtn: g.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: g.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: g.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: g.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: g.cumulative_burned_urta,
+            cumulative_slashed_urta: g.cumulative_slashed_urta,
             accounts,
-            delegations,
             cert_owners,
             smt_snapshot: CertRegistrySnapshot {
                 block_height: g.height,
@@ -867,7 +838,7 @@ impl Chain {
     ) -> Result<(), String> {
         let h = self.height;
         self.cert_registry.mtc_logs =
-            crate::mtc_plants::tiled_log::MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
+            crate::mtc_plants::tiled_log::MtcDualTrackTiledStore::new_in_memory(RTA_DEFAULT_PEN);
         for (track, entry) in entries {
             self.cert_registry.append_mtc_entry(*track, entry, h)?;
         }
@@ -883,18 +854,6 @@ impl Chain {
             .accounts
             .into_iter()
             .map(|id| (id, self.accounts.get(&id).cloned()))
-            .collect();
-        let delegations = dirty
-            .delegations
-            .into_iter()
-            .map(|pair| {
-                let opt = self
-                    .delegations
-                    .get(&pair)
-                    .copied()
-                    .filter(|&amt| amt > 0);
-                (pair, opt)
-            })
             .collect();
         let reserve_rate_votes = dirty
             .reserve_rate_votes
@@ -938,19 +897,6 @@ impl Chain {
                 committee_epochs.insert(slot, st.clone());
             }
         }
-        let staking_rewards = dirty
-            .staking_rewards
-            .into_iter()
-            .map(|acct| {
-                let opt = self
-                    .staking_rewards
-                    .pending
-                    .get(&acct)
-                    .copied()
-                    .filter(|b| b.validator_uqtn > 0 || b.signer_uqtn > 0);
-                (acct, opt)
-            })
-            .collect();
         let pending_by_id: BTreeMap<u64, &QueuedThresholdSyscall> = self
             .pending_syscalls
             .iter()
@@ -1012,7 +958,6 @@ impl Chain {
                 .collect(),
             accounts,
             newly_created_accounts: dirty.newly_created_accounts,
-            delegations,
             reserve_rate_votes,
             cert_states,
             identities,
@@ -1025,7 +970,6 @@ impl Chain {
                 .map(|k| (k, self.threshold_history.get(&k).cloned()))
                 .collect(),
             new_fraud_slashes: dirty.new_fraud_slashes,
-            staking_rewards,
             pending_syscalls,
             completed_receipts,
             pending_system_ops,

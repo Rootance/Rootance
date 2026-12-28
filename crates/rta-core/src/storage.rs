@@ -1,7 +1,7 @@
 //! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, [`STORAGE_SCHEMA_VERSION`]).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
-//! `QTN` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
+//! `RTA` balances, pure-BME `Gas` balances & rate controller state, delegations, SMT-CT transparency tree,
 //! CRL, rolling MTC tree head, ACME accounts/orders/certificates, `PQ-ICCSA` registry, and
 //! monotonically increasing `next_bundle_id` / `next_tkd_session` survive process restarts.
 //!
@@ -28,8 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for Verifiable Records (`SystemPrimitivePayload::Records` and `QTN-RECORDS-*` domain tags).
-pub const STORAGE_SCHEMA_VERSION: u32 = 48;
+/// Bumped for native single-track `AccountState` (`1..=15`), `VestingSchedule`, active-committee
+/// `l2_reward_active`, and full `RTA` (`uRTA`, `RTA-*`) token/domain-tag cutover.
+pub const STORAGE_SCHEMA_VERSION: u32 = 49;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

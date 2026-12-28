@@ -12,8 +12,8 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: alice,
-                add_bond_uqtn: 1_000 * MICRO_QTN,
-                add_liquid_uqtn: 500 * MICRO_QTN,
+                add_bond_urta: 1_000 * MICRO_RTA,
+                add_liquid_urta: 500 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "alice-0".into(),
@@ -24,6 +24,7 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
                 pq_lock: true,
             })
             .unwrap();
+        chain.clear_genesis_system_ops();
 
         let genesis_digest = [0x22u8; 32];
         let mut store =
@@ -40,12 +41,12 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
         let track_b = MtcCaTrack::TrackBSovereignAgent;
         let entry_a = MtcLogEntry::new_tbs_cert(
             (TbsCertLogEntryParams {
-                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
                 track: track_a,
                 not_before_unix: 1_750_000_000,
                 not_after_unix: 1_750_600_000,
-                common_name: "same-block.qtn.network".into(),
-                dns_sans: vec!["same-block.qtn.network".into()],
+                common_name: "same-block.rta.network".into(),
+                dns_sans: vec!["same-block.rta.network".into()],
                 ip_sans: vec![],
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -60,11 +61,11 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
         );
         let entry_b = MtcLogEntry::new_tbs_cert(
             (TbsCertLogEntryParams {
-                issuer_ca_id: track_b.ca_id(QTN_DEFAULT_PEN),
+                issuer_ca_id: track_b.ca_id(RTA_DEFAULT_PEN),
                 track: track_b,
                 not_before_unix: 1_750_000_000,
                 not_after_unix: 1_750_600_000,
-                common_name: "agent-b.qtn.network".into(),
+                common_name: "agent-b.rta.network".into(),
                 dns_sans: vec![],
                 ip_sans: vec![],
                 uri_sans: vec![format!("rta://{alice}/agent-1")],
@@ -79,11 +80,11 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
             .unwrap(),
         );
         let serial_a = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-        let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_a);
+        let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &serial_a);
         let exp_h = 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2;
         let issued = CtCertRecord {
             serial_bytes: serial_a.clone().into(),
-            subject_dn: "CN=same-block.qtn.network".into(),
+            subject_dn: "CN=same-block.rta.network".into(),
             spki_sha256: ByteArray::new([0x44; 32]),
             logged_at_height: 1,
             updated_at_height: 1,
@@ -98,7 +99,7 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
                 .to_vec();
         let issued_b = CtCertRecord {
             serial_bytes: serial_b.clone().into(),
-            subject_dn: "CN=agent-b.qtn.network".into(),
+            subject_dn: "CN=agent-b.rta.network".into(),
             spki_sha256: ByteArray::new([0x45; 32]),
             logged_at_height: 1,
             updated_at_height: 1,
@@ -106,7 +107,7 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
             status: CertLifecycleStatus::Active,
             expires_at_unix_secs: 0,
         };
-        let smt_key_b = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_b);
+        let smt_key_b = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &serial_b);
         let revoked = CtCertRecord {
             status: CertLifecycleStatus::Revoked { reason_code: 1 },
             ..issued.clone()
@@ -218,12 +219,7 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
         );
 
         // Cold restart must reproduce exact staking rewards + active revoked certificate!
-        let pending_before = chain
-            .staking_rewards
-            .pending
-            .get(&alice)
-            .cloned()
-            .unwrap_or_default();
+        let pending_before = chain.staking_reward_balance(&alice).unwrap();
         assert!(pending_before.total().unwrap() > 0);
         // Simulate a synced but uncommitted dual-track journal suffix.
         store
@@ -236,7 +232,7 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
         assert_eq!(store.mtc_journal.as_ref().unwrap().size(), 4);
         drop(store);
         let dir = std::env::temp_dir().join(format!(
-            "qtn-ct-replay-{}-{}",
+            "rta-ct-replay-{}-{}",
             std::process::id(),
             rta_core::clock::unix_now_ms()
         ));
@@ -257,19 +253,14 @@ fn global_state_stays_constant_size_and_dual_track_mtc_appends_plus_revocation()
         );
         drop(first);
         // Opening tiles alone exercises the dual marker without journal repair.
-        let tiles = MtcTiledLogStore::open_or_init(&dir, QTN_DEFAULT_PEN).unwrap();
+        let tiles = MtcTiledLogStore::open_or_init(&dir, RTA_DEFAULT_PEN).unwrap();
         assert_eq!(tiles.ct_mmb_root(), chain.cert_registry.root());
         drop(tiles);
         let reopened = open("store_ct3").await.unwrap();
         let mut restored = make_small_chain(77);
         reopened.restore_chain_state(&mut restored).await.unwrap();
         assert_eq!(
-            restored
-                .staking_rewards
-                .pending
-                .get(&alice)
-                .cloned()
-                .unwrap_or_default(),
+            restored.staking_reward_balance(&alice).unwrap(),
             pending_before
         );
         assert_eq!(restored.v8_state_root(), chain.v8_state_root());
@@ -293,8 +284,8 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: alice,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: 500 * MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: 500 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "alice-0".into(),
@@ -319,12 +310,12 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
         let track_a = MtcCaTrack::TrackAPublicWebPki;
         let entry_g1 = MtcLogEntry::new_tbs_cert(
             (TbsCertLogEntryParams {
-                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
                 track: track_a,
                 not_before_unix: 1_750_000_000,
                 not_after_unix: 1_750_100_000,
-                common_name: "gen1.qtn.network".into(),
-                dns_sans: vec!["gen1.qtn.network".into()],
+                common_name: "gen1.rta.network".into(),
+                dns_sans: vec!["gen1.rta.network".into()],
                 ip_sans: vec![],
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -338,10 +329,10 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
             .unwrap(),
         );
         let serial_g1 = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-        let key_g1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_g1);
+        let key_g1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &serial_g1);
         let rec_g1 = CtCertRecord {
             serial_bytes: serial_g1.into(),
-            subject_dn: "CN=gen1.qtn.network".into(),
+            subject_dn: "CN=gen1.rta.network".into(),
             spki_sha256: ByteArray::new([0x61; 32]),
             logged_at_height: 1,
             updated_at_height: 1,
@@ -421,7 +412,7 @@ fn mtc_multi_generation_rotation_pruning_checkpoint_persistence_and_s07_ct_root_
         let (_ca_pk, ca_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x71; 32]);
         let (_m1_pk, m1_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x72; 32]);
         let (_m2_pk, m2_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x73; 32]);
-        let tai = track_a.ca_id(QTN_DEFAULT_PEN);
+        let tai = track_a.ca_id(RTA_DEFAULT_PEN);
         let m1_id = TrustAnchorId::from_arc_list(&[56_558, 1]).unwrap();
         let m2_id = TrustAnchorId::from_arc_list(&[56_559, 1]).unwrap();
         {
@@ -580,7 +571,7 @@ fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth(
     };
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "qtn-stage1-r1-s2-{}-{}",
+        "rta-stage1-r1-s2-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -621,12 +612,12 @@ fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth(
                 let sys_ops = if h == 1 {
                     let e1 = MtcLogEntry::new_tbs_cert(
                         (TbsCertLogEntryParams {
-                            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                            issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
                             track: track_a,
                             not_before_unix: 1_750_000_000,
                             not_after_unix: 1_750_600_000,
-                            common_name: "committed.qtn.example".into(),
-                            dns_sans: vec!["committed.qtn.example".into()],
+                            common_name: "committed.rta.example".into(),
+                            dns_sans: vec!["committed.rta.example".into()],
                             ip_sans: vec![],
                             uri_sans: vec![],
                             email_sans: vec![],
@@ -640,11 +631,11 @@ fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth(
                         .unwrap(),
                     );
                     let serial_a = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-                    let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial_a);
+                    let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &serial_a);
                     let exp_h = 1 + (1_750_600_000 - 1_750_000_000 + 1) / 2;
                     let issued = CtCertRecord {
                         serial_bytes: serial_a.into(),
-                        subject_dn: "CN=committed.qtn.example".into(),
+                        subject_dn: "CN=committed.rta.example".into(),
                         spki_sha256: ByteArray::new([0x11; 32]),
                         logged_at_height: 1,
                         updated_at_height: 1,
@@ -715,15 +706,15 @@ fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth(
             // Simulate a Window-A torn crash: an extra uncommitted MTC leaf was flushed to
             // `tile_dir/track-a/log-1` on disk ahead of `StateDb` (`disk_entries = 2 > target_ct_leaves = 1`).
             {
-                let mut torn_mtc = MtcTiledLogStore::open_or_init(&tile_dir, QTN_DEFAULT_PEN).unwrap();
+                let mut torn_mtc = MtcTiledLogStore::open_or_init(&tile_dir, RTA_DEFAULT_PEN).unwrap();
                 let e_torn = MtcLogEntry::new_tbs_cert(
                     (TbsCertLogEntryParams {
-                        issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                        issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
                         track: track_a,
                         not_before_unix: 1_750_000_010,
                         not_after_unix: 1_750_600_010,
-                        common_name: "uncommitted-torn.qtn.example".into(),
-                        dns_sans: vec!["uncommitted-torn.qtn.example".into()],
+                        common_name: "uncommitted-torn.rta.example".into(),
+                        dns_sans: vec!["uncommitted-torn.rta.example".into()],
                         ip_sans: vec![],
                         uri_sans: vec![],
                         email_sans: vec![],
@@ -779,7 +770,7 @@ fn stage1_window_a_mtc_crash_preserves_l1_header_tiles_and_guards_landmark_auth(
             let ca_pk_bytes = ca_pk.into_bytes();
             let m1_pk_bytes = m1_pk.into_bytes();
             let m2_pk_bytes = m2_pk.into_bytes();
-            let tai = track_a.ca_id(QTN_DEFAULT_PEN);
+            let tai = track_a.ca_id(RTA_DEFAULT_PEN);
             let m1_id = TrustAnchorId::from_arc_list(&[56_556, 1]).unwrap();
             let m2_id = TrustAnchorId::from_arc_list(&[56_557, 1]).unwrap();
             let ca_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
@@ -982,8 +973,8 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: alice,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: 500 * MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: 500 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "alice-0".into(),
@@ -1005,7 +996,7 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
         let mk_entry = |host: &str, nb: u64, na: u64, tag: u8| {
             MtcLogEntry::new_tbs_cert(
                 (TbsCertLogEntryParams {
-                    issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                    issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
                     track: track_a,
                     not_before_unix: nb,
                     not_after_unix: na,
@@ -1026,9 +1017,9 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
         };
 
         // Block 1: append entry (log 1, index 0) expiring at `1_750_100_000`.
-        let entry1 = mk_entry("gen1-s2.qtn.network", 1_750_000_000, 1_750_100_000, 0x11);
+        let entry1 = mk_entry("gen1-s2.rta.network", 1_750_000_000, 1_750_100_000, 0x11);
         let s1 = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-        let k1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s1);
+        let k1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &s1);
         let prep1 = chain
             .prepare_simplex_block(
                 proposer,
@@ -1045,7 +1036,7 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
                     height: 1,
                     record: CtCertRecord {
                         serial_bytes: s1.into(),
-                        subject_dn: "CN=gen1-s2.qtn.network".into(),
+                        subject_dn: "CN=gen1-s2.rta.network".into(),
                         spki_sha256: ByteArray::new([0x11; 32]),
                         logged_at_height: 1,
                         updated_at_height: 1,
@@ -1082,9 +1073,9 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
             .unwrap();
 
         // Block 2: deterministic `SystemOp::RotateMtcLog` (`1 -> 2`) + append entry in log 2!
-        let entry2 = mk_entry("gen2-s2.qtn.network", 1_750_000_000, 1_750_500_000, 0x22);
+        let entry2 = mk_entry("gen2-s2.rta.network", 1_750_000_000, 1_750_500_000, 0x22);
         let s2 = encode_mtc_serial(2, 0).unwrap().to_be_bytes().to_vec();
-        let k2 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s2);
+        let k2 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &s2);
         let prep2 = chain
             .prepare_simplex_block(
                 proposer,
@@ -1107,7 +1098,7 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
                         height: 2,
                         record: CtCertRecord {
                             serial_bytes: s2.into(),
-                            subject_dn: "CN=gen2-s2.qtn.network".into(),
+                            subject_dn: "CN=gen2-s2.rta.network".into(),
                             spki_sha256: ByteArray::new([0x22; 32]),
                             logged_at_height: 2,
                             updated_at_height: 2,
@@ -1244,7 +1235,7 @@ fn stage2_simplex_rotate_and_prune_ops_and_draining_generation_anchored_proof() 
 fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly() {
     let executor = deterministic::Runner::default();
     let tile_dir = std::env::temp_dir().join(format!(
-        "qtn-disk-lifecycle-rec-{}",
+        "rta-disk-lifecycle-rec-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1261,8 +1252,8 @@ fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly()
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: alice,
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_bond_urta: 0,
+                add_liquid_urta: 100 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "alice-disk-lc".into(),
@@ -1328,7 +1319,7 @@ fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly()
         let mk_entry = |host: &str, tag: u8| {
             MtcLogEntry::new_tbs_cert(
                 (TbsCertLogEntryParams {
-                    issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                    issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
                     track: track_a,
                     not_before_unix: 1_750_000_000,
                     not_after_unix: 1_750_100_000,
@@ -1348,9 +1339,9 @@ fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly()
             )
         };
 
-        let e1 = mk_entry("dlc-g1.qtn.network", 0x41);
+        let e1 = mk_entry("dlc-g1.rta.network", 0x41);
         let s1 = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-        let k1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s1);
+        let k1 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &s1);
         let prep1 = chain
             .prepare_simplex_block(
                 proposer,
@@ -1367,7 +1358,7 @@ fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly()
                     height: 1,
                     record: CtCertRecord {
                         serial_bytes: s1.into(),
-                        subject_dn: "CN=dlc-g1.qtn.network".into(),
+                        subject_dn: "CN=dlc-g1.rta.network".into(),
                         spki_sha256: ByteArray::new([0x41; 32]),
                         logged_at_height: 1,
                         updated_at_height: 1,
@@ -1407,9 +1398,9 @@ fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly()
             .unwrap()
             .unwrap();
 
-        let e2 = mk_entry("dlc-g2.qtn.network", 0x42);
+        let e2 = mk_entry("dlc-g2.rta.network", 0x42);
         let s2 = encode_mtc_serial(2, 0).unwrap().to_be_bytes().to_vec();
-        let k2 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &s2);
+        let k2 = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &s2);
         let prep2 = chain
             .prepare_simplex_block(
                 proposer,
@@ -1432,7 +1423,7 @@ fn disk_backed_lifecycle_window_a_unseeded_and_window_b_rotate_recover_cleanly()
                         height: 2,
                         record: CtCertRecord {
                             serial_bytes: s2.into(),
-                            subject_dn: "CN=dlc-g2.qtn.network".into(),
+                            subject_dn: "CN=dlc-g2.rta.network".into(),
                             spki_sha256: ByteArray::new([0x42; 32]),
                             logged_at_height: 2,
                             updated_at_height: 2,
@@ -1538,12 +1529,12 @@ fn disk_backed_salvages_meta_cbor_landmark_and_checkpoint_across_stale_mtc_aux_r
         build_unsigned_mtc_ca_certificate_der, DER_ALG_ID_ML_DSA_65, MtcCaCertificateParams,
         MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcVerifierContext,
         TbsCertLogEntryParams, TrustAnchorId, TrustedCosignerKey, MTC_MIN_SERIAL,
-        QTN_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
+        RTA_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
     };
     use rta_core::system_ops::SystemOp;
 
     let tile_dir = std::env::temp_dir().join(format!(
-        "qtn-salvage-mtc-aux-{}-{}",
+        "rta-salvage-mtc-aux-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1558,7 +1549,7 @@ fn disk_backed_salvages_meta_cbor_landmark_and_checkpoint_across_stale_mtc_aux_r
         let mut chain = make_small_chain(93);
         let proposer = AccountId::GATEWAY_PROPOSER;
         let track_a = MtcCaTrack::TrackAPublicWebPki;
-        let ca_id = track_a.ca_id(QTN_DEFAULT_PEN);
+        let ca_id = track_a.ca_id(RTA_DEFAULT_PEN);
         let genesis_digest = [0x80u8; 32];
 
         let user_owner = AccountId::from_bytes([0x55; 16]);
@@ -1586,7 +1577,7 @@ fn disk_backed_salvages_meta_cbor_landmark_and_checkpoint_across_stale_mtc_aux_r
             let serial_u64 = rta_core::mtc_plants::encode_mtc_serial(1, idx).unwrap();
             let serial_be = serial_u64.to_be_bytes().to_vec();
             let smt_key =
-                rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(&ica_ski, QTN_DEFAULT_PEN, &serial_be);
+                rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(&ica_ski, RTA_DEFAULT_PEN, &serial_be);
             SystemOp::AppendMtcLogEntry {
                 track: track_a,
                 expected_log_number: 1,

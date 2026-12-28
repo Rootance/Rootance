@@ -117,7 +117,7 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 
 Rootance separates stake accountability from discretionary governance across four opt-in layers:
 
-- **Per-Source Stake Accounting (`G0`)**: Tracks L1 validator/delegator and L2 signer collateral separately so each source enforces its own cooldown deadline independently.
+- **Native Per-Source Stake & Vesting**: Tracks L1 validator/delegator and L2 signer collateral separately from genesis block 0 (with active-committee `SIGNER_POOL` gating and cliff/linear vesting floors) so each source enforces its own cooldown deadline independently.
 - **Transparent Team Governance (`G1`)**: Optional for application namespaces. The namespace owner signs an initial capability mask, target instances, and minimum delay. Team votes can signal, update authorized business records or guards, or amend rules inside that grant—with a team veto guard able to cancel before unlock—while never granting authority over protocol upgrades, signer keys, or public PKI.
 - **Protocol Governance (`G2`)**: Separates team permissions from the scheduled protocol instance. Root CA, Issuing CA, and RA admission require endorsement from a dedicated reviewer before unlock; three of five current council members can suspend derivations, revoke an RA, or cancel a pending upgrade (hotfixes still require an L1 validator vote, and restoring service follows ordinary governance).
 - **Sealed Voting (`G3`)**: Ballot envelopes require attestation from two of three independent mirror accounts (cancelling for a proposal-wide outage requires all three mirrors plus a council quorum). Routine Class 1 votes and hotfixes remain transparent.

@@ -2,7 +2,7 @@
 //! quintic extension (`Challenge`, `p^5 ≈ 2^154.94`) + 2-phase SIMD LogUp (`Range15` +
 //! `Poseidon2KoalaBear<16>` Bus) for 1-round verifiable encrypted `PQ-TKD` share extraction.
 //!
-//! Architectural highlights (`QTN-REFACTOR-TKD-V3` §2.3, §4, §5):
+//! Architectural highlights (`RTA-REFACTOR-TKD-V3` §2.3, §4, §5):
 //! - **Exact `112` main-trace columns x `4,096` rows** (`TKD_EXTRACT_TRACE_WIDTH = 112`,
 //!   `TKD_EXTRACT_ROWS = 4096`), with `Poseidon2KoalaSubAir` also at `4,096` rows (`3,820`
 //!   active permutations), completely eliminating the legacy `131` main-trace one-hot boolean
@@ -731,7 +731,7 @@ fn derive_extract_gamma_with_target(
     pad_target: Option<&PadTarget>,
 ) -> Fq5Mp12 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-EXTRACT-FS1-V5|");
+    h.update(b"RTA-TKD-EXTRACT-FS1-V5|");
     for p in stmt
         .a0_polys
         .iter()
@@ -787,7 +787,7 @@ fn derive_extract_gamma_with_target(
 /// Derives Fiat-Shamir challenge 2 (`alpha ∈ F_{Q^5}^*`) AFTER binding `quotient_commitment` (`C_quot`).
 pub fn derive_extract_alpha(stmt: &TkdExtractStatementV3<'_>, gamma: Fq5Mp12) -> Fq5Mp12 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-EXTRACT-FS2-V3|");
+    h.update(b"RTA-TKD-EXTRACT-FS2-V3|");
     for d in 0..5 {
         h.update(gamma.0[d].to_le_bytes());
     }

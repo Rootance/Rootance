@@ -18,8 +18,8 @@ fn test_wave4_tkd_identity_scopes_and_block_replay() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x5741_5645_3401);
     let (mut chain, attestor_sks) = boot_test_sovereign_chain();
     let proposer = AccountId::GATEWAY_PROPOSER;
-    let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "alice-w4", 10 * MICRO_QTN);
-    let (bob, bob_sk) = open_test_staker(&mut chain, &mut rng, "bob-w4", 10 * MICRO_QTN);
+    let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "alice-w4", 10 * MICRO_RTA);
+    let (bob, bob_sk) = open_test_staker(&mut chain, &mut rng, "bob-w4", 10 * MICRO_RTA);
     let genesis_snap = chain.export_ledger_snapshot();
     let mut blocks = Vec::new();
     blocks.push(chain.produce_and_finalize_block(proposer, vec![]).unwrap());
@@ -27,8 +27,8 @@ fn test_wave4_tkd_identity_scopes_and_block_replay() {
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: alice,
             opening: None,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 100 * MICRO_RTA,
             add_gas: 500,
         })
         .unwrap();
@@ -36,8 +36,8 @@ fn test_wave4_tkd_identity_scopes_and_block_replay() {
         .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
             account: bob,
             opening: None,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 100 * MICRO_RTA,
             add_gas: 500,
         })
         .unwrap();
@@ -114,7 +114,7 @@ fn test_wave4_tkd_identity_scopes_and_block_replay() {
 
     // VerifiedDomain scope: unauthorized domain claim rejected; tpk-bound dACME quorum accepted!
     let scope_dom = TkdIdentityScope::VerifiedDomain {
-        identity_uri: "https://vault.qtn.example/api".into(),
+        identity_uri: "https://vault.rta.example/api".into(),
     };
     let ct_dom = tkd_ibe_encrypt_scoped(
         &chain.tkd_mpk,
@@ -148,7 +148,7 @@ fn test_wave4_tkd_identity_scopes_and_block_replay() {
         .map(|id| {
             DAcmeReplicaAttestation::sign_bound(
                 id,
-                "vault.qtn.example".into(),
+                "vault.rta.example".into(),
                 true,
                 true,
                 tpk_sha,
@@ -264,7 +264,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     use crate::acme_server::MtcHttpMirrorCosignerClient;
     use crate::mtc_plants::{
         verify_mtc_certificate, MtcAuthMode, MtcCaTrack, MtcCosignerPolicy, MtcVerifierContext,
-        MtcVerifyError, TrustAnchorId, QTN_DEFAULT_PEN,
+        MtcVerifyError, TrustAnchorId, RTA_DEFAULT_PEN,
     };
     use crate::time_util::unix_now_secs;
     use crate::x509::from_pem;
@@ -312,7 +312,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     }
 
     let (gw_addr, shared_st) =
-        start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
+        start_cached_test_rta_acme_cluster("127.0.0.1:0", http01_port, 0, false);
     let base_url = format!("http://{}", gw_addr);
     shared_st.lock().unwrap().config.dns_resolver = None;
 
@@ -413,7 +413,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         .clone();
 
     // 2. Create `profile: "mtc"` order & complete HTTP-01 challenge
-    let ord_payload = r#"{"profile":"mtc","identifiers":[{"type":"dns","value":"mtc.qtn.example"}]}"#;
+    let ord_payload = r#"{"profile":"mtc","identifiers":[{"type":"dns","value":"mtc.rta.example"}]}"#;
     let (code, _, ord_body) = http_req(
         "POST",
         "/acme/new-order",
@@ -482,12 +482,12 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         let (pk65, sk65) = keygen_ml_dsa_65(rng);
         let spki65 = encode_spki_ml_dsa_65(&pk65.into_bytes());
         let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
-        atv.extend_from_slice(&der_tlv(0x0c, b"mtc.qtn.example"));
+        atv.extend_from_slice(&der_tlv(0x0c, b"mtc.rta.example"));
         let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
         let mut cri_body = vec![0x02, 0x01, 0x00];
         cri_body.extend_from_slice(&subject);
         cri_body.extend_from_slice(&spki65);
-        let san_val = der_tlv(0x30, &der_tlv(0x82, b"mtc.qtn.example"));
+        let san_val = der_tlv(0x30, &der_tlv(0x82, b"mtc.rta.example"));
         let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
         ext.extend_from_slice(&der_tlv(0x04, &san_val));
         let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
@@ -529,12 +529,12 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
     let leaf_pk = leaf_pk.into_bytes();
     let spki = crate::x509::encode_spki_ml_dsa_44(&leaf_pk);
     let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
-    atv.extend_from_slice(&der_tlv(0x0c, b"mtc.qtn.example"));
+    atv.extend_from_slice(&der_tlv(0x0c, b"mtc.rta.example"));
     let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
     let mut cri_body = vec![0x02, 0x01, 0x00];
     cri_body.extend_from_slice(&subject);
     cri_body.extend_from_slice(&spki);
-    let san_val = der_tlv(0x30, &der_tlv(0x82, b"mtc.qtn.example"));
+    let san_val = der_tlv(0x30, &der_tlv(0x82, b"mtc.rta.example"));
     let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
     ext.extend_from_slice(&der_tlv(0x04, &san_val));
     let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
@@ -629,7 +629,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         TrustAnchorId::from_arc_list(&[56_558, 1]).unwrap(),
         "ap-mirror-1.example",
         MtcCaTrack::TrackAPublicWebPki,
-        QTN_DEFAULT_PEN,
+        RTA_DEFAULT_PEN,
     );
     // MT-05 regression: unpinned mirror client MUST fail closed (no TOFU over plaintext HTTP)!
     let unpinned_err = ext_mirror_1
@@ -687,7 +687,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         TrustAnchorId::from_arc_list(&[56_559, 1]).unwrap(),
         "latam-mirror-1.example",
         MtcCaTrack::TrackAPublicWebPki,
-        QTN_DEFAULT_PEN,
+        RTA_DEFAULT_PEN,
     );
     ext_mirror_2.pin_ca_public_key(MtcCaTrack::TrackAPublicWebPki, pinned_track_a_ca_pk);
     let (pulled_cp, cosig_1) = ext_mirror_1
@@ -709,7 +709,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         "/pki/mtc/track-a/advance-landmark",
         "application/json",
         Some(&format!(
-            "X-QTN-Operator-Token: {}",
+            "X-RTA-Operator-Token: {}",
             crate::acme_server::DEFAULT_DEVNET_OPERATOR_TOKEN
         )),
         b"{}",
@@ -735,7 +735,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         crate::mtc_plants::extract_x509_aki_and_der_serial_content(&standalone_der).unwrap();
     assert_eq!(
         der_aki_octets,
-        MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN).as_bytes(),
+        MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN).as_bytes(),
         "MTC X.509 AKI must match MTC CA SKI (ca_id RELATIVE-OID octets)"
     );
     assert_eq!(
@@ -748,7 +748,7 @@ fn test_wave4_acme_mtc_standalone_202_landmark_200_mirror_pull_and_free_revoke()
         URL_SAFE_NO_PAD.encode(&der_aki_octets),
         URL_SAFE_NO_PAD.encode(&der_serial_content)
     );
-    assert_eq!(fin_v["qtnAriCertId"].as_str().unwrap(), ari_cert_id);
+    assert_eq!(fin_v["rtaAriCertId"].as_str().unwrap(), ari_cert_id);
     let (c_ari, _, ari_body) = http_req(
         "GET",
         &format!("/acme/renewal-info/{ari_cert_id}"),
@@ -949,17 +949,17 @@ fn test_mtc_dual_track_atomic_rollback_and_ledger_undo_restores_max_not_after() 
     use crate::mtc_plants::tiled_log::MtcDualTrackTiledStore;
     use crate::mtc_plants::{
         encode_mtc_serial, leaf_or_mtc_cert_smt_key, MtcCaTrack, MtcLogEntry,
-        TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+        TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, RTA_DEFAULT_PEN,
     };
     let track_a = MtcCaTrack::TrackAPublicWebPki;
     let valid_a = MtcLogEntry::new_tbs_cert(
         (TbsCertLogEntryParams {
-            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
             track: track_a,
             not_before_unix: 1_750_000_000,
             not_after_unix: 1_750_500_000,
-            common_name: "atomic-a.qtn.example".into(),
-            dns_sans: vec!["atomic-a.qtn.example".into()],
+            common_name: "atomic-a.rta.example".into(),
+            dns_sans: vec!["atomic-a.rta.example".into()],
             ip_sans: vec![],
             uri_sans: vec![],
             email_sans: vec![],
@@ -976,13 +976,13 @@ fn test_mtc_dual_track_atomic_rollback_and_ledger_undo_restores_max_not_after() 
     let invalid_b = valid_a.clone();
 
     let tmp = std::env::temp_dir().join(format!(
-        "qtn-r4-atomic-dual-{}",
+        "rta-r4-atomic-dual-{}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+    let mut store = MtcDualTrackTiledStore::open_or_init(&tmp, RTA_DEFAULT_PEN).unwrap();
     let root_before = store.ct_commitment_root();
     let err = store.append_dual_track_atomic(&[valid_a.clone()], &[invalid_b]);
     assert!(err.is_err(), "mismatched Track B CA ID must fail dual-track atomic append");
@@ -993,20 +993,20 @@ fn test_mtc_dual_track_atomic_rollback_and_ledger_undo_restores_max_not_after() 
     );
     assert_eq!(store.ct_commitment_root(), root_before);
     drop(store);
-    let reopened = MtcDualTrackTiledStore::open_or_init(&tmp, QTN_DEFAULT_PEN).unwrap();
+    let reopened = MtcDualTrackTiledStore::open_or_init(&tmp, RTA_DEFAULT_PEN).unwrap();
     assert_eq!(reopened.current_log(track_a).tree_size(), 0);
     let _ = std::fs::remove_dir_all(&tmp);
 
     // Verify `truncate_to_size` / `LedgerUndo` restores `max_not_after_unix` accurately (`S03`)!
-    let mut mem_store = MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
+    let mut mem_store = MtcDualTrackTiledStore::new_in_memory(RTA_DEFAULT_PEN);
     let later_a = MtcLogEntry::new_tbs_cert(
         (TbsCertLogEntryParams {
-            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
             track: track_a,
             not_before_unix: 1_750_000_000,
             not_after_unix: 1_750_800_000,
-            common_name: "later-a.qtn.example".into(),
-            dns_sans: vec!["later-a.qtn.example".into()],
+            common_name: "later-a.rta.example".into(),
+            dns_sans: vec!["later-a.rta.example".into()],
             ip_sans: vec![],
             uri_sans: vec![],
             email_sans: vec![],
@@ -1035,7 +1035,7 @@ fn test_mtc_dual_track_atomic_rollback_and_ledger_undo_restores_max_not_after() 
 
     let s8 = encode_mtc_serial(1, 0).unwrap().to_be_bytes();
     assert_ne!(
-        leaf_or_mtc_cert_smt_key(&[0xAA; 20], QTN_DEFAULT_PEN, &s8),
+        leaf_or_mtc_cert_smt_key(&[0xAA; 20], RTA_DEFAULT_PEN, &s8),
         crate::mtc_plants::cert_smt_key(&[0xAA; 20], &s8),
         "8-byte MTC serials must isolate from 20B ICA SKI (`M10`)"
     );
@@ -1105,7 +1105,7 @@ fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() 
     }
 
     let (gw_addr, shared_st) =
-        start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
+        start_cached_test_rta_acme_cluster("127.0.0.1:0", http01_port, 0, false);
     let base_url = format!("http://{}", gw_addr);
     shared_st.lock().unwrap().config.dns_resolver = None;
 
@@ -1215,7 +1215,7 @@ fn test_stage1_concurrent_mtc_finalize_singleflight_and_offline_mirror_revoke() 
     // Prepare 4 ready MTC orders and pre-sign their finalize JWS payloads so all 4 fire simultaneously!
     let mut prepared_finalizes: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 0..4 {
-        let domain = format!("conc-{i}.qtn.example");
+        let domain = format!("conc-{i}.rta.example");
         let ord_payload = format!(
             r#"{{"profile":"mtc","identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#
         );
@@ -1404,7 +1404,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     use crate::acme_server::DEFAULT_DEVNET_OPERATOR_TOKEN;
     use crate::mtc_plants::{
         parse_unsigned_mtc_ca_certificate_der, verify_mtc_certificate, MtcAuthMode, MtcCaTrack,
-        MTC_MAX_LOOKAHEAD_GENERATIONS, QTN_DEFAULT_PEN,
+        MTC_MAX_LOOKAHEAD_GENERATIONS, RTA_DEFAULT_PEN,
     };
     use crate::x509::from_pem;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1453,7 +1453,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     });
 
     let (gw_addr, shared_st) =
-        start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
+        start_cached_test_rta_acme_cluster("127.0.0.1:0", http01_port, 0, false);
     let base_url = format!("http://{}", gw_addr);
     shared_st.lock().unwrap().config.dns_resolver = None;
 
@@ -1586,7 +1586,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     }
 
     // 2. Issue a 45-day `mtcServer` Track A order (`C5`):
-    let domain = "stage2-srv.qtn.example";
+    let domain = "stage2-srv.rta.example";
     let ord_payload = format!(
         r#"{{"profile":"mtcServer","identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#
     );
@@ -1693,15 +1693,15 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     );
     assert_eq!(c_fin, 200, "{}", String::from_utf8_lossy(&fin_body));
     let fin_v: serde_json::Value = serde_json::from_slice(&fin_body).unwrap();
-    assert_eq!(fin_v["qtnFeeReceipt"]["gas_consumed"], 5);
-    assert!(fin_v["qtnMtcLandmarkCertificate"].as_str().is_some());
+    assert_eq!(fin_v["rtaFeeReceipt"]["gas_consumed"], 5);
+    assert!(fin_v["rtaMtcLandmarkCertificate"].as_str().is_some());
     let cert_path = fin_v["certificate"]
         .as_str()
         .unwrap()
         .strip_prefix(&base_url)
         .unwrap()
         .to_string();
-    let serial_hex = fin_v["qtnSerialHex"].as_str().unwrap().to_string();
+    let serial_hex = fin_v["rtaSerialHex"].as_str().unwrap().to_string();
 
     // 3. Issue a DNS-less pure `clientAuth` `mtcClient` Track B order with account-scoped URI SAN (`C5`):
     let agent_uri = format!("rta://{}/agent-worker-01", acct_id);
@@ -1735,7 +1735,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     );
     assert_eq!(c_cli_fin, 200, "{}", String::from_utf8_lossy(&cli_fin_body));
     let cli_fin_v: serde_json::Value = serde_json::from_slice(&cli_fin_body).unwrap();
-    let cli_serial_hex = cli_fin_v["qtnSerialHex"].as_str().unwrap().to_string();
+    let cli_serial_hex = cli_fin_v["rtaSerialHex"].as_str().unwrap().to_string();
     let (c_cli_get, cli_hdrs, cli_pem_bytes) = http_req_hdrs(
         "GET",
         &format!("/pki/mtc/track-b/cert/{cli_serial_hex}"),
@@ -1748,7 +1748,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
         .to_ascii_lowercase()
         .contains("application/pem-certificate-chain-with-properties"));
     let cli_pem_str = String::from_utf8(cli_pem_bytes).unwrap();
-    assert!(cli_pem_str.starts_with(&format!("trust_anchor_id: {QTN_DEFAULT_PEN}.2\ntrust_anchor_groups: {QTN_DEFAULT_PEN}.2.2.{{0-}}.{{0-}}\n")));
+    assert!(cli_pem_str.starts_with(&format!("trust_anchor_id: {RTA_DEFAULT_PEN}.2\ntrust_anchor_groups: {RTA_DEFAULT_PEN}.2.2.{{0-}}.{{0-}}\n")));
     let now_unix = crate::time_util::unix_now_secs();
     let ctx_b = shared_st
         .lock()
@@ -1778,7 +1778,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
         .contains("application/pem-certificate-chain-with-properties"));
     let st_props_str = String::from_utf8(st_props_body).unwrap();
     assert!(st_props_str.starts_with(&format!(
-        "trust_anchor_id: {QTN_DEFAULT_PEN}.1\ntrust_anchor_groups: {QTN_DEFAULT_PEN}.1.2.{{0-}}.{{0-}}\n"
+        "trust_anchor_id: {RTA_DEFAULT_PEN}.1\ntrust_anchor_groups: {RTA_DEFAULT_PEN}.1.2.{{0-}}.{{0-}}\n"
     )));
     let (_, srv_standalone_der) = from_pem(&st_props_str).unwrap();
     let ctx_a_initial = shared_st
@@ -1797,7 +1797,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
         "/pki/mtc/track-a/advance-landmark",
         "application/json",
         &[(
-            "X-QTN-Operator-Token",
+            "X-RTA-Operator-Token",
             DEFAULT_DEVNET_OPERATOR_TOKEN,
         )],
         b"{}",
@@ -1818,7 +1818,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
     let lm_props_str = String::from_utf8(lm_props_body).unwrap();
     assert!(
         lm_props_str.starts_with(&format!(
-            "trust_anchor_id: {QTN_DEFAULT_PEN}.1.1.1.1\ntrust_anchor_groups: {QTN_DEFAULT_PEN}.1.2.1.{{1-}}\n"
+            "trust_anchor_id: {RTA_DEFAULT_PEN}.1.1.1.1\ntrust_anchor_groups: {RTA_DEFAULT_PEN}.1.2.1.{{1-}}\n"
         )),
         "unexpected Landmark-Relative PEM properties: {lm_props_str}"
     );
@@ -1830,7 +1830,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
         "/pki/mtc/track-a/rotate-log",
         "application/json",
         &[(
-            "X-QTN-Operator-Token",
+            "X-RTA-Operator-Token",
             DEFAULT_DEVNET_OPERATOR_TOKEN,
         )],
         b"{}",
@@ -1883,7 +1883,7 @@ fn test_stage2_multi_gen_rotation_pem_with_properties_profiles_and_mirror_window
             TrustAnchorId::from_arcs(&[56_558, 9]).unwrap(),
             "mirror-s3-window-test",
             MtcCaTrack::TrackAPublicWebPki,
-            QTN_DEFAULT_PEN,
+            RTA_DEFAULT_PEN,
         );
         mirror_cli.pin_ca_public_key(MtcCaTrack::TrackAPublicWebPki, ca_pk_a);
         // Log 1 has a published checkpoint, so auditing log 1 establishes `highest_seen = 1`.
@@ -1942,7 +1942,7 @@ fn test_stage3_parallel_batch_append_intra_tile_inclusion_and_landmark_verify_sp
         sign_cosigned_subtree_mldsa44, verify_mtc_certificate, CosignedSubtree, MtcAuthMode,
         MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy, MtcCosignerSigAlg, MtcCosignature,
         MtcLogEntry, MtcVerifierContext, TbsCertLogEntryParams, TrustAnchorId, TrustedCosignerKey,
-        DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL, QTN_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
+        DER_ALG_ID_ML_DSA_65, MTC_MIN_SERIAL, RTA_DEFAULT_PEN, TRACK_A_MAX_SERIAL,
     };
     use crate::x509::encode_spki_ml_dsa_65;
     use fips204::ml_dsa_44;
@@ -1953,7 +1953,7 @@ fn test_stage3_parallel_batch_append_intra_tile_inclusion_and_landmark_verify_sp
 
     let now = 1_785_000_000u64;
     let track = MtcCaTrack::TrackAPublicWebPki;
-    let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+    let ca_id = track.ca_id(RTA_DEFAULT_PEN);
     let mut entries = Vec::with_capacity(1_000);
     let mut first_tbs = None;
     let mut rng = ChaCha20Rng::seed_from_u64(0x57A3_1000);
@@ -1992,7 +1992,7 @@ fn test_stage3_parallel_batch_append_intra_tile_inclusion_and_landmark_verify_sp
     }
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "qtn-stage3-bench-{}-{}",
+        "rta-stage3-bench-{}-{}",
         std::process::id(),
         now
     ));
@@ -2183,7 +2183,7 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     });
 
     let data_dir = std::env::temp_dir().join(format!(
-        "qtn-stage3-disk-{}-{}",
+        "rta-stage3-disk-{}-{}",
         std::process::id(),
         crate::clock::unix_now_ms()
     ));
@@ -2391,7 +2391,7 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
     // 2. Prepare 6 ready MTC orders and fire all 6 finalizes concurrently (`P1` Micro-Batch):
     let mut prepared_finalizes: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 0..6 {
-        let domain = format!("s3-batch-{i}.qtn.example");
+        let domain = format!("s3-batch-{i}.rta.example");
         let ord_payload = format!(
             r#"{{"profile":"mtc","identifiers":[{{"type":"dns","value":"{domain}"}}]}}"#
         );
@@ -2523,7 +2523,7 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
             String::from_utf8_lossy(&fin_body)
         );
         let v: serde_json::Value = serde_json::from_slice(&fin_body).unwrap();
-        assert_eq!(v["qtnFeeReceipt"]["gas_consumed"], 2);
+        assert_eq!(v["rtaFeeReceipt"]["gas_consumed"], 2);
         cert_paths.push(
             v["certificate"]
                 .as_str()
@@ -2591,7 +2591,7 @@ fn test_stage3_microbatch_finalize_keepalive_gwl2_delta_wal_and_spki_offload() {
         "POST",
         "/pki/mtc/track-a/advance-landmark",
         "application/json",
-        &[("X-QTN-Operator-Token", DEFAULT_DEVNET_OPERATOR_TOKEN)],
+        &[("X-RTA-Operator-Token", DEFAULT_DEVNET_OPERATOR_TOKEN)],
         b"{}",
     );
     assert_eq!(c_adv, 200);
@@ -2725,13 +2725,13 @@ fn review_mtc_stage1_to_3_regressions() {
         seed_cached_test_data_dir, start_gateway_with_config, GatewayConfig,
     };
     use crate::mtc_plants::tiled_log::MtcDualTrackTiledStore;
-    use crate::mtc_plants::{MtcCaTrack, MtcCosignerSigAlg, QTN_DEFAULT_PEN};
+    use crate::mtc_plants::{MtcCaTrack, MtcCosignerSigAlg, RTA_DEFAULT_PEN};
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
 
     let tmp_root = std::env::temp_dir().join(format!(
-        "qtn-review-mtc-reg-{}-{}",
+        "rta-review-mtc-reg-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2744,7 +2744,7 @@ fn review_mtc_stage1_to_3_regressions() {
     //    and an in-memory anchor MUST reflect `checkpoint_note_meta` updates.
     {
         let mtc_dir = tmp_root.join("reconcile_tiles");
-        let mut store = MtcDualTrackTiledStore::open_or_init(&mtc_dir, QTN_DEFAULT_PEN).unwrap();
+        let mut store = MtcDualTrackTiledStore::open_or_init(&mtc_dir, RTA_DEFAULT_PEN).unwrap();
         let anchor_at_gen1 = store.to_disk_anchor_bytes().unwrap();
         let expected_root_gen1 = store.ct_commitment_root();
         assert_eq!(store.historical_generations_digest(), [0u8; 32]);
@@ -2774,8 +2774,8 @@ fn review_mtc_stage1_to_3_regressions() {
         assert_eq!(rolled_back.ct_commitment_root(), expected_root_gen1);
 
         // Verify the anchor of an in-memory store changes when `checkpoint_note_meta` changes.
-        let mut mem_store = MtcDualTrackTiledStore::new_in_memory(QTN_DEFAULT_PEN);
-        let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
+        let mut mem_store = MtcDualTrackTiledStore::new_in_memory(RTA_DEFAULT_PEN);
+        let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN);
         let cp = crate::mtc_plants::tiled_log::MtcCheckpoint {
             ca_id: ca_id.clone(),
             log_number: 1,
@@ -2947,7 +2947,7 @@ fn review_mtc_landmark_scheduler_and_operator_route_regressions() {
     use std::time::{Duration, Instant};
 
     let data_dir = std::env::temp_dir().join(format!(
-        "qtn-review-mtc-drain-{}-{}",
+        "rta-review-mtc-drain-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3073,7 +3073,7 @@ fn review_mtc_post_17da62d_regressions() {
     use crate::mtc_plants::tiled_log::MtcDualTrackTiledStore;
     use crate::mtc_plants::{
         cert_smt_key, encode_mtc_serial, mtc_issuer_ski_20, CertLifecycleStatus, CtCertRecord,
-        MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN,
+        MtcCaTrack, MtcLogEntry, RTA_DEFAULT_PEN,
     };
     use crate::system_ops::SystemOp;
     use crate::x509::from_pem;
@@ -3085,7 +3085,7 @@ fn review_mtc_post_17da62d_regressions() {
     use std::time::{Duration, Instant};
 
     let tmp_root = std::env::temp_dir().join(format!(
-        "qtn-review-mtc-post17da62d-{}-{}",
+        "rta-review-mtc-post17da62d-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3101,7 +3101,7 @@ fn review_mtc_post_17da62d_regressions() {
         let mtc_dir = tmp_root.join("undo_tiles");
         let (mut chain, _) = boot_test_sovereign_chain();
         chain.cert_registry.mtc_logs =
-            MtcDualTrackTiledStore::open_or_init(&mtc_dir, QTN_DEFAULT_PEN).unwrap();
+            MtcDualTrackTiledStore::open_or_init(&mtc_dir, RTA_DEFAULT_PEN).unwrap();
         let track_a = MtcCaTrack::TrackAPublicWebPki;
         let track_b = MtcCaTrack::TrackBSovereignAgent;
         chain
@@ -3135,8 +3135,8 @@ fn review_mtc_post_17da62d_regressions() {
                 [0x11; 32],
                 vec![SystemOp::RegisterAccount {
                     account: alice,
-                    add_bond_uqtn: 0,
-                    add_liquid_uqtn: 1_000_000,
+                    add_bond_urta: 0,
+                    add_liquid_urta: 1_000_000,
                     credential: PasskeyCredential {
                         webauthn_rp_id_sha256: None,
                         cred_id: "alice".into(),
@@ -3156,7 +3156,7 @@ fn review_mtc_post_17da62d_regressions() {
         let mk_wire = |tr: MtcCaTrack, host: &str, tag: u8| {
             MtcLogEntry::new_tbs_cert(
                 (crate::mtc_plants::TbsCertLogEntryParams {
-                    issuer_ca_id: tr.ca_id(QTN_DEFAULT_PEN),
+                    issuer_ca_id: tr.ca_id(RTA_DEFAULT_PEN),
                     track: tr,
                     not_before_unix: 1_750_000_000,
                     not_after_unix: 1_750_099_999,
@@ -3180,9 +3180,9 @@ fn review_mtc_post_17da62d_regressions() {
         let wire_a = mk_wire(track_a, "rot-a.example", 0xA1);
         let wire_b = mk_wire(track_b, "surviving-b.example", 0xB1);
         let sa = encode_mtc_serial(2, 0).unwrap().to_be_bytes().to_vec();
-        let ka = cert_smt_key(&mtc_issuer_ski_20(&track_a.ca_id(QTN_DEFAULT_PEN)), &sa);
+        let ka = cert_smt_key(&mtc_issuer_ski_20(&track_a.ca_id(RTA_DEFAULT_PEN)), &sa);
         let sb = encode_mtc_serial(0x8001, 2).unwrap().to_be_bytes().to_vec();
-        let kb = cert_smt_key(&mtc_issuer_ski_20(&track_b.ca_id(QTN_DEFAULT_PEN)), &sb);
+        let kb = cert_smt_key(&mtc_issuer_ski_20(&track_b.ca_id(RTA_DEFAULT_PEN)), &sb);
 
         // 1a. Verify `LedgerUndo::restore` on disk-backed `chain` when `RotateMtcLog` + `AppendMtcLogEntry`
         //     are followed by an invalid trailing `SystemOp`:
@@ -3351,7 +3351,7 @@ fn review_mtc_post_17da62d_regressions() {
         }
         drop(chain);
 
-        let reopened = MtcDualTrackTiledStore::open_or_init(&mtc_dir, QTN_DEFAULT_PEN).unwrap();
+        let reopened = MtcDualTrackTiledStore::open_or_init(&mtc_dir, RTA_DEFAULT_PEN).unwrap();
         assert_eq!(reopened.current_log_number(track_a), 1);
         assert_eq!(reopened.current_log(track_b).tree_size(), 3);
         assert_eq!(reopened.ct_commitment_root(), expected_after_b3);
@@ -3529,7 +3529,7 @@ fn review_mtc_post_17da62d_regressions() {
         "public_key_hex": hex::encode(&acct_pk_bytes),
         "pq_lock": true,
         "pop_hex": hex::encode(pop),
-        "add_liquid_uqtn": 100 * MICRO_QTN,
+        "add_liquid_urta": 100 * MICRO_RTA,
         "add_gas": 50,
     }))
     .unwrap();

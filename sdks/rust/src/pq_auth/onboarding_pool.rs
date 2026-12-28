@@ -71,8 +71,8 @@ pub struct OnboardingSubAccount {
     pub confirmed_nonce: u64,
     pub next_nonce: u64,
     pub available_minted_gas: u64,
-    pub available_liquid_uqtn: u64,
-    // (nonce, minted Gas debit, liquid QTN debit) for emitted, unconfirmed batches.
+    pub available_liquid_urta: u64,
+    // (nonce, minted Gas debit, liquid RTA debit) for emitted, unconfirmed batches.
     pending_debits: VecDeque<(u64, u64, u64)>,
     queue: VecDeque<(AccountRegistrationItem, ByteBuf)>,
 }
@@ -84,7 +84,7 @@ impl OnboardingSubAccount {
         signing_key: ml_dsa_65::PrivateKey,
         confirmed_nonce: u64,
         available_minted_gas: u64,
-        available_liquid_uqtn: u64,
+        available_liquid_urta: u64,
     ) -> Self {
         Self {
             account_id,
@@ -93,7 +93,7 @@ impl OnboardingSubAccount {
             confirmed_nonce,
             next_nonce: confirmed_nonce.saturating_add(1),
             available_minted_gas,
-            available_liquid_uqtn,
+            available_liquid_urta,
             pending_debits: VecDeque::new(),
             queue: VecDeque::new(),
         }
@@ -162,9 +162,9 @@ impl ShardedOnboardingPool {
         let (fee, seed_gas) = quote_batch_registration_minted_gas(std::slice::from_ref(&item))?;
         fee.checked_add(seed_gas)
             .ok_or("registration gas overflow")?;
-        item.initial_bond_uqtn
-            .checked_add(item.initial_liquid_uqtn)
-            .ok_or("item qtn overflow")?;
+        item.initial_bond_urta
+            .checked_add(item.initial_liquid_urta)
+            .ok_or("item rta overflow")?;
         let shard_idx = onboarding_shard_for_account(&item.new_account_id, self.shards.len());
         self.shards[shard_idx]
             .queue
@@ -172,14 +172,14 @@ impl ShardedOnboardingPool {
         Ok(shard_idx)
     }
 
-    /// Updates confirmed on-chain `(confirmed_nonce, available_minted_gas, available_liquid_uqtn)`
+    /// Updates confirmed on-chain `(confirmed_nonce, available_minted_gas, available_liquid_urta)`
     /// for `shard_idx`, releasing its in-flight nonce window headroom.
     pub fn acknowledge_finalized(
         &mut self,
         shard_idx: usize,
         confirmed_nonce: u64,
         available_minted_gas: u64,
-        available_liquid_uqtn: u64,
+        available_liquid_urta: u64,
     ) -> Result<(), String> {
         let sub = self
             .shards
@@ -198,10 +198,10 @@ impl ShardedOnboardingPool {
             sub.pending_debits.pop_front();
         }
         sub.available_minted_gas = available_minted_gas;
-        sub.available_liquid_uqtn = available_liquid_uqtn;
-        for &(_, gas, qtn) in &sub.pending_debits {
+        sub.available_liquid_urta = available_liquid_urta;
+        for &(_, gas, rta) in &sub.pending_debits {
             sub.available_minted_gas = sub.available_minted_gas.saturating_sub(gas);
-            sub.available_liquid_uqtn = sub.available_liquid_uqtn.saturating_sub(qtn);
+            sub.available_liquid_urta = sub.available_liquid_urta.saturating_sub(rta);
         }
         Ok(())
     }
@@ -216,7 +216,7 @@ impl ShardedOnboardingPool {
                 let mut reg_pops = Vec::with_capacity(MAX_BATCH_REGISTER_ACCOUNTS);
                 let mut running_seeded_gas = 0u64;
                 let mut running_anchor_gas = 0u64;
-                let mut running_qtn = 0u64;
+                let mut running_rta = 0u64;
 
                 while let Some((front_item, _)) = sub.queue.front() {
                     if reg_items.len() >= MAX_BATCH_REGISTER_ACCOUNTS {
@@ -232,21 +232,21 @@ impl ShardedOnboardingPool {
                         .checked_add(next_count)
                         .and_then(|g| g.checked_add(next_anchors))
                         .and_then(|g| g.checked_add(next_seeded));
-                    let item_qtn = front_item
-                        .initial_bond_uqtn
-                        .checked_add(front_item.initial_liquid_uqtn)
-                        .ok_or("item qtn overflow")?;
-                    let Some(needed_qtn) = running_qtn.checked_add(item_qtn) else {
+                    let item_rta = front_item
+                        .initial_bond_urta
+                        .checked_add(front_item.initial_liquid_urta)
+                        .ok_or("item rta overflow")?;
+                    let Some(needed_rta) = running_rta.checked_add(item_rta) else {
                         break;
                     };
                     if needed_gas.is_none_or(|gas| gas > sub.available_minted_gas)
-                        || needed_qtn > sub.available_liquid_uqtn
+                        || needed_rta > sub.available_liquid_urta
                     {
                         break;
                     }
                     running_anchor_gas = next_anchors;
                     running_seeded_gas = next_seeded;
-                    running_qtn = needed_qtn;
+                    running_rta = needed_rta;
                     let (it, pop) = sub.queue.pop_front().unwrap();
                     reg_items.push(it);
                     reg_pops.push(pop);
@@ -258,9 +258,9 @@ impl ShardedOnboardingPool {
                 let (exec_gas, seeded_gas) = quote_batch_registration_minted_gas(&reg_items)?;
                 let total_gas_debit = exec_gas + seeded_gas;
                 sub.available_minted_gas -= total_gas_debit;
-                sub.available_liquid_uqtn -= running_qtn;
+                sub.available_liquid_urta -= running_rta;
                 let nonce = sub.next_nonce;
-                sub.pending_debits.push_back((nonce, total_gas_debit, running_qtn));
+                sub.pending_debits.push_back((nonce, total_gas_debit, running_rta));
                 sub.next_nonce = sub.next_nonce.saturating_add(1);
 
                 let tx = sign_passkey_tx_for_chain(

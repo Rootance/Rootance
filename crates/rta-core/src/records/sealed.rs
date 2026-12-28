@@ -363,7 +363,7 @@ impl GovernanceProposal {
         }
         let key = ByteBuf::from(governance_ballot_key(self.id, opening.voter, opening.role));
         let preimage = zeroize::Zeroizing::new(encode(&(
-            "QTN-GOV-BALLOT-V1",
+            "RTA-GOV-BALLOT-V1",
             &seal.chain,
             ns,
             self.config_instance,

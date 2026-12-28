@@ -88,7 +88,7 @@ def terminate_group(proc):
 
 
 def restricted_env():
-    env = {k: v for k, v in os.environ.items() if not k.startswith("QTN_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RTA_")}
     env.update(
         CARGO_BUILD_JOBS="1", RAYON_NUM_THREADS="1", TOKIO_WORKER_THREADS="1",
         RUST_TEST_THREADS="1", CARGO_PROFILE_DEV_DEBUG="0", CARGO_TERM_COLOR="never",
@@ -113,7 +113,7 @@ def run_phase(row, cmd, timeout, limit):
     row.update(status="running", limit_mib=limit, timeout_seconds=timeout)
     print(f"[{row['name']}] starting with {limit} MiB RSS limit and {timeout}s timeout", flush=True)
     peak = 0
-    with tempfile.TemporaryFile() as log, tempfile.TemporaryDirectory(prefix="qtn-light-") as tmp:
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryDirectory(prefix="rta-light-") as tmp:
         env = restricted_env()
         if row["name"] != "build":
             env.update(TMPDIR=tmp, TEMP=tmp, TMP=tmp)
@@ -199,12 +199,12 @@ def run_case(row, binary):
     if name == "parameters":
         result = run_phase(row, [sys.executable, "-B", "scripts/verify_lattice_security.py"],
                            case_timeout(name), RUN_MIB)
-        expected = "QTN PARAMETER CHECKS: ALL CHECKS PASSED"
+        expected = "RTA PARAMETER CHECKS: ALL CHECKS PASSED"
         if not result.rstrip().endswith(expected):
             raise RuntimeError("missing parameter check result")
         return expected
     output = run_phase(row, [str(binary), name], case_timeout(name), RUN_MIB).strip().splitlines()
-    if len(output) < 2 or output[-1] != f"QTN-LIGHT-PASS {name}":
+    if len(output) < 2 or output[-1] != f"RTA-LIGHT-PASS {name}":
         raise RuntimeError(f"missing completion marker for {name}")
     return "\n".join(output[:-1])
 

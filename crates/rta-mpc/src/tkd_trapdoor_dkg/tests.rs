@@ -233,7 +233,7 @@ fn dealerless_aead_mp12_dkg_and_zero_norm_growth_reshare_with_node_id_gt_20_and_
     let epoch1_ids = [3u32, 9, 14, 23, 31];
     let priv1 = make_peer_identities(&epoch1_ids, &mut rng);
     let (mpk1, reps1) = run_distributed_mp12_trapdoor_dkg_aead(
-        "qtn-v3-tkd-aead",
+        "rta-v3-tkd-aead",
         1,
         3,
         2,
@@ -284,11 +284,11 @@ fn dealerless_aead_mp12_dkg_and_zero_norm_growth_reshare_with_node_id_gt_20_and_
         .map(|(&id,rep)| (id, ByteArray::new(rep.public_anchor.anchor_commitment(rep.epoch,id).unwrap())))
         .collect::<BTreeMap<_,_>>();
     assert!(matches!(run_distributed_mp12_trapdoor_reshare_aead(
-        "qtn-v3-tkd-aead", &old_quorum, &BTreeMap::new(), &priv1, 2, 4, 2,
+        "rta-v3-tkd-aead", &old_quorum, &BTreeMap::new(), &priv1, 2, 4, 2,
         [0xB1;32], &priv2, &BTreeMap::new(), &mut rng),
         Err(e) if e == "UNPINNED_RESHARE_DEALER_ANCHOR"));
     let (mpk2, reps2) = run_distributed_mp12_trapdoor_reshare_aead(
-        "qtn-v3-tkd-aead",
+        "rta-v3-tkd-aead",
         &old_quorum,
         &pins(&reps1),
         &priv1,
@@ -391,7 +391,7 @@ fn dealerless_aead_mp12_dkg_and_zero_norm_growth_reshare_with_node_id_gt_20_and_
     let epoch3_ids = [7u32, 19, 28, 45];
     let priv3 = make_peer_identities(&epoch3_ids, &mut rng);
     assert!(run_distributed_mp12_trapdoor_reshare_aead(
-        "qtn-v3-tkd-aead",
+        "rta-v3-tkd-aead",
         &under_quorum2,
         &pins(&reps2),
         &priv2,
@@ -509,7 +509,7 @@ fn three_epoch_9_of_13_to_11_of_16_to_8_of_12_reshare_updates_quorum_and_preserv
     let ids1: Vec<NodeId> = (1..=13).collect();
     let prf1 = setup_pairwise_prf_network_for_ids(&ids1, &mut rng);
     let (mpk1, reps1) = run_pq_tkd_dkg_with_ids(1, 9, &ids1, 1, &prf1, &mut rng).unwrap();
-    let ct = tkd_ibe_encrypt(&mpk1, "chain:qtn|s", "alice", b"three-epoch-9-11-8", &mut rng);
+    let ct = tkd_ibe_encrypt(&mpk1, "chain:rta|s", "alice", b"three-epoch-9-11-8", &mut rng);
 
     // Epoch 1 -> Epoch 2 (`9/13 -> 11/16`, with NodeIds > 20):
     let q1: BTreeMap<NodeId, ReplicaTkdShare> = (1..=9u32)
@@ -547,7 +547,7 @@ fn three_epoch_9_of_13_to_11_of_16_to_8_of_12_reshare_updates_quorum_and_preserv
         signers3,
         1,
         0,
-        "chain:qtn|s",
+        "chain:rta|s",
         "alice",
         Some(&ct),
         &tpk,

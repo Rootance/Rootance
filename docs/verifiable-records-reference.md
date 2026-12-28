@@ -178,24 +178,24 @@ A policy reference (`rta_core::records::recovery`) pins the owner's APPC key, in
 
 ### Synchronize and price a vault
 
-For billion-user deployments (`RFC-005`), accounts default to the **zero-table inline anchor path**: `BatchRegisterAccounts` (`1..=32` accounts per transaction, item key `8` for optional `inline_pq_auth_anchor`, detached `batch_initial_pops`, optional 1-hop `initial_received_gas` funded from the sender's `minted_gas`, costing `1 + N + anchor_count` Gas) and `SetInlinePqAuthAnchor` (key `152`, `1 Gas`) commit a compact `InlinePqAuthAnchor` (`~78–110 B` without hints, up to `2` printable ASCII hints `<= 96 B` each) directly on `PasskeyAccountState` (key `33` in `NS_ACCT`) with zero `APPC`/`APPR` descriptors and zero storage bond locks (`Vault::resolve_root_prefer_inline`). When per-site Level 2 anchors or legacy collection layouts are needed, create `self:<owner>/pq-auth-vault` with `MonotonicSeq`, `RecordCreatorPayer` and the owner guard, and pin the instance returned by a finalized proof. Use the [Rust SDK](../sdks/rust/src/pq_auth/vault.rs) to seal a fresh 96-byte root containing a master seed, blind salt and subject secret. A Level 2 site uses an independent random 32-byte seed. Its anchor is `site:g<generation>:<blind-tag-hex>`. The root contains no site list. Preserve the site configuration, persona and epoch separately.
+For billion-user deployments (`RFC-005`), accounts default to the **zero-table inline anchor path**: `BatchRegisterAccounts` (`1..=32` accounts per transaction, item key `8` for optional `inline_pq_auth_anchor`, detached `batch_initial_pops`, optional 1-hop `initial_received_gas` funded from the sender's `minted_gas`, costing `1 + N + anchor_count` Gas) and `SetInlinePqAuthAnchor` (key `152`, `1 Gas`) commit a compact `InlinePqAuthAnchor` (`~78–110 B` without hints, up to `2` printable ASCII hints `<= 96 B` each) directly on `AccountState` (key `6` in `NS_ACCT`) with zero `APPC`/`APPR` descriptors and zero storage bond locks (`Vault::resolve_root_prefer_inline`). When per-site Level 2 anchors or legacy collection layouts are needed, create `self:<owner>/pq-auth-vault` with `MonotonicSeq`, `RecordCreatorPayer` and the owner guard, and pin the instance returned by a finalized proof. Use the [Rust SDK](../sdks/rust/src/pq_auth/vault.rs) to seal a fresh 96-byte root containing a master seed, blind salt and subject secret. A Level 2 site uses an independent random 32-byte seed. Its anchor is `site:g<generation>:<blind-tag-hex>`. The root contains no site list. Preserve the site configuration, persona and epoch separately.
 
 1. Select an authenticated Active identity master (`Purpose::Identity` or consistent-prefix `Purpose::IdentitySharded` routed by the leading `1..=10` bits of `AccountId`) and seal with `AccountPrivate { owner }`. Use suffix `pq-auth/vault-v1/g<generation>` or `pq-auth/site/g<generation>/<blind-tag-hex>`. Preserve the original header and SHA3-256 of the whole canonical envelope.
 2. Mode 0 keeps the envelope off chain with up to two opaque hints of 128 UTF-8 bytes each (or up to two `<= 96 B` printable ASCII hints on `InlinePqAuthAnchor`) and an independent backup, and is required on public networks. For custom isolated development networks use `Vault::publish_local_chunks` to select Mode 1 explicitly. Its 16 on-chain chunks and manifest bind the generation, full digest and zero-based index, requiring sequence 1, one instance and a common finalized head across reads.
 3. **Zero-chain proximity sync (`PQ-CTAP-Sync`) and sharded `PQ-TKD` fallback**: When a logged-in device is nearby, the new device generates a one-time `ML-KEM-768` (`rta-pqsync://v1/...`) QR/BLE pairing request (`sdks/{rust,ts,swift}`), and the existing device encapsulates and seals the 96-byte root payload under `HKDF-SHA512` (salt `"RTA-PQAUTH-SYNC-SALT-V1|..."`, info `"RTA-PQAUTH-SYNC-V1"`, AAD `"RTA-PQAUTH-SYNC-AAD-V1|..."`) + `ChaCha20-Poly1305` with **`0 Gas` and `0` L2 MPC calls** (followed by an optional `1-Gas` `RotateOrAddPasskey`). Only when all enrolled devices are unavailable does the client verify the anchor and submit `DeriveTkdByKey` (`50 Gas`) to the matching identity shard (cross-shard requests fail with `TKD_SHARD_ROUTE_MISMATCH`; integrations can select low-RTT same-region replicas via `TkdShardAffinityPolicy`). When an identity master enters `ExtractOnly`, any already-unlocked device calls `Vault::reseal_if_extract_only` to re-seal locally offline (`0` L2 extractions) and commit `SetInlinePqAuthAnchor` (`1 Gas`) before sunset. Old K0 ciphertext requires the explicit legacy reader and migration. Never infer a master from a digest.
-4. **Dual-bucket block isolation & sharded onboarding**: All transactions share the 32,000 Gas block limit. Threshold orders also share a ceiling of 256 admissions per block, with up to 64 X.509 orders and 16 extractions per identity shard across active and previous generations. A portal can distribute onboarding across up to 256 ordinary accounts using `ShardedOnboardingPool`. As batches finalize, the SDK keeps Gas and QTN reserved for outstanding nonces. Use `Vault { chain, owner, instance, generation }.quote(records, height, now, liquid, register, extractions)` (or `quote_at_rate(..., bytes_per_gas)`) when estimating collection-backed storage. Single `RegisterAccount` adds 1 Gas and a successful ordinary extraction costs 50 Gas. The owner can burn QTN or receive an explicit transfer. No welcome credit is assumed.
+4. **Dual-bucket block isolation & sharded onboarding**: All transactions share the 32,000 Gas block limit. Threshold orders also share a ceiling of 256 admissions per block, with up to 64 X.509 orders and 16 extractions per identity shard across active and previous generations. A portal can distribute onboarding across up to 256 ordinary accounts using `ShardedOnboardingPool`. As batches finalize, the SDK keeps Gas and RTA reserved for outstanding nonces. Use `Vault { chain, owner, instance, generation }.quote(records, height, now, liquid, register, extractions)` (or `quote_at_rate(..., bytes_per_gas)`) when estimating collection-backed storage. Single `RegisterAccount` adds 1 Gas and a successful ordinary extraction costs 50 Gas. The owner can burn RTA or receive an explicit transfer. No welcome credit is assumed.
 
 Derive with UTF-8 text, fixed-width big-endian integers and the raw 16-byte account ID. Encode blind tags in lowercase hex. The HKDF arguments are input material, salt, context and output length. Feed the selected 32-byte output to deterministic ML-DSA-65 key generation.
 
 ```text
 P = origin || "|" || u32be(persona)
 S = P || "|" || u64be(site_epoch)
-blind = HMAC-SHA256(blind_salt, "QTN-PQAUTH-BLIND-V1|" || S)
-sub = base64url_no_pad(HMAC-SHA256(subject_secret, "QTN-PQAUTH-SUB-V2|" || P))
-salt1 = "QTN-PQAUTH-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
-seed1 = HKDF-SHA512(master_seed, salt1, "QTN-PQAUTH-SITE-L1-V1|" || S, 32)
-salt2 = "QTN-PQAUTH-L2-SALT-V1|" || chain
-seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQAUTH-SITE-L2-V1|" || origin, 32)
+blind = HMAC-SHA256(blind_salt, "RTA-PQAUTH-BLIND-V1|" || S)
+sub = base64url_no_pad(HMAC-SHA256(subject_secret, "RTA-PQAUTH-SUB-V2|" || P))
+salt1 = "RTA-PQAUTH-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
+seed1 = HKDF-SHA512(master_seed, salt1, "RTA-PQAUTH-SITE-L1-V1|" || S, 32)
+salt2 = "RTA-PQAUTH-L2-SALT-V1|" || chain
+seed2 = HKDF-SHA512(independent_site_seed, salt2, "RTA-PQAUTH-SITE-L2-V1|" || origin, 32)
 ```
 
 ### Verify the portal and the site
@@ -210,36 +210,33 @@ Run `rta-cli pq-auth vectors` against the [public fixture](../sdks/pq-auth-vecto
 
 ## Stake accounting
 
-Stake accounting is optional for application records, key extraction, organization claims and device login. It prepares historical balances for stake-weighted voting. Proposal, proxy and execution rights require separate governance rules. Leave a network on its existing rules if the origin of a bond or the maturity of a deposit is unknown.
+Per-source stake accounting, lazy `Q64.64` F1 reward indices, active-committee `SIGNER_POOL` gating, and cliff/linear vesting lockups are active natively from genesis block 0 across all chains, preparing historical mature balances for stake-weighted voting while keeping application records, guarded key extraction, organization claims, and device login opt-in.
 
-### Review and activate
+### Ownership, timing & vesting
 
-1. Pin the finalized header at H−1, export its clean `ChainLedgerSnapshot` and verify it against the trusted network state. Drain pending system operations first. A new isolated genesis can instead choose H = 1.
-2. Prepare a canonical `StakeMapping` (`rta_core::stake::migration`). For every bonded or cooling account, specify the L1 and L2 portions and each cooling source. Supply dated L1 history and a history for **every** delegation edge. An empty history explicitly certifies that all this principal is mature. Retain both original unlock coordinates in every split tranche. The implementation checks totals and dates. It cannot establish historical provenance from an aggregate balance.
-3. Run `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` for a parent at height 1000. Compare account and global principal, role, incoming and outgoing edges, deadlines, both weights, pending credits, carries and pool balances. An old 20 QTN dual-role bond may have earned on 20 in each pool. A reviewed 12/8 split now earns on 12 and 8, with exactly 20 QTN of collateral. Check active signer minima separately from the validator roster.
-4. After independent review, pass the approved 32-byte digest to `snapshot.schedule_g0(h, mapping, approved_digest)?`. Distribute the same trusted cutover and static anchor to every replica. No transaction can install a plan. The plan is bounded to 256 KiB and leaves the parent state root intact. At H the execution overlay checks the parent and reconciliation again, replaces legacy delegation values in place and commits the plan digest. Budget a full account and edge rewrite at H. Keep the old snapshot, keys and journal together. For an existing validator directory follow the [approved restart procedure](user-guide.md#existing-ledger-g0-cutover). Validators store a separate signed approval in HeadMeta. The signed genesis stays unchanged.
+[Account key `12` (`stake`)](api-reference.md#g0-stake-accounting) holds the authoritative `AccountStakeState` (`None` whenever an account holds zero active/cooling stake, zero inbound/outbound delegations, zero active L2 committee status, and zero unclaimed whole-unit rewards). Inbound delegations are never double-counted in supply. L1 validator eligibility uses `l1_self_bond_urta`, reserve-rate voting uses `l1_self_bond_urta + inbound_delegated_urta`, and L2 signer eligibility uses `l2_signer_bond_urta`. Bonding L2 stake does not register a signer.
 
-System bonds and signed bonds enter the warmup ring on the executing block’s UTC day. While a gateway journal awaits sealing, the sheet remembers the opening validator weight and remaining new bond after slashes. Both fee and transaction blocks index elapsed rewards against parent positions, then switch weights. A restart during the unsealed interval preserves this information.
+Optional [account key `13` (`vesting`)](api-reference.md#g0-stake-accounting) holds `VestingSchedule { initial_locked_urta, start_unix_ms, cliff_unix_ms, end_unix_ms }`. Locked principal can freely stake, delegate, redelegate, and unbond, and newly claimed staking rewards sit above `unvested_floor(now_ms)` and are spendable immediately. Every outbound debit (`TransferRta`, `BurnRtaForGas`, account-registration funding, gateway/EAB burns, governance `AccountTreasurySpend`) enforces `post_tx_own_total >= unvested_floor(now_ms)` (`VESTING_LOCKED`). Consensus slashing clamps `initial_locked_urta` down to remaining `own_total_urta`, and any outbound debit at `now >= end_unix_ms` auto-clears `vesting = None`.
 
-### Ownership and timing
+System bonds and signed bonds enter the warmup ring on the executing block’s UTC day. While a gateway journal awaits sealing, `pending_system` records the opening validator weight and remaining new bond after slashes so both fee and transaction blocks settle elapsed rewards against opening positions before switching weights.
 
-[Account key 31](api-reference.md#g0-stake-accounting) holds the authoritative `StakeSheet`. Legacy fields project combined self-bond, outgoing delegations, total cooling and latest deadlines. Do not add inbound stake to supply. L1 eligibility uses L1 self-bond, reserve-rate voting uses L1 self plus inbound, and signer eligibility uses L2 self-bond. Bonding does not register a signer.
-
-| Signed action | Effect after migration |
+| Signed action | Effect |
 | --- | --- |
 | `BondStake` / `InitiateUnbond` | Add L1 self-bond or start its 14-day cooldown. |
-| `BondL2SignerStake` / `InitiateL2Unbond` | Add signer collateral or start its 28-day cooldown, including for mixed roles. |
-| `DelegateStake` / `UndelegateStake` | Add an edge or start a 14-day cooldown tied to the target. |
-| `RedelegateStake` | Move eligible lots to another target with their original dates. The former validator remains recorded for 14 days, including through an early withdrawal. A moved lot cannot move again during this interval. |
+| `BondL2SignerStake` / `InitiateL2Unbond` | Add L2 signer collateral (rejected while jailed) or start its 28-day cooldown, independently of L1 stake. |
+| `DelegateStake` / `UndelegateStake` | Add a dated delegation lot or start a 14-day cooldown tied to the validator. |
+| `RedelegateStake` | Move eligible lots to another validator with their original deposit dates. The former validator remains recorded for 14 days (including through early withdrawal), and a moved lot cannot move again during that interval. |
 | `ClaimUnbonded` | Collect released tranches, respecting outstanding beacon obligations and the L2 handover reserve. |
 
-Each new action costs 1 Gas. A sheet has eight cooling slots. Only identical sources and predecessor liabilities merge, taking the later deadline on each axis. Full slots reject a different source atomically. A live edge supports at most eight lots. The BFT timestamp determines release. Only clockless test snapshots use height. L1 penalties debit L1 self and its cooling balance, and threshold penalties debit L2 self and its cooling balance. The ledger records delegation liability without authorizing third-party debits from an unlocated fault. A Simplex view alone cannot identify a causal historical edge.
+Each staking action costs `1 Gas`. `AccountStakeState` holds up to eight cooling tranches (`MAX_UNBOND_TRANCHES = 8`). Identical `(source, previous)` tranches merge strictly within the same UTC day bucket (or 1-day block bucket on clockless test fixtures), taking the later deadline on each axis so later unbonds never extend earlier tranches' 14-day / 28-day maturity. Full slots reject a distinct tranche atomically (`UNBOND_SLOTS_FULL`). A live delegation edge supports up to eight lots. Physical BFT wall-clock milliseconds govern release (`unlock_height` is used only on clockless test snapshots). L1 penalties debit `l1_self_bond_urta` and `L1ValidatorSelf` cooling tranches; threshold L2 penalties debit `l2_signer_bond_urta` and `L2SignerSelf` cooling tranches (latest-unlocking tranches slashed first).
 
-### Reward reconciliation
+### Reward reconciliation & active-committee `SIGNER_POOL` gating
 
-The 35% validator pool uses L1 self plus **outgoing** delegations. The 40% signer pool uses marked signers’ L2 self. Each pool has an independent Q64.64 index. Pre-cutover payable balances and whole-unit carry survive intact. For inflow `r`, release `min(carry, max(r, holders))`. With zero weight, add all inflow to carry and leave the index unchanged. Otherwise divide `((r + release) × 2^64 + previous_remainder)` by total weight. Add the quotient to the index and retain the remainder. For example, 1 µQTN over weight 3 advances the index by 6,148,914,691,236,517,205 and retains 1 scaled unit.
+The 35% `VALIDATOR_POOL` weights each staker by `l1_self_bond_urta + outbound_delegated_urta`. The 40% `SIGNER_POOL` weights each account by `1x` `l2_signer_bond_urta` **strictly while `l2_reward_active == true`** — meaning the account is currently a member of at least one active `CommitteeEpochState` (`Root`, `Ica`, or `Tkd`) **and** its `NS_SIGNER` registration has `active == true` (unjailed). Multi-slot committee members earn `1x` (never `2x`/`3x`), while standby non-committee registrants and jailed/slashed signers earn `0` signer weight.
 
-Settle old weights before changing positions. Elapsed emissions use the opening weights, then the changed accounts start at the new index. Each cursor retains its own fractional credit across changes and claims. Only `ClaimStakingRewards` transfers whole units out. For each pool, balance equals unclaimed legacy credit plus indexed reserves plus whole carry. Restore also verifies the scaled reserve against all accrued credits, fractions and pool dust. Independent vectors (`rta_core::stake::tests`) compare the old rounding rule and indexed distribution after each block. Claimable amounts may differ as fractions accumulate.
+Each pool maintains an independent `Q64.64` index (`F1Pool`). For inflow `r`, release `min(carry, max(r, holders))`. With zero weight, add all inflow to `carry` and leave the index unchanged. Otherwise divide `((r + release) × 2^64 + division_remainder)` by total weight, add the quotient to `index`, and retain the remainder (for example, `1 uRTA` over weight `3` advances `index` by `6,148,914,691,236,517,205` and retains `1` scaled unit).
+
+Old weights are settled before changing positions: elapsed emissions credit opening weights, and mutated accounts resume from the new index while retaining sub-micro fractional credits across position changes and claims. Only `ClaimStakingRewards` transfers whole `uRTA` out of the pools. When an account's active stake, cooling tranches, delegations, active committee status, and whole-unit earned rewards all reach zero, any sub-micro fractional dust is recycled back into `F1Pool.division_remainder` (carrying whole units into `carry_urta`) and `AccountState.stake` collapses cleanly back to `None`. Snapshot restore verifies exact `Q64.64` scaled reserves across all accounts and pool remainders.
 
 ### Historical balances
 
@@ -272,7 +269,7 @@ Ordinary record writes and policy changes cannot alter these tables. Use `Manage
 | 1 | Record a signal with a memo digest. The scope string stays empty. |
 | 2 | Put, stage, revoke or delete on an explicitly listed business collection. Preserve sequence, mode, delay, size and tombstone retention checks. |
 | 4 | Replace guards on an allowed collection (`MonotonicSeq` and `RevocableClaim` may be non-empty; other modes must be empty), advancing its policy sequence. A derivation guard requires guarded extraction to be active. |
-| 8 | Pay a non-reserved recipient from the team’s liquid QTN up to the authorized limit, after at least 48 hours. |
+| 8 | Pay a non-reserved recipient from the team’s liquid RTA up to the authorized limit, after at least 48 hours. |
 
 Both proposal submission and dispatch check the action and the target’s current instance and policy. Only owner-funded descriptors in the same namespace qualify. Fixed templates, voting rosters and module tables are excluded. A policy change invalidates a pending business operation. An explicit config vote can refresh the policy reference within the original grant. Fund the config vault before proposing a larger configuration. An executor who creates a creator-funded business record pays its storage lock under the signed debit limit.
 
@@ -385,20 +382,20 @@ snapshot.schedule_records_q2(first, false)?;
 
 The [release digest example](../sdks/rust/examples/release_digest.rs) only needs the first call. The second enables policies, blueprints, transfers and lifecycle rules. The third enables guarded extraction. Each activation height must be at least that of its prerequisite. Omit the trailing calls for features you do not need. Passing `false` restricts application orders to registered masters. K0 compatibility requires both an explicit `true` and an active genesis `TkdPolicy`. The schedule is immutable after genesis. With protocol governance disabled, Track A issuance, staking, rewards and committee selection remain independent of application rows.
 
-An unextended snapshot decodes with zero locked Gas, the entire existing supply liquid and no rows. Zero account locks, missing schedule, empty row list and absent auxiliary signatures are omitted on encoding. The original payload discriminators and the ordinary account digest at zero lock remain unchanged. The development gateway enforces the current storage schema on its outer files. To exercise the new schema, use a fresh isolated data directory. An old directory must retain its original keys, WAL and snapshot as a set. Existing grants lack the original veto snapshot and old capacity records cover only 32 days. Rebuild those incompatible prototype states on an isolated network. A signed stake migration applies only to a matching disk format. Its approval digest is SHA3-256 of `QTN-G0-APPROVAL-V1|`, the genesis digest and the plan commitment, in that order. Sign with the `G0Cutover` purpose. The [wire contract](api-reference.md#g0-stake-accounting) defines all three digests.
+An unextended snapshot decodes with zero locked Gas, the entire existing supply liquid and no application rows. Zero account locks, missing schedules, empty row lists, collapsed extensions (`stake`, `vesting`, `recovery`, `validator_consensus`), and absent auxiliary signatures are omitted on encoding. The development gateway enforces the current storage schema on its outer files. To exercise a new schema, use a fresh isolated data directory and retain any older directory's keys, WAL, and snapshot together as a set.
 
 ## Interoperability vector
 
-Use chain ID `q0`, sender `2^64` encoded in 16 big-endian bytes, credential `k` and nonce 1. Create collection `a` with `MonotonicSeq`, `RecordCreatorPayer`, no initial vault, no dependencies or extra signers and an 8 Gas limit. The 104-byte canonical request yields transaction ID `8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7`. The descriptor uses 159 bytes. Its 165-byte pricing projection costs 3 Gas in addition to the 5 Gas fee. The test vectors (`rta_core::tests::records`) include the exact bytes and a legacy transaction.
+Use chain ID `q0`, sender `2^64` encoded in 16 big-endian bytes, credential `k` and nonce 1. Create collection `a` with `MonotonicSeq`, `RecordCreatorPayer`, no initial vault, no dependencies or extra signers and an 8 Gas limit. The 104-byte canonical request yields transaction ID `adcd497763b7453a9b7a446752564eeba7e56f539948347afdff1e6eed9e7425`. The descriptor uses 159 bytes. Its 165-byte pricing projection costs 3 Gas in addition to the 5 Gas fee. The test vectors (`rta_core::tests::records`) include the exact bytes and a `TransferGas` transaction (`88b11f6c23e36253cfd4c7a681531c9c9cc0be592651b449221479796120b72c`).
 
 For a second vector use the same sender, credential and nonce on chain `q2`. Compare `AccountPrivate` for that sender with `chain:q2|app:self:AAAAAAAAAAEAAAAAAAAAAA:docs:2:1`. Use sub-identity `team/doc` and the codec-only transport fixture with 32 bytes of `cd` followed by 84,480 zero bytes. The named master ID is 32 bytes of `55`. The sole application dependency is 32 bytes of `44`. The private scope has no dependencies. The transaction IDs below exercise both signing formats.
 
 | Scope | Input | Transaction ID |
 |---|---|---|
-| `AccountPrivate` | K0 | `7a8e0db70d9e6be9d10a9ea554f748e254fe75f9d6b3e1a73abfd06b6a7c84a4` |
-| `AccountPrivate` | `ByKey` | `1629819ff9ee4dfc7618aa1ba5096279e10f60b53bfb7264bc416166f3c8a350` |
-| `AppStateGuarded` | K0 | `78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b` |
-| `AppStateGuarded` | `ByKey` | `332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d` |
+| `AccountPrivate` | K0 | `4c9ad99abed12ec6717a8f3d478c0a514fad47a80e9a4fbc47d683e18213f6a2` |
+| `AccountPrivate` | `ByKey` | `293889ce82ece52064ff079d46f2bb0e7a9cb3a76a9147c838f5a7697dca1d6d` |
+| `AppStateGuarded` | K0 | `ff6c0e872e1c9b9d7889829c5a9e047646f71bb1eea6551859a6c74b2ed1ea50` |
+| `AppStateGuarded` | `ByKey` | `e72b322eeddac4490ee5f0e6c66471a28f5f970051233ea5af425f384e138013` |
 
 For these vectors the canonical transaction entry, excluding detached witnesses, grows from 84,626 to 84,685 bytes on K0 and from 84,676 to 84,735 bytes on a named key. The application reference and one dependency add 59 bytes in this example. The inline transport key dominates the payload. Capacity planning should account for both transaction bytes and the remaining attempts per master.
 
@@ -431,7 +428,7 @@ The complete tagged device value used 3,757 B and its tombstone used 297 B. One 
 
 ### PQ-Auth fixture
 
-The [SDK test](../sdks/rust/tests/pq_auth.rs) starts with no subsidy. The mode 0 fixture uses two one-byte hints, instance 2, generation 7 and the chain `qtn-test`. Its APPC and manifest APPR occupy 171 and 361 bytes. The pricing projections are 177 and 359 bytes. The corresponding locks are 3 and 8 Gas. With 8 Gas in fees, an existing account needs **19 Gas**.
+The [SDK test](../sdks/rust/tests/pq_auth.rs) starts with no subsidy. The mode 0 fixture uses two one-byte hints, instance 2, generation 7 and the chain `rta-test`. Its APPC and manifest APPR occupy 171 and 361 bytes. The pricing projections are 177 and 359 bytes. The corresponding locks are 3 and 8 Gas. With 8 Gas in fees, an existing account needs **19 Gas**.
 
 Mode 1 with two 128-byte hints requires 88 Gas for execution and 687 for locks. Registration and one extraction bring the sample total to 826 Gas. Adding 100 independently anchored sites and pricing 101 extractions without registration gives 7,525 Gas. The largest tagged record is 2,532 bytes. These are fixture values. Use the planner for each publication.
 
@@ -449,10 +446,10 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-cli rec
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-node --lib -E 'test(records) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-records --test dmsg --success-output=immediate
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-records --features mobile --lib --test pq_auth --test-threads=1 -E 'test(records_q4)'
-QTN_Q3_CERT_DIR="$(mktemp -d)"
-export QTN_Q3_CERT_DIR
+RTA_Q3_CERT_DIR="$(mktemp -d)"
+export RTA_Q3_CERT_DIR
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-core --lib records_q3_signed_orders
-python3 -B scripts/verify_openssl.py --records-dir "$QTN_Q3_CERT_DIR"
+python3 -B scripts/verify_openssl.py --records-dir "$RTA_Q3_CERT_DIR"
 ```
 
 The external check signs actual queued TBS bytes with fixture keys and checks the chain, DER string types, SANs, EKUs, policy OIDs, LEI and validity. It does not run a production signing committee.

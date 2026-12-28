@@ -55,7 +55,7 @@ fn main() {
         .unwrap()
         .join("rta-signer");
     let dir = Temp(
-        std::env::temp_dir().join(format!("qtn-offline-{}", os_seeded_rng().random::<u128>())),
+        std::env::temp_dir().join(format!("rta-offline-{}", os_seeded_rng().random::<u128>())),
     );
     let mut create = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -120,7 +120,7 @@ fn main() {
         commands.push(launch());
     }
     let plan = Plan {
-        chain: "qtn-ephemeral-ceremony".into(),
+        chain: "rta-ephemeral-ceremony".into(),
         slot,
         key: Id::new(os_seeded_rng().random()),
         epoch: 1,

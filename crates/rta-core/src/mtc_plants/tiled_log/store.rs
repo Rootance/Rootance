@@ -180,7 +180,7 @@ impl MtcDualTrackTiledStore {
 
     #[inline]
     pub fn default_in_memory() -> Self {
-        Self::new_in_memory(QTN_DEFAULT_PEN)
+        Self::new_in_memory(RTA_DEFAULT_PEN)
     }
 
     #[inline]
@@ -572,7 +572,7 @@ impl MtcDualTrackTiledStore {
             return [0u8; 32];
         }
         let mut h = Sha256::new();
-        h.update(b"QTN-MTC-HIST-GENS-V3|");
+        h.update(b"RTA-MTC-HIST-GENS-V3|");
         h.update((self.track_a_logs.len().saturating_sub(1) as u32).to_be_bytes());
         for (&no, log) in self.track_a_logs.iter() {
             if no != self.track_a_current_log {
@@ -615,7 +615,7 @@ impl MtcDualTrackTiledStore {
             return [0u8; 32];
         }
         let mut h = Sha256::new();
-        h.update(b"QTN-MTC-DUAL-TRACK-ROOT-V3|");
+        h.update(b"RTA-MTC-DUAL-TRACK-ROOT-V3|");
         h.update(self.pen.to_be_bytes());
         h.update(self.track_a_current_log.to_be_bytes());
         h.update(la.tree_size().to_be_bytes());

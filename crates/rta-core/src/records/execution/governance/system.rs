@@ -1,7 +1,7 @@
 //! G2 protocol domain. A team cannot select this dispatcher by setting
 //! permissions. It requires the scheduled system descriptor and exact role.
 use super::*;
-use crate::chain_kernel::{MIN_BEACON_CONTRIBUTOR_BOND_UQTN, MIN_L2_SIGNER_BOND_UQTN};
+use crate::chain_kernel::{MIN_BEACON_CONTRIBUTOR_BOND_URTA, MIN_L2_SIGNER_BOND_URTA};
 use crate::committee::{validate_committee_membership_for_slot, ThresholdKeySlot as Slot};
 use crate::records::governance::decode;
 use crate::stake::DAY_MS;
@@ -12,7 +12,7 @@ impl GovernanceContext<'_, '_> {
             && self
                 .accounts
                 .get(id)
-                .is_some_and(|a| a.is_l2_signer && a.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN)
+                .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_URTA)
     }
     fn seats(&self) -> Result<Vec<AccountId>, String> {
         let seats: BTreeSet<_> = self
@@ -205,7 +205,7 @@ impl Execution<'_, '_> {
             DisburseSystemPool {
                 source_pool,
                 recipient,
-                amount_uqtn,
+                amount_urta,
                 audit_or_claim_report_sha3,
             } => {
                 let source = match source_pool {
@@ -214,17 +214,17 @@ impl Execution<'_, '_> {
                     _ => return Err("unauthorized system pool".into()),
                 };
                 if recipient.is_system_reserved()
-                    || *amount_uqtn == 0
+                    || *amount_urta == 0
                     || **audit_or_claim_report_sha3 == [0; 32]
                     || !ctx.accounts.contains_key(recipient)
                     || ctx
                         .accounts
                         .get(&source)
-                        .is_none_or(|a| a.liquid_uqtn < *amount_uqtn)
+                        .is_none_or(|a| a.liquid_urta < *amount_urta)
                 {
                     return Err("invalid or unfunded disbursement".into());
                 }
-                effects.payment = Some((source, *recipient, *amount_uqtn));
+                effects.payment = Some((source, *recipient, *amount_urta, self.pos.timestamp_ms));
             }
             AuthorizeCommitteeMandate {
                 key_slot,
@@ -283,7 +283,7 @@ impl Execution<'_, '_> {
                         || ids.iter().any(|id| {
                             id.is_system_reserved()
                                 || ctx.accounts.get(id).is_none_or(|a| {
-                                    a.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_UQTN
+                                    a.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_URTA
                                 })
                         })
                     {

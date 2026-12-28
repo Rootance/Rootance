@@ -7,6 +7,7 @@ pub(super) struct FeePlan {
     pub(super) next_block_gas: u64,
     pub(super) active_rate: u64,
     pub(super) active_tkd_shards: usize,
+    pub(super) timestamp_unix_ms: u64,
 }
 
 impl FeePlan {
@@ -37,12 +38,12 @@ impl FeePlan {
             | SystemPrimitivePayload::SetGuardianRecovery { .. }
             | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
             | SystemPrimitivePayload::RegisterAccount { .. }
-            | SystemPrimitivePayload::TransferQtn { .. }
+            | SystemPrimitivePayload::TransferRta { .. }
             | SystemPrimitivePayload::BondL2SignerStake { .. }
             | SystemPrimitivePayload::InitiateL2Unbond { .. }
             | SystemPrimitivePayload::RedelegateStake { .. }
             | SystemPrimitivePayload::BondStake { .. }
-            | SystemPrimitivePayload::BurnQtnForGas { .. }
+            | SystemPrimitivePayload::BurnRtaForGas { .. }
             | SystemPrimitivePayload::TransferGas { .. }
             | SystemPrimitivePayload::SetReserveGasRateVote { .. }
             | SystemPrimitivePayload::DelegateStake { .. }
@@ -142,18 +143,19 @@ impl FeePlan {
             next_block_gas,
             active_rate,
             active_tkd_shards,
+            timestamp_unix_ms,
         } = self;
         // Pure BME one-hop `Gas` debit (`received_gas` is always spent before `minted_gas`;
-        // `BurnQtnForGas` auto-mints its 1 Gas tx fee inline if `sender.total_gas() == 0`
-        // so funded `QTN` accounts can never soft-lock).
-        if let SystemPrimitivePayload::BurnQtnForGas {
+        // `BurnRtaForGas` auto-mints its 1 Gas tx fee inline if `sender.total_gas() == 0`
+        // so funded `RTA` accounts can never soft-lock).
+        if let SystemPrimitivePayload::BurnRtaForGas {
             recipient,
             gas_amount,
-            max_burn_uqtn,
+            max_burn_urta,
         } = &tx.payload
         {
             let sender_total_gas = staged.maps.accounts[&tx.sender].total_gas();
-            let sender_liquid = staged.maps.accounts[&tx.sender].liquid_uqtn;
+            let sender_liquid = staged.maps.accounts[&tx.sender].liquid_urta;
             let fee_auto_mint = if sender_total_gas >= gas_cost {
                 0
             } else {
@@ -175,19 +177,21 @@ impl FeePlan {
                     staged.gas_rate.remaining_mint_capacity_for_shards(active_tkd_shards)
                 ));
             }
-            let burn_uqtn = staged.gas_rate.quote_burn_uqtn(total_minted)?;
-            if burn_uqtn > *max_burn_uqtn {
+            let burn_urta = staged.gas_rate.quote_burn_urta(total_minted)?;
+            if burn_urta > *max_burn_urta {
                 return Err(format!(
-                    "GAS_SLIPPAGE_EXCEEDED: required {} uQTN > max_burn_uqtn {} uQTN (rate {} uQTN/Gas)",
-                    burn_uqtn, max_burn_uqtn, active_rate
+                    "GAS_SLIPPAGE_EXCEEDED: required {} uRTA > max_burn_urta {} uRTA (rate {} uRTA/Gas)",
+                    burn_urta, max_burn_urta, active_rate
                 ));
             }
-            if sender_liquid < burn_uqtn {
+            if sender_liquid < burn_urta {
                 return Err(format!(
-                    "INSUFFICIENT_LIQUID_QTN: need {} uQTN to mint {} Gas (rate {} uQTN/Gas), have {}",
-                    burn_uqtn, total_minted, active_rate, sender_liquid
+                    "INSUFFICIENT_LIQUID_RTA: need {} uRTA to mint {} Gas (rate {} uRTA/Gas), have {}",
+                    burn_urta, total_minted, active_rate, sender_liquid
                 ));
             }
+            staged.maps.accounts[&tx.sender]
+                .ensure_unlocked_liquid(burn_urta, timestamp_unix_ms)?;
             let new_win_consumed = staged
                 .gas_rate
                 .window_gas_consumed
@@ -205,12 +209,12 @@ impl FeePlan {
                 .ok_or("block gas minted overflow")?;
             let new_block_burn = staged
                 .amounts
-                .gas_mint_burned_uqtn
-                .checked_add(burn_uqtn)
+                .gas_mint_burned_urta
+                .checked_add(burn_urta)
                 .ok_or("block gas burn overflow")?;
 
             let sender_acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-            sender_acct.liquid_uqtn -= burn_uqtn;
+            sender_acct.debit_unlocked_liquid(burn_urta, timestamp_unix_ms)?;
             if fee_auto_mint == 0 {
                 sender_acct.consume_gas(gas_cost)?;
             }
@@ -230,42 +234,51 @@ impl FeePlan {
             staged.total_gas_supply = new_total_gas;
             staged.amounts.gas_minted = new_block_minted;
             staged.amounts.gas_consumed = next_block_gas;
-            staged.amounts.gas_mint_burned_uqtn = new_block_burn;
+            staged.amounts.gas_mint_burned_urta = new_block_burn;
         } else {
             let acct = staged.maps.accounts.get_mut(&payer).unwrap();
-            let extra_qtn_debit = match &tx.payload {
-                SystemPrimitivePayload::TransferQtn { amount_uqtn, .. }
-                | SystemPrimitivePayload::BondL2SignerStake { amount_uqtn }
-                | SystemPrimitivePayload::BondStake { amount_uqtn }
-                | SystemPrimitivePayload::DelegateStake { amount_uqtn, .. } => *amount_uqtn,
+            let (extra_rta_debit, outbound_vesting_checked) = match &tx.payload {
+                SystemPrimitivePayload::TransferRta { amount_urta, .. } => (*amount_urta, true),
+                SystemPrimitivePayload::BondL2SignerStake { amount_urta }
+                | SystemPrimitivePayload::BondStake { amount_urta }
+                | SystemPrimitivePayload::DelegateStake { amount_urta, .. } => {
+                    (*amount_urta, false)
+                }
                 SystemPrimitivePayload::RegisterAccount {
-                    initial_bond_uqtn,
-                    initial_liquid_uqtn,
+                    initial_bond_urta,
+                    initial_liquid_urta,
                     ..
-                } => initial_bond_uqtn
-                    .checked_add(*initial_liquid_uqtn)
-                    .ok_or("funding overflow")?,
-                SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
+                } => (
+                    initial_bond_urta
+                        .checked_add(*initial_liquid_urta)
+                        .ok_or("funding overflow")?,
+                    true,
+                ),
+                SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => (
                     reg_items.iter().try_fold(0u64, |acc, item| {
-                        item.initial_bond_uqtn
-                            .checked_add(item.initial_liquid_uqtn)
+                        item.initial_bond_urta
+                            .checked_add(item.initial_liquid_urta)
                             .and_then(|v| acc.checked_add(v))
                             .ok_or_else(|| "batch funding overflow".to_string())
-                    })?
-                }
-                _ => 0,
+                    })?,
+                    true,
+                ),
+                _ => (0, false),
             };
             if acct.total_gas() < gas_cost {
                 return Err(format!(
-                    "INSUFFICIENT_GAS: need {} Gas, have {} Gas (burn QTN via BurnQtnForGas first; current rate {} uQTN/Gas)",
+                    "INSUFFICIENT_GAS: need {} Gas, have {} Gas (burn RTA via BurnRtaForGas first; current rate {} uRTA/Gas)",
                     gas_cost, acct.total_gas(), active_rate
                 ));
             }
-            if acct.liquid_uqtn < extra_qtn_debit {
+            if acct.liquid_urta < extra_rta_debit {
                 return Err(format!(
-                    "INSUFFICIENT_LIQUID_QTN: need {} uQTN, have {}",
-                    extra_qtn_debit, acct.liquid_uqtn
+                    "INSUFFICIENT_LIQUID_RTA: need {} uRTA, have {}",
+                    extra_rta_debit, acct.liquid_urta
                 ));
+            }
+            if outbound_vesting_checked && extra_rta_debit > 0 {
+                acct.ensure_unlocked_liquid(extra_rta_debit, timestamp_unix_ms)?;
             }
             staged.gas_rate.window_gas_consumed = staged
                 .gas_rate

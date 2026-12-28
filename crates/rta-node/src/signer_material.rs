@@ -50,7 +50,7 @@ fn bundle_context(id: Hash, m: &Manifest) -> Result<Hash, String> {
 impl SignerVaultData {
     fn material_cipher(&self, key: &impl AsRef<[u8]>) -> ChaCha20Poly1305 {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-THRESHOLD-21-VAULT-MATERIAL|");
+        h.update(b"RTA-THRESHOLD-21-VAULT-MATERIAL|");
         h.update([slot_to_u8(self.key_slot)]);
         h.update(key.as_ref());
         if key.as_ref()[0] >= FIRST_DELIVERY {

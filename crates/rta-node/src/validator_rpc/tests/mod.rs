@@ -22,10 +22,10 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
 use commonware_utils::{iter::NonEmpty, ordered::Set, TryCollect};
 use rta_core::{
-    chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, MICRO_QTN},
+    chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, MICRO_RTA},
     mtc_plants::{
         encode_mtc_serial, CertLifecycleStatus, CtCertRecord, MtcLogEntry,
-        TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+        TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, RTA_DEFAULT_PEN,
     },
     system_ops::SystemOp,
 };

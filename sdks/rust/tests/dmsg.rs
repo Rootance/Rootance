@@ -4,12 +4,12 @@ use fips204::{
     traits::{KeyGen, SerDes, Signer},
 };
 use rta_core::{
-    acme_server::start_cached_test_qtn_acme_cluster,
+    acme_server::start_cached_test_rta_acme_cluster,
     block::StoredCanonicalBlock,
     chain_kernel::{
         derive_account_id, sign_account_registration_pop, sign_passkey_tx_for_chain, AccountId,
         CosePasskeyAlg, FaucetAccountOpening, PasskeyCredential, Chain,
-        SignedPasskeyTx, SystemPrimitivePayload, MICRO_QTN,
+        SignedPasskeyTx, SystemPrimitivePayload, MICRO_RTA,
     },
     light_client::SimplexVerifierTrust,
     records::*,
@@ -40,8 +40,8 @@ fn fund(c: &mut Chain, seed: u8) -> User {
     c.apply_system_op(SystemOp::FaucetCredit {
         account,
         opening: Some(opening),
-        add_bond_uqtn: 20 * MICRO_QTN,
-        add_liquid_uqtn: 100 * MICRO_QTN,
+        add_bond_urta: 20 * MICRO_RTA,
+        add_liquid_urta: 100 * MICRO_RTA,
         add_gas: 1000,
     })
     .unwrap();
@@ -131,7 +131,7 @@ fn proof(client: &LocalClient, query: &AppQuery) -> AppProof {
 
 #[test]
 fn records_dmsg_http_two_tables_replay_and_restart() {
-    let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (addr, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, alice, bob, chain, pin, before) = {
         let mut st = shared.lock().unwrap();
         let c = &mut st.chain;
@@ -510,7 +510,7 @@ fn records_dmsg_http_two_tables_replay_and_restart() {
 fn records_q4_atomic_first_sync_under_continuous_blocks() {
     use rta_core::pq_tkd::ValidatedTkdMpk;
     use rta_records::pq_auth::{Object, Vault, VAULT};
-    let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (addr, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, chain, pin, mpk) = {
         let mut st = shared.lock().unwrap();
         let c = &mut st.chain;
@@ -522,8 +522,8 @@ fn records_q4_atomic_first_sync_under_continuous_blocks() {
         c.apply_system_op(SystemOp::FaucetCredit {
             account: app.0,
             opening: None,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 0,
+            add_bond_urta: 0,
+            add_liquid_urta: 0,
             add_gas: 2000,
         })
         .unwrap();
@@ -629,7 +629,7 @@ fn records_q4_atomic_first_sync_under_continuous_blocks() {
 
 #[test]
 fn records_dmsg_device_renewal_and_nonempty_policy_upgrade() {
-    let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (addr, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, bob, chain, pin, h0) = {
         let mut st = shared.lock().unwrap();
         let c = &mut st.chain;

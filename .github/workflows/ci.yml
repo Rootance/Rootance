@@ -43,7 +43,7 @@ jobs:
           - name: core-cli
             args: >-
               --workspace --exclude rta-node --exclude rta-mpc --exclude rta-zk
-              --tool-config-file "qtn-ci:$GITHUB_WORKSPACE/.config/nextest-core-cli.toml"
+              --tool-config-file "rta-ci:$GITHUB_WORKSPACE/.config/nextest-core-cli.toml"
             macos_pr_filter: >-
               test(/(simd_cbd4|mtc_plants::|account_id::|offline_ibe|beacon_pke::|p2p_cose_rpc_auth)/)
               | test(/bitsliced_mpc::tests::(in_memory_exchange_|test_r2_ts_01_04_)/)
@@ -104,7 +104,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      QTN_PROFILE: ci
+      RTA_PROFILE: ci
       RAYON_NUM_THREADS: "1"
       TOKIO_WORKER_THREADS: "1"
     steps:
@@ -174,7 +174,7 @@ jobs:
     name: lattice audit, OpenSSL 4.1+ & 16-stage ACME E2E
     runs-on: ubuntu-latest
     env:
-      QTN_PROFILE: ci
+      RTA_PROFILE: ci
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

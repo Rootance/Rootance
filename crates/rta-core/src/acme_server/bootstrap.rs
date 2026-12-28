@@ -2,7 +2,7 @@ use super::*;
 use crate::pki_chain::GenesisAuthorities;
 
 /// Backwards-compatible quick launcher for LOCAL devnet & tests ([`GatewayConfig::devnet_local`]).
-pub fn start_networked_qtn_acme_cluster(
+pub fn start_networked_rta_acme_cluster(
     bind_addr: &str,
     default_http01_port: u16,
 ) -> (SocketAddr, Arc<Mutex<AcmeGatewayState>>) {
@@ -12,7 +12,7 @@ pub fn start_networked_qtn_acme_cluster(
         ..GatewayConfig::devnet_local()
     };
     let (addr, st, _handle) =
-        start_gateway_with_config(cfg).expect("start networked qtn acme cluster");
+        start_gateway_with_config(cfg).expect("start networked rta acme cluster");
     (addr, st)
 }
 
@@ -27,7 +27,7 @@ fn ensure_cached_test_genesis_template_dir() -> Result<PathBuf, String> {
         }
     }
 
-    let tag = format!("qtn-test-genesis-s{}-slots16-v1", STORAGE_SCHEMA_VERSION);
+    let tag = format!("rta-test-genesis-s{}-slots16-v1", STORAGE_SCHEMA_VERSION);
     let cache_dir = std::env::temp_dir().join(&tag);
     let ready_marker = cache_dir.join("ready");
     if ready_marker.exists() {
@@ -110,7 +110,7 @@ fn ensure_cached_test_genesis_template_dir() -> Result<PathBuf, String> {
 /// Fast test launcher backed by a cross-process read-only genesis template (`11-of-16` Root &
 /// `9-of-13` ICA/TKD live TCP daemons, ephemeral in-memory WAL/state per test process).
 #[doc(hidden)]
-pub fn start_cached_test_qtn_acme_cluster(
+pub fn start_cached_test_rta_acme_cluster(
     bind_addr: &str,
     default_http01_port: u16,
     initial_presig_bundles: usize,
@@ -127,7 +127,7 @@ pub fn start_cached_test_qtn_acme_cluster(
         ..GatewayConfig::devnet_local()
     };
     let (addr, st, _handle) =
-        start_gateway_with_config(cfg).expect("start cached test qtn acme cluster");
+        start_gateway_with_config(cfg).expect("start cached test rta acme cluster");
     (addr, st)
 }
 
@@ -1183,11 +1183,11 @@ pub fn start_gateway_with_config(
         chain.beacon_window_slots = crate::chain_kernel::DEFAULT_STRONG_BEACON_WINDOW_SLOTS;
         if let Some(ref dir) = config.data_dir {
             chain.cert_registry.mtc_logs =
-                MtcDualTrackTiledStore::open_or_init(dir.join("mtc_tiles"), QTN_DEFAULT_PEN)?;
+                MtcDualTrackTiledStore::open_or_init(dir.join("mtc_tiles"), RTA_DEFAULT_PEN)?;
         }
         chain.public_bundle_queue = VecDeque::new();
 
-        // Seed devnet EAB sponsor accounts as standard derived user accounts (10,000 QTN liquid each)
+        // Seed devnet EAB sponsor accounts as standard derived user accounts (10,000 RTA liquid each)
         for kid in config.sponsor_eab_keys.keys() {
             let mut s_seed = derive_subseed(&genesis_seed, &format!("eab/sponsor-account/{}", kid));
             let (spk, _) = ml_dsa_65::KG::keygen_from_seed(&s_seed);
@@ -1202,8 +1202,8 @@ pub fn start_gateway_with_config(
                 // Journaled `RegisterAccount` system operation (sealed into the next block).
                 let _ = chain.apply_system_op(SystemOp::SeedSponsorAccount {
                     account: sid,
-                    add_bond_uqtn: 100 * MICRO_QTN,
-                    add_liquid_uqtn: 10_000 * MICRO_QTN,
+                    add_bond_urta: 100 * MICRO_RTA,
+                    add_liquid_urta: 10_000 * MICRO_RTA,
                     credential: PasskeyCredential {
                         webauthn_rp_id_sha256: None,
                         cred_id: format!("sponsor-{}", kid),
@@ -1265,7 +1265,7 @@ pub fn start_gateway_with_config(
     );
     let mtc_track_a_ca_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
         &MtcCaCertificateParams {
-            ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
+            ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN),
             cosigner_alg: MtcCosignerSigAlg::MlDsa44,
             cosigner_public_key: mtc_track_a_ca_pk.to_vec(),
             serial_number: 1,
@@ -1278,7 +1278,7 @@ pub fn start_gateway_with_config(
     )?;
     let mtc_track_b_ca_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
         &MtcCaCertificateParams {
-            ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(QTN_DEFAULT_PEN),
+            ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(RTA_DEFAULT_PEN),
             cosigner_alg: MtcCosignerSigAlg::MlDsa44,
             cosigner_public_key: mtc_track_b_ca_pk.to_vec(),
             serial_number: 2,
@@ -1320,7 +1320,7 @@ pub fn start_gateway_with_config(
                 vault_path,
                 TrustAnchorId::from_arc_list(&[pen_m, 1])?,
                 org,
-                QTN_DEFAULT_PEN,
+                RTA_DEFAULT_PEN,
                 source_addr,
                 pinned_ca_pks.clone(),
             )?;

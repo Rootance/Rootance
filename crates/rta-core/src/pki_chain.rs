@@ -46,7 +46,7 @@ pub const DEFAULT_PUBLIC_CRL_URL: &str = "https://pki.rootance.org/crl.pem";
 pub const DEFAULT_PUBLIC_ROOT_CRL_URL: &str = "https://pki.rootance.org/root-crl.pem";
 pub const DEFAULT_PUBLIC_ICA_URL: &str = "https://pki.rootance.org/ica.pem";
 
-const DACME_ATT_CTX: &[u8] = b"qtn-dacme-chain-attest-v3";
+const DACME_ATT_CTX: &[u8] = b"rta-dacme-chain-attest-v3";
 
 /// Maximum validity window of a `dACME` validator attestation (`14,400` 2 s slots = 8 hours,
 /// aligned with the CA/B BR §3.2.2.8 CAA reuse limit).
@@ -92,7 +92,7 @@ pub struct DAcmeReplicaAttestation {
 macro_rules! feed_attestation {
     ($a:expr, $sink:expr) => {{
         let mut feed = $sink;
-        feed(b"QTN-DACME-CHAIN-V21|");
+        feed(b"RTA-DACME-CHAIN-V21|");
         feed(&$a.validator_id.to_be_bytes());
         feed(&($a.domain.len() as u32).to_be_bytes());
         feed($a.domain.as_bytes());
@@ -120,10 +120,10 @@ impl DAcmeReplicaAttestation {
         buf
     }
 
-    /// Unique replay-protection digest (`SHA3-256("QTN-DACME-DIGEST-V21|" || canonical_message)`).
+    /// Unique replay-protection digest (`SHA3-256("RTA-DACME-DIGEST-V21|" || canonical_message)`).
     pub fn digest(&self) -> Hash256 {
         let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-DACME-DIGEST-V21|");
+        sha3::Digest::update(&mut h, b"RTA-DACME-DIGEST-V21|");
         feed_attestation!(self, |bytes: &[u8]| sha3::Digest::update(&mut h, bytes));
         sha3::Digest::finalize(h).into()
     }
@@ -324,7 +324,7 @@ impl StrippedDAcmeAttestation {
 
     pub fn digest(&self) -> Hash256 {
         let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-DACME-DIGEST-V21|");
+        sha3::Digest::update(&mut h, b"RTA-DACME-DIGEST-V21|");
         feed_attestation!(self, |bytes: &[u8]| sha3::Digest::update(&mut h, bytes));
         sha3::Digest::finalize(h).into()
     }

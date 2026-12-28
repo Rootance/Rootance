@@ -373,7 +373,7 @@ fn test_r2_vk_01_oblivious_sample_g_t2_and_t3_exact_and_active_tamper_aborts() {
     let prf = setup_pairwise_prf_network(5, &mut rng);
     let (mpk, reps) =
         run_pq_tkd_dkg_with_ids(1, 3, &[1, 2, 3, 4, 5], 4, &prf, &mut rng).unwrap();
-    let scope = "chain:qtn-devnet-v1|self:alice";
+    let scope = "chain:rta-devnet-v1|self:alice";
     let identity = "oblivious-v5";
 
     let ct = pq_tkd_encrypt(&mpk, scope, identity, b"zero-leakage-sampleg", &mut rng);

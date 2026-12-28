@@ -405,7 +405,7 @@ mod tests {
             let (d_res, l_res) = join!(
                 d_up.dial(
                     context.child("dialer"),
-                    b"QTN-P2P-TEST-V1",
+                    b"RTA-P2P-TEST-V1",
                     1024 * 1024,
                     listener_pk.clone(),
                     (),
@@ -415,7 +415,7 @@ mod tests {
                 ),
                 l_up.listen(
                     context.child("listener"),
-                    b"QTN-P2P-TEST-V1",
+                    b"RTA-P2P-TEST-V1",
                     1024 * 1024,
                     move |pk| async move {
                         if pk == expected_dialer {
@@ -485,7 +485,7 @@ mod tests {
 
             let cfg0 = LookupConfig::local(
                 pq_hybrid_upgrader(sk0),
-                b"QTN-P2P-LOOKUP-V1",
+                b"RTA-P2P-LOOKUP-V1",
                 addr0,
                 NZUsize!(2),
                 1024 * 1024,
@@ -493,7 +493,7 @@ mod tests {
             );
             let cfg1 = LookupConfig::local(
                 pq_hybrid_upgrader(sk1),
-                b"QTN-P2P-LOOKUP-V1",
+                b"RTA-P2P-LOOKUP-V1",
                 addr1,
                 NZUsize!(2),
                 1024 * 1024,

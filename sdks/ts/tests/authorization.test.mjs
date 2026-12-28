@@ -102,7 +102,7 @@ test("canonical delegation matches Rust", async () => {
   const { createHash } = await import("node:crypto");
   const fixture = await vectors();
   const pk = (name) => ml_dsa65.keygen(Buffer.from(fixture[name], "hex")).publicKey;
-  const ctx = { generation: 7, origin: "https://app.example.test", chain: "qtn-test" };
+  const ctx = { generation: 7, origin: "https://app.example.test", chain: "rta-test" };
   const site = { publicKey: pk("l1"), sub: fixture.sub };
   const rp = createHash("sha256").update("id.example.test").digest();
   const sec1 = Buffer.from(
@@ -112,11 +112,11 @@ test("canonical delegation matches Rust", async () => {
   const cred = hybridCredential("k", Buffer.concat([sec1, site.publicKey, rp]), rp);
   assert.equal(
     createHash("sha256")
-      .update("QTN-WEBAUTHN-TX-V1")
+      .update("RTA-WEBAUTHN-TX-V1")
       .update(new Uint8Array(33))
       .update(cred)
       .digest("hex"),
-    "37231b5c87d9b55e40c3d16e9c2cd29b4a60b6e9a176a5b818cf57e69088d17a",
+    "48f5e12df0c15535e975fe43648c3470dea6f42bd5521144827d59f18c33130d",
   );
   const req = {
     sessionAlg: -49,
@@ -129,7 +129,7 @@ test("canonical delegation matches Rust", async () => {
     createHash("sha256")
       .update(delegation(ctx, site, req))
       .digest("hex"),
-    "175ac735d02a779ff9fdf099d6e66042f72e39a36e93ce360cc60ea7d29215dd",
+    "77918c59c69f25410c84ab6d24a19720d091f6e353f540f72e5ed35ba73bdf28",
   );
   assert.throws(() => delegation(ctx, site, { ...req, expires: 28811 }));
   assert.throws(() => delegation(ctx, site, { ...req, sessionPublicKey: site.publicKey }));
@@ -217,7 +217,7 @@ test("RFC-005 Wave S2 PQ-CTAP-Sync cross-language vectors and ML-KEM-768 near-fi
   assert.equal(hex(key), "e8be37c2b70ddf9af3f7088b66c5d275121c6b741cce5f910fbb9730e93a7c5f");
   assert.equal(hex(nonce), "c3c30da3c23f48f923adc1e0");
   const bundle = {
-    chain: "qtn-test",
+    chain: "rta-test",
     account: seq(16, 1),
     activeGen: 7n,
     rootSecret: seq(96, 0),
@@ -226,7 +226,7 @@ test("RFC-005 Wave S2 PQ-CTAP-Sync cross-language vectors and ML-KEM-768 near-fi
   const aead = await sealSyncAead(kemSs, qrSecret, sessionId, ekSha256, ctSha256, bundle);
   assert.equal(
     hex(aead),
-    "31c528c02b93d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce88251a3c92a539681f6f4b6ee38c49c20ec54",
+    "31c52bc02493d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce8825145efa1c4a9ed5c06006e6b9a2c7020b8",
   );
   const openedVec = await openSyncAead(kemSs, qrSecret, sessionId, ekSha256, ctSha256, aead);
   assert.deepEqual(openedVec.rootSecret, seq(96, 0));
@@ -241,7 +241,7 @@ test("RFC-005 Wave S2 PQ-CTAP-Sync cross-language vectors and ML-KEM-768 near-fi
   const wire = await respondSyncBundle(init.qrUri, init.encapsulationKey, bundle);
   assert.ok(wire.length < 4096);
   const recovered = await finishSyncInitiator(init, wire);
-  assert.equal(recovered.chain, "qtn-test");
+  assert.equal(recovered.chain, "rta-test");
   assert.equal(recovered.activeGen, 7n);
   assert.deepEqual(recovered.rootSecret, seq(96, 0));
   assert.equal(recovered.level2Sites.length, 1);

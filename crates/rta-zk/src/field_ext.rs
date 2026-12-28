@@ -299,7 +299,7 @@ impl FsChallengeStream {
 
     fn next_block(&mut self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-ZK-FS-XOF-V1|");
+        h.update(b"RTA-ZK-FS-XOF-V1|");
         h.update(self.seed);
         h.update(self.counter.to_be_bytes());
         self.counter = self.counter.wrapping_add(1);

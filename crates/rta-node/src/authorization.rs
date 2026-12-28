@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const HEAD_DOMAIN: &[u8] = b"QTN-THRESHOLD-21-HEAD";
+pub const HEAD_DOMAIN: &[u8] = b"RTA-THRESHOLD-21-HEAD";
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct HeadReport {
     #[cbor(key = 1)]
@@ -730,8 +730,7 @@ impl VerifiedHead {
             let DecodedStateEntry::Account(a) = lookup(acct_state_key(account))? else {
                 return Err("missing signer bond".into());
             };
-            reg.active &= a.is_l2_signer
-                && a.signer_bond() >= rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN;
+            reg.active &= a.signer_bond() >= rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA;
             registrations.insert(*account, reg);
         }
         if let Some(t) = &e.self_test {
@@ -1119,8 +1118,7 @@ impl VerifiedHead {
                 return Err("missing bond".into());
             };
             if !reg.active
-                || !a.is_l2_signer
-                || a.signer_bond() < rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN
+                || a.signer_bond() < rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA
             {
                 return Err("ineligible rotation member".into());
             }

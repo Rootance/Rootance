@@ -665,7 +665,7 @@ fn retired_proofs_page_only_absent_non_genesis_ids() {
 fn local_candidate_uses_vault_kdf_and_checks_cleanup_identity() {
     use crate::signer_vault::encrypt_vault_bytes;
     let path =
-        std::env::temp_dir().join(format!("qtn-master-candidate-{}.vault", std::process::id()));
+        std::env::temp_dir().join(format!("rta-master-candidate-{}.vault", std::process::id()));
     let data = SignerVaultData::generate_fresh(1, Slot::Tkd, 3, vec![], vec![], BTreeMap::new());
     assert!(Candidate::read(path.clone(), b"pwd", 50).unwrap().is_none());
     let dir = path.with_extension("transport");

@@ -4,8 +4,8 @@
 //! - Uses **deterministic FIPS 204 `ML-DSA-65`** (`try_sign_with_seed(&[0u8; 32], ...)`) as
 //!   required by `commonware-consensus::simplex` so identical vote subjects produce byte-identical
 //!   signatures for equivocation detection and single-seed deterministic simulation reproducibility.
-//! - Uses the exact canonical domain separation [`qtn_mldsa65_namespaced_payload`] and context
-//!   [`QTN_COMMONWARE_MLDSA65_CTX`] shared with `rta-core::committee` so any Simplex equivocation
+//! - Uses the exact canonical domain separation [`rta_mldsa65_namespaced_payload`] and context
+//!   [`RTA_COMMONWARE_MLDSA65_CTX`] shared with `rta-core::committee` so any Simplex equivocation
 //!   activity (`ConflictingNotarize`, `ConflictingFinalize`, `NullifyFinalize`) converts directly
 //!   into an on-chain [`SigningFraudEvidence::L1ConsensusEquivocation`] for 50% slashing.
 //! - Public keys (`1,952 B`) and signatures (`3,309 B`) are heap-shared via `Arc` so cloning is
@@ -47,8 +47,8 @@ use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer as FipsSigner, Verifier as FipsVerifier};
 use rta_core::{
     committee::{
-        qtn_mldsa65_namespaced_payload, SigningFraudEvidence, QTN_COMMONWARE_MLDSA65_CTX,
-        QTN_SIMPLEX_BASE_NAMESPACE,
+        rta_mldsa65_namespaced_payload, SigningFraudEvidence, RTA_COMMONWARE_MLDSA65_CTX,
+        RTA_SIMPLEX_BASE_NAMESPACE,
     },
     ring::{PK_BYTES, SIG_BYTES},
 };
@@ -107,9 +107,9 @@ impl MlDsa65PrivateKey {
     pub fn sign_deterministic(&self, namespace: &[u8], msg: &[u8]) -> MlDsa65Signature {
         let sk = ml_dsa_65::PrivateKey::try_from_bytes(**self.sk_bytes)
             .expect("validated ML-DSA-65 secret key");
-        let payload = qtn_mldsa65_namespaced_payload(namespace, msg);
+        let payload = rta_mldsa65_namespaced_payload(namespace, msg);
         let sig = sk
-            .try_sign_with_seed(&[0u8; 32], &payload, QTN_COMMONWARE_MLDSA65_CTX)
+            .try_sign_with_seed(&[0u8; 32], &payload, RTA_COMMONWARE_MLDSA65_CTX)
             .expect("deterministic ML-DSA-65 signing");
         MlDsa65Signature(Arc::new(sig))
     }
@@ -255,8 +255,8 @@ impl CwVerifier for MlDsa65PublicKey {
         let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(*self.0) else {
             return false;
         };
-        let payload = qtn_mldsa65_namespaced_payload(namespace, msg);
-        pk.verify(&payload, &sig.0, QTN_COMMONWARE_MLDSA65_CTX)
+        let payload = rta_mldsa65_namespaced_payload(namespace, msg);
+        pk.verify(&payload, &sig.0, RTA_COMMONWARE_MLDSA65_CTX)
     }
 }
 
@@ -397,7 +397,7 @@ impl Read for MlDsa65Certificate {
 }
 
 /// Attributable FIPS 204 `ML-DSA-65` signing scheme for Commonware `simplex` under the `N3f1`
-/// Byzantine fault model (`43-of-64` quorum on QTN's 64-validator L1 committee).
+/// Byzantine fault model (`43-of-64` quorum on RTA's 64-validator L1 committee).
 #[derive(Clone, Debug)]
 pub struct MlDsa65SimplexScheme {
     participants: Set<MlDsa65PublicKey>,
@@ -698,7 +698,7 @@ impl CertificateSigner for MlDsa65SimplexScheme {
     }
 }
 
-/// Converts a Simplex equivocation [`Activity`] produced under [`QTN_SIMPLEX_BASE_NAMESPACE`] into
+/// Converts a Simplex equivocation [`Activity`] produced under [`RTA_SIMPLEX_BASE_NAMESPACE`] into
 /// the culprit's [`MlDsa65PublicKey`] and an on-chain [`SigningFraudEvidence::L1ConsensusEquivocation`]
 /// directly accepted by `Chain`'s `SubmitSigningFraudProof` slashing handler.
 pub fn activity_to_l1_equivocation<D: Digest>(
@@ -770,9 +770,9 @@ pub fn activity_to_l1_equivocation<D: Digest>(
     }
 }
 
-/// Helper returning the default QTN Simplex base namespace (`QTN-SIMPLEX-V1`).
+/// Helper returning the default RTA Simplex base namespace (`RTA-SIMPLEX-V1`).
 pub const fn default_simplex_namespace() -> &'static [u8] {
-    QTN_SIMPLEX_BASE_NAMESPACE
+    RTA_SIMPLEX_BASE_NAMESPACE
 }
 
 #[cfg(test)]
@@ -806,7 +806,7 @@ mod tests {
             .iter()
             .map(|sk| {
                 MlDsa65SimplexScheme::signer(
-                    QTN_SIMPLEX_BASE_NAMESPACE,
+                    RTA_SIMPLEX_BASE_NAMESPACE,
                     participants.clone(),
                     sk.clone(),
                 )
@@ -814,7 +814,7 @@ mod tests {
             })
             .collect();
         let verifier =
-            MlDsa65SimplexScheme::verifier(QTN_SIMPLEX_BASE_NAMESPACE, participants.clone());
+            MlDsa65SimplexScheme::verifier(RTA_SIMPLEX_BASE_NAMESPACE, participants.clone());
 
         let round = Round::new(Epoch::new(1), View::new(5));
         let p1 = Proposal::new(round, View::new(4), Sha256::hash(&[b"block-A"]));

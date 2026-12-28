@@ -8,7 +8,7 @@ use crate::{
     chain_kernel::{
         derive_account_id, sign_passkey_tx_for_chain, AccountId, ChainAuthSnapshot,
         ChainLedgerSnapshot, CosePasskeyAlg, Chain, SignedPasskeyTx,
-        SystemPrimitivePayload, MICRO_QTN,
+        SystemPrimitivePayload, MICRO_RTA,
     },
     records::*,
     stable_codec::{from_compact_slice, to_canonical_compact_vec},
@@ -36,8 +36,8 @@ impl User {
             .apply_system_op(SystemOp::FaucetCredit {
                 account: id,
                 opening: Some(opening),
-                add_bond_uqtn: 20 * MICRO_QTN,
-                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_bond_urta: 20 * MICRO_RTA,
+                add_liquid_urta: 100 * MICRO_RTA,
                 add_gas: 500,
             })
             .unwrap();
@@ -115,7 +115,7 @@ fn step(
                 &[11; 32],
                 &chain.chain_id,
                 id,
-                chain.accounts[&id].randao_nonce,
+                chain.accounts[&id].randao_nonce(),
             )),
         )
     } else {
@@ -169,7 +169,7 @@ fn records_keys_tag_registry_and_fee_boundaries() {
     let formal = app_record_state_key(&owner, "a", FORMAL_SLOT, b"x").unwrap();
     let staged = app_record_state_key(&owner, "a", STAGED_SLOT, b"x").unwrap();
     assert_ne!(formal, staged);
-    let mut bytes = b"QTN-STATE-V8|APPR|".to_vec();
+    let mut bytes = b"RTA-STATE-V8|APPR|".to_vec();
     bytes.push(1);
     bytes.extend_from_slice(&(1u128 << 64).to_be_bytes());
     bytes.extend_from_slice(b"\0\x01a\0\0\x01x");
@@ -620,7 +620,7 @@ fn records_wire_digest_and_storage_price_vectors() {
     );
     assert_eq!(
         hex::encode(tx.signing_digest()),
-        "7bdeacec50326e9270cb896a54558db938b96f2fb4b5aeb98801f764a64046fc"
+        "88b11f6c23e36253cfd4c7a681531c9c9cc0be592651b449221479796120b72c"
     );
     let (legacy, mut unexpected) = tx.split_witness();
     unexpected.record_auth_bundle = Some(vec![0xa0].into());
@@ -651,7 +651,7 @@ fn records_wire_digest_and_storage_price_vectors() {
     assert_eq!(cbor2::from_slice::<SignedPasskeyTx>(&bytes).unwrap(), tx);
     assert_eq!(
         hex::encode(tx.signing_digest()),
-        "8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7"
+        "adcd497763b7453a9b7a446752564eeba7e56f539948347afdff1e6eed9e7425"
     );
     let (canonical, witness) = tx.split_witness();
     assert_eq!(canonical.tx_id(), tx.signing_digest());
@@ -1282,7 +1282,7 @@ fn records_q2_guarded_k0_revocation_cold_restore_and_refund() {
     c.restore_ledger_snapshot(snap).unwrap();
     let owner = User::fund(&mut c, 221);
     let reader = User::fund(&mut c, 222);
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     let mut target = draft("docs", owner.0, MutationMode::MonotonicSeq, 30);
     let prefix = TkdSubIdPrefixAttr {
         dep_idx: 0,
@@ -1569,25 +1569,25 @@ fn records_q2_application_and_legacy_signing_vectors() {
             false,
             old.clone(),
             84_626,
-            "7a8e0db70d9e6be9d10a9ea554f748e254fe75f9d6b3e1a73abfd06b6a7c84a4",
+            "4c9ad99abed12ec6717a8f3d478c0a514fad47a80e9a4fbc47d683e18213f6a2",
         ),
         (
             true,
             old,
             84_676,
-            "1629819ff9ee4dfc7618aa1ba5096279e10f60b53bfb7264bc416166f3c8a350",
+            "293889ce82ece52064ff079d46f2bb0e7a9cb3a76a9147c838f5a7697dca1d6d",
         ),
         (
             false,
             app.clone(),
             84_685,
-            "78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b",
+            "ff6c0e872e1c9b9d7889829c5a9e047646f71bb1eea6551859a6c74b2ed1ea50",
         ),
         (
             true,
             app,
             84_735,
-            "332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d",
+            "e72b322eeddac4490ee5f0e6c66471a28f5f970051233ea5af425f384e138013",
         ),
     ] {
         let guarded = scope.app_reference().unwrap().is_some();
@@ -2079,8 +2079,8 @@ fn rfc005_wave_s1_batch_register_accounts_inline_anchor_and_witness_free_replay(
             },
             derivation_nonce: idx as u128,
             pq_lock: true,
-            initial_bond_uqtn: 0,
-            initial_liquid_uqtn: 0,
+            initial_bond_urta: 0,
+            initial_liquid_urta: 0,
             initial_received_gas: 3,
             inline_pq_auth_anchor: Some(anchor),
         };

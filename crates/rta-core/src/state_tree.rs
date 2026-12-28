@@ -6,8 +6,8 @@
 //! nodes, so a snapshot for proof serving is `O(1)`.
 //!
 //! ```text
-//! leaf   = SHA-256(0x00 || "QTN-STATE-LEAF-V9|" || key || SHA-256(value))
-//! branch = SHA-256(0x01 || "QTN-STATE-NODE-V9|" || bit || left || right)
+//! leaf   = SHA-256(0x00 || "RTA-STATE-LEAF-V9|" || key || SHA-256(value))
+//! branch = SHA-256(0x01 || "RTA-STATE-NODE-V9|" || bit || left || right)
 //! ```
 //!
 //! `bit` counts from the most significant bit of the key. Keys below a branch agree on every
@@ -22,9 +22,9 @@ use std::collections::BTreeSet;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const EMPTY_ROOT_DOMAIN: &[u8] = b"QTN-STATE-ROOT-V9-EMPTY|";
-const LEAF_DOMAIN: &[u8] = b"QTN-STATE-LEAF-V9|";
-const NODE_DOMAIN: &[u8] = b"QTN-STATE-NODE-V9|";
+const EMPTY_ROOT_DOMAIN: &[u8] = b"RTA-STATE-ROOT-V9-EMPTY|";
+const LEAF_DOMAIN: &[u8] = b"RTA-STATE-LEAF-V9|";
+const NODE_DOMAIN: &[u8] = b"RTA-STATE-NODE-V9|";
 /// Smallest subtree worth handing to another thread during a bulk build.
 const PARALLEL_BUILD_MIN: usize = 2_048;
 
@@ -91,7 +91,7 @@ pub struct V8ExclusionPath {
     pub steps: Vec<V8MerkleStep>,
 }
 
-/// Proof that a key of the unified `QTN-STATE-V8|<NS>|` keyspace holds a value, or is absent.
+/// Proof that a key of the unified `RTA-STATE-V8|<NS>|` keyspace holds a value, or is absent.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum V8StateProof {
     Inclusion(V8LeafMerklePath),

@@ -105,17 +105,17 @@ pub const HIGH_BITS_ADJACENT_MIN_COEFFS: usize = 1_024;
 
 /// Domain-separated FIPS 204 `ML-DSA-65` context string shared between `rta-core` equivocation
 /// verification and `rta-node`'s Commonware `Signer`/`Scheme` implementation.
-pub const QTN_COMMONWARE_MLDSA65_CTX: &[u8] = b"qtn-commonware-mldsa65-v1";
+pub const RTA_COMMONWARE_MLDSA65_CTX: &[u8] = b"rta-commonware-mldsa65-v1";
 
 /// Protocol bytes shared by the MPC sender and the on-chain evidence verifier.
-pub const MPC_DISPUTE_FRAME_CTX: &[u8] = b"qtn-mpc-dispute-frame-v3";
+pub const MPC_DISPUTE_FRAME_CTX: &[u8] = b"rta-mpc-dispute-frame-v3";
 
-/// Base Commonware Simplex namespace used by QTN L1 validators.
-pub const QTN_SIMPLEX_BASE_NAMESPACE: &[u8] = b"QTN-SIMPLEX-V1";
+/// Base Commonware Simplex namespace used by RTA L1 validators.
+pub const RTA_SIMPLEX_BASE_NAMESPACE: &[u8] = b"RTA-SIMPLEX-V1";
 
 /// Canonical injective payload encoding `(len(namespace) as u32 BE || namespace || msg)` used by
-/// QTN's Commonware `ML-DSA-65` `Signer` and on-chain `L1ConsensusEquivocation` verification.
-pub fn qtn_mldsa65_namespaced_payload(namespace: &[u8], msg: &[u8]) -> Vec<u8> {
+/// RTA's Commonware `ML-DSA-65` `Signer` and on-chain `L1ConsensusEquivocation` verification.
+pub fn rta_mldsa65_namespaced_payload(namespace: &[u8], msg: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + namespace.len() + msg.len());
     out.extend_from_slice(&(namespace.len() as u32).to_be_bytes());
     out.extend_from_slice(namespace);
@@ -139,10 +139,10 @@ pub fn encode_commonware_varint_u64(mut v: u64, out: &mut Vec<u8>) {
 }
 
 /// Domain-separated `ML-DSA-65` context string for Phase 4 resharing self-test signatures.
-pub const RESHARE_SELFTEST_SIG_CTX: &[u8] = b"qtn-reshare-selftest-v1";
+pub const RESHARE_SELFTEST_SIG_CTX: &[u8] = b"rta-reshare-selftest-v1";
 
 /// Domain-separated `ML-DSA-65` context string for `PQ-TKD` Phase 4 quorum self-test attestations.
-pub const TKD_SELFTEST_SIG_CTX: &[u8] = b"qtn-tkd-selftest-v1";
+pub const TKD_SELFTEST_SIG_CTX: &[u8] = b"rta-tkd-selftest-v1";
 
 /// Slash fraction (`25%`, basis points) for invalid ciphertext or proven false complaint.
 pub const SLASH_BPS_COMPLAINT_FAULT: u64 = 2_500;
@@ -449,7 +449,7 @@ impl TkdSelfTestAttestation {
         public_key_bytes: &[u8],
     ) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-SELFTEST-ATTEST-V1|");
+        h.update(b"RTA-TKD-SELFTEST-ATTEST-V1|");
         h.update(target_epoch.to_be_bytes());
         h.update(test_message_digest);
         h.update((public_key_bytes.len() as u64).to_be_bytes());
@@ -751,13 +751,13 @@ pub fn verify_sign_dispute_proof(
 
 /// Deterministic integer slash computation (`floor(slashable * bps / 10_000)`, minimum `1` when
 /// `slashable > 0 && bps > 0`, never exceeding `slashable`).
-pub fn compute_slash_amount_uqtn(slashable_uqtn: u64, bps: u64) -> u64 {
-    if slashable_uqtn == 0 || bps == 0 {
+pub fn compute_slash_amount_urta(slashable_urta: u64, bps: u64) -> u64 {
+    if slashable_urta == 0 || bps == 0 {
         return 0;
     }
     let clamped_bps = bps.min(10_000);
-    let raw = ((slashable_uqtn as u128 * clamped_bps as u128) / 10_000u128) as u64;
-    raw.max(1).min(slashable_uqtn)
+    let raw = ((slashable_urta as u128 * clamped_bps as u128) / 10_000u128) as u64;
+    raw.max(1).min(slashable_urta)
 }
 
 /// Validates a FIPS 203 §7.2 `ML-KEM-768` encapsulation key (`1,184` bytes: 768 packed 12-bit
@@ -946,7 +946,7 @@ pub fn compute_reshare_selftest_digest(
     latest_strong_beacon: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-RESHARE-SELFTEST-V2|");
+    h.update(b"RTA-RESHARE-SELFTEST-V2|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update([key_slot.tag_byte()]);
@@ -1353,7 +1353,7 @@ pub fn fraud_proof_replay_key(
         }
         SigningFraudEvidence::L1ConsensusEquivocation { epoch, view, .. } => {
             let mut h = Sha3_256::new();
-            h.update(b"QTN-L1-EQUIVOCATION-KEY-V1|");
+            h.update(b"RTA-L1-EQUIVOCATION-KEY-V1|");
             h.update(epoch.to_be_bytes());
             h.update(view.to_be_bytes());
             let d: [u8; 32] = h.finalize().into();
@@ -1368,7 +1368,7 @@ pub fn fraud_proof_replay_key(
             ..
         } => {
             let mut h = Sha3_256::new();
-            h.update(b"QTN-MPC-BCAST-EQUIVOCATION-KEY-V3|");
+            h.update(b"RTA-MPC-BCAST-EQUIVOCATION-KEY-V3|");
             h.update(*session_id);
             h.update(round.to_be_bytes());
             h.update(sender.to_be_bytes());
@@ -1568,22 +1568,22 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                     "FRAUD_EVIDENCE_REJECTED: identical Simplex votes are not equivocation".into(),
                 );
             }
-            let mut ns_a = Vec::with_capacity(QTN_SIMPLEX_BASE_NAMESPACE.len() + suffix_a.len());
-            ns_a.extend_from_slice(QTN_SIMPLEX_BASE_NAMESPACE);
+            let mut ns_a = Vec::with_capacity(RTA_SIMPLEX_BASE_NAMESPACE.len() + suffix_a.len());
+            ns_a.extend_from_slice(RTA_SIMPLEX_BASE_NAMESPACE);
             ns_a.extend_from_slice(suffix_a);
-            let mut ns_b = Vec::with_capacity(QTN_SIMPLEX_BASE_NAMESPACE.len() + suffix_b.len());
-            ns_b.extend_from_slice(QTN_SIMPLEX_BASE_NAMESPACE);
+            let mut ns_b = Vec::with_capacity(RTA_SIMPLEX_BASE_NAMESPACE.len() + suffix_b.len());
+            ns_b.extend_from_slice(RTA_SIMPLEX_BASE_NAMESPACE);
             ns_b.extend_from_slice(suffix_b);
 
-            let payload_a = qtn_mldsa65_namespaced_payload(&ns_a, &msg_a);
-            let payload_b = qtn_mldsa65_namespaced_payload(&ns_b, &msg_b);
-            if !pk.verify(&payload_a, &sig_a, QTN_COMMONWARE_MLDSA65_CTX) {
+            let payload_a = rta_mldsa65_namespaced_payload(&ns_a, &msg_a);
+            let payload_b = rta_mldsa65_namespaced_payload(&ns_b, &msg_b);
+            if !pk.verify(&payload_a, &sig_a, RTA_COMMONWARE_MLDSA65_CTX) {
                 return Err(
                     "FRAUD_EVIDENCE_REJECTED: L1 equivocation signature A failed ML-DSA-65 check"
                         .into(),
                 );
             }
-            if !pk.verify(&payload_b, &sig_b, QTN_COMMONWARE_MLDSA65_CTX) {
+            if !pk.verify(&payload_b, &sig_b, RTA_COMMONWARE_MLDSA65_CTX) {
                 return Err(
                     "FRAUD_EVIDENCE_REJECTED: L1 equivocation signature B failed ML-DSA-65 check"
                         .into(),
@@ -2023,11 +2023,11 @@ mod tests {
 
     #[test]
     fn compute_slash_amount_is_pure_integer_and_bounded() {
-        assert_eq!(compute_slash_amount_uqtn(0, 5_000), 0);
-        assert_eq!(compute_slash_amount_uqtn(100, 0), 0);
-        assert_eq!(compute_slash_amount_uqtn(1, 1_000), 1);
-        assert_eq!(compute_slash_amount_uqtn(100_000_000, 2_500), 25_000_000);
-        assert_eq!(compute_slash_amount_uqtn(100_000_000, 20_000), 100_000_000);
+        assert_eq!(compute_slash_amount_urta(0, 5_000), 0);
+        assert_eq!(compute_slash_amount_urta(100, 0), 0);
+        assert_eq!(compute_slash_amount_urta(1, 1_000), 1);
+        assert_eq!(compute_slash_amount_urta(100_000_000, 2_500), 25_000_000);
+        assert_eq!(compute_slash_amount_urta(100_000_000, 20_000), 100_000_000);
     }
 }
 

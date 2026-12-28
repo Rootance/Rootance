@@ -357,7 +357,7 @@ impl OrgTestSchedule {
 fn registry_digest(rows: &BTreeMap<Hash256, AppValue>) -> Result<ByteArray<32>, String> {
     use sha3::{Digest, Sha3_256};
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ORG-TEST-GENESIS-V1|");
+    h.update(b"RTA-ORG-TEST-GENESIS-V1|");
     for v in rows.values() {
         if matches!(v,AppValue::Collection(r) if r.spec.ns_owner.is_portal()||r.spec.ns_owner.is_gov())
             || matches!(v,AppValue::Record(r) if r.ns_owner.is_gov())

@@ -10,7 +10,7 @@ pub fn compute_mp12_subshare_trapdoor_commitment(
     salt: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-MP12-SUBSHARE-TRAP-V3|");
+    h.update(b"RTA-TKD-MP12-SUBSHARE-TRAP-V3|");
     h.update(target_epoch.to_be_bytes());
     h.update(dealer_id.to_be_bytes());
     h.update(receiver_id.to_be_bytes());
@@ -18,7 +18,7 @@ pub fn compute_mp12_subshare_trapdoor_commitment(
     h.update(packed_r_subshare);
     h.update(salt);
     let raw: [u8; 32] = h.finalize();
-    pair::derive(b"QTN-TKD-MP12-SUBSHARE-TRAP-KB---", &raw)
+    pair::derive(b"RTA-TKD-MP12-SUBSHARE-TRAP-KB---", &raw)
 }
 
 /// Canonical KoalaBear Poseidon2 sub-share commitment `D_{i,j}` binding BOTH the algebraic
@@ -32,7 +32,7 @@ pub fn compute_mp12_subshare_binding_digest(
     trap_commitment: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-MP12-SUBSHARE-BIND-V3|");
+    h.update(b"RTA-TKD-MP12-SUBSHARE-BIND-V3|");
     h.update(target_epoch.to_be_bytes());
     h.update(dealer_id.to_be_bytes());
     h.update(receiver_id.to_be_bytes());
@@ -41,7 +41,7 @@ pub fn compute_mp12_subshare_binding_digest(
     h.update(yr_subshare_packed);
     h.update(trap_commitment);
     let raw: [u8; 32] = h.finalize();
-    pair::derive(b"QTN-TKD-MP12-SUBSHARE-BIND-KB---", &raw)
+    pair::derive(b"RTA-TKD-MP12-SUBSHARE-BIND-KB---", &raw)
 }
 
 /// V3 Module-MP12 Phase 1 dealing proof (`SubmitReshareDealing` for `ThresholdKeySlot::Tkd`).
@@ -61,7 +61,7 @@ pub struct TkdMp12ReshareDealProofV3 {
 
 /// Domain separation context for incoming target committee attestations over a receiver's
 /// roster-verified Module-MP12 anchor commitment (`anchor_check::verify_mp12_private_openings`).
-pub const MP12_RESHARE_ANCHOR_ATTEST_CTX: &[u8] = b"QTN-TKD-MP12-ANCHOR-CHECK-V1";
+pub const MP12_RESHARE_ANCHOR_ATTEST_CTX: &[u8] = b"RTA-TKD-MP12-ANCHOR-CHECK-V1";
 
 /// Canonical digest signed by incoming target committee members after verifying the roster-wide
 /// masked-opening STARK check (`anchor_check`) over `new_share_commitment` (`(Y_R, Z_R, C_pad, P_s)`).
@@ -73,7 +73,7 @@ pub fn mp12_reshare_anchor_attestation_digest(
     new_share_commitment: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3Hasher::new();
-    h.update(b"QTN-TKD-MP12-ANCHOR-ATTEST-V1|");
+    h.update(b"RTA-TKD-MP12-ANCHOR-ATTEST-V1|");
     h.update(rotation_id);
     h.update(target_epoch.to_be_bytes());
     h.update(mpk_digest);
@@ -196,7 +196,7 @@ fn derive_reshare_selftest_tpk(
     receiver_id: NodeId,
 ) -> PqTransportPublicKey {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-RESHARE-SELFTEST-TPK-V3|");
+    h.update(b"RTA-TKD-RESHARE-SELFTEST-TPK-V3|");
     h.update(rotation_id);
     h.update(target_epoch.to_be_bytes());
     h.update(receiver_id.to_be_bytes());
@@ -653,7 +653,7 @@ fn derive_reshare_selftest_delta_z(
     receiver_id: NodeId,
 ) -> (Box<[[u32; MP12_N]; TKD_M1_MP12]>, Vec<u8>) {
     let mut h = Shake256::default();
-    h.update(b"QTN-TKD-RESHARE-SELFTEST-DELTA-V4|");
+    h.update(b"RTA-TKD-RESHARE-SELFTEST-DELTA-V4|");
     h.update(rotation_id);
     h.update(&target_epoch.to_be_bytes());
     h.update(&receiver_id.to_be_bytes());
@@ -696,7 +696,7 @@ pub fn prepare_mp12_reshare_selftest_slot<R: Rng>(
     new_rep: &mut ReplicaTkdShare,
     rng: &mut R,
 ) -> Result<[u8; 32], String> {
-    let selftest_scope = "qtn:tkd:reshare-selftest:v3";
+    let selftest_scope = "rta:tkd:reshare-selftest:v3";
     let selftest_identity = format!("epoch:{}:node:{}", new_rep.epoch, new_rep.node_id);
     let (selftest_delta_arr, _) =
         derive_reshare_selftest_delta_z(rotation_id, new_rep.epoch, new_rep.node_id);
@@ -770,7 +770,7 @@ pub fn prove_mp12_reshare_accumulate<R: Rng>(
     {
         return Err("INVALID_MP12_QUALIFIED_SUBSHARE_MAPS".into());
     }
-    let selftest_scope = "qtn:tkd:reshare-selftest:v3";
+    let selftest_scope = "rta:tkd:reshare-selftest:v3";
     let selftest_identity = format!("epoch:{}:node:{}", new_rep.epoch, new_rep.node_id);
     let (_, selftest_delta_packed) =
         derive_reshare_selftest_delta_z(rotation_id, new_rep.epoch, new_rep.node_id);
@@ -922,7 +922,7 @@ pub fn verify_mp12_reshare_accumulate(
 
     let selftest_tpk = derive_reshare_selftest_tpk(rotation_id, target_epoch, receiver_id);
     let selftest_signers = [receiver_id];
-    let selftest_scope = "qtn:tkd:reshare-selftest:v3";
+    let selftest_scope = "rta:tkd:reshare-selftest:v3";
     let selftest_identity = format!("epoch:{target_epoch}:node:{receiver_id}");
     let (_, selftest_delta_packed) =
         derive_reshare_selftest_delta_z(rotation_id, target_epoch, receiver_id);

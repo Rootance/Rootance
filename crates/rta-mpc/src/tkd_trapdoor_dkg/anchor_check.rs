@@ -285,7 +285,7 @@ impl BatchRound<'_> {
         pad_targets: &'a [[u32; MP12_N]; ANCHOR_T1_POLYS],
     ) -> TkdAnchorBatchStatement<'a> {
         let mut transcript = Sha3_256::new();
-        transcript.update(b"QTN-MP12-ANCHOR-BATCH-PROOF-V1|");
+        transcript.update(b"RTA-MP12-ANCHOR-BATCH-PROOF-V1|");
         transcript.update(self.seed);
         transcript.update(pack_poly_slice_mp12_30(response));
         let b_len = self.slot_ids.len();
@@ -425,7 +425,7 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
     let local = header_bytes(&rep.public_anchor, range.clone())?;
     let all = exchange(ch, 57, &local, local.len())?;
     let mut transcript = Sha3_256::new();
-    transcript.update(b"QTN-MP12-ANCHOR-ROSTER-V2|");
+    transcript.update(b"RTA-MP12-ANCHOR-ROSTER-V2|");
     transcript.update(rep.mpk.master_key_id()?);
     transcript.update(rep.epoch.to_be_bytes());
     transcript.update((threshold as u64).to_be_bytes());

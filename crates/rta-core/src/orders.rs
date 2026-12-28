@@ -356,11 +356,11 @@ fn type_specific_identity_and_serial_domains() {
     assert!(original.iter().all(|x| uri.contains(x)));
     assert!(uri.contains(&"https://example.org/Path?Q=X#A".to_string()));
     let entropy = [7; 32];
-    let serial = derive_x509_serial("qtn", &[5; 32], &entropy, 1).unwrap();
+    let serial = derive_x509_serial("rta", &[5; 32], &entropy, 1).unwrap();
     assert_ne!(serial, derive_serial_16(&entropy, 1));
     assert_ne!(
         serial,
-        derive_x509_serial("qtn", &[5; 32], &entropy, 2).unwrap()
+        derive_x509_serial("rta", &[5; 32], &entropy, 2).unwrap()
     );
 }
 

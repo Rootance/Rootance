@@ -2,7 +2,7 @@
 //!
 //! ## Equilibrium Root-of-Trust (E-RoT) Tokenomics & Architecture
 //! 1. **Service-Staked PoS-BFT (Five-Pool Proof-of-Service)**: Block production and finality are
-//!    secured by `QTN`-staked L1 validators & L2 threshold-HSM signers performing useful PKI work.
+//!    secured by `RTA`-staked L1 validators & L2 threshold-HSM signers performing useful PKI work.
 //!    Block emission `R_base(h) + α · EMA_30d(burn)` splits **35% L1 Validators & dACME / 40% L2
 //!    Threshold-HSM Signers & `PQ-TKD` / 15% MTC-CT Archive & Independent Mirrors / 7% Compliance
 //!    Audit Treasury (`TREASURY_POOL`, hard cap `<= 10%`) / 3% PKI Misissuance Insurance Pool
@@ -10,26 +10,26 @@
 //!    on-chain validator **slashing** (50% burned, 50% `INSURANCE_POOL`).
 //! 2. **Dual-Layer Zero-Oracle One-Hop `Gas` Engine**:
 //!    - **Symmetric Account Balances**: **`minted_gas`** (1-hop transferable, minted via 100%
-//!      permanent `QTN` burn in `BurnQtnForGas`) and **`received_gas`** (0-hop consume-only,
-//!      received via `TransferGas`; spent **before** `minted_gas`). Zero reverse `Gas -> QTN`
+//!      permanent `RTA` burn in `BurnRtaForGas`) and **`received_gas`** (0-hop consume-only,
+//!      received via `TransferGas`; spent **before** `minted_gas`). Zero reverse `Gas -> RTA`
 //!      redemption and zero privileged `Sponsor` role.
 //!    - **Lower Layer (`r_reserve`)**: BFT validator stake-weighted 50% median reserve price
 //!      (`SetReserveGasRateVote` — Passkey-signed on-chain tx usable directly from a mobile
 //!      operator app with zero SSH / zero daemon restart!), clamped `±12.5%` per 24h epoch.
 //!    - **Dynamic Layer (Stock-Flow Dual-Pressure)**: Every 1h window (`1,800` blocks), effective
 //!      demand adds liquid `Gas` overhang pressure `max(0, liquid_gas - 24 × target) / 8` to
-//!      `max(minted, consumed)`, eliminating exact-target silent hoarding attacks; `mint_rate_uqtn`
-//!      is bounded by `[r_reserve, MAX_GAS_MINT_RATE_UQTN]`, `±12.5%` per window, and a `2×`
+//!      `max(minted, consumed)`, eliminating exact-target silent hoarding attacks; `mint_rate_urta`
+//!      is bounded by `[r_reserve, MAX_GAS_MINT_RATE_URTA]`, `±12.5%` per window, and a `2×`
 //!      per-window mint cap.
 //!    - **Security-Aligned Pricing Matrix**: `1` light state, `2` short-lived (7d) MTC, `5` 90d
 //!      MTC / `PQ-ICCSA`, **`0` revocation (prepaid at issuance!)**, `50` `PQ-TKD`, `80` 7d
 //!      threshold X.509, `120` 90d threshold X.509.
 //! 3. **Smooth Exponential Emission + Elastic Burn Recycling + Tiered Staking**:
-//!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 QTN/block`, `T_½ ≈ 2.5 years`, zero
+//!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 RTA/block`, `T_½ ≈ 2.5 years`, zero
 //!      halving-day cliffs) plus `α = 25%` 30-day EMA burn recycling (75% net permanently burned;
 //!      strictly anti-self-dealing). Long-run supply is dynamically bounded by burn vs low tail.
 //!    - Tiered unbonding cooldowns: **14 days** for L1/delegated stake, **28 days** for L2
-//!      threshold-HSM signer bonds (`is_l2_signer = true`). Fiat / USDC billing lives strictly off-chain.
+//!      threshold-HSM signer bonds (`l2_signer_bond_urta`). Fiat / USDC billing lives strictly off-chain.
 //!
 //! ## Security Fixes over v0.2.1
 //! - **Real NIST P-256 ECDSA (`p256`)** for `COSE -7 (ES256)` Passkeys (no more SHA-256 secret tag).
@@ -56,7 +56,7 @@ use crate::clock::{
     emission_slots, unix_now_ms, wall_slot, wall_slot_emission_slots, ChainClock, SLOT_MS,
 };
 use crate::committee::{
-    compute_reshare_selftest_digest, compute_slash_amount_uqtn, fraud_proof_replay_key,
+    compute_reshare_selftest_digest, compute_slash_amount_urta, fraud_proof_replay_key,
     validate_committee_membership_for_slot,
     validate_endpoint_hint, validate_ml_kem_768_ek, verify_sign_dispute_proof,
     verify_signing_fraud_evidence_full, CommitteeEpochPhase, CommitteeEpochState,
@@ -77,12 +77,12 @@ use crate::identity::{
     IdentityRegistration,
 };
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
-use crate::stake::{G0Header, StakeKey, StakeRow, StakeRows, StakeTime};
+use crate::stake::{StakeHeader, StakeKey, StakeRow, StakeRows, StakeTime};
 pub use crate::state_delta::{
     acct_state_key, beacon_batch_state_key, beacon_buf_state_key, beacon_round_state_key,
     cert_state_key, comm_state_key, dacme_roster_state_key, dacme_state_key,
     decode_state_db_entry, deleg_state_key, fold_standalone_append_root, global_state_key,
-    ident_state_key, receipt_state_key, reward_state_key,
+    ident_state_key, receipt_state_key,
     rvote_state_key, signer_state_key, slash_state_key, state_db_key, syscall_state_key,
     sysop_state_key, timelock_utc_key_scoped_state_key, timelock_utc_state_key,
     tsa_digest_state_key, verify_standalone_v8_state_proof, tkd_directory_state_key,
@@ -114,7 +114,7 @@ use crate::mtc_plants::{
     CertRegistryOverlay, CertRegistrySnapshot, CertRegistryWrite, CtCertRecord, Hash256, MapRead,
     MapWrite, MtcCaTrack, MtcLogEntry, MtcSingleLogFrontier, OverlayMap, OverlaySet,
     RewardLedgerOverlay, TbsCertLogEntryParams, CHROME_CQRP_SHORTLIVED_BLOCKS,
-    DEFAULT_LEAF_VALIDITY_BLOCKS, QTN_DEFAULT_PEN,
+    DEFAULT_LEAF_VALIDITY_BLOCKS, RTA_DEFAULT_PEN,
 };
 use crate::p2p_node::{
     choose_live_signers, is_safe_acme_dns_identifier, slot_nonce_manifest_digest, slot_w1_digest,
@@ -188,7 +188,7 @@ use undo::LedgerUndo;
 mod tkd;
 pub use tkd::*;
 
-pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-5";
+pub const DEFAULT_CHAIN_ID: &str = "rta-sovereign-devnet-5";
 
 /// Rebinding a non-DNS identity supersedes the active record in the registry,
 /// including a Track B leaf. DNS-only ACME registrations are independent.
@@ -299,9 +299,9 @@ struct BlockSealInputs {
     gas_minted: u64,
     gas_consumed: u64,
     gas_refunded: u64,
-    gas_mint_burned_uqtn: u64,
-    gas_mint_rate_uqtn: u64,
-    reserve_rate_uqtn: u64,
+    gas_mint_burned_urta: u64,
+    gas_mint_rate_urta: u64,
+    reserve_rate_urta: u64,
     emission_slots: u64,
     settlement: PoolSettlement,
     randao_reveal: Hash256,
@@ -334,22 +334,22 @@ pub const MAX_P2P_SIGN_ATTEMPTS: usize = 12;
 pub struct Chain {
     pub chain_id: String,
     pub height: u64,
-    pub total_liquid_and_locked_supply_uqtn: u64,
-    pub cumulative_burned_uqtn: u64,
-    pub cumulative_slashed_uqtn: u64,
+    pub total_liquid_and_locked_supply_urta: u64,
+    pub cumulative_burned_urta: u64,
+    pub cumulative_slashed_urta: u64,
     /// Sum of spendable Gas and locked storage bonds across all accounts.
     pub total_gas_supply: u64,
-    /// Cumulative `Gas` minted since genesis (via permanent `QTN` burns or devnet faucet).
+    /// Cumulative `Gas` minted since genesis (via permanent `RTA` burns or devnet faucet).
     pub cumulative_gas_minted: u64,
     /// Cumulative `Gas` consumed across finalized blocks & gateway operations since genesis.
     pub cumulative_gas_consumed: u64,
     /// Cumulative prepaid `Gas` refunded by `SyscallFailed` receipts since genesis.
     pub cumulative_gas_refunded: u64,
-    /// Dual-layer zero-oracle dynamic `QTN -> Gas` burn-rate controller (`r_reserve` + Stock-Flow).
+    /// Dual-layer zero-oracle dynamic `RTA -> Gas` burn-rate controller (`r_reserve` + Stock-Flow).
     pub gas_rate: GasRateState,
     /// Rolling 30-day EMA tracker for demand-elastic burn recycling (`α = 25%`).
     pub emission_ema: EmissionEmaState,
-    /// On-chain Passkey-signed validator `r_reserve` votes (`validator_account -> uQTN/Gas`).
+    /// On-chain Passkey-signed validator `r_reserve` votes (`validator_account -> uRTA/Gas`).
     pub reserve_rate_votes: BTreeMap<AccountId, u64>,
     pub accounts: IndexedAccounts,
     pub signer_pool_account: AccountId,
@@ -358,8 +358,6 @@ pub struct Chain {
     pub treasury_pool_account: AccountId,
     /// On-chain PKI Misissuance Insurance Pool funded by 3% emission (capped at 5% supply) + 50% slashing.
     pub insurance_pool_account: AccountId,
-    /// Maps `(delegator_account, validator_account)` -> actively delegated `uQTN`.
-    pub delegations: BTreeMap<(AccountId, AccountId), u64>,
     /// Maps certificate `serial_be` -> owning `AccountId` (authorizes on-chain `RevokeCert`).
     pub cert_owners: TrackedMap<Vec<u8>, AccountId>,
     /// How heights advance ([`ChainClock::WallClock`] on the gateway, manual in tests).
@@ -461,7 +459,6 @@ pub struct Chain {
     /// Authenticated activation schedule, allocator and total storage bonds.
     records: Option<crate::records::RecordsEconomics>,
     app_rows: TrackedMap<Hash256, crate::records::AppValue>,
-    pub(crate) g0_cutover: Option<Box<crate::stake::StakeCutover>>,
     pub(crate) stake_rows: TrackedMap<StakeKey, StakeRow>,
     /// Optional byte-bounded hot row cache when QMDB (`StateDb`) is the sole full state store (`Phase 5`).
     pub(crate) paged_cache: Option<Box<paged_cache::PagedChainCache>>,
@@ -505,35 +502,7 @@ impl Chain {
             insurance_pool_account,
             treasury_pool_account,
         ] {
-            accounts.insert(
-                sys_acct,
-                PasskeyAccountState {
-                    account_id: sys_acct,
-                    credentials: BTreeMap::new(),
-                    pq_lock: true,
-                    key_epoch: 1,
-                    tx_nonce: 0,
-                    locked_bond_uqtn: 0,
-                    delegated_uqtn: 0,
-                    unbonding_uqtn: 0,
-                    unbond_unlock_height: 0,
-                    liquid_uqtn: 0,
-                    minted_gas: 0,
-                    received_gas: 0,
-                    guardian_account: None,
-                    guardian_policy_ref: None,
-                    pending_recovery: None,
-                    recovery_frozen_until_unix_ms: 0,
-                    is_l2_signer: false,
-                    randao_nonce: 0,
-                    randao_commit: ByteArray::new([0u8; 32]),
-                    unbond_unlock_unix_ms: 0,
-                    stake_sheet: None,
-                    locked_governance_gas: 0,
-                    locked_storage_gas: 0,
-                    inline_pq_auth_anchor: None,
-                },
-            );
+            accounts.insert(sys_acct, PasskeyAccountState::empty_system_pool(sys_acct));
         }
 
         let start_height = cert_registry.block_height;
@@ -549,9 +518,9 @@ impl Chain {
         Self {
             chain_id: DEFAULT_CHAIN_ID.to_string(),
             height: start_height,
-            total_liquid_and_locked_supply_uqtn: 0,
-            cumulative_burned_uqtn: 0,
-            cumulative_slashed_uqtn: 0,
+            total_liquid_and_locked_supply_urta: 0,
+            cumulative_burned_urta: 0,
+            cumulative_slashed_urta: 0,
             total_gas_supply: 0,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
@@ -569,7 +538,6 @@ impl Chain {
             last_block_timestamp_ms: 0,
             staking_rewards: StakingRewardLedger::default(),
             pending_system_ops: Vec::new(),
-            delegations: BTreeMap::new(),
             cert_owners: TrackedMap::default(),
             identity_registry: TrackedMap::default(),
             used_dacme_attestations: BTreeMap::new(),
@@ -617,7 +585,6 @@ impl Chain {
             active_beacon_batch_id: None,
             tkd_masters: BTreeMap::new(),
             records: None,
-            g0_cutover: None,
             stake_rows: TrackedMap::default(),
             app_rows: TrackedMap::default(),
             paged_cache: None,
@@ -634,13 +601,35 @@ impl Chain {
 
     /// Registers a genesis/user account, enforcing non-reserved ID, canonical public key encoding,
     /// `pq_lock` compatibility, and duplicate rejection (strict supply accounting).
+    #[cfg(test)]
     pub(crate) fn register_passkey_account(
         &mut self,
         account_id: AccountId,
         initial_cred: PasskeyCredential,
         pq_lock: bool,
-        locked_bond_uqtn: u64,
-        initial_liquid_uqtn: u64,
+        locked_bond_urta: u64,
+        initial_liquid_urta: u64,
+    ) -> Result<(), String> {
+        self.register_passkey_account_inner(
+            account_id,
+            initial_cred,
+            pq_lock,
+            locked_bond_urta,
+            initial_liquid_urta,
+            false,
+            None,
+        )
+    }
+
+    pub(crate) fn register_passkey_account_inner(
+        &mut self,
+        account_id: AccountId,
+        initial_cred: PasskeyCredential,
+        pq_lock: bool,
+        locked_bond_urta: u64,
+        initial_liquid_urta: u64,
+        journaled: bool,
+        dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
         account_id.ensure_registrable().map_err(|e| e.to_string())?;
         if self.accounts.contains_key(&account_id) {
@@ -652,11 +641,11 @@ impl Chain {
         if pq_lock && !initial_cred.alg.is_pq() {
             return Err("cannot create pq_lock account with classical COSE -7 credential".into());
         }
-        let added = locked_bond_uqtn
-            .checked_add(initial_liquid_uqtn)
+        let added = locked_bond_urta
+            .checked_add(initial_liquid_urta)
             .ok_or("supply overflow")?;
-        self.total_liquid_and_locked_supply_uqtn = self
-            .total_liquid_and_locked_supply_uqtn
+        let next_supply = self
+            .total_liquid_and_locked_supply_urta
             .checked_add(added)
             .ok_or("total supply overflow")?;
 
@@ -670,32 +659,24 @@ impl Chain {
                 pq_lock,
                 key_epoch: 1,
                 tx_nonce: 0,
-                // Under G0 the system operation credits the sheet and derives this projection.
-                locked_bond_uqtn: if self.staking_rewards.g0.is_some() {
-                    0
-                } else {
-                    locked_bond_uqtn
-                },
-                delegated_uqtn: 0,
-                unbonding_uqtn: 0,
-                unbond_unlock_height: 0,
-                liquid_uqtn: initial_liquid_uqtn,
+                inline_pq_auth_anchor: None,
+                liquid_urta: initial_liquid_urta,
                 minted_gas: 0,
                 received_gas: 0,
-                guardian_account: None,
-                guardian_policy_ref: None,
-                pending_recovery: None,
-                recovery_frozen_until_unix_ms: 0,
-                is_l2_signer: false,
-                randao_nonce: 0,
-                randao_commit: ByteArray::new([0u8; 32]),
-                unbond_unlock_unix_ms: 0,
-                stake_sheet: self.staking_rewards.g0.as_ref().map(|_| Box::default()),
-                locked_governance_gas: 0,
                 locked_storage_gas: 0,
-                inline_pq_auth_anchor: None,
+                locked_governance_gas: 0,
+                stake: None,
+                vesting: None,
+                recovery: None,
+                validator_consensus: None,
             },
         );
+        if let Err(e) = self.system_stake_change(account_id, locked_bond_urta, 0, journaled, dirty)
+        {
+            self.accounts.remove(&account_id);
+            return Err(e);
+        }
+        self.total_liquid_and_locked_supply_urta = next_supply;
         Ok(())
     }
 
@@ -746,7 +727,27 @@ impl Chain {
                 }
             }
         }
+        let member_accounts: BTreeSet<AccountId> = state.members.values().copied().collect();
         self.committee_epochs.insert(state.key_slot, state);
+        for acct_id in member_accounts {
+            if let Some(acct) = self.accounts.get_mut(&acct_id) {
+                if !acct.l2_reward_active() {
+                    let old = acct
+                        .stake
+                        .as_ref()
+                        .map(|s| s.weights())
+                        .transpose()?
+                        .unwrap_or([0, 0]);
+                    let s = acct.ensure_stake(&self.staking_rewards.header);
+                    s.settle(&self.staking_rewards.header, old)?;
+                    s.l2_reward_active = true;
+                    let new = s.weights()?;
+                    if old != new {
+                        self.staking_rewards.header.reweight(old, new)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -779,7 +780,7 @@ impl Chain {
         };
         let tx_merkle_root = compute_tx_subtree_root(&tx_digests);
         let pending_syscalls_root = hash_digest_list(
-            b"QTN-PENDING-SYSCALLS-V3|",
+            b"RTA-PENDING-SYSCALLS-V3|",
             &self
                 .pending_syscalls
                 .iter()
@@ -794,8 +795,8 @@ impl Chain {
             view_round: simplex_view_round.unwrap_or_else(|| {
                 replay.map(|r| r.pos_seal.view_round).unwrap_or(0)
             }),
-            total_active_stake_uqtn: self.total_active_stake_uqtn(),
-            base_emission_uqtn: st.base_emission,
+            total_active_stake_urta: self.total_active_stake_urta(),
+            base_emission_urta: st.base_emission,
             randao_reveal: ByteArray::new(i.randao_reveal),
             next_randao_commit: ByteArray::new(i.next_randao_commit),
         };
@@ -804,15 +805,15 @@ impl Chain {
             tx_count: tx_digests.len(),
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
-            gas_mint_burned_uqtn: i.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: st.insurance_overflow_burned_uqtn,
-            burned_uqtn: st.burned_uqtn,
-            burn_recycled_uqtn: st.burn_recycled_uqtn,
-            validator_pool_uqtn: st.validator_pool_uqtn,
-            signer_pool_uqtn: st.signer_pool_uqtn,
-            archive_pool_uqtn: st.archive_pool_uqtn,
-            treasury_pool_uqtn: st.treasury_pool_uqtn,
-            insurance_pool_uqtn: st.insurance_pool_uqtn,
+            gas_mint_burned_urta: i.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
+            burned_urta: st.burned_urta,
+            burn_recycled_urta: st.burn_recycled_urta,
+            validator_pool_urta: st.validator_pool_urta,
+            signer_pool_urta: st.signer_pool_urta,
+            archive_pool_urta: st.archive_pool_urta,
+            treasury_pool_urta: st.treasury_pool_urta,
+            insurance_pool_urta: st.insurance_pool_urta,
         });
         let block_state_root = FinalizedPublicBlock::compute_state_root(&StateRootInputs {
             chain_id: &self.chain_id,
@@ -825,11 +826,11 @@ impl Chain {
             tx_merkle_root: &tx_merkle_root,
             pending_syscalls_root: &pending_syscalls_root,
             receipts_root: &receipts_root,
-            total_supply_uqtn: st.new_total_supply,
-            cumulative_burned_uqtn: st.new_cum_burned,
+            total_supply_urta: st.new_total_supply,
+            cumulative_burned_urta: st.new_cum_burned,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_uqtn: i.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: i.reserve_rate_uqtn,
+            gas_mint_rate_urta: i.gas_mint_rate_urta,
+            reserve_rate_urta: i.reserve_rate_urta,
             gas_refunded: i.gas_refunded,
             emission_slots: i.emission_slots,
             system_ops_root: &system_ops_root,
@@ -889,20 +890,20 @@ impl Chain {
             tx_count: tx_digests.len(),
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
-            gas_mint_rate_uqtn: i.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: i.reserve_rate_uqtn,
+            gas_mint_rate_urta: i.gas_mint_rate_urta,
+            reserve_rate_urta: i.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_burned_uqtn: i.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: st.insurance_overflow_burned_uqtn,
-            burned_uqtn: st.burned_uqtn,
-            burn_recycled_uqtn: st.burn_recycled_uqtn,
-            validator_pool_uqtn: st.validator_pool_uqtn,
-            signer_pool_uqtn: st.signer_pool_uqtn,
-            archive_pool_uqtn: st.archive_pool_uqtn,
-            treasury_pool_uqtn: st.treasury_pool_uqtn,
-            insurance_pool_uqtn: st.insurance_pool_uqtn,
-            total_supply_uqtn: st.new_total_supply,
-            cumulative_burned_uqtn: st.new_cum_burned,
+            gas_mint_burned_urta: i.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
+            burned_urta: st.burned_urta,
+            burn_recycled_urta: st.burn_recycled_urta,
+            validator_pool_urta: st.validator_pool_urta,
+            signer_pool_urta: st.signer_pool_urta,
+            archive_pool_urta: st.archive_pool_urta,
+            treasury_pool_urta: st.treasury_pool_urta,
+            insurance_pool_urta: st.insurance_pool_urta,
+            total_supply_urta: st.new_total_supply,
+            cumulative_burned_urta: st.new_cum_burned,
             pos_seal,
             fast_plane_finality_sig,
             delivered_receipts: i.delivered_receipts,
@@ -968,7 +969,7 @@ impl Chain {
     }
 
     /// Atomically validates & executes Block `h` transactions under the E-RoT dual-layer pure-BME
-    /// `Gas` model (100% permanent `QTN` burn on `BurnQtnForGas`, fixed `Gas` weights per signing
+    /// `Gas` model (100% permanent `RTA` burn on `BurnRtaForGas`, fixed `Gas` weights per signing
     /// primitive, 0-Gas prepaid revocation), dispatches post-finality `h - 1` P2P MPC syscalls,
     /// distributes **35% Validators / 40% Signers / 15% Archive / 7% Treasury / 3% Insurance**
     /// PoS-BFT rewards (`R_base(h) + 25% × 30d EMA burn recycle`, with `INSURANCE_POOL` 5% cap
@@ -1147,7 +1148,7 @@ impl Chain {
     }
 
     fn slash_validator_stake_on_staged<A: MapWrite<AccountId, PasskeyAccountState>>(
-        g0: Option<&mut G0Header>,
+        header: &mut StakeHeader,
         rows: &mut StakeRows<'_>,
         now: StakeTime,
         l2: bool,
@@ -1155,50 +1156,50 @@ impl Chain {
         insurance_pool_account: AccountId,
         culprit: AccountId,
         bps: u64,
-        block_slashed_uqtn: &mut u64,
-        block_slash_burned_uqtn: &mut u64,
+        block_slashed_urta: &mut u64,
+        block_slash_burned_urta: &mut u64,
     ) -> Result<u64, String> {
         let Some(acct) = staged_accounts.map_get(&culprit) else {
             return Ok(0);
         };
-        let (from_bond, from_unbonding, slash_uqtn, burned, to_insurance) =
+        let (from_bond, from_unbonding, slash_urta, burned, to_insurance) =
             stake_slash_split(acct, bps, l2)?;
-        if slash_uqtn == 0 {
+        if slash_urta == 0 {
             return Ok(0);
         }
         let new_ins = staged_accounts
             .map_get(&insurance_pool_account)
             .ok_or("insurance pool account missing")?
-            .liquid_uqtn
+            .liquid_urta
             .checked_add(to_insurance)
             .ok_or("insurance pool overflow")?;
-        let new_block_slashed = block_slashed_uqtn
-            .checked_add(slash_uqtn)
+        let new_block_slashed = block_slashed_urta
+            .checked_add(slash_urta)
             .ok_or("block slash sum overflow")?;
-        let new_block_burn = block_slash_burned_uqtn
+        let new_block_burn = block_slash_burned_urta
             .checked_add(burned)
             .ok_or("block slash burn overflow")?;
         if let Some(a) = staged_accounts.map_get_mut(&culprit) {
-            a.apply_slash(g0, rows, now, l2, from_bond, from_unbonding)?;
+            a.apply_slash(header, rows, now, l2, from_bond, from_unbonding)?;
         }
         staged_accounts
             .map_get_mut(&insurance_pool_account)
             .unwrap()
-            .liquid_uqtn = new_ins;
-        *block_slashed_uqtn = new_block_slashed;
-        *block_slash_burned_uqtn = new_block_burn;
-        Ok(slash_uqtn)
+            .liquid_urta = new_ins;
+        *block_slashed_urta = new_block_slashed;
+        *block_slash_burned_urta = new_block_burn;
+        Ok(slash_urta)
     }
 
-    /// Slashes `bps` basis points of `culprit`'s slashable stake (`locked_bond + unbonding`) on
+    /// Slashes `bps` basis points of `culprit`'s slashable stake (`bond + unbonding`) on
     /// staged block state (50% permanently burned, 50% credited to `INSURANCE_POOL`) and marks its
-    /// `L2SignerRegistration` inactive while keeping `is_l2_signer = true` (preserving the 28-day
-    /// unbonding cooldown).
+    /// `L2SignerRegistration` inactive (disabling `l2_reward_active` while preserving the 28-day
+    /// `UnbondSource::L2SignerSelf` cooldown).
     fn slash_account_on_staged<
         A: MapWrite<AccountId, PasskeyAccountState>,
         S: MapWrite<AccountId, L2SignerRegistration>,
     >(
-        g0: Option<&mut G0Header>,
+        header: &mut StakeHeader,
         rows: &mut StakeRows<'_>,
         now: StakeTime,
         l2: bool,
@@ -1207,8 +1208,8 @@ impl Chain {
         insurance_pool_account: AccountId,
         culprit: AccountId,
         bps: u64,
-        block_slashed_uqtn: &mut u64,
-        block_slash_burned_uqtn: &mut u64,
+        block_slashed_urta: &mut u64,
+        block_slash_burned_urta: &mut u64,
     ) -> Result<u64, String> {
         if l2 {
             if let Some(reg) = staged_l2_signers.map_get_mut(&culprit) {
@@ -1216,7 +1217,7 @@ impl Chain {
             }
         }
         Self::slash_validator_stake_on_staged(
-            g0,
+            header,
             rows,
             now,
             l2,
@@ -1224,8 +1225,8 @@ impl Chain {
             insurance_pool_account,
             culprit,
             bps,
-            block_slashed_uqtn,
-            block_slash_burned_uqtn,
+            block_slashed_urta,
+            block_slash_burned_urta,
         )
     }
 
@@ -1391,7 +1392,7 @@ fn stake_checked_members<
             let mut r = regs.map_get(id)?.clone();
             r.active &= accounts
                 .map_get(id)
-                .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN);
+                .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_URTA);
             Some((*id, r))
         })
         .collect()
@@ -1408,7 +1409,6 @@ pub(crate) struct DirtyStateTracker {
     pub app_rows: BTreeSet<Hash256>,
     pub accounts: BTreeSet<AccountId>,
     pub newly_created_accounts: BTreeSet<AccountId>,
-    pub delegations: BTreeSet<(AccountId, AccountId)>,
     pub reserve_rate_votes: BTreeSet<AccountId>,
     pub certs: BTreeSet<Hash256>,
     pub identities: BTreeSet<String>,
@@ -1417,7 +1417,6 @@ pub(crate) struct DirtyStateTracker {
     pub committee_epochs: BTreeSet<ThresholdKeySlot>,
     pub threshold_history: BTreeSet<ByteArray<32>>,
     pub new_fraud_slashes: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
-    pub staking_rewards: BTreeSet<AccountId>,
     pub syscalls: BTreeSet<u64>,
     pub receipts: BTreeSet<u64>,
     pub pending_sysop_indices: BTreeSet<u64>,
@@ -1438,7 +1437,6 @@ impl DirtyStateTracker {
         self.accounts.extend(other.accounts);
         self.newly_created_accounts
             .extend(other.newly_created_accounts);
-        self.delegations.extend(other.delegations);
         self.reserve_rate_votes.extend(other.reserve_rate_votes);
         self.certs.extend(other.certs);
         self.identities.extend(other.identities);
@@ -1447,7 +1445,6 @@ impl DirtyStateTracker {
         self.committee_epochs.extend(other.committee_epochs);
         self.threshold_history.extend(other.threshold_history);
         self.new_fraud_slashes.extend(other.new_fraud_slashes);
-        self.staking_rewards.extend(other.staking_rewards);
         self.syscalls.extend(other.syscalls);
         self.receipts.extend(other.receipts);
         self.pending_sysop_indices.extend(other.pending_sysop_indices);
@@ -1506,7 +1503,7 @@ pub struct PreparedSimplexBlock {
     simplex_view_round: Option<u64>,
     delta: StateDelta,
     pending_syscalls_root: Hash256,
-    total_active_stake_uqtn: u64,
+    total_active_stake_urta: u64,
     total_gas_supply: u64,
     standalone_fallback_commitments: Option<ExternalBlockCommitments>,
 }
@@ -1550,8 +1547,8 @@ impl PreparedSimplexBlock {
             proposer_account: i.proposer_account,
             epoch: i.economic_epoch,
             view_round,
-            total_active_stake_uqtn: self.total_active_stake_uqtn,
-            base_emission_uqtn: st.base_emission,
+            total_active_stake_urta: self.total_active_stake_urta,
+            base_emission_urta: st.base_emission,
             randao_reveal: ByteArray::new(i.randao_reveal),
             next_randao_commit: ByteArray::new(i.next_randao_commit),
         };
@@ -1560,15 +1557,15 @@ impl PreparedSimplexBlock {
             tx_count: tx_digests.len(),
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
-            gas_mint_burned_uqtn: i.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: st.insurance_overflow_burned_uqtn,
-            burned_uqtn: st.burned_uqtn,
-            burn_recycled_uqtn: st.burn_recycled_uqtn,
-            validator_pool_uqtn: st.validator_pool_uqtn,
-            signer_pool_uqtn: st.signer_pool_uqtn,
-            archive_pool_uqtn: st.archive_pool_uqtn,
-            treasury_pool_uqtn: st.treasury_pool_uqtn,
-            insurance_pool_uqtn: st.insurance_pool_uqtn,
+            gas_mint_burned_urta: i.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
+            burned_urta: st.burned_urta,
+            burn_recycled_urta: st.burn_recycled_urta,
+            validator_pool_urta: st.validator_pool_urta,
+            signer_pool_urta: st.signer_pool_urta,
+            archive_pool_urta: st.archive_pool_urta,
+            treasury_pool_urta: st.treasury_pool_urta,
+            insurance_pool_urta: st.insurance_pool_urta,
         });
         let block_state_root = FinalizedPublicBlock::compute_state_root(&StateRootInputs {
             chain_id,
@@ -1581,11 +1578,11 @@ impl PreparedSimplexBlock {
             tx_merkle_root: &tx_merkle_root,
             pending_syscalls_root: &self.pending_syscalls_root,
             receipts_root: &receipts_root,
-            total_supply_uqtn: st.new_total_supply,
-            cumulative_burned_uqtn: st.new_cum_burned,
+            total_supply_urta: st.new_total_supply,
+            cumulative_burned_urta: st.new_cum_burned,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_uqtn: i.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: i.reserve_rate_uqtn,
+            gas_mint_rate_urta: i.gas_mint_rate_urta,
+            reserve_rate_urta: i.reserve_rate_urta,
             gas_refunded: i.gas_refunded,
             emission_slots: i.emission_slots,
             system_ops_root: &system_ops_root,
@@ -1617,20 +1614,20 @@ impl PreparedSimplexBlock {
             tx_count: tx_digests.len(),
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
-            gas_mint_rate_uqtn: i.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: i.reserve_rate_uqtn,
+            gas_mint_rate_urta: i.gas_mint_rate_urta,
+            reserve_rate_urta: i.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_burned_uqtn: i.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: st.insurance_overflow_burned_uqtn,
-            burned_uqtn: st.burned_uqtn,
-            burn_recycled_uqtn: st.burn_recycled_uqtn,
-            validator_pool_uqtn: st.validator_pool_uqtn,
-            signer_pool_uqtn: st.signer_pool_uqtn,
-            archive_pool_uqtn: st.archive_pool_uqtn,
-            treasury_pool_uqtn: st.treasury_pool_uqtn,
-            insurance_pool_uqtn: st.insurance_pool_uqtn,
-            total_supply_uqtn: st.new_total_supply,
-            cumulative_burned_uqtn: st.new_cum_burned,
+            gas_mint_burned_urta: i.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
+            burned_urta: st.burned_urta,
+            burn_recycled_urta: st.burn_recycled_urta,
+            validator_pool_urta: st.validator_pool_urta,
+            signer_pool_urta: st.signer_pool_urta,
+            archive_pool_urta: st.archive_pool_urta,
+            treasury_pool_urta: st.treasury_pool_urta,
+            insurance_pool_urta: st.insurance_pool_urta,
+            total_supply_urta: st.new_total_supply,
+            cumulative_burned_urta: st.new_cum_burned,
             pos_seal,
             fast_plane_finality_sig,
             delivered_receipts: i.delivered_receipts,
@@ -1658,7 +1655,6 @@ struct Stage4OverlayUndo {
     masters_undo: crate::mtc_plants::OverlayMapDelta<Hash256, TkdMasterRecord>,
     smt_undo: crate::mtc_plants::CertRegistryUndo,
     accounts_undo: crate::mtc_plants::OverlayMapDelta<AccountId, PasskeyAccountState>,
-    delegations_undo: crate::mtc_plants::OverlayMapDelta<(AccountId, AccountId), u64>,
     cert_owners_undo: crate::mtc_plants::OverlayMapDelta<Vec<u8>, AccountId>,
     identities_undo: crate::mtc_plants::OverlayMapDelta<String, IdentityRegistration>,
     used_dacme_undo: crate::mtc_plants::OverlayMapDelta<Hash256, u64>,
@@ -1701,7 +1697,6 @@ impl Stage4OverlayUndo {
     fn rollback(self, c: &mut Chain) -> Result<(), String> {
         let smt_res = self.smt_undo.rollback(&mut c.cert_registry);
         c.accounts.apply(self.accounts_undo);
-        self.delegations_undo.apply(&mut c.delegations);
         self.cert_owners_undo.apply(&mut c.cert_owners);
         self.identities_undo.apply(&mut c.identity_registry);
         self.used_dacme_undo.apply(&mut c.used_dacme_attestations);
@@ -1731,10 +1726,10 @@ impl Stage4OverlayUndo {
         c.cumulative_gas_minted = self.prev_cum_minted;
         c.cumulative_gas_consumed = self.prev_cum_consumed;
         c.cumulative_gas_refunded = self.prev_cum_refunded;
-        c.cumulative_slashed_uqtn = self.prev_cum_slashed;
+        c.cumulative_slashed_urta = self.prev_cum_slashed;
         c.pending_syscalls = self.prev_syscalls;
-        c.total_liquid_and_locked_supply_uqtn = self.prev_supply;
-        c.cumulative_burned_uqtn = self.prev_cum_burned;
+        c.total_liquid_and_locked_supply_urta = self.prev_supply;
+        c.cumulative_burned_urta = self.prev_cum_burned;
         self.rewards_undo.rollback(&mut c.staking_rewards);
         self.beacon_buffer_undo.apply(&mut c.beacon_buffer);
         self.beacon_entries_undo.apply(&mut c.beacon_entries);
@@ -1768,17 +1763,17 @@ struct SimplexScalarUndo {
     last_block_timestamp_ms: u64,
     last_block_header_hash: Hash256,
     header_log_frontier: MtcSingleLogFrontier,
-    total_liquid_and_locked_supply_uqtn: u64,
-    cumulative_burned_uqtn: u64,
-    cumulative_slashed_uqtn: u64,
+    total_liquid_and_locked_supply_urta: u64,
+    cumulative_burned_urta: u64,
+    cumulative_slashed_urta: u64,
     total_gas_supply: u64,
     cumulative_gas_minted: u64,
     cumulative_gas_consumed: u64,
     cumulative_gas_refunded: u64,
     gas_rate: GasRateState,
     emission_ema: EmissionEmaState,
-    validator_carry_uqtn: u64,
-    signer_carry_uqtn: u64,
+    validator_carry_urta: u64,
+    signer_carry_urta: u64,
     next_call_id: u64,
     threshold_accounting: crate::threshold::Accounting,
     next_bundle_id: u64,
@@ -1804,7 +1799,6 @@ pub struct SimplexStateUndo {
     prev_mtc_logs_full: Option<crate::mtc_plants::tiled_log::MtcDualTrackTiledStore>,
     mtc_undo: crate::mtc_plants::tiled_log::MtcDualTrackUndo,
     prev_accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
-    prev_delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
     prev_reserve_votes: BTreeMap<AccountId, Option<u64>>,
     prev_certs: BTreeMap<Hash256, (Option<CtCertRecord>, Option<String>)>,
     prev_cert_owners: BTreeMap<Vec<u8>, Option<AccountId>>,
@@ -1814,14 +1808,13 @@ pub struct SimplexStateUndo {
     prev_committee_epochs: BTreeMap<ThresholdKeySlot, Option<CommitteeEpochState>>,
     prev_threshold_history: crate::threshold_history::History,
     added_fraud_slashes: Vec<(ThresholdKeySlot, u64, u32, AccountId)>,
-    prev_staking_rewards: BTreeMap<AccountId, Option<StakingRewardBalance>>,
     prev_pending_syscalls: Vec<QueuedThresholdSyscall>,
     prev_completed_receipts: BTreeMap<u64, Option<ThresholdSyscallReceipt>>,
     prev_pending_system_ops: Vec<SystemOp>,
     prev_beacon_buffer: BTreeMap<(u64, AccountId), Option<BeaconSeedCommitmentRecord>>,
     prev_beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
     prev_stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
-    prev_g0: Option<Box<G0Header>>,
+    prev_stake_header: StakeHeader,
     prev_app_rows: BTreeMap<Hash256, Option<crate::records::AppValue>>,
     prev_paged_cache: Option<paged_cache::PagedCacheUndo>,
     prev_dacme_roster: Option<crate::records::DacmeMap>,
@@ -1851,16 +1844,6 @@ impl SimplexStateUndo {
                 }
                 None => {
                     c.accounts.remove(&id);
-                }
-            }
-        }
-        for (pair, opt) in self.prev_delegations {
-            match opt {
-                Some(v) => {
-                    c.delegations.insert(pair, v);
-                }
-                None => {
-                    c.delegations.remove(&pair);
                 }
             }
         }
@@ -1946,16 +1929,6 @@ impl SimplexStateUndo {
         for item in self.added_fraud_slashes {
             c.processed_fraud_proofs.remove(&item);
         }
-        for (acct, opt) in self.prev_staking_rewards {
-            match opt {
-                Some(bal) => {
-                    c.staking_rewards.pending.insert(acct, bal);
-                }
-                None => {
-                    c.staking_rewards.pending.remove(&acct);
-                }
-            }
-        }
         c.pending_syscalls = self.prev_pending_syscalls;
         for (cid, opt) in self.prev_completed_receipts {
             match opt {
@@ -1989,7 +1962,7 @@ impl SimplexStateUndo {
             c.dacme_attestor_pks = pks;
         }
         c.records = self.prev_records;
-        c.staking_rewards.g0 = self.prev_g0;
+        c.staking_rewards.header = self.prev_stake_header;
         if let (Some(ref mut pc), Some(p_undo)) = (&mut c.paged_cache, self.prev_paged_cache) {
             pc.rollback_undo(p_undo);
         } else {
@@ -2027,17 +2000,17 @@ impl SimplexStateUndo {
         c.last_block_timestamp_ms = s.last_block_timestamp_ms;
         c.last_block_header_hash = s.last_block_header_hash;
         c.header_log_frontier = s.header_log_frontier;
-        c.total_liquid_and_locked_supply_uqtn = s.total_liquid_and_locked_supply_uqtn;
-        c.cumulative_burned_uqtn = s.cumulative_burned_uqtn;
-        c.cumulative_slashed_uqtn = s.cumulative_slashed_uqtn;
+        c.total_liquid_and_locked_supply_urta = s.total_liquid_and_locked_supply_urta;
+        c.cumulative_burned_urta = s.cumulative_burned_urta;
+        c.cumulative_slashed_urta = s.cumulative_slashed_urta;
         c.total_gas_supply = s.total_gas_supply;
         c.cumulative_gas_minted = s.cumulative_gas_minted;
         c.cumulative_gas_consumed = s.cumulative_gas_consumed;
         c.cumulative_gas_refunded = s.cumulative_gas_refunded;
         c.gas_rate = s.gas_rate;
         c.emission_ema = s.emission_ema;
-        c.staking_rewards.validator_carry_uqtn = s.validator_carry_uqtn;
-        c.staking_rewards.signer_carry_uqtn = s.signer_carry_uqtn;
+        c.staking_rewards.validator_carry_urta = s.validator_carry_urta;
+        c.staking_rewards.signer_carry_urta = s.signer_carry_urta;
         c.next_call_id = s.next_call_id;
         c.threshold_accounting = s.threshold_accounting;
         c.next_bundle_id = s.next_bundle_id;

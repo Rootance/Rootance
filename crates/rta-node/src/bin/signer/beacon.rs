@@ -1483,7 +1483,7 @@ mod tests {
         let mut workers: Workers = (1..=3).map(|id| (id, DriverWorker::mock(|_| {
             Ok(Reply::Refused { reason: "not ready".into() })
         }))).collect();
-        let dir = std::env::temp_dir().join(format!("qtn-beacon-refusals-{}",std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rta-beacon-refusals-{}",std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = pending_sign_path(&dir, 6);
         save_driver_command(&path, &cbor2::to_canonical_vec(&pending).unwrap()).unwrap();
@@ -1553,7 +1553,7 @@ mod tests {
     #[test]
     fn beacon_quorum_uses_fast_uncached_signer_before_slow_cached_reply() {
         let dir =
-            std::env::temp_dir().join(format!("qtn-beacon-fast-quorum-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rta-beacon-fast-quorum-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (pending, _) = quorum_batch();
         let mut sched = Scheduler::default();
@@ -1613,7 +1613,7 @@ mod tests {
     #[test]
     fn beacon_quorum_cold_resume_drains_late_identity_and_settles_with_a_refusal() {
         let dir =
-            std::env::temp_dir().join(format!("qtn-beacon-settle-quorum-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rta-beacon-settle-quorum-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (pending, mut shares) = quorum_batch();
         let mut sched = Scheduler::default();
@@ -1696,7 +1696,7 @@ mod tests {
 
     #[test]
     fn prune_only_superseded_batch_records() {
-        let dir = std::env::temp_dir().join(format!("qtn-beacon-prune-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rta-beacon-prune-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         for id in 1..=3 {
             std::fs::write(record_path(&dir, id), []).unwrap();
@@ -1719,7 +1719,7 @@ mod tests {
             round_pks: pending.round_pks,
             committee_signatures: BTreeMap::new(),
         });
-        let dir = std::env::temp_dir().join(format!("qtn-next-batch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("rta-next-batch-{}", std::process::id()));
         for seeds in [1, 0, 1] {
             let status =
                 serde_json::json!({"next_round":19, "next_round_seeds":seeds, "tkd_epoch":1});
@@ -1912,7 +1912,7 @@ mod tests {
     #[test]
     fn pending_sign_batch_persists_resumes_eligibility_and_prunes_once_active() {
         let dir = std::env::temp_dir().join(format!(
-            "qtn-beacon-pending-sign-{}",
+            "rta-beacon-pending-sign-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1990,7 +1990,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let dir = std::env::temp_dir().join(format!(
-            "qtn-beacon-sched-regressions-{}",
+            "rta-beacon-sched-regressions-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

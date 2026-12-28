@@ -129,7 +129,7 @@ where
     /// their echo digests disagree and all honest parties abort consistently.
     pub(super) fn verify_broadcast_echo(&mut self, domain_tag: &[u8], rows: &[Vec<u8>]) -> Result<(), String> {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-MPC-BCAST-ECHO-V4|");
+        h.update(b"RTA-MPC-BCAST-ECHO-V4|");
         h.update(domain_tag);
         h.update((rows.len() as u32).to_be_bytes());
         for (idx, row) in rows.iter().enumerate() {
@@ -152,7 +152,7 @@ where
         self.rng.fill(&mut my_seed);
         let commit_of = |node_id: NodeId, seed: &[u8]| -> [u8; 32] {
             let mut h = Sha3_256::new();
-            h.update(b"QTN-DZK-COIN-COM-V4|");
+            h.update(b"RTA-DZK-COIN-COM-V4|");
             h.update(domain_tag);
             h.update(context);
             h.update(node_id.to_be_bytes());
@@ -166,7 +166,7 @@ where
         self.verify_broadcast_echo(domain_tag, &reveals)?;
 
         let mut joint = Sha3_256::new();
-        joint.update(b"QTN-DZK-COIN-OUT-V4|");
+        joint.update(b"RTA-DZK-COIN-OUT-V4|");
         joint.update(domain_tag);
         joint.update(context);
         for (p_idx, rev) in reveals.iter().enumerate() {

@@ -132,7 +132,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
 
     let mut template = GenesisTemplate::deterministic(
-        "qtn-rpc-proof-test",
+        "rta-rpc-proof-test",
         0x9191,
         1_750_000_000_000,
         BTreeMap::from([(pk.clone(), val_acct)]),
@@ -145,8 +145,8 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     genesis_chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: val_acct,
-            add_bond_uqtn: 1_000 * MICRO_QTN,
-            add_liquid_uqtn: 100 * MICRO_QTN,
+            add_bond_urta: 1_000 * MICRO_RTA,
+            add_liquid_urta: 100 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "val-0".into(),
@@ -161,8 +161,8 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         .apply_system_op(SystemOp::FaucetCredit {
             account: val_acct,
             opening: None,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 0,
+            add_bond_urta: 0,
+            add_liquid_urta: 0,
             add_gas: 5_000,
         })
         .unwrap();
@@ -179,8 +179,8 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         genesis_chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: 5_000 * MICRO_QTN,
-                add_liquid_uqtn: 0,
+                add_bond_urta: 5_000 * MICRO_RTA,
+                add_liquid_urta: 0,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: format!("rpc-l2-{nid}"),
@@ -191,7 +191,9 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 pq_lock: true,
             })
             .unwrap();
-        genesis_chain.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        genesis_chain
+            .move_genesis_l1_bond_to_l2_signer(acct, 5_000 * MICRO_RTA)
+            .unwrap();
         let ek = rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([nid as u8; 32], [nid as u8; 32]).0;
         genesis_chain.l2_signers.insert(
             acct,
@@ -228,7 +230,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             active_signing_disputes: BTreeMap::new(),
         })
         .unwrap();
-    genesis_chain.pending_system_ops.clear();
+    genesis_chain.clear_genesis_system_ops();
     // Keep legacy `K_0` `tkd_policy == None` to verify `[P0-2]` Simplex multi-master RPCs!
     genesis_chain.threshold_accounting.tkd_policy = None;
     let legacy_k0_id = *genesis_chain.threshold_accounting.master.master_key_id;
@@ -312,7 +314,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                     fips204::traits::Signer::try_sign(
                         &fips_l2_sk,
                         &k1_ready_digest,
-                        b"QTN-TKD-MASTER-READY-SIG-V1",
+                        b"RTA-TKD-MASTER-READY-SIG-V1",
                     )
                     .unwrap()
                     .to_vec(),
@@ -350,7 +352,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     // Also attach a stateless gateway edge in front of the validator to test proof proxy routes!
     let gw = spawn_gateway_edge_server(GatewayEdgeConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
-        public_base_url: "https://edge.rpc-test.qtn".into(),
+        public_base_url: "https://edge.rpc-test.rta".into(),
         upstream_validators: vec![rpc_addr.clone()],
         acme_upstream: None,
         upstream_timeout: Duration::from_secs(2),
@@ -359,7 +361,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     let gw_addr = gw.local_addr.to_string();
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "qtn_validator_rpc_proof_test_{}",
+        "rta_validator_rpc_proof_test_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -384,12 +386,12 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         let track_a = MtcCaTrack::TrackAPublicWebPki;
         let mtc_entry = MtcLogEntry::new_tbs_cert(
             (TbsCertLogEntryParams {
-                issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+                issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
                 track: track_a,
                 not_before_unix: 1_750_000_000,
                 not_after_unix: 1_750_600_000,
-                common_name: "rpc-proof.qtn.network".into(),
-                dns_sans: vec!["rpc-proof.qtn.network".into()],
+                common_name: "rpc-proof.rta.network".into(),
+                dns_sans: vec!["rpc-proof.rta.network".into()],
                 ip_sans: vec![],
                 uri_sans: vec![],
                 email_sans: vec![],
@@ -406,12 +408,12 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         let serial = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
         let smt_key = rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(
             &ica_ski,
-            QTN_DEFAULT_PEN,
+            RTA_DEFAULT_PEN,
             &serial,
         );
         let ct_rec = CtCertRecord {
             serial_bytes: serial.clone().into(),
-            subject_dn: "CN=rpc-proof.qtn.network".into(),
+            subject_dn: "CN=rpc-proof.rta.network".into(),
             spki_sha256: ByteArray::new([0x77; 32]),
             logged_at_height: 1,
             updated_at_height: 1,
@@ -672,11 +674,11 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             .unwrap();
             assert_eq!(code, 200);
             let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert!(view["liquid_uqtn"].is_u64());
+            assert!(view["liquid_urta"].is_u64());
             for unknown in [
-                "delegated_in_as_validator_uqtn",
-                "pending_validator_rewards_uqtn",
-                "pending_signer_rewards_uqtn",
+                "delegated_in_as_validator_urta",
+                "pending_validator_rewards_urta",
+                "pending_signer_rewards_urta",
             ] {
                 assert!(view.get(unknown).is_none(), "{view}");
             }
@@ -765,7 +767,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 assert_eq!(ct, fmt.content_type());
                 let cv: rta_core::light_client::CertProofResponse = fmt.decode(&body).unwrap();
                 assert_eq!(cv.status, "active");
-                assert_eq!(cv.record.as_ref().unwrap().subject_dn, "CN=rpc-proof.qtn.network");
+                assert_eq!(cv.record.as_ref().unwrap().subject_dn, "CN=rpc-proof.rta.network");
                 let verified_cert = cv.proof.verify_entry(Some(&cert_state_key(&smt_key)), &trust).unwrap();
                 assert_eq!(verified_cert.height, 2);
                 assert!(verified_cert.entry.is_some());
@@ -1147,13 +1149,13 @@ fn http_bare_lf_smuggling_cbor_batch_precheck_and_rpc_recovery_gate() {
     let participants: Set<MlDsa65PublicKey> = [pk.clone()].into_iter().try_collect().unwrap();
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
     let template = GenesisTemplate::deterministic(
-        "qtn-rpc-gate-test",
+        "rta-rpc-gate-test",
         0x9292,
         1_750_000_000_000,
         BTreeMap::from([(pk.clone(), val_acct)]),
     );
     let scheme =
-        MlDsa65SimplexScheme::signer(b"QTN-SIMPLEX-V1", participants, sk).unwrap();
+        MlDsa65SimplexScheme::signer(b"RTA-SIMPLEX-V1", participants, sk).unwrap();
     let state = Arc::new(Mutex::new(ConsensusState::new(template, scheme)));
     state.lock().unwrap().set_rpc_ready(false);
 
@@ -1226,20 +1228,19 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
     use commonware_utils::channel::fallible::OneshotExt as _;
     use futures::StreamExt;
     use rta_core::chain_kernel::{PasskeyAccountState, PasskeyCredential};
-    use serde_bytes::ByteArray;
 
     let sk = MlDsa65PrivateKey::from_seed_bytes([0x69; 32]);
     let pk = sk.public_key();
     let participants = [pk.clone()].into_iter().try_collect().unwrap();
     let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
     let template = GenesisTemplate::deterministic(
-        "qtn-paged-acct-rpc",
+        "rta-paged-acct-rpc",
         0x9393,
         1_750_000_000_000,
         BTreeMap::from([(pk.clone(), val_acct)]),
     );
     let scheme =
-        MlDsa65SimplexScheme::signer(b"QTN-SIMPLEX-V1", participants, sk).unwrap();
+        MlDsa65SimplexScheme::signer(b"RTA-SIMPLEX-V1", participants, sk).unwrap();
     let mut paged_chain = template
         .instantiate_chain(&template.genesis_snapshot)
         .unwrap();
@@ -1266,25 +1267,16 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
         pq_lock: true,
         key_epoch: 1,
         tx_nonce: 7,
-        locked_bond_uqtn: 0,
-        delegated_uqtn: 0,
-        unbonding_uqtn: 0,
-        unbond_unlock_height: 0,
-        liquid_uqtn: 0,
+        liquid_urta: 0,
         minted_gas: 5,
         received_gas: 2,
-        guardian_account: None,
-        guardian_policy_ref: None,
-        pending_recovery: None,
-        recovery_frozen_until_unix_ms: 0,
-        is_l2_signer: false,
-        randao_nonce: 0,
-        randao_commit: ByteArray::new([0u8; 32]),
-        unbond_unlock_unix_ms: 0,
-        stake_sheet: None,
-        locked_governance_gas: 0,
         locked_storage_gas: 0,
+        locked_governance_gas: 0,
         inline_pq_auth_anchor: None,
+        stake: None,
+        vesting: None,
+        recovery: None,
+        validator_consensus: None,
     };
     let (arch_tx, mut arch_rx) = futures::channel::mpsc::unbounded();
     let worker = std::thread::spawn(move || {

@@ -328,7 +328,7 @@ fn get_cached_identity_syndrome_ntt(
     static ID_CACHE: OnceLock<RwLock<BTreeMap<[u8; 32], (Arc<CachedIdentitySyndrome>, AtomicU64)>>> =
         OnceLock::new();
     let mut h = sha2::Sha256::new();
-    sha2::Digest::update(&mut h, b"QTN-TKD-ID-CACHE-KEY-V3|");
+    sha2::Digest::update(&mut h, b"RTA-TKD-ID-CACHE-KEY-V3|");
     sha2::Digest::update(&mut h, mpk_digest);
     sha2::Digest::update(&mut h, (canister_scope.len() as u32).to_be_bytes());
     sha2::Digest::update(&mut h, canister_scope.as_bytes());
@@ -370,7 +370,7 @@ pub(super) fn derive_fo_g_coins(
 ) -> ([u8; 32], [u8; 32], [u8; 12]) {
     use sha2::Digest;
     let mut h0 = sha2::Sha512::new();
-    sha2::Digest::update(&mut h0, b"QTN-TKD-FO-G-RK-V3|");
+    sha2::Digest::update(&mut h0, b"RTA-TKD-FO-G-RK-V3|");
     sha2::Digest::update(&mut h0, mpk_digest);
     sha2::Digest::update(&mut h0, (canister_scope.len() as u32).to_be_bytes());
     sha2::Digest::update(&mut h0, canister_scope.as_bytes());
@@ -386,7 +386,7 @@ pub(super) fn derive_fo_g_coins(
     rk_full.zeroize();
 
     let mut h1 = sha2::Sha256::new();
-    sha2::Digest::update(&mut h1, b"QTN-TKD-FO-G-IV-V3|");
+    sha2::Digest::update(&mut h1, b"RTA-TKD-FO-G-IV-V3|");
     sha2::Digest::update(&mut h1, r_coins);
     let mut iv_full: [u8; 32] = h1.finalize().into();
     let mut nonce = [0u8; 12];
@@ -399,7 +399,7 @@ pub(super) fn derive_fo_g_coins(
 fn derive_fo_reject_key_nonce(fo_reject_seed: &[u8; 32], seed_m: &[u8; 32]) -> ([u8; 32], [u8; 12]) {
     use sha2::Digest;
     let mut h = sha2::Sha512::new();
-    sha2::Digest::update(&mut h, b"QTN-TKD-FO-REJ-KN-V3|");
+    sha2::Digest::update(&mut h, b"RTA-TKD-FO-REJ-KN-V3|");
     sha2::Digest::update(&mut h, fo_reject_seed);
     sha2::Digest::update(&mut h, seed_m);
     let mut out: [u8; 64] = h.finalize().into();
@@ -414,7 +414,7 @@ fn derive_fo_reject_key_nonce(fo_reject_seed: &[u8; 32], seed_m: &[u8; 32]) -> (
 #[inline]
 fn build_ibe_aad(mpk_digest: &[u8; 32], canister_scope: &str, identity: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(28 + 32 + canister_scope.len() + identity.len());
-    aad.extend_from_slice(b"QTN-TKD-IBE-AAD-V3|");
+    aad.extend_from_slice(b"RTA-TKD-IBE-AAD-V3|");
     aad.push(TKD_IBE_CT_VERSION);
     aad.extend_from_slice(mpk_digest);
     aad.extend_from_slice(&(canister_scope.len() as u32).to_be_bytes());
@@ -433,7 +433,7 @@ pub(super) fn pack_deterministic_kem_streaming(
 ) -> Vec<u8> {
     const TOTAL_CBD_POLYS: usize = TKD_K_MP12 + TKD_SK_POLYS_MP12 + 1;
     let mut h = Shake256::default();
-    h.update(b"QTN-TKD-FO-CBD4-V4|");
+    h.update(b"RTA-TKD-FO-CBD4-V4|");
     h.update(r_coins);
     let mut xof = h.finalize_xof();
     let mut raw_cbd = Zeroizing::new([0u8; TOTAL_CBD_POLYS * MP12_N]);
@@ -499,7 +499,7 @@ fn verify_deterministic_kem_streaming(
 ) -> u64 {
     const TOTAL_CBD_POLYS: usize = TKD_K_MP12 + TKD_SK_POLYS_MP12 + 1;
     let mut h = Shake256::default();
-    h.update(b"QTN-TKD-FO-CBD4-V4|");
+    h.update(b"RTA-TKD-FO-CBD4-V4|");
     h.update(r_coins);
     let mut xof = h.finalize_xof();
     let mut raw_cbd = Zeroizing::new([0u8; TOTAL_CBD_POLYS * MP12_N]);
@@ -714,14 +714,14 @@ pub fn build_derived_identity_key(
     u_id_ntt.zeroize();
 
     let mut scope_h = Sha3_256::new();
-    scope_h.update(b"QTN-TKD-SCOPE-V3|");
+    scope_h.update(b"RTA-TKD-SCOPE-V3|");
     scope_h.update((canister_scope.len() as u32).to_be_bytes());
     scope_h.update(canister_scope.as_bytes());
     let scope_digest: [u8; 32] = scope_h.finalize();
 
     let packed = Zeroizing::new(pack_sk_signed_20bit(&sk_signed)?);
     let mut digest = Sha3_256::new();
-    digest.update(b"QTN-TKD-SK-DIGEST-V1|");
+    digest.update(b"RTA-TKD-SK-DIGEST-V1|");
     digest.update(&*mpk.mpk_digest);
     digest.update(scope_digest);
     digest.update((identity.len() as u32).to_be_bytes());
@@ -730,7 +730,7 @@ pub fn build_derived_identity_key(
     let sk_digest = digest.finalize();
 
     let mut rej_h = Sha3_256::new();
-    rej_h.update(b"QTN-TKD-FO-REJ-SEED-V3|");
+    rej_h.update(b"RTA-TKD-FO-REJ-SEED-V3|");
     rej_h.update(&*mpk.mpk_digest);
     rej_h.update(&scope_digest);
     rej_h.update((identity.len() as u32).to_be_bytes());

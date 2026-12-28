@@ -2,28 +2,24 @@ use super::*;
 use crate::chain_kernel::DirtyStateTracker;
 
 type Accounts<'a> = OverlayMap<'a, AccountId, AccountState>;
+
 impl SystemPrimitivePayload {
-    pub fn requires_g0(&self) -> bool {
+    pub(crate) fn stake_action(&self) -> bool {
         matches!(
             self,
-            Self::BondL2SignerStake { .. }
+            Self::BondStake { .. }
+                | Self::BondL2SignerStake { .. }
+                | Self::DelegateStake { .. }
+                | Self::UndelegateStake { .. }
                 | Self::RedelegateStake { .. }
+                | Self::InitiateUnbond { .. }
                 | Self::InitiateL2Unbond { .. }
+                | Self::ClaimUnbonded
         )
     }
-    pub(crate) fn stake_action(&self) -> bool {
-        self.requires_g0()
-            || matches!(
-                self,
-                Self::BondStake { .. }
-                    | Self::DelegateStake { .. }
-                    | Self::UndelegateStake { .. }
-                    | Self::InitiateUnbond { .. }
-                    | Self::ClaimUnbonded
-            )
-    }
 }
-impl G0Header {
+
+impl StakeHeader {
     pub(crate) fn bond(
         &mut self,
         rows: &mut StakeRows<'_>,
@@ -35,21 +31,23 @@ impl G0Header {
         if n == 0 {
             return Err("zero stake".into());
         }
-        let s = a.stake_sheet.as_mut().ok_or("missing G0 sheet")?;
-        s.settle(self, s.weights(a.is_l2_signer)?)?;
+        let account_id = a.account_id;
+        let s = a.ensure_stake(self);
+        let cur_w = s.weights()?;
+        s.settle(self, cur_w)?;
         if l2 {
-            s.l2_signer_bond_uqtn = add(s.l2_signer_bond_uqtn, n)?;
+            s.l2_signer_bond_urta = add(s.l2_signer_bond_urta, n)?;
         } else {
             let d = now.day()?;
             self.freeze(
                 rows,
                 StakeObject::SelfBond {
-                    account: a.account_id,
+                    account: account_id,
                 },
                 &s.own(),
                 now,
             )?;
-            s.l1_self_bond_uqtn = add(s.l1_self_bond_uqtn, n)?;
+            s.l1_self_bond_urta = add(s.l1_self_bond_urta, n)?;
             s.l1_self_warmup.roll(d);
             s.l1_self_warmup.deposit(d, n)?;
             self.adjust_global(
@@ -62,8 +60,9 @@ impl G0Header {
                 true,
             )?;
         }
-        a.project_stake()
+        Ok(())
     }
+
     pub(crate) fn remove_self(
         &mut self,
         rows: &mut StakeRows<'_>,
@@ -74,23 +73,29 @@ impl G0Header {
         unbond: bool,
         now: StakeTime,
     ) -> Result<(), String> {
-        let s = a.stake_sheet.as_mut().ok_or("missing G0 sheet")?;
-        s.settle(self, s.weights(a.is_l2_signer)?)?;
+        let account_id = a.account_id;
+        let s = a.stake.as_mut().ok_or("insufficient stake")?;
+        let cur_w = s.weights()?;
+        s.settle(self, cur_w)?;
         let source = if l2 {
-            s.l2_signer_bond_uqtn = sub(s.l2_signer_bond_uqtn, active)?;
+            s.l2_signer_bond_urta = sub(s.l2_signer_bond_urta, active)?;
+            if !unbond {
+                // Jailed / slashed L2 signers immediately lose active 40% SIGNER_POOL reward weight.
+                s.l2_reward_active = false;
+            }
             UnbondSource::L2SignerSelf
         } else {
             if active != 0 {
                 self.freeze(
                     rows,
                     StakeObject::SelfBond {
-                        account: a.account_id,
+                        account: account_id,
                     },
                     &s.own(),
                     now,
                 )?;
                 let dates = s.l1_self_warmup.withdraw(active, now.day()?)?;
-                s.l1_self_bond_uqtn = sub(s.l1_self_bond_uqtn, active)?;
+                s.l1_self_bond_urta = sub(s.l1_self_bond_urta, active)?;
                 self.adjust_global(rows, now, active, &dates, false)?;
             }
             UnbondSource::L1ValidatorSelf
@@ -101,15 +106,12 @@ impl G0Header {
             }
             s.queue(source, active, now, None)?;
         } else if cooling > 0 {
-            let t = s
-                .unbonding
-                .iter_mut()
-                .find(|t| t.source == source)
-                .ok_or("missing slashable tranche")?;
-            t.amount_uqtn = sub(t.amount_uqtn, cooling)?;
-            s.unbonding.retain(|t| t.amount_uqtn != 0);
+            s.slash_cooling(source, cooling)?;
         }
-        a.project_stake()
+        if !unbond {
+            a.clamp_vesting_after_slash()?;
+        }
+        Ok(())
     }
 
     fn edit_edge(
@@ -123,10 +125,7 @@ impl G0Header {
         moving: bool,
     ) -> Result<Vec<StakeLot>, String> {
         let validator = target.account_id;
-        let to = target
-            .stake_sheet
-            .as_mut()
-            .ok_or("missing target stake sheet")?;
+        let to = target.ensure_stake(self);
         let key = StakeKey::Delegation(owner, validator);
         let mut stake = match rows.get(&key) {
             Some(StakeRow::Delegation { stake, .. }) => stake.clone(),
@@ -147,7 +146,7 @@ impl G0Header {
             now,
         )?;
         if let Some(lot) = insert {
-            to.inbound_delegated_uqtn = add(to.inbound_delegated_uqtn, n)?;
+            to.inbound_delegated_urta = add(to.inbound_delegated_urta, n)?;
             to.inbound_warmup.apply(&lot.warmup, day, true)?;
             stake.lots.push(lot);
             stake.normalize(now)?;
@@ -165,7 +164,7 @@ impl G0Header {
             for lot in &removed {
                 to.inbound_warmup.apply(&lot.warmup, day, false)?;
             }
-            to.inbound_delegated_uqtn = sub(to.inbound_delegated_uqtn, n)?;
+            to.inbound_delegated_urta = sub(to.inbound_delegated_urta, n)?;
             if stake.lots.is_empty() {
                 rows.remove(&key);
             } else {
@@ -181,6 +180,7 @@ impl G0Header {
             Ok(removed)
         }
     }
+
     pub(crate) fn apply(
         &mut self,
         rows: &mut StakeRows<'_>,
@@ -192,15 +192,20 @@ impl G0Header {
         reserve: u64,
     ) -> Result<(), String> {
         use SystemPrimitivePayload::*;
-        let a = accounts.get_mut(&owner).ok_or("unknown staker")?;
-        let s = a.stake_sheet.as_mut().ok_or("missing stake sheet")?;
-        s.settle(self, s.weights(a.is_l2_signer)?)?;
         match *action {
-            BondStake { amount_uqtn: n } | BondL2SignerStake { amount_uqtn: n } => {
-                a.liquid_uqtn = sub(a.liquid_uqtn, n)?;
-                self.bond(rows, a, n, matches!(action, BondL2SignerStake { .. }), now)?;
+            BondStake { amount_urta: n } | BondL2SignerStake { amount_urta: n } => {
+                let a = accounts.get_mut(&owner).ok_or("unknown staker")?;
+                a.liquid_urta = sub(a.liquid_urta, n)?;
+                self.bond(
+                    rows,
+                    a,
+                    n,
+                    matches!(action, BondL2SignerStake { .. }),
+                    now,
+                )?;
             }
-            InitiateUnbond { amount_uqtn: n } | InitiateL2Unbond { amount_uqtn: n } => {
+            InitiateUnbond { amount_urta: n } | InitiateL2Unbond { amount_urta: n } => {
+                let a = accounts.get_mut(&owner).ok_or("unknown staker")?;
                 self.remove_self(
                     rows,
                     a,
@@ -212,17 +217,25 @@ impl G0Header {
                 )?;
             }
             ClaimUnbonded => {
+                let a = accounts.get_mut(&owner).ok_or("unknown staker")?;
+                let s = a.stake.as_mut().ok_or("no unbonding balance to claim")?;
+                let cur_w = s.weights()?;
+                s.settle(self, cur_w)?;
                 let amount = s.claim(now, reserve)?;
-                a.liquid_uqtn = add(a.liquid_uqtn, amount)?;
-                a.project_stake()?;
+                a.liquid_urta = add(a.liquid_urta, amount)?;
             }
             DelegateStake {
                 validator_account: v,
-                amount_uqtn: n,
+                amount_urta: n,
             } => {
-                a.liquid_uqtn = sub(a.liquid_uqtn, n)?;
-                s.outbound_delegated_uqtn = add(s.outbound_delegated_uqtn, n)?;
-                a.project_stake()?;
+                {
+                    let a = accounts.get_mut(&owner).ok_or("unknown staker")?;
+                    a.liquid_urta = sub(a.liquid_urta, n)?;
+                    let s = a.ensure_stake(self);
+                    let cur_w = s.weights()?;
+                    s.settle(self, cur_w)?;
+                    s.outbound_delegated_urta = add(s.outbound_delegated_urta, n)?;
+                }
                 let warmup = WarmupRing16 {
                     slots: vec![(now.day()?, n)],
                 };
@@ -235,7 +248,7 @@ impl G0Header {
                     n,
                     now,
                     Some(StakeLot {
-                        amount_uqtn: n,
+                        amount_urta: n,
                         warmup,
                         previous: None,
                     }),
@@ -245,11 +258,11 @@ impl G0Header {
             }
             UndelegateStake {
                 validator_account: v,
-                amount_uqtn: n,
+                amount_urta: n,
             }
             | RedelegateStake {
                 validator_account: v,
-                amount_uqtn: n,
+                amount_urta: n,
                 ..
             } => {
                 let moving = matches!(action, RedelegateStake { .. });
@@ -267,7 +280,7 @@ impl G0Header {
                     let to = accounts.get_mut(&next).ok_or("missing new validator")?;
                     let (until_height, until_unix_ms) = now.deadline(false)?;
                     let mut lot = removed.into_iter().next().ok_or("empty redelegation")?;
-                    if lot.amount_uqtn != n {
+                    if lot.amount_urta != n {
                         return Err("inconsistent unlocked lot".into());
                     }
                     lot.previous = Some(Liability {
@@ -280,42 +293,38 @@ impl G0Header {
                     dirty.accounts.insert(next);
                 } else {
                     let a = accounts.get_mut(&owner).ok_or("missing delegator")?;
-                    let s = a.stake_sheet.as_mut().ok_or("missing stake sheet")?;
-                    s.outbound_delegated_uqtn = sub(s.outbound_delegated_uqtn, n)?;
+                    let s = a.stake.as_mut().ok_or("missing stake sheet")?;
+                    let cur_w = s.weights()?;
+                    s.settle(self, cur_w)?;
+                    s.outbound_delegated_urta = sub(s.outbound_delegated_urta, n)?;
                     for lot in removed {
-                        self.adjust_global(rows, now, lot.amount_uqtn, &lot.warmup, false)?;
+                        self.adjust_global(rows, now, lot.amount_urta, &lot.warmup, false)?;
                         s.queue(
                             UnbondSource::Delegated { validator: v },
-                            lot.amount_uqtn,
+                            lot.amount_urta,
                             now,
                             lot.previous,
                         )?;
                     }
-                    a.project_stake()?;
                 }
             }
-            _ => return Err("invalid G0 action".into()),
+            _ => return Err("invalid stake action".into()),
         }
         Ok(())
     }
 }
+
 impl AccountState {
     pub(crate) fn apply_slash(
         &mut self,
-        header: Option<&mut G0Header>,
+        header: &mut StakeHeader,
         rows: &mut StakeRows<'_>,
         now: StakeTime,
         l2: bool,
         active: u64,
         cooling: u64,
     ) -> Result<(), String> {
-        if let Some(h) = header {
-            h.remove_self(rows, self, l2, active, cooling, false, now)
-        } else {
-            self.locked_bond_uqtn = sub(self.locked_bond_uqtn, active)?;
-            self.unbonding_uqtn = sub(self.unbonding_uqtn, cooling)?;
-            Ok(())
-        }
+        header.remove_self(rows, self, l2, active, cooling, false, now)
     }
 }
 
@@ -327,11 +336,15 @@ impl Chain {
         id: AccountId,
         bond: u64,
         slash: u64,
+        journaled: bool,
         mut dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
-        let Some(mut h) = self.staking_rewards.g0.clone() else {
+        if bond == 0 && slash == 0 {
             return Ok(());
-        };
+        }
+        let mut h = self.staking_rewards.header.clone();
+        let mut v_carry = self.staking_rewards.validator_carry_urta;
+        let mut s_carry = self.staking_rewards.signer_carry_urta;
         let mut account = self.accounts.get(&id).ok_or("unknown stake owner")?.clone();
         let now = StakeTime {
             height: self.height,
@@ -339,11 +352,12 @@ impl Chain {
             clocked: self.genesis_unix_ms != 0,
         };
         let mut rows = OverlayMap::new(&self.stake_rows);
-        let role = account.is_l2_signer;
         let old = account
-            .stake_sheet
-            .get_or_insert_with(Default::default)
-            .weights(role)?;
+            .stake
+            .as_ref()
+            .map(|s| s.weights())
+            .transpose()?
+            .unwrap_or([0, 0]);
         if bond != 0 {
             h.bond(&mut rows, &mut account, bond, false, now)?;
         }
@@ -363,19 +377,26 @@ impl Chain {
                 now,
             )?;
         }
-        account.project_stake()?;
-        let sheet = account.stake_sheet.as_mut().unwrap();
-        let new = sheet.weights(role)?;
+        let new = account
+            .stake
+            .as_ref()
+            .map(|s| s.weights())
+            .transpose()?
+            .unwrap_or([0, 0]);
         if old != new {
-            let pending = sheet.pending_system.get_or_insert(PendingSystemStake {
-                parent_l1: old[0],
-                new_bond: 0,
-            });
-            // Slashing takes the newest active principal first.
-            pending.new_bond = add(pending.new_bond, bond)?.saturating_sub(slash);
-            // Keep the unsealed gateway snapshot internally consistent. The
-            // execution overlay restores the parent denominator before indexing.
+            if journaled {
+                let sheet = account.ensure_stake(&h);
+                let pending = sheet.pending_system.get_or_insert(PendingSystemStake {
+                    parent_l1: old[0],
+                    new_bond: 0,
+                });
+                // Slashing takes the newest active principal first.
+                pending.new_bond = add(pending.new_bond, bond)?.saturating_sub(slash);
+            }
             h.reweight(old, new)?;
+        }
+        if !journaled {
+            h.collapse_account_if_empty(&mut account, &mut v_carry, &mut s_carry)?;
         }
         let delta = rows.detach();
         if let Some(d) = dirty.as_mut() {
@@ -384,12 +405,167 @@ impl Chain {
         }
         delta.apply(&mut self.stake_rows);
         *self.accounts.get_mut(&id).unwrap() = account;
-        self.staking_rewards.g0 = Some(h);
+        self.staking_rewards.header = h;
+        self.staking_rewards.validator_carry_urta = v_carry;
+        self.staking_rewards.signer_carry_urta = s_carry;
         Ok(())
     }
+
+    /// Credits initial L2 signer bond directly during genesis/bootstrap (`finalized_chain.is_empty()`,
+    /// unjournaled), maintaining total supply conservation and synchronizing active committee reward weight.
+    pub fn seed_genesis_l2_signer_bond(
+        &mut self,
+        id: AccountId,
+        add_l2_bond_urta: u64,
+    ) -> Result<(), String> {
+        if !self.finalized_chain.is_empty() {
+            return Err(
+                "seed_genesis_l2_signer_bond is only valid before blocks finalize".into(),
+            );
+        }
+        id.ensure_registrable().map_err(|e| e.to_string())?;
+        if add_l2_bond_urta == 0 {
+            return Ok(());
+        }
+        let new_supply = self
+            .total_liquid_and_locked_supply_urta
+            .checked_add(add_l2_bond_urta)
+            .ok_or("total supply overflow")?;
+        let active_l2 =
+            is_active_committee_signer(id, &self.committee_epochs, &self.l2_signers);
+        let mut h = self.staking_rewards.header.clone();
+        let mut account = self.accounts.get(&id).ok_or("unknown account")?.clone();
+        let old = account
+            .stake
+            .as_ref()
+            .map(|s| s.weights())
+            .transpose()?
+            .unwrap_or([0, 0]);
+        let s = account.ensure_stake(&h);
+        s.l2_signer_bond_urta = add(s.l2_signer_bond_urta, add_l2_bond_urta)?;
+        s.l2_reward_active = active_l2;
+        let new = s.weights()?;
+        if old != new {
+            h.reweight(old, new)?;
+        }
+        *self.accounts.get_mut(&id).unwrap() = account;
+        self.staking_rewards.header = h;
+        self.total_liquid_and_locked_supply_urta = new_supply;
+        Ok(())
+    }
+
+    /// Reclassifies up to `amount_urta` of an account's genesis L1 self-bond into L2 signer bond
+    /// before blocks finalize (leaving total supply invariant).
+    pub fn move_genesis_l1_bond_to_l2_signer(
+        &mut self,
+        id: AccountId,
+        amount_urta: u64,
+    ) -> Result<(), String> {
+        if !self.finalized_chain.is_empty() {
+            return Err(
+                "move_genesis_l1_bond_to_l2_signer is only valid before blocks finalize".into(),
+            );
+        }
+        if amount_urta == 0 {
+            return Ok(());
+        }
+        let now = StakeTime {
+            height: self.height,
+            timestamp_ms: self.last_block_timestamp_ms,
+            clocked: self.genesis_unix_ms != 0,
+        };
+        let active_l2 =
+            is_active_committee_signer(id, &self.committee_epochs, &self.l2_signers);
+        let mut h = self.staking_rewards.header.clone();
+        let mut account = self.accounts.get(&id).ok_or("unknown account")?.clone();
+        let old = account
+            .stake
+            .as_ref()
+            .map(|s| s.weights())
+            .transpose()?
+            .unwrap_or([0, 0]);
+        let s = account.stake.as_mut().ok_or("missing genesis L1 bond")?;
+        let dates = s.l1_self_warmup.withdraw(amount_urta, now.day()?)?;
+        s.l1_self_bond_urta = sub(s.l1_self_bond_urta, amount_urta)?;
+        let mut rows = OverlayMap::new(&self.stake_rows);
+        h.adjust_global(&mut rows, now, amount_urta, &dates, false)?;
+        s.l2_signer_bond_urta = add(s.l2_signer_bond_urta, amount_urta)?;
+        s.l2_reward_active = active_l2;
+        if let Some(p) = &mut s.pending_system {
+            p.new_bond = p.new_bond.saturating_sub(amount_urta);
+            if p.new_bond == 0
+                && p.parent_l1 == add(s.l1_self_bond_urta, s.outbound_delegated_urta)?
+            {
+                s.pending_system = None;
+            }
+        }
+        let new = s.weights()?;
+        if old != new {
+            h.reweight(old, new)?;
+        }
+        rows.detach().apply(&mut self.stake_rows);
+        *self.accounts.get_mut(&id).unwrap() = account;
+        self.staking_rewards.header = h;
+        Ok(())
+    }
+
+    /// Clears `pending_system_ops` and any provisional `pending_system` stake markers when sealing
+    /// an initial `height == 0` genesis state in-memory, and synchronizes `l2_reward_active` with
+    /// `(self.committee_epochs, self.l2_signers)`.
+    pub fn clear_genesis_system_ops(&mut self) {
+        self.pending_system_ops.clear();
+        let ids: Vec<AccountId> = self
+            .accounts
+            .keys()
+            .copied()
+            .filter(|id| !id.is_system_reserved())
+            .collect();
+        for id in ids {
+            let expected_active =
+                is_active_committee_signer(id, &self.committee_epochs, &self.l2_signers);
+            let needs_edit = self.accounts.get(&id).is_some_and(|a| {
+                a.l2_reward_active() != expected_active
+                    || a.stake.as_ref().is_some_and(|s| s.pending_system.is_some())
+            });
+            if !needs_edit {
+                continue;
+            }
+            if let Some(mut a) = self.accounts.get_mut(&id) {
+                let mut old = a
+                    .stake
+                    .as_ref()
+                    .and_then(|s| s.weights().ok())
+                    .unwrap_or([0, 0]);
+                if let Some(s) = a.stake.as_mut() {
+                    if let Some(_p) = s.pending_system.take() {
+                        // In `system_stake_change(..., journaled: true)`, `header` was ALREADY
+                        // reweighted to `s.weights()`, so clearing `pending_system` does not
+                        // change `header.validator.weight`.
+                    }
+                }
+                if a.l2_reward_active() != expected_active {
+                    let s = a.ensure_stake(&self.staking_rewards.header);
+                    let _ = s.settle(&self.staking_rewards.header, old);
+                    s.l2_reward_active = expected_active;
+                    let new = s.weights().unwrap_or([0, 0]);
+                    if old != new {
+                        let _ = self.staking_rewards.header.reweight(old, new);
+                        old = new;
+                    }
+                }
+                let _ = old;
+                let _ = self.staking_rewards.header.collapse_account_if_empty(
+                    &mut a,
+                    &mut self.staking_rewards.validator_carry_urta,
+                    &mut self.staking_rewards.signer_carry_urta,
+                );
+            }
+        }
+    }
+
     pub(crate) fn stage_system_stake(
         &self,
-        h: &mut G0Header,
+        h: &mut StakeHeader,
         accounts: &mut Accounts<'_>,
         dirty: &mut BTreeSet<AccountId>,
         timestamp_ms: u64,
@@ -421,14 +597,14 @@ impl Chain {
         for id in ids {
             let Some(pending) = accounts
                 .get(&id)
-                .and_then(|a| a.stake_sheet.as_ref()?.pending_system)
+                .and_then(|a| a.stake.as_ref()?.pending_system)
             else {
                 continue;
             };
-            let sheet = accounts.get_mut(&id).unwrap().stake_sheet.as_mut().unwrap();
+            let sheet = accounts.get_mut(&id).unwrap().stake.as_mut().unwrap();
             sheet.pending_system = None;
             h.validator
-                .change(sheet.weights(false)?[0], pending.parent_l1)?;
+                .change(sheet.weights()?[0], pending.parent_l1)?;
             if pending.new_bond != 0 && day != parent_day {
                 let provisional = WarmupRing16 {
                     slots: vec![(parent_day, pending.new_bond)],
@@ -458,13 +634,6 @@ impl Chain {
     }
 
     pub fn delegations_for(&self, id: AccountId) -> Result<Vec<(AccountId, u64)>, String> {
-        if self.staking_rewards.g0.is_none() {
-            return Ok(self
-                .delegations
-                .range((id, AccountId::MIN)..=(id, AccountId::MAX))
-                .map(|((_, v), &amount)| (*v, amount))
-                .collect());
-        }
         let day = gov_day(self.last_block_timestamp_ms)?;
         self.stake_rows
             .range(

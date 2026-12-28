@@ -94,10 +94,10 @@ fn setup() -> (
         .map(|n| User::fund(&mut c, n))
         .collect::<Vec<_>>();
     let ra = users[0].0;
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     let reveal = crate::chain_kernel::derive_randao_step(&[11; 32], &c.chain_id, ra, 0).0;
     let commit = crate::chain_kernel::compute_randao_commit(&c.chain_id, ra, 0, &reveal);
-    c.accounts.get_mut(&ra).unwrap().randao_commit = commit.into();
+    c.accounts.get_mut(&ra).unwrap().set_randao_commit(commit);
     c.beacon_window_blocks = 0;
     c.beacon_window_slots = 0;
     c.genesis_unix_ms = NOW * 1000;
@@ -372,7 +372,7 @@ fn csr(names: &[Vec<u8>], cn: &str) -> Vec<u8> {
 /// Optional isolated export of the real queued TBS bytes. Only this test
 /// harness holds the fixture CA keys. No production or devnet key files.
 fn export_fixture(issuer: &DistinguishedName, name: &str, tbs: &[u8]) {
-    let Some(out) = std::env::var_os("QTN_Q3_CERT_DIR") else {
+    let Some(out) = std::env::var_os("RTA_Q3_CERT_DIR") else {
         return;
     };
     let dir = std::path::Path::new(&out);

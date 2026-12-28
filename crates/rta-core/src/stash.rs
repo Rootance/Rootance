@@ -1,5 +1,5 @@
 //! V3 Pre-Signature Bundle Manifest (`PreSigBundleManifestV3`), Exact FIPS 204 Uniform Mask
-//! Sampling, and `Poseidon2KoalaBear`-Bound Nonce Shares (`QTN-REFACTOR-TSS-V3` §4.1 & §5).
+//! Sampling, and `Poseidon2KoalaBear`-Bound Nonce Shares (`RTA-REFACTOR-TSS-V3` §4.1 & §5).
 //!
 //! Single-process trusted nonce dealers and ring-Pedersen nonce blinders have been physically removed.
 //!
@@ -47,17 +47,17 @@ use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, VecDeque};
 use zeroize::Zeroize;
 
-/// Default V3 pre-signature bundle slot count (`QTN-REFACTOR-TSS-V3` §2.2 & §5).
+/// Default V3 pre-signature bundle slot count (`RTA-REFACTOR-TSS-V3` §2.2 & §5).
 pub const PRESIG_BUNDLE_SLOTS_V3: usize = 16;
 
 /// Domain-separated FIPS 204 `ML-DSA-65` context string for freezing [`PreSigBundleManifestV3`].
-pub const PRESIG_MANIFEST_ATTEST_CTX: &[u8] = b"qtn-presig-manifest-v3";
+pub const PRESIG_MANIFEST_ATTEST_CTX: &[u8] = b"rta-presig-manifest-v3";
 
 /// Offline `w_0` pre-filtering margin (`0` — offline `w_0` pre-filtering is disabled to preserve
 /// exact NIST FIPS 204 HVZK boundary independence from secret $c s_2$; see module docs & `T03`).
 pub const OFFLINE_W0_EARLY_MARGIN: i32 = 0;
 
-/// Canonical RFC 8949 §4.2 CBOR Pre-Signature Bundle Manifest (`QTN-REFACTOR-TSS-V3` §5).
+/// Canonical RFC 8949 §4.2 CBOR Pre-Signature Bundle Manifest (`RTA-REFACTOR-TSS-V3` §5).
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PreSigBundleManifestV3 {
     #[cbor(key = 1)]
@@ -84,7 +84,7 @@ impl PreSigBundleManifestV3 {
     /// Canonical freeze digest signed by each offline ceremony participant (`Z06`).
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-PRESIG-MANIFEST-FREEZE-V3|");
+        h.update(b"RTA-PRESIG-MANIFEST-FREEZE-V3|");
         h.update([self.key_slot]);
         h.update(self.exec_epoch.to_be_bytes());
         h.update(self.bundle_id.to_be_bytes());

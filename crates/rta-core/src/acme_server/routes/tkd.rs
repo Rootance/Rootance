@@ -170,7 +170,7 @@ pub(in crate::acme_server) fn derive(
                     .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
                     .is_some_and(|key| st.chain.tkd_masters.contains_key(&key)) =>
             {
-                send_acme_problem(stream, &mut st, 409, "urn:qtn:error:simplexOrderRequired", "Submit SignedPasskeyTx(DeriveTkdByKey) to POST /pki/tkd/derive on the Simplex gateway. Standalone derivation accepts ACME JWS for K0 only.");
+                send_acme_problem(stream, &mut st, 409, "urn:rta:error:simplexOrderRequired", "Submit SignedPasskeyTx(DeriveTkdByKey) to POST /pki/tkd/derive on the Simplex gateway. Standalone derivation accepts ACME JWS for K0 only.");
                 return;
             }
             Ok(keyed) => {
@@ -362,7 +362,7 @@ pub(in crate::acme_server) fn derive(
                             stream,
                             &mut st,
                             409,
-                            "urn:qtn:error:simplexOrderRequired",
+                            "urn:rta:error:simplexOrderRequired",
                             "Application extraction requires a signed Simplex order",
                         );
                         return;
@@ -838,7 +838,7 @@ fn compute_tkd_http_fingerprint(
 ) -> [u8; 32] {
     use sha3::Digest;
     let mut h = sha3::Sha3_256::new();
-    h.update(b"QTN-TKD-HTTP-FINGERPRINT-V1|");
+    h.update(b"RTA-TKD-HTTP-FINGERPRINT-V1|");
     h.update(account_id.as_bytes());
     h.update((scope.len() as u64).to_le_bytes());
     h.update(scope.as_bytes());
@@ -862,7 +862,7 @@ fn compute_tkd_http_fingerprint(
 fn compute_tkd_http_request_id_from_key(account_id: AccountId, idem_key: &str) -> String {
     use sha3::Digest;
     let mut h = sha3::Sha3_256::new();
-    h.update(b"QTN-TKD-HTTP-IDEMKEY-V1|");
+    h.update(b"RTA-TKD-HTTP-IDEMKEY-V1|");
     h.update(account_id.as_bytes());
     h.update((idem_key.len() as u64).to_le_bytes());
     h.update(idem_key.as_bytes());

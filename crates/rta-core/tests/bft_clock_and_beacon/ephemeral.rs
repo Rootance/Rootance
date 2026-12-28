@@ -21,11 +21,11 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     let (l2_seeds, l2_auth_pks) = setup_2_of_4_l2_committee(&mut chain, &mut rng);
 
     let (val1, _, _) =
-        register_pq_account(&mut chain, &mut rng, "val1", 1_000 * MICRO_QTN, 0);
+        register_pq_account(&mut chain, &mut rng, "val1", 1_000 * MICRO_RTA, 0);
     let (val2, _, _) =
-        register_pq_account(&mut chain, &mut rng, "val2", 1_000 * MICRO_QTN, 0);
+        register_pq_account(&mut chain, &mut rng, "val2", 1_000 * MICRO_RTA, 0);
     let (val3, _, _) =
-        register_pq_account(&mut chain, &mut rng, "val3", 1_000 * MICRO_QTN, 0);
+        register_pq_account(&mut chain, &mut rng, "val3", 1_000 * MICRO_RTA, 0);
     let mut l1_roster: std::collections::BTreeSet<AccountId> = [val1, val2, val3].into_iter().collect();
     // 7-validator roster -> f = 2, K = f + 1 = 3 commitments per round.
     for extra in 4..=7u128 {
@@ -33,7 +33,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     }
     chain.beacon_l1_validators = l1_roster;
     assert_eq!(chain.max_beacon_seed_contributors(), 3);
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
 
     // Advance height 1 baseline so pre-batch snapshot has genesis state.
     chain.last_block_timestamp_ms = genesis_ms + 2_000;
@@ -213,7 +213,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     let d3 = r3_bad.signing_digest(&chain.chain_id);
     let (_, sk3) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&3]);
     r3_bad.auth_sig = ByteBuf::from(
-        sk3.try_sign(&d3, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+        sk3.try_sign(&d3, b"RTA-BEACON-PKE-REVEAL-SIG-V1")
             .unwrap()
             .to_vec(),
     );
@@ -237,9 +237,9 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
     assert_eq!(bad_members, vec![3]);
 
     // 4. Settle round 1 on-chain via 1-round `SettleEphemeralBeaconRound`.
-    let val1_bond_before = chain.accounts[&val1].locked_bond_uqtn;
-    let val2_bond_before = chain.accounts[&val2].locked_bond_uqtn;
-    let val3_bond_before = chain.accounts[&val3].locked_bond_uqtn;
+    let val1_bond_before = chain.accounts[&val1].validator_bond();
+    let val2_bond_before = chain.accounts[&val2].validator_bond();
+    let val3_bond_before = chain.accounts[&val3].validator_bond();
     let settlement = |c: &Chain| SystemOp::SettleEphemeralBeaconRound {
         round: 1,
         height: c.next_block_height().unwrap(),
@@ -300,7 +300,7 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         chain.apply_system_op(op.clone()).unwrap_err(),
         "BEACON_EPHEMERAL_SEED_WITNESS_MISMATCH"
     );
-    assert_eq!(chain.accounts[&val1].locked_bond_uqtn, val1_bond_before);
+    assert_eq!(chain.accounts[&val1].validator_bond(), val1_bond_before);
     assert_eq!(chain.beacon_buffer.len(), 3);
     chain.beacon_buffer.insert((1, val1), commit);
     chain.apply_system_op(op).unwrap();
@@ -315,10 +315,10 @@ fn ephemeral_beacon_batch_1round_settle_zero_mp12_usage_slash_and_replay() {
         chain.threshold_accounting.master.used, 0,
         "ephemeral StrongBeacon settlement MUST consume 0 MP12 trapdoor derivations"
     );
-    assert_eq!(chain.accounts[&val1].locked_bond_uqtn, val1_bond_before);
-    assert_eq!(chain.accounts[&val2].locked_bond_uqtn, val2_bond_before);
+    assert_eq!(chain.accounts[&val1].validator_bond(), val1_bond_before);
+    assert_eq!(chain.accounts[&val2].validator_bond(), val2_bond_before);
     assert_eq!(
-        chain.accounts[&val3].locked_bond_uqtn,
+        chain.accounts[&val3].validator_bond(),
         val3_bond_before - val3_bond_before / 100
     );
     assert!(chain.beacon_buffer.is_empty());
@@ -481,10 +481,24 @@ fn ephemeral_batch_switch_prunes_superseded_batch_and_supports_rollback() {
         "BEACON_BATCH_SWITCH_TOO_EARLY"
     );
     let member = chain.committee_epochs[&rta_core::committee::ThresholdKeySlot::Tkd].members[&1];
-    let bond = chain.accounts[&member].locked_bond_uqtn;
-    chain.accounts.get_mut(&member).unwrap().locked_bond_uqtn = 0;
+    let bond = chain.accounts[&member].signer_bond();
+    chain
+        .accounts
+        .get_mut(&member)
+        .unwrap()
+        .stake
+        .as_mut()
+        .unwrap()
+        .l2_signer_bond_urta = 0;
     assert!(!chain.l2_committee_auth_pks().contains_key(&1));
-    chain.accounts.get_mut(&member).unwrap().locked_bond_uqtn = bond;
+    chain
+        .accounts
+        .get_mut(&member)
+        .unwrap()
+        .stake
+        .as_mut()
+        .unwrap()
+        .l2_signer_bond_urta = bond;
     let mut subset = batch2.clone();
     subset.manifest.member_share_roots.remove(&3);
     let op = SystemOp::RegisterBeaconPkBatch { batch: subset };

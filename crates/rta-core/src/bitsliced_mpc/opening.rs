@@ -175,7 +175,7 @@ where
         self.rng.fill(&mut my_seed);
         let commit_of = |node_id: NodeId, seed: &[u8]| -> [u8; 32] {
             let mut h = Sha3_256::new();
-            h.update(b"QTN-DZK-COIN-COM-V4|");
+            h.update(b"RTA-DZK-COIN-COM-V4|");
             h.update(domain_tag);
             h.update(context);
             h.update(node_id.to_be_bytes());
@@ -252,7 +252,7 @@ where
 
         let mut parsed_checks = vec![vec![0u128; check_count]; self.m_core];
         let mut joint = Sha3_256::new();
-        joint.update(b"QTN-DZK-COIN-OUT-V4|");
+        joint.update(b"RTA-DZK-COIN-OUT-V4|");
         joint.update(domain_tag);
         joint.update(context);
 
@@ -349,7 +349,7 @@ where
             my_seed0.zeroize();
             self.verify_broadcast_echo(b"PHASE12-DZK-COIN0", &reveals)?;
             let mut joint = Sha3_256::new();
-            joint.update(b"QTN-DZK-COIN-OUT-V4|");
+            joint.update(b"RTA-DZK-COIN-OUT-V4|");
             joint.update(b"PHASE12-DZK-COIN");
             joint.update(&ctx_buf);
             for (p_idx, rev) in reveals.iter().enumerate() {
@@ -357,7 +357,7 @@ where
                     return Err("INVALID_DZK_COIN0_REVEAL_LEN".into());
                 }
                 let mut ch = Sha3_256::new();
-                ch.update(b"QTN-DZK-PRECOM0-V4|");
+                ch.update(b"RTA-DZK-PRECOM0-V4|");
                 ch.update(self.roster[p_idx].to_be_bytes());
                 ch.update(rev);
                 let actual_com: [u8; 32] = ch.finalize().into();

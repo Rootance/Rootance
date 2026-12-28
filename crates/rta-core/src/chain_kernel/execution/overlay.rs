@@ -18,7 +18,6 @@ macro_rules! ledger_maps {
 ledger_maps! {
     'a;
     accounts: OverlayMap<'a, AccountId, AccountState>,
-    delegations: OverlayMap<'a, (AccountId, AccountId), u64>,
     smt: CertRegistryOverlay<'a>,
     cert_owners: OverlayMap<'a, Vec<u8>, AccountId>,
     identities: OverlayMap<'a, String, IdentityRegistration>,
@@ -32,7 +31,7 @@ ledger_maps! {
     l2_signers: OverlayMap<'a, AccountId, L2SignerRegistration>,
     committee_epochs: OverlayMap<'a, ThresholdKeySlot, CommitteeEpochState>,
     processed_fraud_proofs: OverlaySet<'a, (ThresholdKeySlot, u64, u32, AccountId)>,
-    rewards: RewardLedgerOverlay<'a>,
+    rewards: RewardLedgerOverlay,
     masters: OverlayMap<'a, Hash256, TkdMasterRecord>,
     stake: OverlayMap<'a, StakeKey, StakeRow>,
     apps: OverlayMap<'a, Hash256, crate::records::AppValue>,
@@ -234,10 +233,10 @@ impl LedgerMaps<'_> {
 pub(super) struct BlockAmounts {
     pub(super) gas_minted: u64,
     pub(super) gas_consumed: u64,
-    pub(super) gas_mint_burned_uqtn: u64,
+    pub(super) gas_mint_burned_urta: u64,
     pub(super) gas_refunded: u64,
-    pub(super) slashed_uqtn: u64,
-    pub(super) slash_burned_uqtn: u64,
+    pub(super) slashed_urta: u64,
+    pub(super) slash_burned_urta: u64,
 }
 
 pub(super) struct ExecutionOverlay<'a> {

@@ -31,10 +31,10 @@ impl Chain {
                 endpoint_hint,
             } => {
                 let acct = &staged.maps.accounts[&tx.sender];
-                if acct.signer_bond() < MIN_L2_SIGNER_BOND_UQTN {
+                if acct.signer_bond() < MIN_L2_SIGNER_BOND_URTA {
                     return Err(format!(
-                        "L2_SIGNER_BOND_REQUIRED: need >= {} uQTN signer bond, have {}",
-                        MIN_L2_SIGNER_BOND_UQTN,
+                        "L2_SIGNER_BOND_REQUIRED: need >= {} uRTA signer bond, have {}",
+                        MIN_L2_SIGNER_BOND_URTA,
                         acct.signer_bond()
                     ));
                 }
@@ -74,7 +74,7 @@ impl Chain {
                         .masters
                         .values()
                         .any(|m| Self::master_requires_authority(m, tx.sender))
-                        && (acct.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN
+                        && (acct.signer_bond() >= MIN_L2_SIGNER_BOND_URTA
                             || Self::handover_reserve(
                                 acct,
                                 true,
@@ -119,7 +119,7 @@ impl Chain {
                         .maps
                         .accounts
                         .get(&tx.sender)
-                        .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
+                        .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_URTA)
                 {
                     return Err(
                         "UNAUTHORIZED_ROTATION: caller is not an active member of this committee"
@@ -188,12 +188,12 @@ impl Chain {
                         .accounts
                         .get(&member_acct)
                         .ok_or("target L2 signer account missing")?;
-                    if acct.signer_bond() < MIN_L2_SIGNER_BOND_UQTN {
+                    if acct.signer_bond() < MIN_L2_SIGNER_BOND_URTA {
                         return Err(format!(
-                            "TARGET_L2_BOND_TOO_LOW: {} has {} < {} uQTN",
+                            "TARGET_L2_BOND_TOO_LOW: {} has {} < {} uRTA",
                             member_acct,
                             acct.signer_bond(),
-                            MIN_L2_SIGNER_BOND_UQTN
+                            MIN_L2_SIGNER_BOND_URTA
                         ));
                     }
                 }
@@ -242,7 +242,7 @@ impl Chain {
                         .maps
                         .accounts
                         .get(&tx.sender)
-                        .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
+                        .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_URTA)
                 {
                     return Err("UNAUTHORIZED_DEALER: sender does not own dealer_id".into());
                 }
@@ -306,9 +306,11 @@ impl Chain {
                     .l2_signers
                     .get(&tx.sender)
                     .is_none_or(|r| !r.active)
-                    || staged.maps.accounts.get(&tx.sender).is_none_or(|a| {
-                        !a.is_l2_signer || a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN
-                    })
+                    || staged
+                        .maps
+                        .accounts
+                        .get(&tx.sender)
+                        .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_URTA)
                 {
                     return Err("ineligible reshare receiver".into());
                 }
@@ -480,9 +482,11 @@ impl Chain {
                     .l2_signers
                     .get(&tx.sender)
                     .is_none_or(|r| !r.active)
-                    || staged.maps.accounts.get(&tx.sender).is_none_or(|a| {
-                        !a.is_l2_signer || a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN
-                    })
+                    || staged
+                        .maps
+                        .accounts
+                        .get(&tx.sender)
+                        .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_URTA)
                 {
                     return Err("ineligible reshare receiver".into());
                 }
@@ -569,7 +573,7 @@ impl Chain {
                             .maps
                             .accounts
                             .get(account)
-                            .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
+                            .is_none_or(|a| a.signer_bond() < MIN_L2_SIGNER_BOND_URTA)
                     {
                         return Err("candidate ineligible at activation".into());
                     }
@@ -666,12 +670,6 @@ impl Chain {
                         key_lock_until_height,
                     },
                 );
-                if let Some(acct) = staged.maps.accounts.get_mut(&tx.sender) {
-                    if let Some(h) = &staged.maps.rewards.g0 {
-                        acct.settle_stake_before_role_change(h)?;
-                    }
-                    acct.is_l2_signer = true;
-                }
             }
             SystemPrimitivePayload::ProposeCommitteeRotation {
                 consent,
@@ -789,7 +787,7 @@ impl Chain {
                 if !verified_complaint_replay.ok_or("missing complaint verdict")? {
                     let culprit_acct = tx.sender;
                     Self::slash_account_on_staged(
-                        staged.maps.rewards.g0.as_deref_mut(),
+                        &mut staged.maps.rewards.header,
                         &mut staged.maps.stake,
                         stake_time,
                         true,
@@ -798,8 +796,8 @@ impl Chain {
                         self.insurance_pool_account,
                         culprit_acct,
                         SLASH_BPS_COMPLAINT_FAULT,
-                        &mut staged.amounts.slashed_uqtn,
-                        &mut staged.amounts.slash_burned_uqtn,
+                        &mut staged.amounts.slashed_urta,
+                        &mut staged.amounts.slash_burned_urta,
                     )?;
                     tx_dirty.accounts.insert(culprit_acct);
                     tx_dirty.accounts.insert(self.insurance_pool_account);
@@ -929,10 +927,12 @@ impl Chain {
                         true,
                     )?;
                 }
+                let old_members: BTreeSet<AccountId> =
+                    state.members.values().copied().collect();
                 let next_members: BTreeSet<AccountId> =
                     session.target_members.values().copied().collect();
                 let lock_until = new_height.saturating_add(L2_SIGNER_UNBOND_COOLDOWN_BLOCKS);
-                for old_acct in state.members.values() {
+                for old_acct in &old_members {
                     if !next_members.contains(old_acct) {
                         if let Some(reg) = staged.maps.l2_signers.get_mut(old_acct) {
                             reg.key_lock_until_height = reg.key_lock_until_height.max(lock_until);
@@ -956,6 +956,23 @@ impl Chain {
                 state.threshold = session.target_threshold;
                 state.members = session.target_members;
                 state.share_commitments = session.new_share_commitments;
+
+                for member_acct in old_members.union(&next_members).copied() {
+                    let active = crate::stake::is_active_committee_signer(
+                        member_acct,
+                        &staged.maps.committee_epochs,
+                        &staged.maps.l2_signers,
+                    );
+                    if let Some(acct) = staged.maps.accounts.get_mut(&member_acct) {
+                        if acct.l2_reward_active() != active {
+                            acct.set_l2_reward_active_on_staged(
+                                &staged.maps.rewards.header,
+                                active,
+                            )?;
+                            tx_dirty.accounts.insert(member_acct);
+                        }
+                    }
+                }
             }
             _ => return Err("invalid rotation action".into()),
         }

@@ -53,7 +53,7 @@ pub struct OrgClaimOrderRef {
 
 pub fn claim_digest(record: &AppStateRecord) -> Result<ByteArray<32>, String> {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ORG-CLAIM-V1|");
+    h.update(b"RTA-ORG-CLAIM-V1|");
     h.update(encode(record)?);
     Ok(ByteArray::new(h.finalize().into()))
 }

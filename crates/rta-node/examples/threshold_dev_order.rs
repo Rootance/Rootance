@@ -32,12 +32,12 @@ fn main() {
         }
         _ => {}
     }
-    let seed = Zeroizing::new(std::env::var("QTN_E2E_EPHEMERAL_SEED").expect("e2e seed"));
+    let seed = Zeroizing::new(std::env::var("RTA_E2E_EPHEMERAL_SEED").expect("e2e seed"));
     let mut raw = Zeroizing::new([0u8; 32]);
     hex::decode_to_slice(seed.as_bytes(), raw.as_mut_slice()).unwrap();
     let index: usize = std::env::args().nth(1).unwrap().parse().unwrap();
     assert!(index < 4);
-    let id = "qtn-e2e-21";
+    let id = "rta-e2e-21";
     let genesis =
         GenesisTemplate::deterministic(id, 0x51AB_0050, 1_750_000_000_000, BTreeMap::new());
     let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&raw);
@@ -55,10 +55,10 @@ fn main() {
     };
     let mint = sign(
         1,
-        Tx::BurnQtnForGas {
+        Tx::BurnRtaForGas {
             recipient: account,
             gas_amount: 100,
-            max_burn_uqtn: 5_000_000,
+            max_burn_urta: 5_000_000,
         },
     );
     let mut rng = os_seeded_rng();
@@ -134,7 +134,7 @@ fn verify_proof() {
     let resp: ThresholdStatusResponse =
         WireFormat::Json.decode(j["status"].to_string().as_bytes()).unwrap();
     let pending = resp.kind == "pending";
-    let (height, decoded, _, pinned) = resp.verify(1, "qtn-e2e-21", &trust).unwrap();
+    let (height, decoded, _, pinned) = resp.verify(1, "rta-e2e-21", &trust).unwrap();
     assert!(pinned);
     match decoded {
         DecodedStateEntry::PendingSyscall(c) if pending => {
@@ -169,7 +169,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         account_id::AccountId,
         chain_kernel::{
             PasskeyCredential, Chain, ThresholdSyscallReceipt as Receipt,
-            MIN_L2_SIGNER_BOND_UQTN,
+            MIN_L2_SIGNER_BOND_URTA,
         },
         committee::{
             compute_tkd_share_commitment, tkd_share_to_vault_bytes, CommitteeEpochState,
@@ -210,7 +210,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         time::{Duration, Instant},
     };
 
-    const LIVE_CHAIN: &str = "qtn-e2e-live-l2-21";
+    const LIVE_CHAIN: &str = "rta-e2e-live-l2-21";
     type Pk = ByteArray<1952>;
 
     struct GuardedChild(Child);
@@ -238,8 +238,8 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
-                add_liquid_uqtn: 10_000_000,
+                add_bond_urta: MIN_L2_SIGNER_BOND_URTA,
+                add_liquid_urta: 10_000_000,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "holder".into(),
@@ -280,7 +280,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         } else if idx == 1 {
             val1_acct = acct;
         }
-        chain.accounts.get_mut(&acct).unwrap().randao_commit = ByteArray::new(
+        chain.accounts.get_mut(&acct).unwrap().set_randao_commit(
             rta_node::genesis::initial_validator_randao_commit(LIVE_CHAIN, acct, k),
         );
         val_map.insert(k.public_key(), k);
@@ -316,7 +316,9 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             };
             let k = Key::from_seed_bytes(*data.auth_sk_seed);
             let a = reg_acct(&mut chain, &k);
-            chain.accounts.get_mut(&a).unwrap().is_l2_signer = true;
+            chain
+                .move_genesis_l1_bond_to_l2_signer(a, MIN_L2_SIGNER_BOND_URTA)
+                .unwrap();
             chain.l2_signers.insert(
                 a,
                 L2SignerRegistration {
@@ -417,7 +419,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         target.challenge.as_slice(),
         &mut rng,
     );
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
     let now_ms = rta_core::clock::monotonic_unix_now_ms();
     chain.genesis_unix_ms = now_ms;
     chain.last_block_timestamp_ms = now_ms;
@@ -501,7 +503,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
                 .arg(&genesis_path)
                 .arg("--data-dir")
                 .arg(dir.join(format!("v{i}")))
-                .env("QTN_VALIDATOR_SEED", hex::encode(v.seed_bytes()))
+                .env("RTA_VALIDATOR_SEED", hex::encode(v.seed_bytes()))
                 .env("RAYON_NUM_THREADS", "1")
                 .env("TOKIO_WORKER_THREADS", "2")
                 .stdout(Stdio::null())
@@ -789,7 +791,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
 
     // 0. Pre-fund Gas for `caller`, `val0_acct` (honest L1 seed), and `val1_acct` (garbage L1 seed)
     // and submit StrongBeacon Round 1 seed commitments BEFORE starting `call_id = 1`'s 30-block
-    // `ATTEMPT_TTL` clock (`R2-TB-02`: only certified L1 validators with >= 10 QTN bond may submit
+    // `ATTEMPT_TTL` clock (`R2-TB-02`: only certified L1 validators with >= 10 RTA bond may submit
     // `SubmitBeaconSeed`, at 50 Gas (`GAS_COST_BEACON_SEED`) on the user-tx path).
     let sk = ml_dsa_65::PrivateKey::try_from_bytes(*wallet.raw_sk_bytes()).unwrap();
     let sign_tx = |n, payload| {
@@ -798,7 +800,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let val1_bond_before: u64 = serde_json::from_slice::<serde_json::Value>(
         &http_call(&rpc[0], &format!("/rpc/account/{val1_acct}"), &[]).unwrap(),
     )
-    .unwrap()["locked_bond_uqtn"]
+    .unwrap()["l1_self_bond_urta"]
         .as_u64()
         .unwrap();
     let r1_scope = TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(LIVE_CHAIN);
@@ -815,10 +817,10 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         "/chain/tx",
         &cbor2::to_canonical_vec(&sign_tx(
             1,
-            Tx::BurnQtnForGas {
+            Tx::BurnRtaForGas {
                 recipient: caller,
                 gas_amount: 100,
-                max_burn_uqtn: 5_000_000,
+                max_burn_urta: 5_000_000,
             },
         ))
         .unwrap(),
@@ -830,10 +832,10 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             val0_acct,
             "holder",
             1,
-            Tx::BurnQtnForGas {
+            Tx::BurnRtaForGas {
                 recipient: val0_acct,
                 gas_amount: 60,
-                max_burn_uqtn: 5_000_000,
+                max_burn_urta: 5_000_000,
             },
             Some(&val0_sk),
             None,
@@ -847,10 +849,10 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
             val1_acct,
             "holder",
             1,
-            Tx::BurnQtnForGas {
+            Tx::BurnRtaForGas {
                 recipient: val1_acct,
                 gas_amount: 60,
-                max_burn_uqtn: 5_000_000,
+                max_burn_urta: 5_000_000,
             },
             Some(&val1_sk),
             None,
@@ -1411,7 +1413,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let val1_bond_after: u64 = serde_json::from_slice::<serde_json::Value>(
         &http_call(&rpc[0], &format!("/rpc/account/{val1_acct}"), &[]).unwrap(),
     )
-    .unwrap()["locked_bond_uqtn"]
+    .unwrap()["l1_self_bond_urta"]
         .as_u64()
         .unwrap();
     assert_eq!(

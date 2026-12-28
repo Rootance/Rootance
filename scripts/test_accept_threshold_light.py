@@ -49,8 +49,8 @@ class LightAcceptanceTests(unittest.TestCase):
             binary = light.build_example({"name": "build"})
             self.assertEqual(run.call_args.args[2:], (1200, 3072))
             for name in light.CASES:
-                run.return_value = ("QTN PARAMETER CHECKS: ALL CHECKS PASSED" if name == "parameters"
-                                    else f"done\nQTN-LIGHT-PASS {name}")
+                run.return_value = ("RTA PARAMETER CHECKS: ALL CHECKS PASSED" if name == "parameters"
+                                    else f"done\nRTA-LIGHT-PASS {name}")
                 light.run_case({"name": name}, binary)
                 self.assertEqual(run.call_args.args[2:], (light.case_timeout(name), 768))
                 self.assertLessEqual(light.case_timeout(name), 900)
@@ -135,9 +135,9 @@ class LightAcceptanceTests(unittest.TestCase):
                 self.assertEqual(row["peak_sampled_mib"], light.BUILD_MIB + 5)
 
     def test_no_operator_environment(self):
-        with patch.dict(os.environ, QTN_SIGNER_PASSPHRASE="ignored", RAYON_NUM_THREADS="32"):
+        with patch.dict(os.environ, RTA_SIGNER_PASSPHRASE="ignored", RAYON_NUM_THREADS="32"):
             env = light.restricted_env()
-        self.assertNotIn("QTN_SIGNER_PASSPHRASE", env)
+        self.assertNotIn("RTA_SIGNER_PASSPHRASE", env)
         self.assertEqual(env["RAYON_NUM_THREADS"], "1")
 
     def test_lock_preserves_active_report(self):
@@ -156,7 +156,7 @@ class LightAcceptanceTests(unittest.TestCase):
         self.assertEqual(json.loads(self.report.read_text())["status"], "failed")
 
     def test_missing_or_wrong_case_cannot_pass(self):
-        for output in ["", "not finished", "done\nQTN-LIGHT-PASS sign"]:
+        for output in ["", "not finished", "done\nRTA-LIGHT-PASS sign"]:
             with patch.object(light, "run_phase", return_value=output):
                 with self.assertRaisesRegex(RuntimeError, "completion marker"):
                     light.run_case(dict(name="pair"), "example")

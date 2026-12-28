@@ -55,6 +55,33 @@ pub struct PendingAccountRecovery {
     pub recovery_id: ByteArray<32>,
 }
 
+/// Optional on-demand guardian & recovery state attached to [`AccountState`].
+/// Collapses back to `None` whenever all fields are empty/zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
+pub struct AccountRecoveryState {
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_account: Option<AccountId>,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guardian_policy_ref: Option<GuardianPolicyRef>,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_recovery: Option<Box<PendingAccountRecovery>>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub recovery_frozen_until_unix_ms: u64,
+}
+
+impl AccountRecoveryState {
+    pub fn is_empty(&self) -> bool {
+        self.guardian_account.is_none()
+            && self.guardian_policy_ref.is_none()
+            && self.pending_recovery.is_none()
+            && self.recovery_frozen_until_unix_ms == 0
+    }
+}
+
 impl GuardianPolicyRef {
     pub(crate) fn policy<'r>(
         &self,
@@ -138,10 +165,10 @@ impl RecoveryRequest {
             || self.target == tx.sender
             || target.account_id != self.target
             || target.key_epoch != self.target_key_epoch
-            || target.guardian_account != self.guardian_account
-            || target.guardian_policy_ref != self.policy_ref
-            || target.pending_recovery.is_some()
-            || now < target.recovery_frozen_until_unix_ms
+            || target.guardian_account() != self.guardian_account
+            || target.guardian_policy_ref() != self.policy_ref
+            || target.pending_recovery().is_some()
+            || now < target.recovery_frozen_until_unix_ms()
         {
             return Err("recovery unavailable or stale binding".into());
         }
@@ -193,36 +220,103 @@ impl RecoveryRequest {
 }
 
 impl AccountState {
+    pub fn guardian_account(&self) -> Option<AccountId> {
+        self.recovery.as_ref().and_then(|r| r.guardian_account)
+    }
+
+    pub fn guardian_policy_ref(&self) -> Option<GuardianPolicyRef> {
+        self.recovery.as_ref().and_then(|r| r.guardian_policy_ref)
+    }
+
+    pub fn pending_recovery(&self) -> Option<&PendingAccountRecovery> {
+        self.recovery
+            .as_ref()
+            .and_then(|r| r.pending_recovery.as_deref())
+    }
+
+    pub fn recovery_frozen_until_unix_ms(&self) -> u64 {
+        self.recovery
+            .as_ref()
+            .map_or(0, |r| r.recovery_frozen_until_unix_ms)
+    }
+
+    pub fn set_guardian_config(
+        &mut self,
+        guardian_account: Option<AccountId>,
+        guardian_policy_ref: Option<GuardianPolicyRef>,
+        clear_freeze: bool,
+    ) {
+        let mut rec = self.recovery.take().unwrap_or_default();
+        rec.guardian_account = guardian_account;
+        rec.guardian_policy_ref = guardian_policy_ref;
+        if clear_freeze {
+            rec.recovery_frozen_until_unix_ms = 0;
+        }
+        if !rec.is_empty() {
+            self.recovery = Some(rec);
+        }
+    }
+
+    pub fn set_pending_recovery(&mut self, pending: Box<PendingAccountRecovery>) {
+        let rec = self.recovery.get_or_insert_with(Default::default);
+        rec.pending_recovery = Some(pending);
+        rec.recovery_frozen_until_unix_ms = 0;
+    }
+
+    pub fn veto_pending_recovery(&mut self, frozen_until_unix_ms: u64) {
+        let mut rec = self.recovery.take().unwrap_or_default();
+        rec.pending_recovery = None;
+        rec.recovery_frozen_until_unix_ms = frozen_until_unix_ms;
+        if !rec.is_empty() {
+            self.recovery = Some(rec);
+        }
+    }
+
+    pub fn take_pending_recovery(&mut self) -> Option<Box<PendingAccountRecovery>> {
+        let mut rec = self.recovery.take()?;
+        let pending = rec.pending_recovery.take();
+        if !rec.is_empty() {
+            self.recovery = Some(rec);
+        }
+        pending
+    }
+
+    pub fn clear_pending_recovery(&mut self) {
+        let _ = self.take_pending_recovery();
+    }
+
     pub fn validate_recovery(&self, now: u64, q4: Option<Q4Schedule>) -> Result<(), String> {
-        if (self.guardian_policy_ref.is_some() && self.guardian_account.is_some())
-            || self
-                .guardian_account
-                .is_some_and(|a| a == self.account_id || a.is_system_reserved())
-            || self
-                .guardian_policy_ref
+        if self.recovery.as_ref().is_some_and(|r| r.is_empty()) {
+            return Err("non-canonical empty AccountRecoveryState".into());
+        }
+        let guardian_account = self.guardian_account();
+        let guardian_policy_ref = self.guardian_policy_ref();
+        let frozen_until = self.recovery_frozen_until_unix_ms();
+        let pending = self.pending_recovery();
+        if (guardian_policy_ref.is_some() && guardian_account.is_some())
+            || guardian_account.is_some_and(|a| a == self.account_id || a.is_system_reserved())
+            || guardian_policy_ref
                 .is_some_and(|r| r.expected_instance_id == 0 || r.expected_policy_seq == 0)
             || (q4.is_none()
-                && (self.guardian_policy_ref.is_some()
-                    || self.recovery_frozen_until_unix_ms != 0
-                    || self.pending_recovery.is_some()))
-            || self.recovery_frozen_until_unix_ms > now.saturating_add(RECOVERY_FREEZE_MS)
+                && (guardian_policy_ref.is_some() || frozen_until != 0 || pending.is_some()))
+            || frozen_until > now.saturating_add(RECOVERY_FREEZE_MS)
         {
             return Err("invalid guardian configuration".into());
         }
         for cred in self.credentials.values() {
             cred.check_rp(q4)?;
         }
-        if let Some(p) = self.pending_recovery.as_ref() {
+        if let Some(p) = pending {
             if p.target_key_epoch != self.key_epoch
-                || p.guardian_account != self.guardian_account
-                || p.policy_ref != self.guardian_policy_ref
+                || p.guardian_account != guardian_account
+                || p.policy_ref != guardian_policy_ref
                 || (p.policy_ref.is_none() && p.guardian_account != Some(p.proposer))
                 || p.proposer.is_system_reserved()
                 || p.proposer == self.account_id
                 || p.staged_at_unix_ms > now
                 || p.staged_at_unix_ms.checked_add(RECOVERY_DELAY_MS)
                     != Some(p.executable_after_unix_ms)
-                || self.recovery_frozen_until_unix_ms != 0
+                || frozen_until != 0
             {
                 return Err("invalid pending recovery".into());
             }
@@ -238,17 +332,17 @@ impl AccountState {
 
     pub(crate) fn bump_credential_epoch(&mut self) -> Result<(), String> {
         self.key_epoch = self.key_epoch.checked_add(1).ok_or("key_epoch overflow")?;
-        self.pending_recovery = None;
+        self.clear_pending_recovery();
         Ok(())
     }
+
     pub(crate) fn check_recovery_id(
         &self,
         id: ByteArray<32>,
         now: u64,
         execute: bool,
     ) -> Result<&PendingAccountRecovery, String> {
-        self.pending_recovery
-            .as_deref()
+        self.pending_recovery()
             .filter(|p| p.recovery_id == id && (now >= p.executable_after_unix_ms) == execute)
             .ok_or_else(|| "missing recovery or outside permitted window".into())
     }

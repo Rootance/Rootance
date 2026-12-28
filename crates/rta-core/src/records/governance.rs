@@ -17,10 +17,10 @@ pub const GOV_EXECUTION_WINDOW_MS: u64 = 7 * DAY_MS;
 fn is_false_ref(b: &bool) -> bool {
     !*b
 }
-pub const GOV_PROPOSAL_SCHEMA: [u8; 32] = *b"QTN-GOV-PROPOSAL-V1.............";
-pub const GOV_CONFIG_SCHEMA: [u8; 32] = *b"QTN-GOV-CONFIG-V1...............";
-pub const GOV_BALLOT_SCHEMA: [u8; 32] = *b"QTN-GOV-BALLOT-V1...............";
-pub const GOV_MEMBER_SCHEMA: [u8; 32] = *b"QTN-GOV-MEMBER-V1...............";
+pub const GOV_PROPOSAL_SCHEMA: [u8; 32] = *b"RTA-GOV-PROPOSAL-V1.............";
+pub const GOV_CONFIG_SCHEMA: [u8; 32] = *b"RTA-GOV-CONFIG-V1...............";
+pub const GOV_BALLOT_SCHEMA: [u8; 32] = *b"RTA-GOV-BALLOT-V1...............";
+pub const GOV_MEMBER_SCHEMA: [u8; 32] = *b"RTA-GOV-MEMBER-V1...............";
 pub const CONFIG_KEY: &[u8] = b"active";
 pub const GOV_VOTING: u8 = 1;
 pub const GOV_TIMELOCK: u8 = 3;
@@ -90,7 +90,7 @@ pub struct GovernanceModuleConfig {
     #[cbor(key = 4)]
     pub allowed_target_collections: Vec<CollectionRef>,
     #[cbor(key = 5)]
-    pub max_spend_per_proposal_uqtn: u64,
+    pub max_spend_per_proposal_urta: u64,
     #[cbor(key = 6)]
     pub proposer_guard: VerifyGuard,
     #[cbor(key = 7)]
@@ -120,7 +120,7 @@ pub struct GovernanceState {
     #[cbor(key = 3)]
     pub immutable_targets: Vec<CollectionRef>,
     #[cbor(key = 4)]
-    pub immutable_max_spend_uqtn: u64,
+    pub immutable_max_spend_urta: u64,
     #[cbor(key = 5)]
     pub minimum_delay_ms: u64,
     #[cbor(key = 6)]
@@ -195,7 +195,7 @@ pub enum GovernanceAction {
         #[cbor(key = 16)]
         recipient: AccountId,
         #[cbor(key = 17)]
-        amount_uqtn: u64,
+        amount_urta: u64,
         #[cbor(key = 1)]
         memo_digest: ByteArray<32>,
     },
@@ -477,11 +477,11 @@ pub struct ValidatorProposalSlot {
     #[cbor(key = 1)]
     pub choice: Option<VoteChoice>,
     #[cbor(key = 2)]
-    pub overridden_delegated_uqtn: u64,
+    pub overridden_delegated_urta: u64,
     #[cbor(key = 3)]
-    pub raw_unoverridden_uqtn: u64,
+    pub raw_unoverridden_urta: u64,
     #[cbor(key = 4)]
-    pub effective_counted_uqtn: u64,
+    pub effective_counted_urta: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum GovernanceBallot {
@@ -539,7 +539,7 @@ impl GovernanceState {
         Self {
             immutable_max_permissions_mask: config.permissions_mask,
             immutable_targets: config.allowed_target_collections.clone(),
-            immutable_max_spend_uqtn: config.max_spend_per_proposal_uqtn,
+            immutable_max_spend_urta: config.max_spend_per_proposal_urta,
             minimum_delay_ms: config.timelock_delay_ms,
             config,
             next_proposal_id: 1,
@@ -570,10 +570,10 @@ impl GovernanceState {
             & !(GOV_SIGNAL | GOV_RECORDS | GOV_POLICY | GOV_SPEND | GOV_ROTATE)
             != 0
             || c.permissions_mask & !self.immutable_max_permissions_mask != 0
-            || c.max_spend_per_proposal_uqtn > self.immutable_max_spend_uqtn
+            || c.max_spend_per_proposal_urta > self.immutable_max_spend_urta
             || c.timelock_delay_ms < self.minimum_delay_ms
             || (c.permissions_mask & GOV_SPEND != 0
-                && (c.timelock_delay_ms < 2 * DAY_MS || c.max_spend_per_proposal_uqtn == 0))
+                && (c.timelock_delay_ms < 2 * DAY_MS || c.max_spend_per_proposal_urta == 0))
             || !periods.contains(&c.voting_period_ms)
             || (c.permissions_mask & GOV_ROTATE != 0 && c.timelock_delay_ms < 3 * DAY_MS)
             || (c.allow_sealed_ballots && c.voting_period_ms < 600_000)
@@ -690,13 +690,13 @@ impl GovernanceState {
             AppUpdateGuard { .. } => GOV_POLICY,
             AccountTreasurySpend {
                 recipient,
-                amount_uqtn,
+                amount_urta,
                 ..
             } => {
                 if recipient.is_system_reserved()
                     || *recipient == owner.account()?
-                    || *amount_uqtn == 0
-                    || *amount_uqtn > c.max_spend_per_proposal_uqtn
+                    || *amount_urta == 0
+                    || *amount_urta > c.max_spend_per_proposal_urta
                     || c.timelock_delay_ms < 2 * DAY_MS
                 {
                     return Err("invalid G1 treasury payment".into());
@@ -773,12 +773,12 @@ impl ValidatorProposalSlot {
             return Err("duplicate or ineligible proxy".into());
         }
         let raw = sum(own, inbound)?
-            .checked_sub(self.overridden_delegated_uqtn)
+            .checked_sub(self.overridden_delegated_urta)
             .ok_or("bad proxy override")?;
         self.choice = Some(c);
-        self.raw_unoverridden_uqtn = raw;
-        self.effective_counted_uqtn = raw.min(t.proxy_cap());
-        t.credit(c, self.effective_counted_uqtn)?;
+        self.raw_unoverridden_urta = raw;
+        self.effective_counted_urta = raw.min(t.proxy_cap());
+        t.credit(c, self.effective_counted_urta)?;
         Ok(sum(own, inbound)?)
     }
     pub(super) fn take_edge(
@@ -790,21 +790,21 @@ impl ValidatorProposalSlot {
         if w == 0 {
             return Err("no mature historical delegation".into());
         }
-        self.overridden_delegated_uqtn = sum(self.overridden_delegated_uqtn, w)?;
+        self.overridden_delegated_urta = sum(self.overridden_delegated_urta, w)?;
         if let Some(prior) = self.choice {
             let raw = self
-                .raw_unoverridden_uqtn
+                .raw_unoverridden_urta
                 .checked_sub(w)
                 .ok_or("proxy override exceeds weight")?;
             let effective = raw.min(t.proxy_cap());
             let delta = self
-                .effective_counted_uqtn
+                .effective_counted_urta
                 .checked_sub(effective)
                 .ok_or("invalid proxy reduction")?;
             let b = t.bucket(prior);
             *b = b.checked_sub(delta).ok_or("proxy tally underflow")?;
-            self.raw_unoverridden_uqtn = raw;
-            self.effective_counted_uqtn = effective;
+            self.raw_unoverridden_urta = raw;
+            self.effective_counted_urta = effective;
         }
         t.credit(c, w)
     }
@@ -978,9 +978,9 @@ pub(super) fn reserve(r: &mut AppStateRecord) -> Result<(), String> {
             }
             if let GovernanceBallot::Proxy { slot, .. } = &mut b {
                 slot.choice = Some(VoteChoice::NoWithVeto);
-                slot.overridden_delegated_uqtn = u64::MAX;
-                slot.raw_unoverridden_uqtn = u64::MAX;
-                slot.effective_counted_uqtn = u64::MAX;
+                slot.overridden_delegated_urta = u64::MAX;
+                slot.raw_unoverridden_urta = u64::MAX;
+                slot.effective_counted_urta = u64::MAX;
             }
             encode(&b)?
         }

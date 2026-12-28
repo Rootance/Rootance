@@ -320,7 +320,7 @@ pub fn sample_g_syndrome(
     seed_g: &[u8; 32],
 ) -> (Box<[[i32; MP12_N]; TKD_M1_MP12]>, Box<[[u32; MP12_N]; TKD_M1_MP12]>) {
     let mut h = Shake256::default();
-    h.update(b"QTN-TKD-MP12-SAMPLEG-V3|");
+    h.update(b"RTA-TKD-MP12-SAMPLEG-V3|");
     h.update(seed_g);
     for p in w_syndrome {
         for &c in &p.0 {
@@ -615,7 +615,7 @@ pub(super) fn sample_schur_perturbation_signed_with_r_ntt_for_draws(
     Box<[[i32; MP12_N]; TKD_M1_MP12]>,
 ) {
     let mut h = Shake256::default();
-    h.update(b"QTN-TKD-MP12-PERTURB-V4|");
+    h.update(b"RTA-TKD-MP12-PERTURB-V4|");
     h.update(seed_p);
     h.update(&(sample_g_draws as u64).to_le_bytes());
     let mut xof = h.finalize_xof();

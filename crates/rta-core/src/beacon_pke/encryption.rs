@@ -8,7 +8,7 @@ fn derive_fo_coins(
     seed_m: &[u8; 32],
 ) -> ([u8; 32], [u8; 32], [u8; 12]) {
     let mut h0 = sha2::Sha512::new();
-    sha2::Digest::update(&mut h0, b"QTN-BEACON-PKE-FO-V1|");
+    sha2::Digest::update(&mut h0, b"RTA-BEACON-PKE-FO-V1|");
     sha2::Digest::update(&mut h0, (chain_id.len() as u32).to_be_bytes());
     sha2::Digest::update(&mut h0, chain_id.as_bytes());
     sha2::Digest::update(&mut h0, batch_id.to_be_bytes());
@@ -23,7 +23,7 @@ fn derive_fo_coins(
     out.zeroize();
 
     let mut h1 = sha2::Sha256::new();
-    sha2::Digest::update(&mut h1, b"QTN-BEACON-PKE-IV-V1|");
+    sha2::Digest::update(&mut h1, b"RTA-BEACON-PKE-IV-V1|");
     sha2::Digest::update(&mut h1, r_coins);
     let mut iv: [u8; 32] = h1.finalize().into();
     let mut nonce = [0u8; 12];
@@ -34,7 +34,7 @@ fn derive_fo_coins(
 
 fn build_aad(chain_id: &str, batch_id: u64, round: u64, pk_digest: &[u8; 32]) -> Vec<u8> {
     let mut aad = Vec::with_capacity(24 + chain_id.len() + 16 + 32);
-    aad.extend_from_slice(b"QTN-BEACON-PKE-AAD-V1|");
+    aad.extend_from_slice(b"RTA-BEACON-PKE-AAD-V1|");
     aad.push(BEACON_PKE_CT_VERSION);
     aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
     aad.extend_from_slice(chain_id.as_bytes());
@@ -51,7 +51,7 @@ fn pack_deterministic_kem(
     r_coins: &[u8; 32],
 ) -> Vec<u8> {
     let mut h = Shake256::default();
-    shake::Update::update(&mut h, b"QTN-BEACON-PKE-CBD4-V1|");
+    shake::Update::update(&mut h, b"RTA-BEACON-PKE-CBD4-V1|");
     shake::Update::update(&mut h, r_coins);
     let mut xof = h.finalize_xof();
 

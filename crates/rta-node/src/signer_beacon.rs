@@ -59,14 +59,14 @@ pub fn identity(
 fn params_digest(chain_id: &str, params: &BeaconBatchParams) -> Result<[u8; 32], String> {
     let raw = cbor2::to_canonical_vec(params).map_err(|e| e.to_string())?;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-BATCH-PARAMS-V1|");
+    h.update(b"RTA-BEACON-BATCH-PARAMS-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update(&raw);
     Ok(h.finalize().into())
 }
 
-const RECEIPT_CONTEXT: &[u8] = b"QTN-BEACON-ACCEPT-SIG-V1";
+const RECEIPT_CONTEXT: &[u8] = b"RTA-BEACON-ACCEPT-SIG-V1";
 
 fn acceptance_digest(
     chain_id: &str,
@@ -76,7 +76,7 @@ fn acceptance_digest(
     images: &[ByteArray<32>],
 ) -> Result<[u8; 32], String> {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-ACCEPT-V1|");
+    h.update(b"RTA-BEACON-ACCEPT-V1|");
     h.update(params_digest(chain_id, params)?);
     h.update(node.to_be_bytes());
     h.update(roots.batch_pk);
@@ -141,7 +141,7 @@ pub(crate) fn sign_acceptance(
     Ok((signature.to_vec().into(), images))
 }
 
-const CHECK_CONTEXT: &[u8] = b"QTN-BEACON-CHECK-RECEIPT-V1";
+const CHECK_CONTEXT: &[u8] = b"RTA-BEACON-CHECK-RECEIPT-V1";
 
 fn check_digest(challenge: &[u8; 32], id: NodeId, checks: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
@@ -294,7 +294,7 @@ pub fn verify_acceptance_receipts(
 }
 
 fn share_aad(digest: &[u8; 32], dealer: NodeId, recipient: NodeId) -> Vec<u8> {
-    let mut aad = b"QTN-BEACON-SEALED-SHARE-V1|".to_vec();
+    let mut aad = b"RTA-BEACON-SEALED-SHARE-V1|".to_vec();
     aad.extend_from_slice(digest);
     aad.extend_from_slice(&dealer.to_be_bytes());
     aad.extend_from_slice(&recipient.to_be_bytes());
@@ -307,7 +307,7 @@ fn share_cipher(
     kem_ct: &[u8],
 ) -> Result<ChaCha20Poly1305, String> {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-SEALED-SHARE-KEY-V1|");
+    h.update(b"RTA-BEACON-SEALED-SHARE-KEY-V1|");
     h.update(aad);
     h.update(shared_secret);
     h.update(kem_ct);
@@ -382,7 +382,7 @@ fn dealer_contribution_digest(
 ) -> Result<[u8; 32], String> {
     let proof_raw = cbor2::to_canonical_vec(dealer_proof).map_err(|e| e.to_string())?;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-DEALER-CONTRIB-V1|");
+    h.update(b"RTA-BEACON-DEALER-CONTRIB-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update(params_digest);
@@ -418,7 +418,7 @@ pub fn sign_dealer_contribution(
     let priv_key = ml_dsa_65::PrivateKey::try_from_bytes(*sk.raw_sk_bytes())
         .map_err(|_| "invalid local ML-DSA-65 private key".to_string())?;
     let sig = priv_key
-        .try_sign(&digest, b"QTN-BEACON-DEALER-SIG-V1")
+        .try_sign(&digest, b"RTA-BEACON-DEALER-SIG-V1")
         .map_err(|_| "failed to sign beacon dealer contribution".to_string())?;
     Ok(ByteBuf::from(sig.to_vec()))
 }
@@ -446,7 +446,7 @@ pub fn verify_dealer_contribution_signature(
         pk_contributions,
         dealer_proof,
     )?;
-    if !pub_key.verify(&digest, &sig_arr, b"QTN-BEACON-DEALER-SIG-V1") {
+    if !pub_key.verify(&digest, &sig_arr, b"RTA-BEACON-DEALER-SIG-V1") {
         return Err(format!(
             "beacon dealer {dealer} ML-DSA-65 contribution signature verification failed"
         ));
@@ -524,7 +524,7 @@ fn vault_key(chain_id: &str, data: &SignerVaultData, batch_id: u64) -> Result<Ze
         return Err("worker has no epoch transport secret key".into());
     }
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-VAULT-KEY-V2|");
+    h.update(b"RTA-BEACON-VAULT-KEY-V2|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update(data.auth_sk_seed.as_slice());
@@ -537,7 +537,7 @@ fn vault_key(chain_id: &str, data: &SignerVaultData, batch_id: u64) -> Result<Ze
 }
 
 fn vault_aad(chain_id: &str, node_id: NodeId, batch_id: u64) -> Vec<u8> {
-    let mut aad = b"QTN-BEACON-VAULT-V2|".to_vec();
+    let mut aad = b"RTA-BEACON-VAULT-V2|".to_vec();
     aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
     aad.extend_from_slice(chain_id.as_bytes());
     aad.extend_from_slice(&node_id.to_be_bytes());
@@ -546,7 +546,7 @@ fn vault_aad(chain_id: &str, node_id: NodeId, batch_id: u64) -> Vec<u8> {
 }
 
 fn round_vault_aad(chain_id: &str, node_id: NodeId, batch_id: u64, round: u64) -> Vec<u8> {
-    let mut aad = b"QTN-BEACON-ROUND-SHARE-V2|".to_vec();
+    let mut aad = b"RTA-BEACON-ROUND-SHARE-V2|".to_vec();
     aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
     aad.extend_from_slice(chain_id.as_bytes());
     aad.extend_from_slice(&node_id.to_be_bytes());
@@ -564,7 +564,7 @@ fn round_vault_aad_for(
 ) -> Vec<u8> {
     match share_root {
         Some(root) => {
-            let mut aad = b"QTN-BEACON-ROUND-SHARE-V3|".to_vec();
+            let mut aad = b"RTA-BEACON-ROUND-SHARE-V3|".to_vec();
             aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
             aad.extend_from_slice(chain_id.as_bytes());
             aad.extend_from_slice(&node_id.to_be_bytes());
@@ -1436,7 +1436,7 @@ impl StagedBeaconAccept {
         let p_digest = params_digest(chain_id, &params)?;
         let params_raw = cbor2::to_canonical_vec(&params).map_err(|e| e.to_string())?;
         let mut transcript_hasher = Sha3_256::new();
-        transcript_hasher.update(b"QTN-BEACON-DEALER-TRANSCRIPT-V2|");
+        transcript_hasher.update(b"RTA-BEACON-DEALER-TRANSCRIPT-V2|");
         transcript_hasher.update((chain_id.len() as u32).to_be_bytes());
         transcript_hasher.update(chain_id.as_bytes());
         transcript_hasher.update((params_raw.len() as u32).to_be_bytes());

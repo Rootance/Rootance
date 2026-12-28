@@ -68,23 +68,23 @@ async function material(root, c, independent, level2Sites = []) {
   const site = checked(c);
   const short = bytes(c.origin, "|", be(c.persona, 4));
   const long = bytes(short, "|", be(c.siteEpoch, 8));
-  const blind = await hmac(root.subarray(32, 64), bytes("QTN-PQAUTH-BLIND-V1|", long));
+  const blind = await hmac(root.subarray(32, 64), bytes("RTA-PQAUTH-BLIND-V1|", long));
   if (c.level === 2 && !independent) {
     const tag = hex(blind);
     independent = level2Sites.find((s) => hex(s.blindTag) === tag)?.siteSeed;
     if (!independent) throw new Error("missing required site material");
   }
-  const sub = await hmac(root.subarray(64), bytes("QTN-PQAUTH-SUB-V2|", short));
+  const sub = await hmac(root.subarray(64), bytes("RTA-PQAUTH-SUB-V2|", short));
   const seed = independent
     ? await derive(
         independent,
-        bytes("QTN-PQAUTH-L2-SALT-V1|", c.chain),
-        bytes("QTN-PQAUTH-SITE-L2-V1|", c.origin),
+        bytes("RTA-PQAUTH-L2-SALT-V1|", c.chain),
+        bytes("RTA-PQAUTH-SITE-L2-V1|", c.origin),
       )
     : await derive(
         root.subarray(0, 32),
-        bytes("QTN-PQAUTH-L1-SALT-V1|", site),
-        bytes("QTN-PQAUTH-SITE-L1-V1|", long),
+        bytes("RTA-PQAUTH-L1-SALT-V1|", site),
+        bytes("RTA-PQAUTH-SITE-L1-V1|", long),
       );
   return { blind: hex(blind), sub: base64(sub), seed };
 }
@@ -92,7 +92,7 @@ async function wrappingKey(prf, aad) {
   if (!(prf instanceof Uint8Array) || prf.length !== 32) throw new Error("PRF required");
   const base = await crypto.subtle.importKey("raw", prf, "HKDF", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: aad, info: utf8("QTN-PQAUTH-LOCAL-V1") },
+    { name: "HKDF", hash: "SHA-256", salt: aad, info: utf8("RTA-PQAUTH-LOCAL-V1") },
     base,
     { name: "AES-GCM", length: 256 },
     false,
@@ -104,7 +104,7 @@ async function wrappingKey(prf, aad) {
 export async function vectors() {
   const sequence = (n, start = 0) => Uint8Array.from({ length: n }, (_, i) => start + i);
   const c = {
-    chain: "qtn-test",
+    chain: "rta-test",
     account: sequence(16),
     generation: 7,
     origin: "https://app.example.test",
@@ -129,11 +129,11 @@ export async function vectors() {
 }
 
 const roles = new Set([
-  "QTN-WEBAUTHN-TX-V1",
-  "QTN-WEBAUTHN-REGISTER-V1",
-  "QTN-CREDENTIAL-POP-V1",
-  "QTN-RECORDS-ACCOUNT-V1",
-  "QTN-RECORDS-RAW-V1",
+  "RTA-WEBAUTHN-TX-V1",
+  "RTA-WEBAUTHN-REGISTER-V1",
+  "RTA-CREDENTIAL-POP-V1",
+  "RTA-RECORDS-ACCOUNT-V1",
+  "RTA-RECORDS-RAW-V1",
 ]);
 async function device(data) {
   const { action, rpId, credId, sec1, prf, wrapped, role, digest, index = 0 } = data;
@@ -147,7 +147,7 @@ async function device(data) {
   )
     throw new Error("invalid device");
   const rp = await sha(utf8(rpId));
-  const aad = bytes("QTN-PQAUTH-DEVICE-V1|", rp, sec1, credId);
+  const aad = bytes("RTA-PQAUTH-DEVICE-V1|", rp, sec1, credId);
   const key = await wrappingKey(prf, aad);
   const creating = action === "device-new";
   const iv = creating ? crypto.getRandomValues(new Uint8Array(12)) : wrapped.iv;
@@ -223,7 +223,7 @@ async function handle(data) {
     const { ctx, prf, wrapped, qrUri, encapsulationKey, level2Sites } = data;
     let cached;
     try {
-      const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(ctx));
+      const additionalData = bytes("RTA-PQAUTH-CACHE-V1|", checked(ctx));
       const key = await wrappingKey(prf, additionalData);
       cached = await openCache(wrapped, key, additionalData);
       return {
@@ -257,7 +257,7 @@ async function handle(data) {
         account: opened.account,
         generation: opened.activeGen,
       };
-      const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(syncedCtx));
+      const additionalData = bytes("RTA-PQAUTH-CACHE-V1|", checked(syncedCtx));
       const key = await wrappingKey(prf, additionalData);
       const iv = crypto.getRandomValues(new Uint8Array(12));
       plaintext = opened.level2Sites.length ? encodeSyncBundle(opened) : opened.rootSecret;
@@ -283,7 +283,7 @@ async function handle(data) {
   let cached, seed, keys;
   try {
     if (action === "device-new" || action === "device-sign") return await device(data);
-    const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(ctx));
+    const additionalData = bytes("RTA-PQAUTH-CACHE-V1|", checked(ctx));
     const key = await wrappingKey(prf, additionalData);
     if (action === "wrap") {
       if (!(secret instanceof Uint8Array) || secret.length !== 96) throw new Error("expected root");
@@ -309,7 +309,7 @@ async function handle(data) {
     if (data.delegation) {
       const body = delegation(ctx, result, data.delegation);
       const signature = ml_dsa65.sign(body, keys.secretKey, {
-        context: utf8("QTN-PQAUTH-SESSION-V1"),
+        context: utf8("RTA-PQAUTH-SESSION-V1"),
       });
       result.signed = signedDelegation(body, signature);
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible Post-Quantum Lattice & STARK Security Verification for Rootance (QTN V3).
+"""Reproducible Post-Quantum Lattice & STARK Security Verification for Rootance (RTA V3).
 
 Implements:
 1. Pure-Python Core-SVP BKZ-beta primal uSVP + dual lattice estimator (BDGL16 classical 0.292*beta
@@ -30,7 +30,7 @@ import sys
 from dataclasses import dataclass
 
 # ---------------------------------------------------------------------------
-# Canonical QTN V3 Protocol Constants (synchronized with crates/rta-core & rta-zk)
+# Canonical RTA V3 Protocol Constants (synchronized with crates/rta-core & rta-zk)
 # ---------------------------------------------------------------------------
 Q_MLDSA = 8_380_417
 MLDSA_N = 256
@@ -50,7 +50,7 @@ MLKEM_ETA1 = 2
 # Legacy Q_C bridge for generic multi-limb ReshareDealAir/AccAir tests
 Q_C = (1 << 52) - 4_095  # 4,503,599,627,366,401
 
-# Module-MP12 Offline PQ-TKD V3 (`QTN-REFACTOR-TKD-V3`)
+# Module-MP12 Offline PQ-TKD V3 (`RTA-REFACTOR-TKD-V3`)
 Q_MP12 = (1 << 30) - (1 << 18) + 1  # 1,073,479,681 (< KOALABEAR_P)
 MP12_N = 256
 TKD_K_MP12 = 6
@@ -196,7 +196,7 @@ def cbd_sigma(eta: int) -> float:
     return math.sqrt(eta / 2.0)
 
 
-def qtn_mlwe_instances() -> list[MlweInstance]:
+def rta_mlwe_instances() -> list[MlweInstance]:
     return [
         MlweInstance(
             name="FIPS 204 ML-DSA-65 (Key Recovery MLWE, Profile P2 U[-4,4])",
@@ -578,16 +578,16 @@ def generate_upstream_sage_script() -> str:
     """Generates a self-contained SageMath script calling malb/lattice-estimator directly."""
     return f"""# Reproducible SageMath script for upstream malb/lattice-estimator
 # Usage (from a clone of https://github.com/malb/lattice-estimator):
-#   sage -c 'load("qtn_estimate.sage")'
+#   sage -c 'load("rta_estimate.sage")'
 from estimator import *
 
 instances = [
-    ("ML-DSA-65 (QTN Profile P2 U[-4,4])",
+    ("ML-DSA-65 (RTA Profile P2 U[-4,4])",
      LWE.Parameters(n={MLDSA_L * MLDSA_N}, q={Q_MLDSA},
                     Xs=ND.Uniform(-{MLDSA_ETA}, {MLDSA_ETA}),
                     Xe=ND.Uniform(-{MLDSA_ETA}, {MLDSA_ETA}),
                     m={MLDSA_K * MLDSA_N})),
-    ("ML-KEM-768 (QTN Reshare/P2P)",
+    ("ML-KEM-768 (RTA Reshare/P2P)",
      LWE.Parameters(n={MLKEM_K * MLKEM_N}, q={Q_MLKEM},
                     Xs=ND.CenteredBinomial({MLKEM_ETA1}),
                     Xe=ND.CenteredBinomial({MLKEM_ETA1}),
@@ -817,7 +817,7 @@ def verify_protocol_21() -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Reproducible QTN Post-Quantum Lattice & Plonky3 STARK Security Estimator"
+        description="Reproducible RTA Post-Quantum Lattice & Plonky3 STARK Security Estimator"
     )
     parser.add_argument(
         "--emit-sage",
@@ -837,7 +837,7 @@ def main() -> int:
 
     print("=== 1. Core-SVP MLWE Security Estimates (Primal uSVP & Dual BKZ-beta) ===")
     all_ok = True
-    for inst in qtn_mlwe_instances():
+    for inst in rta_mlwe_instances():
         p_beta, p_m = estimate_primal_usvp(inst)
         d_beta, d_m = estimate_dual_attack(inst)
         min_beta = min(p_beta, d_beta)
@@ -867,7 +867,7 @@ def main() -> int:
             "an exact SageMath script for independent cross-checking against malb/lattice-estimator."
         )
 
-    print(f"\nQTN PARAMETER CHECKS: {'ALL CHECKS PASSED' if all_ok else 'FAILED'}")
+    print(f"\nRTA PARAMETER CHECKS: {'ALL CHECKS PASSED' if all_ok else 'FAILED'}")
     return 0 if all_ok else 1
 
 

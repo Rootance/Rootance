@@ -5,16 +5,15 @@
 //!    `CanceledIssuance`, `Active`, `Revoked`) maintaining **`O(1)` `active_count` and
 //!    `revoked_count` counters** alongside the dual-track height-8 `C2SP mtc-tlog@v0.2.0`
 //!    [`MtcDualTrackTiledStore`]. Its `root()` commits directly to the unified 32-byte
-//!    `ct_mmb_root` (`QTN-MTC-DUAL-TRACK-ROOT-V3|`).
+//!    `ct_mmb_root` (`RTA-MTC-DUAL-TRACK-ROOT-V3|`).
 //! 2. **Zero-Clone Copy-on-Write Block Staging Overlays** ([`OverlayMap`], [`OverlaySet`],
 //!    [`CertRegistryOverlay`], [`RewardLedgerOverlay`]): Eliminates every per-block full-table
 //!    `.clone()` in `Chain::execute_tx_block_stage123`.
 
-use crate::account_id::AccountId;
 use crate::mtc_plants::tiled_log::{MtcDualTrackFrontier, MtcDualTrackTiledStore};
-use crate::mtc_plants::{MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN};
+use crate::mtc_plants::{MtcCaTrack, MtcLogEntry, RTA_DEFAULT_PEN};
+use crate::rewards::StakingRewardLedger;
 use crate::state_tree::TrackedMap;
-use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 use cbor2::Cbor;
 use core::borrow::Borrow;
 use core::cmp::Ordering;
@@ -90,7 +89,7 @@ impl CtCertRecord {
             "subject_dn length exceeds 65535 bytes"
         );
         let mut out = Vec::with_capacity(144);
-        out.extend_from_slice(b"QTN-CT-LEAF-V3|");
+        out.extend_from_slice(b"RTA-CT-LEAF-V3|");
         out.push(self.serial_bytes.len() as u8);
         out.extend_from_slice(&self.serial_bytes);
         out.extend_from_slice(&(subj.len() as u16).to_be_bytes());
@@ -138,7 +137,7 @@ impl CtCertRecord {
 /// Deterministic 32-byte primary key for `StateDb` `CERT` namespace & `CertRegistryLedger`.
 pub fn cert_smt_key(issuer_ski: &[u8; 20], serial_bytes: &[u8]) -> Hash256 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-SMT-KEY-V1|");
+    h.update(b"RTA-SMT-KEY-V1|");
     h.update(issuer_ski);
     h.update(serial_bytes);
     h.finalize().into()
@@ -214,7 +213,7 @@ impl Default for CertRegistryLedger {
 
 impl CertRegistryLedger {
     pub fn new() -> Self {
-        Self::with_pen(QTN_DEFAULT_PEN)
+        Self::with_pen(RTA_DEFAULT_PEN)
     }
 
     pub fn with_pen(pen: u64) -> Self {
@@ -2041,170 +2040,68 @@ impl CertRegistryWrite for CertRegistryOverlay<'_> {
 }
 
 /// Zero-clone block-staging overlay for [`StakingRewardLedger`].
-pub struct RewardLedgerOverlay<'a> {
-    pub g0: Option<Box<crate::stake::G0Header>>,
-    pub pending: OverlayMap<'a, AccountId, StakingRewardBalance>,
-    pub validator_carry_uqtn: u64,
-    pub signer_carry_uqtn: u64,
-    carry_savepoint: Option<(u64, u64, bool)>,
-    g0_savepoint_scratch: Option<Box<crate::stake::G0Header>>,
+pub struct RewardLedgerOverlay {
+    pub header: crate::stake::StakeHeader,
+    pub validator_carry_urta: u64,
+    pub signer_carry_urta: u64,
+    carry_savepoint: Option<(u64, u64)>,
+    header_savepoint_scratch: Option<Box<crate::stake::StakeHeader>>,
 }
 
-impl<'a> RewardLedgerOverlay<'a> {
-    pub fn new(base: &'a StakingRewardLedger) -> Self {
+impl RewardLedgerOverlay {
+    pub fn new(base: &StakingRewardLedger) -> Self {
         Self {
-            g0: base.g0.clone(),
-            pending: OverlayMap::new(&base.pending),
-            validator_carry_uqtn: base.validator_carry_uqtn,
-            signer_carry_uqtn: base.signer_carry_uqtn,
+            header: base.header.clone(),
+            validator_carry_urta: base.validator_carry_urta,
+            signer_carry_urta: base.signer_carry_urta,
             carry_savepoint: None,
-            g0_savepoint_scratch: None,
+            header_savepoint_scratch: None,
         }
     }
 
     #[inline]
     pub fn begin_savepoint(&mut self) {
-        self.pending.begin_savepoint();
-        let had_g0 = if let Some(ref cur) = self.g0 {
-            match self.g0_savepoint_scratch.as_mut() {
-                Some(buf) => buf.as_mut().clone_from(cur.as_ref()),
-                None => self.g0_savepoint_scratch = Some(cur.clone()),
-            }
-            true
-        } else {
-            false
-        };
-        self.carry_savepoint = Some((
-            self.validator_carry_uqtn,
-            self.signer_carry_uqtn,
-            had_g0,
-        ));
+        match self.header_savepoint_scratch.as_mut() {
+            Some(buf) => buf.as_mut().clone_from(&self.header),
+            None => self.header_savepoint_scratch = Some(Box::new(self.header.clone())),
+        }
+        self.carry_savepoint = Some((self.validator_carry_urta, self.signer_carry_urta));
     }
 
     #[inline]
     pub fn commit_savepoint(&mut self) {
-        self.pending.commit_savepoint();
         self.carry_savepoint = None;
     }
 
     pub fn rollback_savepoint(&mut self) {
-        self.pending.rollback_savepoint();
-        if let Some((v, s, had_g0)) = self.carry_savepoint.take() {
-            if had_g0 {
-                if let Some(ref saved) = self.g0_savepoint_scratch {
-                    match self.g0.as_mut() {
-                        Some(cur) => cur.as_mut().clone_from(saved.as_ref()),
-                        None => self.g0 = Some(saved.clone()),
-                    }
-                }
-            } else {
-                self.g0 = None;
+        if let Some((v, s)) = self.carry_savepoint.take() {
+            if let Some(ref saved) = self.header_savepoint_scratch {
+                self.header.clone_from(saved.as_ref());
             }
-            self.validator_carry_uqtn = v;
-            self.signer_carry_uqtn = s;
+            self.validator_carry_urta = v;
+            self.signer_carry_urta = s;
         }
     }
 
-    pub fn distribute_block_tracking(
+    pub fn distribute_block(
         &mut self,
-        weight_accounts: &crate::chain_kernel::IndexedAccounts,
         validator_amount: u64,
         signer_amount: u64,
-    ) -> Result<Vec<AccountId>, String> {
-        if let Some(g0) = self.g0.as_mut() {
-            g0.validator
-                .advance(validator_amount, &mut self.validator_carry_uqtn)?;
-            g0.signer
-                .advance(signer_amount, &mut self.signer_carry_uqtn)?;
-            return Ok(vec![]);
-        }
-        let mut v_weights = Vec::with_capacity(weight_accounts.active_len());
-        let mut s_weights = Vec::new();
-        for a in weight_accounts.stakers() {
-            let v = crate::rewards::validator_weight(a);
-            let s = crate::rewards::signer_weight(a);
-            if v > 0 {
-                v_weights.push((a.account_id, v));
-            }
-            if s > 0 {
-                s_weights.push((a.account_id, s));
-            }
-        }
-        let v_release_cap = validator_amount.max(v_weights.len() as u64);
-        let s_release_cap = signer_amount.max(s_weights.len() as u64);
-        let v_carry_in = if v_weights.is_empty() {
-            0
-        } else {
-            self.validator_carry_uqtn.min(v_release_cap)
-        };
-        let s_carry_in = if s_weights.is_empty() {
-            0
-        } else {
-            self.signer_carry_uqtn.min(s_release_cap)
-        };
-        let v_retained = self.validator_carry_uqtn - v_carry_in;
-        let s_retained = self.signer_carry_uqtn - s_carry_in;
-        let v_amount = validator_amount
-            .checked_add(v_carry_in)
-            .ok_or("validator reward carry overflow")?;
-        let s_amount = signer_amount
-            .checked_add(s_carry_in)
-            .ok_or("signer reward carry overflow")?;
-
-        let split = |weights: &[(AccountId, u64)], amount: u64| -> (Vec<(AccountId, u64)>, u64) {
-            let total: u128 = weights.iter().map(|(_, w)| *w as u128).sum();
-            if total == 0 || amount == 0 {
-                return (Vec::new(), amount);
-            }
-            let mut paid = 0u64;
-            let mut shares = Vec::with_capacity(weights.len());
-            for (id, w) in weights {
-                let share = ((amount as u128 * *w as u128) / total) as u64;
-                if share > 0 {
-                    shares.push((*id, share));
-                    paid += share;
-                }
-            }
-            (shares, amount - paid)
-        };
-
-        let (v_shares, v_rem) = split(&v_weights, v_amount);
-        let (s_shares, s_rem) = split(&s_weights, s_amount);
-        let new_v_carry = v_retained
-            .checked_add(v_rem)
-            .ok_or("validator reward carry overflow")?;
-        let new_s_carry = s_retained
-            .checked_add(s_rem)
-            .ok_or("signer reward carry overflow")?;
-        let mut touched = Vec::with_capacity(v_shares.len() + s_shares.len());
-        for (id, share) in v_shares {
-            let e = self.pending.entry_or_default(id);
-            e.validator_uqtn = e
-                .validator_uqtn
-                .checked_add(share)
-                .ok_or("validator reward overflow")?;
-            touched.push(id);
-        }
-        for (id, share) in s_shares {
-            let e = self.pending.entry_or_default(id);
-            e.signer_uqtn = e
-                .signer_uqtn
-                .checked_add(share)
-                .ok_or("signer reward overflow")?;
-            touched.push(id);
-        }
-        self.validator_carry_uqtn = new_v_carry;
-        self.signer_carry_uqtn = new_s_carry;
-        Ok(touched)
+    ) -> Result<(), String> {
+        self.header
+            .validator
+            .advance(validator_amount, &mut self.validator_carry_urta)?;
+        self.header
+            .signer
+            .advance(signer_amount, &mut self.signer_carry_urta)
     }
 
     #[inline]
     pub fn detach(self) -> RewardLedgerDelta {
         RewardLedgerDelta {
-            g0: self.g0,
-            pending: self.pending.detach(),
-            validator_carry_uqtn: self.validator_carry_uqtn,
-            signer_carry_uqtn: self.signer_carry_uqtn,
+            header: self.header,
+            validator_carry_urta: self.validator_carry_urta,
+            signer_carry_urta: self.signer_carry_urta,
         }
     }
 
@@ -2215,27 +2112,24 @@ impl<'a> RewardLedgerOverlay<'a> {
 
 /// Owned `'static` delta detached from [`RewardLedgerOverlay`].
 pub struct RewardLedgerDelta {
-    g0: Option<Box<crate::stake::G0Header>>,
-    pending: OverlayMapDelta<AccountId, StakingRewardBalance>,
-    validator_carry_uqtn: u64,
-    signer_carry_uqtn: u64,
+    header: crate::stake::StakeHeader,
+    validator_carry_urta: u64,
+    signer_carry_urta: u64,
 }
 
-/// Inverse `O(Δ)` rollback handle produced by [`RewardLedgerDelta::apply_reversible`].
+/// Inverse `O(1)` rollback handle produced by [`RewardLedgerDelta::apply_reversible`].
 #[derive(Clone, Debug)]
 pub struct RewardLedgerUndo {
-    g0: Option<Box<crate::stake::G0Header>>,
-    pending: OverlayMapDelta<AccountId, StakingRewardBalance>,
-    prev_validator_carry_uqtn: u64,
-    prev_signer_carry_uqtn: u64,
+    header: crate::stake::StakeHeader,
+    prev_validator_carry_urta: u64,
+    prev_signer_carry_urta: u64,
 }
 
 impl RewardLedgerUndo {
     pub fn rollback(self, target: &mut StakingRewardLedger) {
-        target.g0 = self.g0;
-        self.pending.apply(&mut target.pending);
-        target.validator_carry_uqtn = self.prev_validator_carry_uqtn;
-        target.signer_carry_uqtn = self.prev_signer_carry_uqtn;
+        target.header = self.header;
+        target.validator_carry_urta = self.prev_validator_carry_urta;
+        target.signer_carry_urta = self.prev_signer_carry_urta;
     }
 }
 
@@ -2245,16 +2139,14 @@ impl RewardLedgerDelta {
     }
 
     pub fn apply_reversible(self, target: &mut StakingRewardLedger) -> RewardLedgerUndo {
-        let inv = self.pending.apply_reversible(&mut target.pending);
-        let prev_v = target.validator_carry_uqtn;
-        let prev_s = target.signer_carry_uqtn;
-        target.validator_carry_uqtn = self.validator_carry_uqtn;
-        target.signer_carry_uqtn = self.signer_carry_uqtn;
+        let prev_v = target.validator_carry_urta;
+        let prev_s = target.signer_carry_urta;
+        target.validator_carry_urta = self.validator_carry_urta;
+        target.signer_carry_urta = self.signer_carry_urta;
         RewardLedgerUndo {
-            g0: std::mem::replace(&mut target.g0, self.g0),
-            pending: inv,
-            prev_validator_carry_uqtn: prev_v,
-            prev_signer_carry_uqtn: prev_s,
+            header: std::mem::replace(&mut target.header, self.header),
+            prev_validator_carry_urta: prev_v,
+            prev_signer_carry_urta: prev_s,
         }
     }
 }

@@ -7,7 +7,7 @@ impl G2Schedule {
             weight_source: VoteWeightSource::NativeL1MatureStake,
             permissions_mask: 0,
             allowed_target_collections: vec![],
-            max_spend_per_proposal_uqtn: 0,
+            max_spend_per_proposal_urta: 0,
             proposer_guard: VerifyGuard::owner(self.sponsor),
             security_veto_guard: None,
             quorum_bps: 4000,

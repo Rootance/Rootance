@@ -3,7 +3,7 @@ use super::*;
 /// Canonical SHA3-256 digest of a `28,800`-byte one-time-pad-masked `\Delta = z - b_{slot} mod Q_MP12` (`VK-01`).
 pub fn compute_tkd_delta_z_digest(delta_z_packed: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-DELTA-Z-V4|");
+    h.update(b"RTA-TKD-DELTA-Z-V4|");
     h.update((delta_z_packed.len() as u64).to_be_bytes());
     h.update(delta_z_packed);
     h.finalize()
@@ -191,7 +191,7 @@ fn compute_replica_encrypted_share_with_delta(
     // Derive deterministic secret-salted dense ternary transport coins (`VK-02`, `VK-06`) so dispute
     // proving reproduces the exact optimistic `(U_i, V_i)` ciphertext without storing extra RAM state:
     let mut h_coin = Sha3_256::new();
-    h_coin.update(b"QTN-TKD-TPK-COINS-V4|");
+    h_coin.update(b"RTA-TKD-TPK-COINS-V4|");
     h_coin.update(&slot.salt_perturb);
     h_coin.update(rep.node_id.to_be_bytes());
     h_coin.update(rep.epoch.to_be_bytes());
@@ -215,7 +215,7 @@ fn compute_replica_encrypted_share_with_delta(
 
     let b_polys = unpack_poly_vec_mp12_30(&tpk.b_tpk_packed, TKD_TPK_BLOCKS * TKD_K_TPK)?;
     let mut ha = Shake256::default();
-    ha.update(b"QTN-TKD-TPK-A-V3|");
+    ha.update(b"RTA-TKD-TPK-A-V3|");
     ha.update(&*tpk.rho_tpk);
     let mut xofa = ha.finalize_xof();
     let a_base: [PolyMp12; TKD_K_TPK] =
@@ -375,7 +375,7 @@ pub fn derive_standalone_tkd_context_digest(
     delta_z_digest: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3Hasher::new();
-    h.update(b"QTN-TKD-STANDALONE-SHARE-PROOF-V5|");
+    h.update(b"RTA-TKD-STANDALONE-SHARE-PROOF-V5|");
     h.update(mpk_digest);
     h.update(epoch.to_be_bytes());
     h.update(anchor_commitment);
@@ -619,7 +619,7 @@ pub fn replica_prove_dispute_tkd_share_with_delta<R: Rng>(
     let _ = rng;
     let delta_z_digest = compute_tkd_delta_z_digest(delta_z_packed);
     let mut salt_xof = Shake256::default();
-    salt_xof.update(b"QTN-TKD-DISPUTE-SALTS-V5|");
+    salt_xof.update(b"RTA-TKD-DISPUTE-SALTS-V5|");
     salt_xof.update(&slot.salt_perturb);
     salt_xof.update(&rep.epoch.to_be_bytes());
     salt_xof.update(&session_id.to_be_bytes());

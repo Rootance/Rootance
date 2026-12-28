@@ -24,7 +24,7 @@ use commonware_storage::Context;
 use commonware_utils::{ordered::Set, TryCollect};
 use rta_core::{
     beacon_pke::BeaconBatchParams,
-    chain_kernel::{derive_account_id, CosePasskeyAlg, MIN_L2_SIGNER_BOND_UQTN},
+    chain_kernel::{derive_account_id, CosePasskeyAlg, MIN_L2_SIGNER_BOND_URTA},
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
     mp12_mpc::{InteractiveObliviousSampleG, ObliviousSampleGStepOut, TkdSampleGRoundMsg},
     p2p_node::sign_threshold_vote,
@@ -1206,7 +1206,7 @@ mod tests {
         use crate::signer_beacon::tests::verified_test_dealing;
         let chain = "compact-finish-retry";
         let dir =
-            std::env::temp_dir().join(format!("qtn-beacon-compact-retry-{}", std::process::id()));
+            std::env::temp_dir().join(format!("rta-beacon-compact-retry-{}", std::process::id()));
         let member =
             SignerVaultData::generate_fresh_tkd(1, 1, Zeroizing::new(vec![]), BTreeMap::new());
         let (old_root, _) = verified_test_dealing(chain, &member)()
@@ -1458,19 +1458,19 @@ mod tests {
         let mut g = GlobalEconomicsState {
             height: 10,
             last_block_timestamp_ms: 20_000,
-            total_liquid_and_locked_supply_uqtn: 0,
-            cumulative_burned_uqtn: 0,
-            cumulative_slashed_uqtn: 0,
+            total_liquid_and_locked_supply_urta: 0,
+            cumulative_burned_urta: 0,
+            cumulative_slashed_urta: 0,
             total_gas_supply: 0,
-            g0: None,
+            stake_header: Default::default(),
             records: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,
             gas_rate: GasRateState::genesis(0),
             emission_ema: EmissionEmaState::genesis(0),
-            validator_reward_carry_uqtn: 0,
-            signer_reward_carry_uqtn: 0,
+            validator_reward_carry_urta: 0,
+            signer_reward_carry_urta: 0,
             next_call_id: 1,
             threshold_accounting: Accounting {
                 master: MasterUsage {

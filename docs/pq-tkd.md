@@ -217,7 +217,7 @@ curl -s -H "Accept: application/cbor" http://127.0.0.1:18880/pki/tkd/mpk -o /tmp
 UNLOCK_UTC=$(($(date +%s) + 2))
 ./target/ci/rta-cli tkd timelock-encrypt --format cbor \
   --mpk /tmp/mpk.cbor \
-  --chain-id qtn-sovereign-devnet-5 \
+  --chain-id rta-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "Embargoed post-quantum advisory!" \
   --envelope --out /tmp/timelock_ct.cbor
@@ -230,7 +230,7 @@ sleep 3
   --out /tmp/timelock_sk.cbor
 ./target/ci/rta-cli tkd timelock-decrypt --format cbor \
   --mpk /tmp/mpk.cbor \
-  --chain-id qtn-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
+  --chain-id rta-sovereign-devnet-5 --ct /tmp/timelock_ct.cbor
 ```
 
 ### Multi-Master Directory, Envelopes & Multi-Host Workflows

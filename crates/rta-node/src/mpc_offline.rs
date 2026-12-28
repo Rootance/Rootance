@@ -43,7 +43,7 @@ use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
 
 /// Domain-separation namespace authenticating every `CH_MPC_OFFLINE` wire envelope.
-pub const MPC_OFFLINE_SIG_NAMESPACE: &[u8] = b"QTN-CH-MPC-OFFLINE-V1";
+pub const MPC_OFFLINE_SIG_NAMESPACE: &[u8] = b"RTA-CH-MPC-OFFLINE-V1";
 
 /// Authenticated wire envelope sent across Commonware's `CH_MPC_OFFLINE` channel (`channel = 7`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,7 +362,7 @@ mod tests {
         }
 
         let mut rt = ProfileP2CommitteeRuntime::bootstrap_dealerless(
-            "qtn-testnet-1",
+            "rta-testnet-1",
             "ica-p2-test",
             2,
             3,
@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(envelopes.len(), 16);
         let pk1 = rt.signer_keys[&1].public_key();
         let decoded = envelopes[0]
-            .verify_and_decode("qtn-testnet-1", &pk1)
+            .verify_and_decode("rta-testnet-1", &pk1)
             .unwrap();
         assert!(matches!(
             decoded,
@@ -390,14 +390,14 @@ mod tests {
         assert!(envelopes[0].verify_and_decode("wrong-chain", &pk1).is_err());
         let mut tampered = envelopes[0].clone();
         tampered.payload_bytes[0] ^= 0xFF;
-        assert!(tampered.verify_and_decode("qtn-testnet-1", &pk1).is_err());
+        assert!(tampered.verify_and_decode("rta-testnet-1", &pk1).is_err());
 
-        let tbs = b"DER-TBSCertificate|serial=99|san=example.qtn";
+        let tbs = b"DER-TBSCertificate|serial=99|san=example.rta";
         let (sig, report, fin_env) = rt
             .sign_private(&bundle, &[1, 3, 5], tbs, b"", &mut rng)
             .unwrap();
         assert_eq!(report.opened_z_slots, 1);
-        let fin_msg = fin_env.verify_and_decode("qtn-testnet-1", &pk1).unwrap();
+        let fin_msg = fin_env.verify_and_decode("rta-testnet-1", &pk1).unwrap();
         assert!(matches!(
             fin_msg,
             MpcOfflineWireMessage::PrivateSignFinalized {
@@ -427,7 +427,7 @@ mod tests {
         let (val_root, tree_depth, _) = build_validator_merkle_tree(&pks).unwrap();
         let block_state_root = [0x7Eu8; 32];
         let ckpt_digest = compute_finality_checkpoint_digest(
-            "qtn-testnet-1",
+            "rta-testnet-1",
             1,
             42,
             43,
@@ -450,7 +450,7 @@ mod tests {
         };
         let proof = prove_finality_aggregate(&stmt, &pks, &sigs, salt).unwrap();
         let ckpt = LightClientFinalityCheckpoint {
-            chain_id: "qtn-testnet-1".to_string(),
+            chain_id: "rta-testnet-1".to_string(),
             epoch: 1,
             height: 42,
             view: 43,

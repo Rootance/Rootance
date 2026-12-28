@@ -33,7 +33,7 @@ pub(super) fn encode_mirror_cosign_auth_msg(
     request_nonce: &[u8; 16],
 ) -> [u8; 54] {
     let mut out = [0u8; 54];
-    out[..27].copy_from_slice(b"QTN-MIRROR-COSIGN-AUTH-V2|\x00");
+    out[..27].copy_from_slice(b"RTA-MIRROR-COSIGN-AUTH-V2|\x00");
     out[26] = match track {
         MtcCaTrack::TrackAPublicWebPki => 1,
         MtcCaTrack::TrackBSovereignAgent => 2,
@@ -148,14 +148,14 @@ pub struct MtcHttpMirrorCosignerClient {
 
 #[test]
 fn mtc_isolated_mirror_vault_round_trip() {
-    let dir = std::env::temp_dir().join(format!("qtn-mtc-vault-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rta-mtc-vault-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let open = || {
         MtcHttpMirrorCosignerClient::load_or_generate_isolated(
             Some(dir.join("vault.cbor")),
             TrustAnchorId::from_arcs(&[32_473, 1]).unwrap(),
             "mirror-org",
-            QTN_DEFAULT_PEN,
+            RTA_DEFAULT_PEN,
         )
         .unwrap()
     };

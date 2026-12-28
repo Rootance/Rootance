@@ -348,7 +348,7 @@ fn sample_fq5_nonzero(fs: &mut FsChallengeStream) -> Fq5Mp12 {
 
 fn derive_anchor_gamma(stmt: &TkdAnchorBatchStatement<'_>) -> Fq5Mp12 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-ANCHOR-BATCH-FS1-V1|");
+    h.update(b"RTA-TKD-ANCHOR-BATCH-FS1-V1|");
     h.update(stmt.context_digest);
     h.update(stmt.epoch.to_le_bytes());
     h.update(stmt.session_id.to_le_bytes());
@@ -383,7 +383,7 @@ fn derive_anchor_gamma(stmt: &TkdAnchorBatchStatement<'_>) -> Fq5Mp12 {
 
 fn derive_anchor_alpha(stmt: &TkdAnchorBatchStatement<'_>, gamma: Fq5Mp12) -> Fq5Mp12 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-ANCHOR-BATCH-FS2-V1|");
+    h.update(b"RTA-TKD-ANCHOR-BATCH-FS2-V1|");
     for d in 0..5 {
         h.update(gamma.0[d].to_le_bytes());
     }

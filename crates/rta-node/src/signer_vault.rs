@@ -55,7 +55,7 @@ mod slots;
 mod masters;
 pub(crate) use masters::{DisputeInput, RotationCleanup, StagedMasterPoolInfo};
 
-const VAULT_MAGIC: &[u8; 8] = b"QTNVLT21";
+const VAULT_MAGIC: &[u8; 8] = b"RTAVLT21";
 // PQ-TKD changed the CBOR key slot name and the detached slot and metadata partitions.
 const VAULT_FORMAT_VERSION: u16 = 28;
 const VAULT_HEADER_LEN: usize = 8 + 2 + 16 + 12; // magic + version + salt + nonce = 38 B
@@ -804,7 +804,7 @@ fn derive_vault_key(
         .map_err(|e| format!("VAULT_KDF_PARAMS_INVALID: {e}"))?;
     let mut domain_salt = Zeroizing::new([0u8; 32]);
     let mut h = Sha3_256::new();
-    h.update(b"QTN-SIGNER-VAULT-ARGON2ID-V24|");
+    h.update(b"RTA-SIGNER-VAULT-ARGON2ID-V24|");
     h.update(VAULT_FORMAT_VERSION.to_be_bytes());
     h.update(m_cost_kib.to_be_bytes());
     h.update(t_cost.to_be_bytes());
@@ -819,7 +819,7 @@ fn derive_vault_key(
     Ok(out_key)
 }
 
-/// Encrypts `data` into the canonical `QTNVLT21` wire format with fresh random salt & nonce.
+/// Encrypts `data` into the canonical `RTAVLT21` wire format with fresh random salt & nonce.
 pub fn encrypt_vault_bytes(
     data: &SignerVaultData,
     passphrase: &[u8],
@@ -863,7 +863,7 @@ pub fn encrypt_vault_bytes(
     Ok(out)
 }
 
-/// Decrypts and authenticates `QTNVLT21` ciphertext bytes using `passphrase`.
+/// Decrypts and authenticates `RTAVLT21` ciphertext bytes using `passphrase`.
 pub fn decrypt_vault_bytes(
     raw: &[u8],
     passphrase: &[u8],
@@ -922,7 +922,7 @@ fn fixed_wal_config(partition_prefix: &str) -> FixedJournalConfig {
 pub type SignerVault<E> = IsolatedSignerVault<E>;
 
 /// Commonware-backed isolated L2 signer vault (`RFC-002 §6`):
-/// - Dual-blob ping-pong + `CRC32` [`Metadata`] for encrypted `QTNVLT21` key share storage;
+/// - Dual-blob ping-pong + `CRC32` [`Metadata`] for encrypted `RTAVLT21` key share storage;
 /// - Fixed-frame [`FixedJournal<E, ConsumedNonceFrame>`] (`128 B` logical frames inside `CRC32`-protected
 ///   `PageCache` pages) for crash-safe Nonce and `PQ-TKD` session tombstones.
 pub struct IsolatedSignerVault<E: StorageContext> {

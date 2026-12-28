@@ -1,6 +1,7 @@
-//! First-write historical balances. The bounded index includes expired
-//! windows until their rows have been drained. No ballot authority here.
+//! First-write historical balances and full stake-ledger reconciliation.
+//! The bounded index includes expired windows until their rows have been drained.
 use super::*;
+
 pub const MAX_STAKE_WINDOWS: usize = 16;
 pub const PROTOCOL_RESERVED_STAKE_WINDOWS: usize = 4;
 pub const MAX_TEAM_INSTANCE_STAKE_WINDOWS: usize = 2;
@@ -39,6 +40,7 @@ impl StakeWeight {
         self.warmup.validate(self.principal, day)
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Cbor)]
 pub enum StakeObject {
     Global,
@@ -68,6 +70,7 @@ impl StakeObject {
         }
     }
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Cbor)]
 pub struct WindowId {
     #[cbor(key = 1)]
@@ -75,8 +78,7 @@ pub struct WindowId {
     #[cbor(key = 2)]
     pub proposal: u64,
 }
-/// Immutable, non-voting test observations selected in the cutover
-/// manifest. A later governance module can call the same open operation.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub struct Observation {
     #[cbor(key = 1)]
@@ -104,6 +106,7 @@ pub struct StakeWindow {
     #[cbor(key = 6)]
     pub rows: u64,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StakeKey {
     Delegation(AccountId, AccountId),
@@ -168,10 +171,10 @@ impl StakeRow {
                     || validator.is_system_reserved()
                     || !(1..=MAX_UNBOND_TRANCHES).contains(&stake.lots.len())
                     || stake.lots.iter().any(|l| {
-                        l.amount_uqtn == 0 || l.warmup.validate(l.amount_uqtn, u32::MAX).is_err()
+                        l.amount_urta == 0 || l.warmup.validate(l.amount_urta, u32::MAX).is_err()
                     })
                 {
-                    return Err("invalid G0 delegation".into());
+                    return Err("invalid stake delegation".into());
                 }
                 TAG_STAKE_EDGE
             }
@@ -185,7 +188,7 @@ impl StakeRow {
                     || !object.valid()
                     || balance.mature > balance.principal
                 {
-                    return Err("invalid G0 checkpoint".into());
+                    return Err("invalid stake checkpoint".into());
                 }
                 TAG_STAKE_CHECKPOINT
             }
@@ -193,7 +196,7 @@ impl StakeRow {
         let mut out = vec![tag];
         out.extend(encode(self)?);
         if out.len() > MAX_STAKE_ROW {
-            return Err("G0 row too large".into());
+            return Err("stake row too large".into());
         }
         Ok(out)
     }
@@ -201,49 +204,47 @@ impl StakeRow {
     pub fn wire_len(&self) -> Result<usize, String> {
         let len = 1 + cbor2::serialized_size(self).map_err(|e| e.to_string())? as usize;
         if len > MAX_STAKE_ROW {
-            return Err("G0 row too large".into());
+            return Err("stake row too large".into());
         }
         Ok(len)
     }
     pub fn decode(wire: &[u8]) -> Result<Self, String> {
         if !(2..=MAX_STAKE_ROW).contains(&wire.len()) {
-            return Err("invalid G0 row size".into());
+            return Err("invalid stake row size".into());
         }
         let row: Self = cbor2::from_slice(&wire[1..]).map_err(|e| e.to_string())?;
         if wire != row.encode()? {
-            return Err("noncanonical G0 row".into());
+            return Err("noncanonical stake row".into());
         }
         Ok(row)
     }
 }
 pub(crate) type StakeRows<'a> = OverlayMap<'a, StakeKey, StakeRow>;
 
+/// Authoritative global stake & F1 reward-index header committed in `NS_GLOBAL` from genesis.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
-pub struct G0Header {
+pub struct StakeHeader {
     #[cbor(key = 1)]
-    pub activation_height: u64,
-    #[cbor(key = 2)]
-    pub migration_digest: ByteArray<32>,
-    #[cbor(key = 3)]
     pub global: StakeWeight,
-    #[cbor(key = 4)]
+    #[cbor(key = 2)]
     pub validator: F1Pool,
-    #[cbor(key = 5)]
+    #[cbor(key = 3)]
     pub signer: F1Pool,
-    #[cbor(key = 6)]
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<StakeWindow>,
 }
-impl G0Header {
+
+impl StakeHeader {
     /// A full cleanup queue closes admission only. Existing observations
     /// must keep capturing writes, including forced slashes and withdrawals.
+    #[cfg(test)]
     pub(crate) fn checkpoint_capacity(&self, instance: u64) -> bool {
         self.checkpoint_capacity_scoped(instance, true)
     }
     fn checkpoint_capacity_scoped(&self, instance: u64, is_protocol: bool) -> bool {
         let (windows, rows) = (self.windows.len(), self.checkpoint_rows(None));
         if is_protocol {
-            // Team windows keep growing after admission and may use up the total. That must not
-            // take away the rows reserved for the protocol's own windows.
             windows < MAX_STAKE_WINDOWS
                 && (rows < MAX_CHECKPOINT_ROWS
                     || self.checkpoint_rows(Some(instance)) < PROTOCOL_RESERVED_CHECKPOINT_ROWS)
@@ -259,6 +260,7 @@ impl G0Header {
             .filter(|w| instance.is_none_or(|i| w.observation.id.instance == i))
             .fold(0, |n, w| n.saturating_add(w.rows))
     }
+    #[cfg(test)]
     pub(crate) fn open(&mut self, o: Observation, now: StakeTime) -> Result<(), String> {
         self.open_scoped(o, now, true)
     }
@@ -404,7 +406,7 @@ impl G0Header {
             let id = w.observation.id;
             let start = StakeKey::Checkpoint(id, StakeObject::Global);
             for (&key, _) in base.range(start..).take(budget) {
-                if !matches!(key,StakeKey::Checkpoint(k,_) if k==id) {
+                if !matches!(key, StakeKey::Checkpoint(k, _) if k == id) {
                     break;
                 }
                 rows.remove(&key);
@@ -415,14 +417,13 @@ impl G0Header {
         self.windows.retain(|w| w.end_ms > now || w.rows != 0);
         Ok(())
     }
+
     pub(crate) fn validate(&self, height: u64, now: u64) -> Result<(), String> {
-        if self.activation_height == 0
-            || height < self.activation_height
-            || self.global.principal != self.validator.weight
+        if self.global.principal != self.validator.weight
             || self.windows.len() > MAX_STAKE_WINDOWS
             || encode(self)?.len() > MAX_STAKE_ROW
         {
-            return Err("invalid G0 header".into());
+            return Err("invalid stake header".into());
         }
         self.global
             .warmup
@@ -433,55 +434,19 @@ impl G0Header {
             if !ids.insert(o.id)
                 || o.id.instance == 0
                 || o.id.proposal == 0
-                || !(self.activation_height..=height).contains(&o.created_height)
+                || o.created_height == 0
+                || o.created_height > height
                 || w.started_ms > now
                 || w.snapshot_gov_day != gov_day(w.started_ms)?
                 || !(1..=MAX_WINDOW_MS).contains(&o.period_ms)
                 || w.end_ms != add(w.started_ms, o.period_ms)?
             {
-                return Err("invalid G0 observation".into());
+                return Err("invalid stake observation".into());
             }
         }
         Ok(())
     }
-}
-impl Chain {
-    pub fn delegated_position(
-        &self,
-        owner: AccountId,
-        validator: AccountId,
-    ) -> Option<&DelegatedStake> {
-        let key = StakeKey::Delegation(owner, validator);
-        match self
-            .stake_rows
-            .get(&key)
-            .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(&key).and_then(Option::as_ref))
-        {
-            Some(StakeRow::Delegation { stake, .. }) => Some(stake),
-            _ => None,
-        }
-    }
-    /// Snapshot values are valid only inside this proposal's half-open window.
-    pub fn stake_at(&self, id: WindowId, obj: StakeObject) -> Result<FrozenStake, String> {
-        let h = self.staking_rewards.g0.as_ref().ok_or("G0 inactive")?;
-        let w = h
-            .windows
-            .iter()
-            .find(|w| w.observation.id == id && self.last_block_timestamp_ms < w.end_ms)
-            .ok_or("inactive stake observation")?;
-        h.snapshot_balance(
-            w,
-            obj,
-            |id| self.accounts.get(id),
-            |key| {
-                self.stake_rows
-                    .get(key)
-                    .or_else(|| self.paged_cache.as_ref()?.stake_cache.peek(key).and_then(Option::as_ref))
-            },
-        )
-    }
-}
-impl G0Header {
+
     /// Share the exact first-write fallback between staged votes, finalized
     /// reads and reconciliation. Callers select an unexpired window.
     pub(crate) fn snapshot_balance<'a>(
@@ -496,14 +461,14 @@ impl G0Header {
         {
             return Ok(*balance);
         }
-        let sheet = |id: &AccountId| account(id).and_then(|a| a.stake_sheet.as_deref());
+        let sheet = |id: &AccountId| account(id).and_then(|a| a.stake.as_deref());
         let weight = match obj {
             StakeObject::Global => self.global.clone(),
-            StakeObject::SelfBond { account } => {
-                sheet(&account).map(StakeSheet::own).unwrap_or_default()
-            }
+            StakeObject::SelfBond { account } => sheet(&account)
+                .map(AccountStakeState::own)
+                .unwrap_or_default(),
             StakeObject::Inbound { account } => sheet(&account)
-                .map(StakeSheet::incoming)
+                .map(AccountStakeState::incoming)
                 .unwrap_or_default(),
             StakeObject::Edge { owner, validator } => {
                 match row(&StakeKey::Delegation(owner, validator)) {
@@ -518,17 +483,339 @@ impl G0Header {
         })
     }
 }
-impl StakeSheet {
+
+impl AccountStakeState {
     pub(super) fn own(&self) -> StakeWeight {
         StakeWeight {
-            principal: self.l1_self_bond_uqtn,
+            principal: self.l1_self_bond_urta,
             warmup: self.l1_self_warmup.clone(),
         }
     }
     pub(super) fn incoming(&self) -> StakeWeight {
         StakeWeight {
-            principal: self.inbound_delegated_uqtn,
+            principal: self.inbound_delegated_urta,
             warmup: self.inbound_warmup.clone(),
         }
+    }
+}
+
+fn validate_tranches(
+    sheet: &AccountStakeState,
+    accounts: &BTreeMap<AccountId, &AccountState>,
+    clocked: bool,
+    skip_paged_accounts: bool,
+) -> Result<(), String> {
+    if sheet.unbonding.len() > MAX_UNBOND_TRANCHES {
+        return Err("too many unbond tranches".into());
+    }
+    let mut seen_buckets = BTreeSet::new();
+    for t in &sheet.unbonding {
+        let bucket = if clocked {
+            gov_day(t.unlock_unix_ms)? as u64
+        } else {
+            t.unlock_height
+        };
+        if t.amount_urta == 0
+            || t.unlock_height == 0
+            || (clocked && t.unlock_unix_ms == 0)
+            || !seen_buckets.insert((t.source, t.previous, bucket))
+        {
+            return Err("invalid or duplicate-day unbond tranche".into());
+        }
+        if let UnbondSource::Delegated { validator } = t.source {
+            if validator.is_system_reserved()
+                || (!skip_paged_accounts && !accounts.contains_key(&validator))
+            {
+                return Err("invalid unbond validator".into());
+            }
+            if let Some(p) = t.previous {
+                if p.validator == validator
+                    || p.validator.is_system_reserved()
+                    || (!skip_paged_accounts && !accounts.contains_key(&p.validator))
+                    || p.until_height != add(p.moved_height, UNBOND_COOLDOWN_BLOCKS)?
+                    || p.until_height > t.unlock_height
+                    || (clocked && (p.until_unix_ms == 0 || p.until_unix_ms > t.unlock_unix_ms))
+                {
+                    return Err("invalid former validator".into());
+                }
+            }
+        } else if t.previous.is_some() {
+            return Err("invalid self liability".into());
+        }
+    }
+    Ok(())
+}
+
+impl ChainLedgerSnapshot {
+    /// Rebuilds stake indices independently from `ACCT` and `DELEG`/`STKCP` and verifies:
+    /// - native token supply conservation (`==` in full mode, `<=` for resident subset in paged mode),
+    /// - exact L2 committee reward eligibility (`l2_reward_active == is_active_committee_signer`),
+    /// - canonical non-empty `AccountStakeState` (`!s.is_collapsible()`),
+    /// - exact Q64.64 F1 reserves (`(outstanding << 64) == division_remainder + sum(holder_debts)`).
+    pub(crate) fn validate_stake_ledger_with_predecoded(
+        &self,
+        predecoded: Option<Vec<StakeRow>>,
+        skip_paged_rows_validation: bool,
+    ) -> Result<BTreeMap<StakeKey, StakeRow>, String> {
+        let h = &self.staking_rewards.header;
+        h.validate(self.height, self.last_block_timestamp_ms)?;
+        let day = gov_day(self.last_block_timestamp_ms)?;
+        let accounts = self
+            .accounts
+            .iter()
+            .map(|a| (a.account_id, a))
+            .collect::<BTreeMap<_, _>>();
+        let committees: BTreeMap<ThresholdKeySlot, CommitteeEpochState> =
+            self.committee_epochs.iter().cloned().collect();
+        let l2_regs: BTreeMap<AccountId, L2SignerRegistration> =
+            self.l2_signers.iter().cloned().collect();
+
+        let mut totals = StakeHeader::default();
+        let mut debts = [
+            h.validator.division_remainder as u128,
+            h.signer.division_remainder as u128,
+        ];
+        let mut incoming = BTreeMap::<AccountId, StakeWeight>::new();
+        let mut outbound = BTreeMap::<AccountId, u64>::new();
+        let mut counts = BTreeMap::<WindowId, u64>::new();
+        let mut rows = BTreeMap::new();
+        let mut supply = 0u64;
+
+        if !skip_paged_rows_validation {
+            let decoded_iter: Box<dyn Iterator<Item = Result<StakeRow, String>> + '_> =
+                match predecoded {
+                    Some(list) => Box::new(list.into_iter().map(Ok)),
+                    None => Box::new(self.stake_rows.iter().map(|raw| StakeRow::decode(raw))),
+                };
+            for item in decoded_iter {
+                let row = item?;
+                match &row {
+                    StakeRow::Delegation {
+                        owner,
+                        validator,
+                        stake,
+                    } => {
+                        if !accounts.contains_key(owner) || !accounts.contains_key(validator) {
+                            return Err("orphan stake edge".into());
+                        }
+                        for lot in &stake.lots {
+                            if let Some(p) = lot.previous {
+                                if p.validator == *validator
+                                    || p.validator.is_system_reserved()
+                                    || !accounts.contains_key(&p.validator)
+                                    || p.moved_height > self.height
+                                    || p.until_height
+                                        != add(p.moved_height, UNBOND_COOLDOWN_BLOCKS)?
+                                    || (self.genesis_unix_ms != 0
+                                        && (p.until_unix_ms < UNBOND_COOLDOWN_MS
+                                            || p.until_unix_ms - UNBOND_COOLDOWN_MS
+                                                > self.last_block_timestamp_ms))
+                                {
+                                    return Err("bad redelegation liability".into());
+                                }
+                            }
+                        }
+                        let w = stake.weight(day)?;
+                        let amount = outbound.entry(*owner).or_default();
+                        *amount = add(*amount, w.principal)?;
+                        incoming.entry(*validator).or_default().adjust(
+                            w.principal,
+                            &w.warmup,
+                            day,
+                            true,
+                        )?;
+                        totals.global.adjust(w.principal, &w.warmup, day, true)?;
+                    }
+                    StakeRow::Checkpoint { window, .. } => {
+                        let n = counts.entry(*window).or_default();
+                        *n = add(*n, 1)?;
+                    }
+                }
+                if rows.insert(row.key(), row).is_some() {
+                    return Err("duplicate stake row".into());
+                }
+            }
+        }
+
+        for (&id, &a) in &accounts {
+            let own_stake = a.own_stake_principal()?;
+            supply = add(supply, add(own_stake, a.liquid_urta)?)?;
+            if id.is_system_reserved() {
+                if a.stake.is_some() || a.vesting.is_some() || a.recovery.is_some() {
+                    return Err("reserved account holds user stake/vesting/recovery extension".into());
+                }
+                if a.validator_consensus.as_ref().is_some_and(|v| v.is_empty()) {
+                    return Err("non-canonical empty ValidatorConsensusState".into());
+                }
+                continue;
+            }
+            let expected_l2_active = is_active_committee_signer(id, &committees, &l2_regs);
+            if a.l2_reward_active() != expected_l2_active {
+                return Err(format!(
+                    "account {} l2_reward_active={} != expected active committee status {}",
+                    id,
+                    a.l2_reward_active(),
+                    expected_l2_active
+                ));
+            }
+            let Some(s) = a.stake.as_ref() else {
+                if !skip_paged_rows_validation
+                    && (incoming.contains_key(&id) || outbound.contains_key(&id))
+                {
+                    return Err("stake edge points at account with stake=None".into());
+                }
+                continue;
+            };
+            if s.is_collapsible() {
+                return Err("non-canonical collapsible AccountStakeState".into());
+            }
+            validate_tranches(
+                s,
+                &accounts,
+                self.genesis_unix_ms != 0,
+                skip_paged_rows_validation,
+            )?;
+            let mut i = s.incoming();
+            i.warmup.validate(i.principal, day)?;
+            i.warmup.roll(day);
+            if !skip_paged_rows_validation
+                && (i != incoming.remove(&id).unwrap_or_default()
+                    || s.outbound_delegated_urta != outbound.remove(&id).unwrap_or_default())
+            {
+                return Err("stake edge sums mismatch".into());
+            }
+            if skip_paged_rows_validation && i.principal > 0 {
+                // In paged mode `stake_rows` live in QMDB; accumulate global delegation weight from
+                // resident validators' `inbound_delegated` (exact bijection with edges!).
+                totals.global.adjust(i.principal, &i.warmup, day, true)?;
+            }
+            s.l1_self_warmup.validate(s.l1_self_bond_urta, day)?;
+            if let Some(pending) = s.pending_system {
+                let today = s
+                    .l1_self_warmup
+                    .slots
+                    .last()
+                    .filter(|(d, _)| *d == day)
+                    .map_or(0, |(_, n)| *n);
+                if pending.new_bond > today
+                    || pending.parent_l1 < s.outbound_delegated_urta
+                    || self.pending_system_ops.is_empty()
+                {
+                    return Err("invalid pending system stake weight change".into());
+                }
+            }
+            totals
+                .global
+                .adjust(s.l1_self_bond_urta, &s.l1_self_warmup, day, true)?;
+            let weights = s.weights()?;
+            totals.reweight([0, 0], weights)?;
+            for (j, (mut cursor, pool)) in [(s.validator, &h.validator), (s.signer, &h.signer)]
+                .into_iter()
+                .enumerate()
+            {
+                cursor.settle(pool, weights[j])?;
+                debts[j] = debts[j]
+                    .checked_add(((cursor.earned_urta as u128) << 64) | cursor.fraction as u128)
+                    .ok_or("F1 outstanding overflow")?;
+            }
+        }
+        if !skip_paged_rows_validation && (!incoming.is_empty() || !outbound.is_empty()) {
+            return Err("unmatched delegation edge totals".into());
+        }
+        let mut global = h.global.clone();
+        global.warmup.roll(day);
+        if totals.global != global {
+            return Err("global stake weight reconciliation failed".into());
+        }
+        if skip_paged_rows_validation {
+            if supply > self.total_liquid_and_locked_supply_urta {
+                return Err("resident supply exceeds total_liquid_and_locked_supply".into());
+            }
+        } else if supply != self.total_liquid_and_locked_supply_urta {
+            return Err("native token supply conservation failed".into());
+        }
+        for (j, (expected, pool)) in [(totals.validator, h.validator), (totals.signer, h.signer)]
+            .into_iter()
+            .enumerate()
+        {
+            if expected.weight != pool.weight
+                || expected.holders != pool.holders
+                || debts[j] != (pool.outstanding_urta as u128) << 64
+            {
+                return Err("F1 reward pool reconciliation failed".into());
+            }
+        }
+        if !skip_paged_rows_validation {
+            for w in &h.windows {
+                if self
+                    .records
+                    .is_some_and(|q| !q.g1_active(w.observation.created_height))
+                    || counts.remove(&w.observation.id).unwrap_or(0) != w.rows
+                {
+                    return Err("invalid checkpoint index".into());
+                }
+                let frozen = rows.get(&StakeKey::Checkpoint(
+                    w.observation.id,
+                    StakeObject::Global,
+                ));
+                if self.last_block_timestamp_ms < w.end_ms {
+                    let n = match frozen {
+                        Some(StakeRow::Checkpoint { balance, .. }) => balance.mature,
+                        _ => h.global.mature(w.snapshot_gov_day)?,
+                    };
+                    if w.denominator != n {
+                        return Err("checkpoint denominator mismatch".into());
+                    }
+                }
+            }
+            if !counts.is_empty() {
+                return Err("orphan stake checkpoint".into());
+            }
+        }
+        Ok(rows)
+    }
+}
+
+impl Chain {
+    pub fn delegated_position(
+        &self,
+        owner: AccountId,
+        validator: AccountId,
+    ) -> Option<&DelegatedStake> {
+        let key = StakeKey::Delegation(owner, validator);
+        match self.stake_rows.get(&key).or_else(|| {
+            self.paged_cache
+                .as_ref()?
+                .stake_cache
+                .peek(&key)
+                .and_then(Option::as_ref)
+        }) {
+            Some(StakeRow::Delegation { stake, .. }) => Some(stake),
+            _ => None,
+        }
+    }
+
+    /// Snapshot values are valid only inside this proposal's half-open window.
+    pub fn stake_at(&self, id: WindowId, obj: StakeObject) -> Result<FrozenStake, String> {
+        let h = &self.staking_rewards.header;
+        let w = h
+            .windows
+            .iter()
+            .find(|w| w.observation.id == id && self.last_block_timestamp_ms < w.end_ms)
+            .ok_or("inactive stake observation")?;
+        h.snapshot_balance(
+            w,
+            obj,
+            |id| self.accounts.get(id),
+            |key| {
+                self.stake_rows.get(key).or_else(|| {
+                    self.paged_cache
+                        .as_ref()?
+                        .stake_cache
+                        .peek(key)
+                        .and_then(Option::as_ref)
+                })
+            },
+        )
     }
 }

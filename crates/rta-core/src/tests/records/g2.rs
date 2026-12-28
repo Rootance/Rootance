@@ -1,5 +1,5 @@
-//! G2 fixtures use real detached signatures and the G0 electorate.
-use super::g0::{at, cold, enable, mapped};
+//! G2 fixtures use real detached signatures and the native stake electorate.
+use super::g0::{at, cold};
 use super::*;
 use crate::{
     committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
@@ -23,13 +23,13 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
         c.apply_system_op(SystemOp::FaucetCredit {
             account: a.0,
             opening: None,
-            add_bond_uqtn: if i < signer_count { 100 * MICRO_QTN } else { 0 },
-            add_liquid_uqtn: 0,
+            add_bond_urta: 0,
+            add_liquid_urta: 0,
             add_gas: 20_000,
         })
         .unwrap();
         if i < signer_count {
-            c.set_l2_signer_status(a.0, true).unwrap();
+            c.seed_genesis_l2_signer_bond(a.0, 100 * MICRO_RTA).unwrap();
             let (ek, _) = rta_zk::ml_kem_768_keygen_from_seed([i as u8; 32], [40 + i as u8; 32]);
             c.l2_signers.insert(
                 a.0,
@@ -48,7 +48,6 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
             );
         }
     }
-    c.pending_system_ops.clear();
     let slot = Slot::Ica;
     c.ica_transcript.pk_bytes = ml_dsa_65::KG::keygen_from_seed(&[56; 32]).0.into_bytes();
     c.ica_ski = crate::x509::compute_ski_20(&c.ica_transcript.pk_bytes);
@@ -70,8 +69,15 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
     );
     if ra {
         let reveal = crate::chain_kernel::derive_randao_step(&[11; 32], &c.chain_id, u[0].0, 0).0;
-        c.accounts.get_mut(&u[0].0).unwrap().randao_commit =
-            crate::chain_kernel::compute_randao_commit(&c.chain_id, u[0].0, 0, &reveal).into();
+        c.accounts
+            .get_mut(&u[0].0)
+            .unwrap()
+            .set_randao_commit(crate::chain_kernel::compute_randao_commit(
+                &c.chain_id,
+                u[0].0,
+                0,
+                &reveal,
+            ));
     }
     if sealed {
         let mut committee = c.committee_epochs[&Slot::Ica].clone();
@@ -82,6 +88,7 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
         committee.public_key_bytes = cbor2::to_canonical_vec(&c.tkd_mpk).unwrap().into();
         c.committee_epochs.insert(Slot::Tkd, committee);
     }
+    c.clear_genesis_system_ops();
     let mut s = c.export_ledger_snapshot();
     s.schedule_records(1).unwrap();
     s.schedule_records_q1(1).unwrap();
@@ -105,13 +112,6 @@ pub(super) fn boot_profile(ra: bool, sealed: bool) -> (Box<Chain>, Vec<User>) {
         super::g3::register(&mut s, *c.tkd_mpk.rho_a);
     }
     c.restore_ledger_snapshot(s).unwrap();
-    let mut map = mapped(&c);
-    for a in &u[..signer_count] {
-        let w = map.accounts.get_mut(&a.0).unwrap();
-        w.l1_self = 20 * MICRO_QTN;
-        w.l2_self = 100 * MICRO_QTN;
-    }
-    enable(&mut c, map);
     step(&mut c, vec![]).unwrap();
     (c, u)
 }
@@ -986,7 +986,7 @@ fn records_g2_ra_admission_binds_operator_and_emergency_revocation_is_final() {
         &[11; 32],
         &c.chain_id,
         u[0].0,
-        c.accounts[&u[0].0].randao_nonce,
+        c.accounts[&u[0].0].randao_nonce(),
     );
     c.execute_simplex_block_with_randao(
         u[0].0,
@@ -1109,13 +1109,13 @@ fn records_g2_allowlisted_table_and_pool_spending_use_separate_authority() {
     let report = Sys::DisburseSystemPool {
         source_pool: 1,
         recipient: publisher.0,
-        amount_uqtn: 1,
+        amount_urta: 1,
         audit_or_claim_report_sha3: [7; 32].into(),
     };
-    let before = c.accounts[&publisher.0].liquid_uqtn;
+    let before = c.accounts[&publisher.0].liquid_urta;
     let p = open(&mut c, &u, 2, report);
     execute(&mut c, &u, &p);
-    assert_eq!(cold(&c).accounts[&publisher.0].liquid_uqtn, before + 1);
+    assert_eq!(cold(&c).accounts[&publisher.0].liquid_urta, before + 1);
     let stale = tx(&c, &u[0], close(p));
     rejected(&mut c, stale);
 }
@@ -1397,9 +1397,9 @@ fn records_g2_aborted_reshare_consumes_mandate_and_unblocks_replacement() {
         &c,
         &u[7],
         nonce(&c, &u[7]),
-        SystemPrimitivePayload::TransferQtn {
+        SystemPrimitivePayload::TransferRta {
             to: u[6].0,
-            amount_uqtn: 1,
+            amount_urta: 1,
         },
     );
     let outcome = c

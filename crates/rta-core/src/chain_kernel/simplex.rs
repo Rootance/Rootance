@@ -387,14 +387,14 @@ impl Chain {
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
         let pending_syscalls_root = hash_digest_list(
-            b"QTN-PENDING-SYSCALLS-V3|",
+            b"RTA-PENDING-SYSCALLS-V3|",
             &self
                 .pending_syscalls
                 .iter()
                 .map(QueuedThresholdSyscall::digest)
                 .collect::<Vec<_>>(),
         );
-        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_active_stake_urta = self.total_active_stake_urta();
         let total_gas_supply = self.total_gas_supply;
         let delta = self.build_state_delta_from_dirty(dirty);
         Ok(PreparedSimplexBlock {
@@ -403,7 +403,7 @@ impl Chain {
             simplex_view_round: Some(view_round),
             delta,
             pending_syscalls_root,
-            total_active_stake_uqtn,
+            total_active_stake_urta,
             total_gas_supply,
             standalone_fallback_commitments: None,
         })
@@ -600,14 +600,14 @@ impl Chain {
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
         let pending_syscalls_root = hash_digest_list(
-            b"QTN-PENDING-SYSCALLS-V3|",
+            b"RTA-PENDING-SYSCALLS-V3|",
             &self
                 .pending_syscalls
                 .iter()
                 .map(QueuedThresholdSyscall::digest)
                 .collect::<Vec<_>>(),
         );
-        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_active_stake_urta = self.total_active_stake_urta();
         let total_gas_supply = self.total_gas_supply;
         let standalone_fallback_commitments = if precompute_standalone_v8 {
             Some(self.standalone_v8_commitments(
@@ -636,7 +636,7 @@ impl Chain {
             simplex_view_round: Some(view_round),
             delta,
             pending_syscalls_root,
-            total_active_stake_uqtn,
+            total_active_stake_urta,
             total_gas_supply,
             standalone_fallback_commitments,
         })
@@ -852,14 +852,14 @@ impl Chain {
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
         let pending_syscalls_root = hash_digest_list(
-            b"QTN-PENDING-SYSCALLS-V3|",
+            b"RTA-PENDING-SYSCALLS-V3|",
             &self
                 .pending_syscalls
                 .iter()
                 .map(QueuedThresholdSyscall::digest)
                 .collect::<Vec<_>>(),
         );
-        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_active_stake_urta = self.total_active_stake_urta();
         let total_gas_supply = self.total_gas_supply;
         let standalone_fallback_commitments = if precompute_standalone_v8 {
             Some(self.standalone_v8_commitments(
@@ -888,7 +888,7 @@ impl Chain {
                 simplex_view_round: Some(view_round),
                 delta,
                 pending_syscalls_root,
-                total_active_stake_uqtn,
+                total_active_stake_urta,
                 total_gas_supply,
                 standalone_fallback_commitments,
             },
@@ -921,20 +921,6 @@ impl Chain {
                 .map(crate::records::RecordsEconomics::schedule)
         {
             return Err("records schedule mismatch".into());
-        }
-        let expected = if let Some(h) = &self.staking_rewards.g0 {
-            Some((h.activation_height, h.migration_digest))
-        } else if let Some(p) = self.g0_cutover.as_ref().filter(|p| p.height <= g.height) {
-            Some((p.height, p.commitment()?))
-        } else {
-            None
-        };
-        if g.g0
-            .as_ref()
-            .map(|h| (h.activation_height, h.migration_digest))
-            != expected
-        {
-            return Err("G0 cutover mismatch".into());
         }
         let old_dacme_digest = self.records.and_then(|q| q.protocol?.dacme_digest);
         let new_dacme_digest = g.records.and_then(|q| q.protocol?.dacme_digest);
@@ -975,17 +961,17 @@ impl Chain {
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             last_block_header_hash: self.last_block_header_hash,
             header_log_frontier: self.header_log_frontier,
-            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: self.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
+            cumulative_slashed_urta: self.cumulative_slashed_urta,
             total_gas_supply: self.total_gas_supply,
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             gas_rate: self.gas_rate,
             emission_ema: self.emission_ema.clone(),
-            validator_carry_uqtn: self.staking_rewards.validator_carry_uqtn,
-            signer_carry_uqtn: self.staking_rewards.signer_carry_uqtn,
+            validator_carry_urta: self.staking_rewards.validator_carry_urta,
+            signer_carry_urta: self.staking_rewards.signer_carry_urta,
             next_call_id: self.next_call_id,
             threshold_accounting: self.threshold_accounting.clone(),
             next_bundle_id: self.next_bundle_id,
@@ -1009,18 +995,11 @@ impl Chain {
         let mut paged_account_delta = BTreeMap::new();
         let mut paged_count_delta: isize = 0;
         if self.paged_cache.is_some() {
-            let post_g0_pending = g.g0.is_none()
-                && self
-                    .g0_cutover
-                    .as_ref()
-                    .is_some_and(|p| g.height < p.height);
             for (id, opt) in &delta.accounts {
                 let was_resident = self.accounts.contains_key(id);
                 let is_created = delta.newly_created_accounts.contains(id);
                 let was_paged = !was_resident && !is_created;
-                let now_resident = opt
-                    .as_ref()
-                    .is_some_and(|a| post_g0_pending || is_resident_core_account(a));
+                let now_resident = opt.as_ref().is_some_and(is_resident_core_account);
                 let now_paged = opt.is_some() && !now_resident;
                 if !was_paged && now_paged {
                     paged_count_delta += 1;
@@ -1055,14 +1034,6 @@ impl Chain {
                 };
                 prev_accounts.insert(*id, old);
             }
-        }
-        let mut prev_delegations = BTreeMap::new();
-        for (pair, opt) in &delta.delegations {
-            let old = match opt {
-                Some(v) => self.delegations.insert(*pair, *v),
-                None => self.delegations.remove(pair),
-            };
-            prev_delegations.insert(*pair, old);
         }
         let mut prev_reserve_votes = BTreeMap::new();
         for (v, opt) in &delta.reserve_rate_votes {
@@ -1142,14 +1113,6 @@ impl Chain {
                 added_fraud_slashes.push(*item);
             }
         }
-        let mut prev_staking_rewards = BTreeMap::new();
-        for (acct, opt) in &delta.staking_rewards {
-            let old = match opt {
-                Some(bal) => self.staking_rewards.pending.insert(*acct, *bal),
-                None => self.staking_rewards.pending.remove(acct),
-            };
-            prev_staking_rewards.insert(*acct, old);
-        }
         let prev_pending_syscalls = self.pending_syscalls.clone();
         if !delta.pending_syscalls.is_empty() {
             let mut by_id: BTreeMap<u64, QueuedThresholdSyscall> = self
@@ -1205,7 +1168,8 @@ impl Chain {
             self.sync_tkd_limit_entry(old.as_ref(), opt.as_ref());
             prev_beacon_entries.insert(*k, old);
         }
-        let prev_g0 = std::mem::replace(&mut self.staking_rewards.g0, g.g0.clone());
+        let prev_stake_header =
+            std::mem::replace(&mut self.staking_rewards.header, g.stake_header.clone());
         let mut prev_stake_rows = BTreeMap::new();
         let mut prev_app_rows = BTreeMap::new();
         let prev_paged_cache = if let Some(ref mut pc) = self.paged_cache {
@@ -1252,17 +1216,17 @@ impl Chain {
         self.height = g.height;
         self.last_block_timestamp_ms = g.last_block_timestamp_ms;
         self.last_block_header_hash = new_header_hash;
-        self.total_liquid_and_locked_supply_uqtn = g.total_liquid_and_locked_supply_uqtn;
-        self.cumulative_burned_uqtn = g.cumulative_burned_uqtn;
-        self.cumulative_slashed_uqtn = g.cumulative_slashed_uqtn;
+        self.total_liquid_and_locked_supply_urta = g.total_liquid_and_locked_supply_urta;
+        self.cumulative_burned_urta = g.cumulative_burned_urta;
+        self.cumulative_slashed_urta = g.cumulative_slashed_urta;
         self.total_gas_supply = g.total_gas_supply;
         self.cumulative_gas_minted = g.cumulative_gas_minted;
         self.cumulative_gas_consumed = g.cumulative_gas_consumed;
         self.cumulative_gas_refunded = g.cumulative_gas_refunded;
         self.gas_rate = g.gas_rate;
         self.emission_ema = g.emission_ema.clone();
-        self.staking_rewards.validator_carry_uqtn = g.validator_reward_carry_uqtn;
-        self.staking_rewards.signer_carry_uqtn = g.signer_reward_carry_uqtn;
+        self.staking_rewards.validator_carry_urta = g.validator_reward_carry_urta;
+        self.staking_rewards.signer_carry_urta = g.signer_reward_carry_urta;
         self.next_call_id = g.next_call_id;
         self.threshold_accounting = g.threshold_accounting.clone();
         self.next_bundle_id = self.next_bundle_id.max(g.next_bundle_id);
@@ -1297,7 +1261,6 @@ impl Chain {
             prev_mtc_logs_full,
             mtc_undo,
             prev_accounts,
-            prev_delegations,
             prev_reserve_votes,
             prev_certs,
             prev_cert_owners,
@@ -1307,13 +1270,12 @@ impl Chain {
             prev_committee_epochs,
             prev_threshold_history,
             added_fraud_slashes,
-            prev_staking_rewards,
             prev_pending_syscalls,
             prev_completed_receipts,
             prev_pending_system_ops,
             prev_beacon_buffer,
             prev_beacon_entries,
-            prev_g0,
+            prev_stake_header,
             prev_stake_rows,
             prev_app_rows,
             prev_paged_cache,
@@ -1416,14 +1378,14 @@ impl Chain {
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
         let pending_syscalls_root = hash_digest_list(
-            b"QTN-PENDING-SYSCALLS-V3|",
+            b"RTA-PENDING-SYSCALLS-V3|",
             &self
                 .pending_syscalls
                 .iter()
                 .map(QueuedThresholdSyscall::digest)
                 .collect::<Vec<_>>(),
         );
-        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_active_stake_urta = self.total_active_stake_urta();
         let total_gas_supply = self.total_gas_supply;
         let delta = self.build_state_delta_from_dirty(dirty);
         Ok(PreparedSimplexBlock {
@@ -1432,7 +1394,7 @@ impl Chain {
             simplex_view_round: None,
             delta,
             pending_syscalls_root,
-            total_active_stake_uqtn,
+            total_active_stake_urta,
             total_gas_supply,
             standalone_fallback_commitments: None,
         })
@@ -1643,14 +1605,14 @@ impl Chain {
         self.height = seal_inputs.new_height;
         self.last_block_timestamp_ms = seal_inputs.timestamp_unix_ms;
         let pending_syscalls_root = hash_digest_list(
-            b"QTN-PENDING-SYSCALLS-V3|",
+            b"RTA-PENDING-SYSCALLS-V3|",
             &self
                 .pending_syscalls
                 .iter()
                 .map(QueuedThresholdSyscall::digest)
                 .collect::<Vec<_>>(),
         );
-        let total_active_stake_uqtn = self.total_active_stake_uqtn();
+        let total_active_stake_urta = self.total_active_stake_urta();
         let total_gas_supply = self.total_gas_supply;
         let delta = self.build_state_delta_from_dirty(dirty);
         let prepared = PreparedSimplexBlock {
@@ -1659,7 +1621,7 @@ impl Chain {
             simplex_view_round: Some(canonical.pos_seal.view_round),
             delta,
             pending_syscalls_root,
-            total_active_stake_uqtn,
+            total_active_stake_urta,
             total_gas_supply,
             standalone_fallback_commitments: None,
         };

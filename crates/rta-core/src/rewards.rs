@@ -1,54 +1,49 @@
 //! Staking reward ledger for the E-RoT emission split.
 //!
-//! The 35% validator pool is credited to [`AccountId::VALIDATOR_POOL`] and the 40% L2 signer pool
-//! to [`AccountId::SIGNER_POOL`]. Every block both amounts are distributed pro rata into per-account
-//! PENDING balances:
-//! - validator pool weight = `locked_bond_uqtn + delegated_uqtn` (own bond + stake delegated out),
-//! - signer pool weight = `locked_bond_uqtn` of accounts with `is_l2_signer = true`.
+//! The 35% validator pool is credited to [`crate::account_id::AccountId::VALIDATOR_POOL`] and the
+//! 40% L2 signer pool to [`crate::account_id::AccountId::SIGNER_POOL`]. Every block both amounts
+//! advance two independent `Q64.64` lazy F1 indices inside [`crate::stake::StakeHeader`]:
+//! - validator pool weight = `l1_self_bond + outbound_delegated` (own L1 bond + stake delegated out),
+//! - signer pool weight = `l2_signer_bond` of unjailed accounts actively serving in at least one
+//!   L2 threshold committee (`l2_reward_active = true`).
 //!
 //! Integer rounding remainders (and whole amounts while nobody stakes) are carried into the next
-//! block, so `pool balance == sum(pending) + carry` holds exactly. Stakers withdraw with the
-//! `ClaimStakingRewards` transaction. Distribution is eager (`O(accounts)` per block), which is
-//! the legacy behavior. Opt-in G0 uses lazy F1 indices and exact aggregate liabilities.
-//! Individual queries must call `Chain::staking_reward_balance`.
+//! block, so `pool balance == header.pool.outstanding + carry` holds at all times. Stakers withdraw
+//! accrued whole units with the `ClaimStakingRewards` transaction.
 
-use crate::account_id::AccountId;
 use crate::chain_kernel::AccountState;
+use crate::stake::StakeHeader;
 use cbor2::Cbor;
-use std::collections::BTreeMap;
 
 /// Claimable rewards of one account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct StakingRewardBalance {
     #[cbor(key = 1)]
     #[serde(default)]
-    pub validator_uqtn: u64,
+    pub validator_urta: u64,
     #[cbor(key = 2)]
     #[serde(default)]
-    pub signer_uqtn: u64,
+    pub signer_urta: u64,
 }
 
 impl StakingRewardBalance {
     pub fn total(&self) -> Option<u64> {
-        self.validator_uqtn.checked_add(self.signer_uqtn)
+        self.validator_urta.checked_add(self.signer_urta)
     }
 }
 
-/// Pending rewards plus undistributed carries (committed in the `V7` auxiliary state root).
+/// Global lazy F1 stake & reward indices plus undistributed whole-unit carries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct StakingRewardLedger {
     #[cbor(key = 1)]
-    #[serde(default)]
-    pub pending: BTreeMap<AccountId, StakingRewardBalance>,
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub validator_carry_urta: u64,
     #[cbor(key = 2)]
-    #[serde(default)]
-    pub validator_carry_uqtn: u64,
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub signer_carry_urta: u64,
     #[cbor(key = 3)]
     #[serde(default)]
-    pub signer_carry_uqtn: u64,
-    #[cbor(key = 4)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub g0: Option<Box<crate::stake::G0Header>>,
+    pub header: StakeHeader,
 }
 
 /// Validator-pool weight of an account (system accounts never earn).
@@ -56,166 +51,45 @@ pub fn validator_weight(a: &AccountState) -> u64 {
     if a.account_id.is_system_reserved() {
         return 0;
     }
-    a.validator_bond().saturating_add(a.delegated_uqtn)
+    a.validator_bond().saturating_add(a.outbound_delegated())
 }
 
-/// Signer-pool weight of an account.
+/// Signer-pool weight of an account (`l2_signer_bond` iff actively serving in an L2 committee).
 pub fn signer_weight(a: &AccountState) -> u64 {
-    if a.account_id.is_system_reserved() || !a.is_l2_signer {
+    if a.account_id.is_system_reserved() {
         return 0;
     }
-    a.signer_bond()
-}
-
-/// Splits `amount` pro rata over `weights`; returns `(shares, remainder)`.
-fn split_pro_rata(weights: &[(AccountId, u64)], amount: u64) -> (Vec<(AccountId, u64)>, u64) {
-    let total: u128 = weights.iter().map(|(_, w)| *w as u128).sum();
-    if total == 0 || amount == 0 {
-        return (Vec::new(), amount);
-    }
-    let mut paid = 0u64;
-    let mut shares = Vec::with_capacity(weights.len());
-    for (id, w) in weights {
-        // amount * w / total <= amount, so the cast back to u64 is lossless.
-        let share = ((amount as u128 * *w as u128) / total) as u64;
-        if share > 0 {
-            shares.push((*id, share));
-            paid += share;
-        }
-    }
-    (shares, amount - paid)
+    a.active_signer_weight()
 }
 
 impl StakingRewardLedger {
-    /// Distributes this block's pool amounts (plus bounded carry release) over `weight_accounts`
-    /// (pass the **pre-block** account map so same-block `BondStake` transactions cannot snipe
-    /// elapsed idle-slot emissions).
-    ///
-    /// Small integer rounding remainders are always released immediately; large carries built up
-    /// while nobody was staked are dripped at most `1x` the current block's pool inflow per block
-    /// so a lone `1 uQTN` staker cannot sweep 100% of historical empty-pool rewards in one block.
+    /// Advances both F1 reward pools by this block's validator & signer pool inflows.
     pub fn distribute_block(
         &mut self,
-        weight_accounts: &BTreeMap<AccountId, AccountState>,
         validator_amount: u64,
         signer_amount: u64,
     ) -> Result<(), String> {
-        self.distribute_block_tracking(weight_accounts, validator_amount, signer_amount)?;
-        Ok(())
+        self.header
+            .validator
+            .advance(validator_amount, &mut self.validator_carry_urta)?;
+        self.header
+            .signer
+            .advance(signer_amount, &mut self.signer_carry_urta)
     }
 
-    /// Same as [`Self::distribute_block`], returning the deduplicated list of accounts whose
-    /// pending reward balance increased (for write-through `StateDelta` tracking).
-    pub fn distribute_block_tracking(
-        &mut self,
-        weight_accounts: &BTreeMap<AccountId, AccountState>,
-        validator_amount: u64,
-        signer_amount: u64,
-    ) -> Result<Vec<AccountId>, String> {
-        if let Some(g0) = self.g0.as_mut() {
-            g0.validator
-                .advance(validator_amount, &mut self.validator_carry_uqtn)?;
-            g0.signer
-                .advance(signer_amount, &mut self.signer_carry_uqtn)?;
-            return Ok(vec![]);
-        }
-        let v_weights: Vec<(AccountId, u64)> = weight_accounts
-            .values()
-            .map(|a| (a.account_id, validator_weight(a)))
-            .filter(|(_, w)| *w > 0)
-            .collect();
-        let s_weights: Vec<(AccountId, u64)> = weight_accounts
-            .values()
-            .map(|a| (a.account_id, signer_weight(a)))
-            .filter(|(_, w)| *w > 0)
-            .collect();
-        let v_release_cap = validator_amount.max(v_weights.len() as u64);
-        let s_release_cap = signer_amount.max(s_weights.len() as u64);
-        let v_carry_in = if v_weights.is_empty() {
-            0
-        } else {
-            self.validator_carry_uqtn.min(v_release_cap)
-        };
-        let s_carry_in = if s_weights.is_empty() {
-            0
-        } else {
-            self.signer_carry_uqtn.min(s_release_cap)
-        };
-        let v_retained = self.validator_carry_uqtn - v_carry_in;
-        let s_retained = self.signer_carry_uqtn - s_carry_in;
-        let v_amount = validator_amount
-            .checked_add(v_carry_in)
-            .ok_or("validator reward carry overflow")?;
-        let s_amount = signer_amount
-            .checked_add(s_carry_in)
-            .ok_or("signer reward carry overflow")?;
-        let (v_shares, v_rem) = split_pro_rata(&v_weights, v_amount);
-        let (s_shares, s_rem) = split_pro_rata(&s_weights, s_amount);
-        let new_v_carry = v_retained
-            .checked_add(v_rem)
-            .ok_or("validator reward carry overflow")?;
-        let new_s_carry = s_retained
-            .checked_add(s_rem)
-            .ok_or("signer reward carry overflow")?;
-        let mut touched = Vec::with_capacity(v_shares.len() + s_shares.len());
-        for (id, share) in v_shares {
-            let e = self.pending.entry(id).or_default();
-            e.validator_uqtn = e
-                .validator_uqtn
-                .checked_add(share)
-                .ok_or("validator reward overflow")?;
-            touched.push(id);
-        }
-        for (id, share) in s_shares {
-            let e = self.pending.entry(id).or_default();
-            e.signer_uqtn = e
-                .signer_uqtn
-                .checked_add(share)
-                .ok_or("signer reward overflow")?;
-            touched.push(id);
-        }
-        self.validator_carry_uqtn = new_v_carry;
-        self.signer_carry_uqtn = new_s_carry;
-        Ok(touched)
-    }
-
-    /// Checked `(sum of pending validator rewards, sum of pending signer rewards)`.
-    /// Returns `None` on `u64` overflow so snapshot validation can never be bypassed by saturation.
+    /// Exact `(outstanding validator rewards, outstanding signer rewards)` held in the pools.
     pub fn checked_pending_totals(&self) -> Option<(u64, u64)> {
-        let indexed = self.g0.as_ref().map_or((0, 0), |h| {
-            (h.validator.outstanding_uqtn, h.signer.outstanding_uqtn)
-        });
-        self.pending.values().try_fold(indexed, |(v, s), b| {
-            Some((
-                v.checked_add(b.validator_uqtn)?,
-                s.checked_add(b.signer_uqtn)?,
-            ))
-        })
+        Some((
+            self.header.validator.outstanding_urta,
+            self.header.signer.outstanding_urta,
+        ))
     }
 
-    /// `(sum of pending validator rewards, sum of pending signer rewards)` (saturating convenience
-    /// wrapper for observability endpoints; consensus validation must use [`Self::checked_pending_totals`]).
+    /// `(outstanding validator rewards, outstanding signer rewards)`.
     pub fn pending_totals(&self) -> (u64, u64) {
-        self.checked_pending_totals().unwrap_or((u64::MAX, u64::MAX))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pro_rata_split_conserves_every_micro_qtn() {
-        let a = AccountId::from_bytes([0xAA; 16]);
-        let b = AccountId::from_bytes([0xBB; 16]);
-        let c = AccountId::from_bytes([0xCC; 16]);
-        let (shares, rem) = split_pro_rata(&[(a, 1), (b, 1), (c, 1)], 100);
-        assert_eq!(shares.iter().map(|(_, s)| s).sum::<u64>() + rem, 100);
-        assert_eq!(rem, 1);
-        let (shares, rem) = split_pro_rata(&[(a, 3), (b, 1)], 1_000);
-        assert_eq!(shares, vec![(a, 750), (b, 250)]);
-        assert_eq!(rem, 0);
-        let (shares, rem) = split_pro_rata(&[], 42);
-        assert!(shares.is_empty() && rem == 42);
+        (
+            self.header.validator.outstanding_urta,
+            self.header.signer.outstanding_urta,
+        )
     }
 }

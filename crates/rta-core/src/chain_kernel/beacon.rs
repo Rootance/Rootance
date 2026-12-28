@@ -8,9 +8,9 @@ pub const DEFAULT_STRONG_BEACON_WINDOW_BLOCKS: u64 = 30;
 /// Default wall-clock `StrongBeacon` collection & extraction cadence (`30` 2s wall slots = `60 s`),
 /// preventing burst-block amplification (`R2-TB-08`).
 pub const DEFAULT_STRONG_BEACON_WINDOW_SLOTS: u64 = 30;
-/// Minimum self-bonded stake (`10.0 QTN`) required to submit a `StrongBeacon` seed pre-commitment
+/// Minimum self-bonded stake (`10.0 RTA`) required to submit a `StrongBeacon` seed pre-commitment
 /// on top of certified L1 validator roster membership (`R2-TB-02`).
-pub const MIN_BEACON_CONTRIBUTOR_BOND_UQTN: u64 = ACCOUNT_STAKE_BOND_UQTN;
+pub const MIN_BEACON_CONTRIBUTOR_BOND_URTA: u64 = ACCOUNT_STAKE_BOND_URTA;
 /// Slashing rate (`1%` = `100 bps`) applied to a validator that pre-commits a structurally valid
 /// `NS_BEACON_BUF` ciphertext whose FO-IBE payload fails decryption or 32-byte length check.
 pub const SLASH_BPS_BEACON_GARBAGE: u64 = 100;
@@ -25,7 +25,7 @@ pub fn compute_beacon_seed_set_root(
     let mut sorted: Vec<(&AccountId, &BeaconSeedCommitmentRecord)> = commits.to_vec();
     sorted.sort_by_key(|(acct, _)| **acct);
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-SEED-SET-ROOT-V1|");
+    h.update(b"RTA-BEACON-SEED-SET-ROOT-V1|");
     h.update(round.to_be_bytes());
     h.update((sorted.len() as u32).to_be_bytes());
     for (acct, rec) in sorted {
@@ -42,7 +42,7 @@ pub fn derive_validator_randao_master_seed(
 ) -> zeroize::Zeroizing<[u8; 32]> {
     use sha3::Digest;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-RANDAO-MASTER-SEED-V1|");
+    h.update(b"RTA-RANDAO-MASTER-SEED-V1|");
     h.update(validator_sk_seed);
     let mut out = zeroize::Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&h.finalize());
@@ -50,7 +50,7 @@ pub fn derive_validator_randao_master_seed(
 }
 
 /// Stateless-seed RANDAO secret preimage `r_k` for `validator` at on-chain sequence `nonce`:
-/// `SHA3-256("QTN-RANDAO-SECRET-V1|" || randao_master_seed || len(chain_id) || chain_id || validator || nonce_be64)`.
+/// `SHA3-256("RTA-RANDAO-SECRET-V1|" || randao_master_seed || len(chain_id) || chain_id || validator || nonce_be64)`.
 pub fn derive_randao_reveal(
     randao_master_seed: &[u8; 32],
     chain_id: &str,
@@ -59,7 +59,7 @@ pub fn derive_randao_reveal(
 ) -> Hash256 {
     use sha3::Digest;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-RANDAO-SECRET-V1|");
+    h.update(b"RTA-RANDAO-SECRET-V1|");
     h.update(randao_master_seed);
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
@@ -69,7 +69,7 @@ pub fn derive_randao_reveal(
 }
 
 /// Stateless-seed RANDAO public commitment `C_k` binding `(chain_id, validator, nonce, randao_reveal)`:
-/// `SHA3-256("QTN-RANDAO-COMMIT-V1|" || len(chain_id) || chain_id || validator || nonce_be64 || randao_reveal)`.
+/// `SHA3-256("RTA-RANDAO-COMMIT-V1|" || len(chain_id) || chain_id || validator || nonce_be64 || randao_reveal)`.
 pub fn compute_randao_commit(
     chain_id: &str,
     validator: AccountId,
@@ -78,7 +78,7 @@ pub fn compute_randao_commit(
 ) -> Hash256 {
     use sha3::Digest;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-RANDAO-COMMIT-V1|");
+    h.update(b"RTA-RANDAO-COMMIT-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update(validator.as_bytes());
@@ -115,7 +115,7 @@ pub fn compute_fast_beacon(
 ) -> Hash256 {
     use sha3::Digest;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-FAST-BEACON-V1|");
+    h.update(b"RTA-FAST-BEACON-V1|");
     h.update(prev_fast_beacon);
     h.update(latest_strong_beacon);
     h.update(height.to_be_bytes());
@@ -125,7 +125,7 @@ pub fn compute_fast_beacon(
 }
 
 /// Context-separated deterministic `RandomTape` PRF (post-quantum `raw_rand` analogue):
-/// `SHA3-256("QTN-RANDOM-TAPE-V1|" || chain_id || height || strong_beacon || fast_beacon || purpose_domain || context)`.
+/// `SHA3-256("RTA-RANDOM-TAPE-V1|" || chain_id || height || strong_beacon || fast_beacon || purpose_domain || context)`.
 pub fn derive_onchain_randomness(
     chain_id: &str,
     height: u64,
@@ -136,7 +136,7 @@ pub fn derive_onchain_randomness(
 ) -> Hash256 {
     use sha3::Digest;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-RANDOM-TAPE-V1|");
+    h.update(b"RTA-RANDOM-TAPE-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update(height.to_be_bytes());
@@ -151,7 +151,7 @@ pub fn derive_onchain_randomness(
 
 /// Immutable per-round `StrongBeacon` application PRF independent of query tip `fast_beacon`
 /// (`B03`, `R2-TB-04`):
-/// `SHA3-256("QTN-STRONG-BEACON-DERIVE-V1|" || chain_id || round || resolved_height || strong_beacon || purpose_domain || context)`.
+/// `SHA3-256("RTA-STRONG-BEACON-DERIVE-V1|" || chain_id || round || resolved_height || strong_beacon || purpose_domain || context)`.
 pub fn derive_strong_beacon_round_randomness(
     chain_id: &str,
     round: u64,
@@ -162,7 +162,7 @@ pub fn derive_strong_beacon_round_randomness(
 ) -> Hash256 {
     use sha3::Digest;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-STRONG-BEACON-DERIVE-V1|");
+    h.update(b"RTA-STRONG-BEACON-DERIVE-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update(round.to_be_bytes());
@@ -205,7 +205,7 @@ pub fn select_dacme_attestor_subset(
     let mut next_u64 = |seed_ref: &mut Hash256| -> u64 {
         use sha3::Digest;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-FISHER-YATES-PRF-V1|");
+        h.update(b"RTA-FISHER-YATES-PRF-V1|");
         h.update(*seed_ref);
         h.update(ctr.to_be_bytes());
         ctr = ctr.wrapping_add(1);
@@ -365,35 +365,9 @@ impl Chain {
                     && proposer_account.is_system_reserved()
                     && !require_randao
                 {
-                    accounts.insert(
-                        proposer_account,
-                        PasskeyAccountState {
-                            account_id: proposer_account,
-                            credentials: BTreeMap::new(),
-                            pq_lock: true,
-                            key_epoch: 0,
-                            tx_nonce: 0,
-                            locked_bond_uqtn: 0,
-                            delegated_uqtn: 0,
-                            unbonding_uqtn: 0,
-                            unbond_unlock_height: 0,
-                            liquid_uqtn: 0,
-                            minted_gas: 0,
-                            received_gas: 0,
-                            guardian_account: None,
-                            guardian_policy_ref: None,
-                            pending_recovery: None,
-                            recovery_frozen_until_unix_ms: 0,
-                            is_l2_signer: false,
-                            randao_nonce: 0,
-                            randao_commit: ByteArray::new([0u8; 32]),
-                            unbond_unlock_unix_ms: 0,
-                            stake_sheet: None,
-                            locked_governance_gas: 0,
-                            locked_storage_gas: 0,
-                            inline_pq_auth_anchor: None,
-                        },
-                    );
+                    let mut sys_proposer = PasskeyAccountState::empty_system_pool(proposer_account);
+                    sys_proposer.key_epoch = 0;
+                    accounts.insert(proposer_account, sys_proposer);
                     if let Some(d) = dirty.as_deref_mut() {
                         d.insert(proposer_account);
                     }
@@ -408,7 +382,8 @@ impl Chain {
             let acct = staged_accounts
                 .get_mut(&proposer_account)
                 .ok_or_else(|| "INVALID_RANDAO_REVEAL: unknown proposer account".to_string())?;
-            let expected_commit = *acct.randao_commit;
+            let expected_commit = acct.randao_commit();
+            let cur_nonce = acct.randao_nonce();
             if require_randao && expected_commit == [0u8; 32] {
                 return Err(
                     "INVALID_RANDAO_REVEAL: proposer has no genesis RANDAO commitment".into(),
@@ -418,21 +393,20 @@ impl Chain {
                 let actual = compute_randao_commit(
                     &self.chain_id,
                     proposer_account,
-                    acct.randao_nonce,
+                    cur_nonce,
                     &reveal,
                 );
                 if actual != expected_commit {
                     return Err(format!(
                         "INVALID_RANDAO_REVEAL: SHA3-256 commitment mismatch for proposer {} at randao_nonce={}",
-                        proposer_account, acct.randao_nonce
+                        proposer_account, cur_nonce
                     ));
                 }
             }
-            acct.randao_nonce = acct
-                .randao_nonce
+            let next_nonce = cur_nonce
                 .checked_add(1)
                 .ok_or("proposer randao_nonce overflow")?;
-            acct.randao_commit = ByteArray::new(next_commit);
+            acct.set_randao(next_nonce, next_commit);
             if let Some(d) = dirty_accounts {
                 d.insert(proposer_account);
             }
@@ -465,27 +439,28 @@ impl Chain {
         if !is_simplex && !is_replay && *self.local_randao_seed != [0u8; 32] {
             ensure_system_proposer(staged_accounts, &mut dirty_accounts);
             if let Some(acct) = staged_accounts.get_mut(&proposer_account) {
-                let nonce = acct.randao_nonce;
+                let nonce = acct.randao_nonce();
                 let (reveal, next_commit) = derive_randao_step(
                     &self.local_randao_seed,
                     &self.chain_id,
                     proposer_account,
                     nonce,
                 );
-                if *acct.randao_commit != [0u8; 32] {
+                let cur_commit = acct.randao_commit();
+                if cur_commit != [0u8; 32] {
                     let actual =
                         compute_randao_commit(&self.chain_id, proposer_account, nonce, &reveal);
-                    if actual != *acct.randao_commit {
+                    if actual != cur_commit {
                         return Err(
                             "INVALID_RANDAO_REVEAL: local_randao_seed does not match on-chain randao_commit"
                                 .into(),
                         );
                     }
                 }
-                acct.randao_nonce = nonce
+                let next_nonce = nonce
                     .checked_add(1)
                     .ok_or("proposer randao_nonce overflow")?;
-                acct.randao_commit = ByteArray::new(next_commit);
+                acct.set_randao(next_nonce, next_commit);
                 if let Some(d) = dirty_accounts {
                     d.insert(proposer_account);
                 }
@@ -502,7 +477,7 @@ impl Chain {
         }
         if staged_accounts
             .get(&proposer_account)
-            .is_some_and(|a| *a.randao_commit != [0u8; 32])
+            .is_some_and(|a| a.randao_commit() != [0u8; 32])
         {
             return Err(
                 "INVALID_RANDAO_REVEAL: proposer has an active RANDAO commitment and cannot omit reveal"
@@ -696,10 +671,9 @@ impl Chain {
             .keys()
             .filter(|id| {
                 !id.is_system_reserved()
-                    && accounts.map_get(id).is_some_and(|a| {
-                        (!a.is_l2_signer || a.stake_sheet.is_some())
-                            && a.validator_bond() >= MIN_BEACON_CONTRIBUTOR_BOND_UQTN
-                    })
+                    && accounts
+                        .map_get(id)
+                        .is_some_and(|a| a.validator_bond() >= MIN_BEACON_CONTRIBUTOR_BOND_URTA)
             })
             .count()
     }
@@ -782,16 +756,10 @@ impl Chain {
         let acct = accounts
             .map_get(&contributor)
             .ok_or("UNKNOWN_BEACON_CONTRIBUTOR")?;
-        if roster.is_empty() && acct.is_l2_signer && acct.stake_sheet.is_none() {
-            return Err(
-                "NOT_CERTIFIED_L1_BEACON_VALIDATOR: L2-only signer account cannot commit L1 StrongBeacon seeds"
-                    .into(),
-            );
-        }
-        if acct.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
+        if acct.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_URTA {
             return Err(format!(
-                "INSUFFICIENT_VALIDATOR_BOND: beacon seed contributor needs >= {} uQTN bond, has {}",
-                MIN_BEACON_CONTRIBUTOR_BOND_UQTN, acct.validator_bond()
+                "INSUFFICIENT_VALIDATOR_BOND: beacon seed contributor needs >= {} uRTA bond, has {}",
+                MIN_BEACON_CONTRIBUTOR_BOND_URTA, acct.validator_bond()
             ));
         }
         if buffer.map_contains_key(&(round, contributor)) {
@@ -879,7 +847,7 @@ impl Chain {
                         && self
                             .accounts
                             .get(acct)
-                            .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_UQTN)
+                            .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_URTA)
                     {
                         pks.insert(node_id, *reg.auth_pk);
                     }
@@ -1082,15 +1050,9 @@ impl Chain {
             .accounts
             .get(&contributor)
             .ok_or("UNKNOWN_BEACON_CONTRIBUTOR")?;
-        if self.beacon_l1_validators.is_empty() && acct.is_l2_signer && acct.stake_sheet.is_none() {
-            return Err(
-                "NOT_CERTIFIED_L1_BEACON_VALIDATOR: L2-only signer cannot commit L1 beacon seeds"
-                    .into(),
-            );
-        }
-        if acct.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
+        if acct.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_URTA {
             return Err(format!(
-                "INSUFFICIENT_VALIDATOR_BOND: needs >= {MIN_BEACON_CONTRIBUTOR_BOND_UQTN}, has {}",
+                "INSUFFICIENT_VALIDATOR_BOND: needs >= {MIN_BEACON_CONTRIBUTOR_BOND_URTA}, has {}",
                 acct.validator_bond()
             ));
         }
@@ -1224,7 +1186,7 @@ impl Chain {
                 d.beacon_buffer.insert(bkey);
             }
             if decoded[i].is_none() {
-                if let Some((from_bond, from_unbonding, slash_amt, burned, to_insurance)) = self
+                if let Some((_, _, slash_amt, burned, to_insurance)) = self
                     .accounts
                     .get(&rec.contributor)
                     .map(|acct| stake_slash_split(acct, SLASH_BPS_BEACON_GARBAGE, false))
@@ -1235,7 +1197,7 @@ impl Chain {
                             .accounts
                             .get(&self.insurance_pool_account)
                             .ok_or("insurance pool account missing")?
-                            .liquid_uqtn
+                            .liquid_urta
                             .checked_add(to_insurance)
                             .ok_or("insurance pool overflow")?;
                         slashed_total = slashed_total
@@ -1244,21 +1206,17 @@ impl Chain {
                         burned_total = burned_total
                             .checked_add(burned)
                             .ok_or("block slash burn overflow")?;
-                        if self.staking_rewards.g0.is_some() {
-                            self.system_stake_change(
-                                rec.contributor,
-                                0,
-                                slash_amt,
-                                dirty.as_deref_mut(),
-                            )?;
-                        } else if let Some(mut a) = self.accounts.get_mut(&rec.contributor) {
-                            a.locked_bond_uqtn -= from_bond;
-                            a.unbonding_uqtn -= from_unbonding;
-                        }
+                        self.system_stake_change(
+                            rec.contributor,
+                            0,
+                            slash_amt,
+                            true,
+                            dirty.as_deref_mut(),
+                        )?;
                         self.accounts
                             .get_mut(&self.insurance_pool_account)
                             .unwrap()
-                            .liquid_uqtn = new_ins;
+                            .liquid_urta = new_ins;
                         if let Some(d) = dirty.as_deref_mut() {
                             d.accounts.insert(rec.contributor);
                             d.accounts.insert(self.insurance_pool_account);
@@ -1269,16 +1227,16 @@ impl Chain {
             }
         }
         if slashed_total > 0 {
-            self.cumulative_slashed_uqtn = self
-                .cumulative_slashed_uqtn
+            self.cumulative_slashed_urta = self
+                .cumulative_slashed_urta
                 .checked_add(slashed_total)
                 .ok_or("cumulative slashed overflow")?;
-            self.cumulative_burned_uqtn = self
-                .cumulative_burned_uqtn
+            self.cumulative_burned_urta = self
+                .cumulative_burned_urta
                 .checked_add(burned_total)
                 .ok_or("cumulative burned overflow")?;
-            self.total_liquid_and_locked_supply_uqtn = self
-                .total_liquid_and_locked_supply_uqtn
+            self.total_liquid_and_locked_supply_urta = self
+                .total_liquid_and_locked_supply_urta
                 .checked_sub(burned_total)
                 .ok_or("supply underflow on beacon slash")?;
         }
@@ -1289,7 +1247,7 @@ impl Chain {
         let beacon_output: Hash256 = {
             use sha3::Digest;
             let mut bh = Sha3_256::new();
-            bh.update(b"QTN-STRONG-BEACON-V1|");
+            bh.update(b"RTA-STRONG-BEACON-V1|");
             bh.update((self.chain_id.len() as u32).to_be_bytes());
             bh.update(self.chain_id.as_bytes());
             bh.update(round.to_be_bytes());

@@ -12,8 +12,8 @@ fn chaos_64_l1_13_l2_byzantine_faults_and_single_seed_determinism() {
     assert_eq!(run_a.l2_signer_count, 13);
     assert_eq!(run_a.l2_threshold, 9);
     assert!(run_a.final_height >= 4);
-    assert_eq!(run_a.equivocator_slashed_uqtn, 500 * MICRO_QTN);
-    assert_eq!(run_a.pairwise_forger_slashed_uqtn, 500 * MICRO_QTN);
+    assert_eq!(run_a.equivocator_slashed_urta, 500 * MICRO_RTA);
+    assert_eq!(run_a.pairwise_forger_slashed_urta, 500 * MICRO_RTA);
     assert_eq!(run_a.dispute_exonerated_count, 1);
     assert!(run_a.cold_restarted_validator_height >= run_a.final_height);
     assert!(run_a.cold_restarted_mmr_proof_verified);
@@ -35,12 +35,12 @@ fn chaos_64_l1_13_l2_byzantine_faults_and_single_seed_determinism() {
 fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_timeout_abort() {
     const N_L2: usize = 13;
     const T_L2: usize = 9;
-    const BOND: u64 = 1_000 * MICRO_QTN;
+    const BOND: u64 = 1_000 * MICRO_RTA;
 
     let seed = 0x1313_B220u64;
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let (ica_tr, reps) =
-        run_distributed_keygen("qtn-chaos-l2-lifecycle", T_L2, N_L2, &mut rng);
+        run_distributed_keygen("rta-chaos-l2-lifecycle", T_L2, N_L2, &mut rng);
     let ica_tr = Box::new(ica_tr);
 
     let mut template = GenesisTemplate::deterministic(
@@ -86,8 +86,8 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: BOND,
-                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_bond_urta: BOND,
+                add_liquid_urta: 100 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: cid.clone(),
@@ -99,7 +99,7 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
             })
             .unwrap();
         chain.accounts.get_mut(&acct).unwrap().minted_gas = 500;
-        chain.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        chain.move_genesis_l1_bond_to_l2_signer(acct, BOND).unwrap();
         chain.total_gas_supply += 500;
         chain.l2_signers.insert(
             acct,
@@ -375,10 +375,10 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
 
     cur_height += 1;
     exec_block(&mut chain, cur_height, dealing_txs);
-    // SLASH_BPS_COMPLAINT_FAULT = 25% (2,500 bps) -> 750 QTN remaining.
+    // SLASH_BPS_COMPLAINT_FAULT = 25% (2,500 bps) -> 750 RTA remaining.
     let expected_after_complaint = BOND - (BOND * 2_500 / 10_000);
     assert_eq!(
-        chain.accounts[&nodes[12].acct].locked_bond_uqtn,
+        chain.accounts[&nodes[12].acct].signer_bond(),
         expected_after_complaint
     );
     assert!(!chain.l2_signers[&nodes[12].acct].active);
@@ -692,7 +692,7 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
     //          closes the dispute without a penalty.
     // ---------------------------------------------------------------------
     let disp_bundle = 2002u64;
-    let tbs2 = b"qtn-chaos-epoch2-9of12-dispute";
+    let tbs2 = b"rta-chaos-epoch2-9of12-dispute";
     let (pub2, nonces2) = pre_e2.generate_bundle(
         disp_bundle,
         &tr2,
@@ -896,17 +896,18 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
     // No slashing for #9 on timeout alone,
     // #13 (malicious reshare dealer) = 25% (SLASH_BPS_COMPLAINT_FAULT);
     // ALL 11 honest L2 signers keep 100% of their bond!
-    assert_eq!(chain.accounts[&nodes[8].acct].locked_bond_uqtn, BOND);
+    assert_eq!(chain.accounts[&nodes[8].acct].signer_bond(), BOND);
     assert!(chain.l2_signers[&nodes[8].acct].active);
     assert_eq!(
-        chain.accounts[&nodes[12].acct].locked_bond_uqtn,
+        chain.accounts[&nodes[12].acct].signer_bond(),
         expected_after_complaint
     );
     assert!(!chain.l2_signers[&nodes[12].acct].active);
     for (i, n) in nodes.iter().enumerate() {
         if i != 8 && i != 12 {
             assert_eq!(
-                chain.accounts[&n.acct].locked_bond_uqtn, BOND,
+                chain.accounts[&n.acct].signer_bond(),
+                BOND,
                 "honest L2 signer #{} bond must be untouched",
                 n.id
             );

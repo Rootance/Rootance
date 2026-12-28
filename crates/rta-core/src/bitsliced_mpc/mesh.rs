@@ -23,7 +23,7 @@ impl EncryptedPeerStream {
         phase: u8,
     ) -> [u8; 69] {
         let mut aad = [0u8; 69];
-        aad[..20].copy_from_slice(b"QTN-PEER-AEAD-FR-V4|");
+        aad[..20].copy_from_slice(b"RTA-PEER-AEAD-FR-V4|");
         aad[20..52].copy_from_slice(session_id);
         aad[52..56].copy_from_slice(&sender.to_be_bytes());
         aad[56..60].copy_from_slice(&receiver.to_be_bytes());
@@ -107,7 +107,7 @@ fn kem_handshake_signing_bytes(
     ct_digest: &[u8; 32],
 ) -> [u8; 96] {
     let mut out = [0u8; 96];
-    out[..24].copy_from_slice(b"QTN-PEER-KEM-HS-SIG-V4||");
+    out[..24].copy_from_slice(b"RTA-PEER-KEM-HS-SIG-V4||");
     out[24..56].copy_from_slice(session_id);
     out[56..60].copy_from_slice(&sender.to_be_bytes());
     out[60..64].copy_from_slice(&receiver.to_be_bytes());
@@ -123,7 +123,7 @@ fn derive_directional_aead_key(
     k_hi: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-PEER-DIRECTIONAL-AEAD-V4|");
+    h.update(b"RTA-PEER-DIRECTIONAL-AEAD-V4|");
     h.update(session_id);
     h.update(sender.to_be_bytes());
     h.update(receiver.to_be_bytes());

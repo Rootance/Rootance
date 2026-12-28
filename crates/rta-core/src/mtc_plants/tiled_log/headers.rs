@@ -1,11 +1,11 @@
 use super::*;
 
 /// Computes the canonical RFC 9162 leaf hash for finalized L1 block header `simplex_digest`
-/// (`mtc_leaf_hash(b"QTN-L1-HDR|" || simplex_digest)`, `RFC-004` §3.2).
+/// (`mtc_leaf_hash(b"RTA-L1-HDR|" || simplex_digest)`, `RFC-004` §3.2).
 #[inline]
 pub fn l1_header_leaf_hash(simplex_digest: &[u8; 32]) -> [u8; 32] {
     let mut preimage = [0u8; 11 + 32];
-    preimage[..11].copy_from_slice(b"QTN-L1-HDR|");
+    preimage[..11].copy_from_slice(b"RTA-L1-HDR|");
     preimage[11..].copy_from_slice(simplex_digest);
     mtc_leaf_hash(&preimage)
 }

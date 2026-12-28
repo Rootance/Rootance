@@ -45,7 +45,7 @@ impl ConsensusState {
             return None;
         }
         let acct = chain.accounts.get(&proposer_account)?;
-        if acct.validator_bond() < rta_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_UQTN {
+        if acct.validator_bond() < rta_core::chain_kernel::MIN_BEACON_CONTRIBUTOR_BOND_URTA {
             return None;
         }
         let active_round = chain.latest_strong_beacon_round.saturating_add(1);
@@ -136,7 +136,7 @@ impl ConsensusState {
             Self::beacon_validator_seed(randao_master_seed, chain, proposer_account, active_round);
 
         let mut rng_h = Sha3_256::new();
-        rng_h.update(b"QTN-STRONG-BEACON-IBE-RNG-V1|");
+        rng_h.update(b"RTA-STRONG-BEACON-IBE-RNG-V1|");
         rng_h.update(randao_master_seed);
         rng_h.update((chain.chain_id.len() as u32).to_be_bytes());
         rng_h.update(chain.chain_id.as_bytes());
@@ -183,7 +183,7 @@ impl ConsensusState {
         round: u64,
     ) -> Zeroizing<[u8; 32]> {
         let mut seed_h = Sha3_256::new();
-        seed_h.update(b"QTN-STRONG-BEACON-VALIDATOR-SEED-V1|");
+        seed_h.update(b"RTA-STRONG-BEACON-VALIDATOR-SEED-V1|");
         seed_h.update(randao_master_seed);
         seed_h.update((chain.chain_id.len() as u32).to_be_bytes());
         seed_h.update(chain.chain_id.as_bytes());
@@ -264,7 +264,7 @@ impl ConsensusState {
         let secret_seed =
             Self::beacon_validator_seed(randao_master_seed, chain, proposer_account, active_round);
         let mut rng_h = Sha3_256::new();
-        rng_h.update(b"QTN-STRONG-BEACON-PKE-RNG-V1|");
+        rng_h.update(b"RTA-STRONG-BEACON-PKE-RNG-V1|");
         rng_h.update(randao_master_seed);
         rng_h.update((chain.chain_id.len() as u32).to_be_bytes());
         rng_h.update(chain.chain_id.as_bytes());

@@ -4,8 +4,8 @@ use super::*;
 fn dacme_large_roster_uses_one_signed_sampling_height_per_name() {
     use rta_core::pki_chain::DAcmeReplicaAttestation;
     let (mut chain, mut rng) = build_headless_test_chain(0xDAC0);
-    let (who, _, _) = register_pq_account(&mut chain, &mut rng, "dacme", MICRO_QTN, 0);
-    chain.pending_system_ops.clear();
+    let (who, _, _) = register_pq_account(&mut chain, &mut rng, "dacme", MICRO_RTA, 0);
+    chain.clear_genesis_system_ops();
     let mut keys = BTreeMap::new();
     for id in 1..=22 {
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[id as u8; 32]);
@@ -67,8 +67,8 @@ fn dacme_checkpoints_cover_ttl_expansion_restore_and_expiry() {
     use rta_core::pki_chain::{DAcmeReplicaAttestation, DACME_ATTESTATION_MAX_TTL_BLOCKS as TTL};
     use rta_core::state_delta::{dacme_anchor_state_key, DACME_CHECKPOINT_BLOCKS as STEP};
     let (mut chain, mut rng) = build_headless_test_chain(0xDAC1);
-    let (who, _, _) = register_pq_account(&mut chain, &mut rng, "dacme", MICRO_QTN, 0);
-    chain.pending_system_ops.clear();
+    let (who, _, _) = register_pq_account(&mut chain, &mut rng, "dacme", MICRO_RTA, 0);
+    chain.clear_genesis_system_ops();
     let genesis = rta_core::clock::unix_now_ms() - (TTL + 512) * 2_000;
     chain.clock = ChainClock::WallClock {
         genesis_unix_ms: genesis,

@@ -379,7 +379,7 @@ impl Chain {
                     }
                     None => (crate::mtc_plants::DER_ALG_ID_ML_DSA_44.to_vec(), None),
                 };
-                let issuer_ca_id = mtc_track.ca_id(QTN_DEFAULT_PEN);
+                let issuer_ca_id = mtc_track.ca_id(RTA_DEFAULT_PEN);
                 let tbs_entry = TbsCertLogEntryParams {
                     issuer_ca_id: issuer_ca_id.clone(),
                     track: mtc_track,
@@ -464,7 +464,7 @@ impl Chain {
                 let _ = revocation_utc; // informational only (validated above)
                 let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
                     &self.ica_ski,
-                    QTN_DEFAULT_PEN,
+                    RTA_DEFAULT_PEN,
                     &serial_be,
                 );
                 staged

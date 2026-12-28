@@ -1,5 +1,5 @@
 //! ESC / Keller-Orsini-Scholl (`ePrint 2019/207`) Maliciously-Secure Batch `daBit` Generator
-//! (`QTN-REFACTOR-TSS-V3` §4.1).
+//! (`RTA-REFACTOR-TSS-V3` §4.1).
 //!
 //! Replaces the legacy $O(m \cdot B^2)$ per-dealer 128-row arithmetic XOR tree (~700 `Fq6` triples
 //! per `daBit`) with:
@@ -251,7 +251,7 @@ mod tests {
         let f = 2usize;
         let session = [0x42u8; 32];
         let (transports, pks, sks) =
-            build_in_memory_aead_transports("qtn-esc-test", 1, session, &ids);
+            build_in_memory_aead_transports("rta-esc-test", 1, session, &ids);
 
         let mut threads = Vec::new();
         for ((&id, transport), sk) in ids.iter().zip(transports).zip(sks) {

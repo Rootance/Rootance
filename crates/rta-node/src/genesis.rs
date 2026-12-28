@@ -4,7 +4,7 @@ use crate::{consensus_node::GenesisTemplate, mldsa_scheme::MlDsa65PublicKey};
 use cbor2::Cbor;
 use rta_core::{
     account_id::AccountId,
-    chain_kernel::{bft_quorum, ChainLedgerSnapshot, MIN_L2_SIGNER_BOND_UQTN},
+    chain_kernel::{bft_quorum, ChainLedgerSnapshot, MIN_L2_SIGNER_BOND_URTA},
     committee::{validate_ml_kem_768_ek, ThresholdKeySlot as Slot},
     dkg::PqKeyTranscript,
     p2p_node::verify_threshold_vote,
@@ -243,14 +243,13 @@ impl PublicGenesis {
             || snapshot.gas_rate.window_gas_consumed != 0
             || snapshot.gas_rate.reserve_epoch != 0
             || snapshot.gas_rate.window_open_height != 0
-            || snapshot.gas_rate.mint_rate_uqtn < snapshot.gas_rate.reserve_rate_uqtn
+            || snapshot.gas_rate.mint_rate_urta < snapshot.gas_rate.reserve_rate_urta
             || snapshot.gas_rate.target_gas_per_window == 0
             || snapshot
                 .gas_rate
                 .target_gas_per_window
                 .checked_mul(rta_core::chain_kernel::GAS_OVERHANG_BUFFER_WINDOWS)
                 .is_none()
-            || snapshot.g0_cutover != g.anchor.g0_cutover
             || snapshot.header_log_tree_size != 0
             || !snapshot.header_log_peaks.is_empty()
             || snapshot.genesis_unix_ms == 0
@@ -302,11 +301,8 @@ impl PublicGenesis {
             if derived != *account
                 || accounts.get(account).is_none_or(|a| {
                     a.validator_bond() == 0
-                        || snapshot.g0_cutover.as_ref().is_some_and(|p| {
-                            p.mapping.accounts.get(account).is_none_or(|m| m.l1_self == 0)
-                        })
-                        || a.randao_nonce != 0
-                        || *a.randao_commit == [0u8; 32]
+                        || a.randao_nonce() != 0
+                        || a.randao_commit() == [0u8; 32]
                 })
             {
                 return Err("missing or mismatched validator account".into());
@@ -364,11 +360,8 @@ impl PublicGenesis {
                 let acct = accounts.get(&id).ok_or("missing signer account")?;
                 if !r.active
                     || id.is_system_reserved()
-                    || acct.signer_bond() < MIN_L2_SIGNER_BOND_UQTN
-                    || snapshot.g0_cutover.as_ref().is_some_and(|p| {
-                        p.mapping.accounts.get(&id).is_none_or(|m| m.l2_self < MIN_L2_SIGNER_BOND_UQTN)
-                    })
-                    || !acct.is_l2_signer
+                    || acct.signer_bond() < MIN_L2_SIGNER_BOND_URTA
+                    || !acct.l2_reward_active()
                     || !roles.insert(r.auth_pk)
                 {
                     return Err("ineligible or shared signer identity".into());
@@ -512,8 +505,8 @@ mod tests {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account,
-                add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
-                add_liquid_uqtn: 0,
+                add_bond_urta: MIN_L2_SIGNER_BOND_URTA,
+                add_liquid_urta: 0,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "auth".to_owned(),
@@ -555,9 +548,9 @@ mod tests {
             run_pq_tkd_dkg_with_ids(1, 9, &ids_13, 4, &prf, &mut rng).unwrap();
         chain.tkd_mpk = tkd_mpk;
         let (root_tr, root_reps) =
-            rta_core::dkg::run_distributed_keygen("qtn-root-genesis", 11, 16, &mut rng);
+            rta_core::dkg::run_distributed_keygen("rta-root-genesis", 11, 16, &mut rng);
         let (ica_tr, ica_reps) =
-            rta_core::dkg::run_distributed_keygen("qtn-ica-genesis", 9, 13, &mut rng);
+            rta_core::dkg::run_distributed_keygen("rta-ica-genesis", 9, 13, &mut rng);
         chain.ica_transcript = ica_tr;
         chain.ica_ski = compute_ski_20(&chain.ica_transcript.pk_bytes);
         chain.threshold_accounting = Accounting::genesis(chain.tkd_mpk.master_key_id().unwrap());
@@ -568,8 +561,11 @@ mod tests {
         for i in 1..=n {
             let k = MlDsa65PrivateKey::from_seed_bytes([i; 32]);
             let acct = register(&mut chain, &k);
-            chain.accounts.get_mut(&acct).unwrap().randao_commit =
-                ByteArray::new(initial_validator_randao_commit(id, acct, &k));
+            chain
+                .accounts
+                .get_mut(&acct)
+                .unwrap()
+                .set_randao_commit(initial_validator_randao_commit(id, acct, &k));
             validators.insert(k.public_key(), acct);
             keys.insert(k.public_key(), k);
         }
@@ -584,7 +580,9 @@ mod tests {
                 seed += 1;
                 let k = MlDsa65PrivateKey::from_seed_bytes([seed; 32]);
                 let account = register(&mut chain, &k);
-                chain.accounts.get_mut(&account).unwrap().is_l2_signer = true;
+                chain
+                    .move_genesis_l1_bond_to_l2_signer(account, MIN_L2_SIGNER_BOND_URTA)
+                    .unwrap();
                 let ek =
                     rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([seed; 32], [seed; 32]).0;
                 chain.l2_signers.insert(
@@ -672,7 +670,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        chain.pending_system_ops.clear();
+        chain.clear_genesis_system_ops();
         let mut g = PublicGenesis {
             version: VERSION,
             schema: STORAGE_SCHEMA_VERSION,

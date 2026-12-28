@@ -33,9 +33,9 @@ pub struct ServiceStakedPosSeal {
     #[cbor(key = 3)]
     pub view_round: u64,
     #[cbor(key = 4)]
-    pub total_active_stake_uqtn: u64,
+    pub total_active_stake_urta: u64,
     #[cbor(key = 5)]
-    pub base_emission_uqtn: u64,
+    pub base_emission_urta: u64,
     /// Stateless-seed RANDAO preimage `r_k` matching `proposer_account.randao_commit` (`C_k`).
     #[cbor(key = 6)]
     #[serde(default)]
@@ -73,33 +73,33 @@ pub struct FinalizedBlockSummary {
     #[cbor(key = 10)]
     pub gas_consumed: u64,
     #[cbor(key = 11)]
-    pub gas_mint_rate_uqtn: u64,
+    pub gas_mint_rate_urta: u64,
     #[cbor(key = 12)]
     pub total_gas_supply: u64,
     #[cbor(key = 13)]
-    pub reserve_rate_uqtn: u64,
+    pub reserve_rate_urta: u64,
     #[cbor(key = 14)]
-    pub gas_mint_burned_uqtn: u64,
+    pub gas_mint_burned_urta: u64,
     #[cbor(key = 15)]
-    pub insurance_overflow_burned_uqtn: u64,
+    pub insurance_overflow_burned_urta: u64,
     #[cbor(key = 16)]
-    pub burned_uqtn: u64,
+    pub burned_urta: u64,
     #[cbor(key = 17)]
-    pub burn_recycled_uqtn: u64,
+    pub burn_recycled_urta: u64,
     #[cbor(key = 18)]
-    pub validator_pool_uqtn: u64,
+    pub validator_pool_urta: u64,
     #[cbor(key = 19)]
-    pub signer_pool_uqtn: u64,
+    pub signer_pool_urta: u64,
     #[cbor(key = 20)]
-    pub archive_pool_uqtn: u64,
+    pub archive_pool_urta: u64,
     #[cbor(key = 21)]
-    pub treasury_pool_uqtn: u64,
+    pub treasury_pool_urta: u64,
     #[cbor(key = 22)]
-    pub insurance_pool_uqtn: u64,
+    pub insurance_pool_urta: u64,
     #[cbor(key = 23)]
-    pub total_supply_uqtn: u64,
+    pub total_supply_urta: u64,
     #[cbor(key = 24)]
-    pub cumulative_burned_uqtn: u64,
+    pub cumulative_burned_urta: u64,
     #[cbor(key = 25)]
     pub finality_c_tilde_hex: String,
     #[cbor(key = 26)]
@@ -146,20 +146,20 @@ pub struct FinalizedPublicBlock {
     pub tx_count: usize,
     pub gas_minted: u64,
     pub gas_consumed: u64,
-    pub gas_mint_rate_uqtn: u64,
-    pub reserve_rate_uqtn: u64,
+    pub gas_mint_rate_urta: u64,
+    pub reserve_rate_urta: u64,
     pub total_gas_supply: u64,
-    pub gas_mint_burned_uqtn: u64,
-    pub insurance_overflow_burned_uqtn: u64,
-    pub burned_uqtn: u64,
-    pub burn_recycled_uqtn: u64,
-    pub validator_pool_uqtn: u64,
-    pub signer_pool_uqtn: u64,
-    pub archive_pool_uqtn: u64,
-    pub treasury_pool_uqtn: u64,
-    pub insurance_pool_uqtn: u64,
-    pub total_supply_uqtn: u64,
-    pub cumulative_burned_uqtn: u64,
+    pub gas_mint_burned_urta: u64,
+    pub insurance_overflow_burned_urta: u64,
+    pub burned_urta: u64,
+    pub burn_recycled_urta: u64,
+    pub validator_pool_urta: u64,
+    pub signer_pool_urta: u64,
+    pub archive_pool_urta: u64,
+    pub treasury_pool_urta: u64,
+    pub insurance_pool_urta: u64,
+    pub total_supply_urta: u64,
+    pub cumulative_burned_urta: u64,
     pub pos_seal: ServiceStakedPosSeal,
     pub fast_plane_finality_sig: ConsensusBlockSignature,
     pub delivered_receipts: Vec<ThresholdSyscallReceipt>,
@@ -189,15 +189,15 @@ pub struct BlockAccountingInputs<'a> {
     pub tx_count: usize,
     pub gas_minted: u64,
     pub gas_consumed: u64,
-    pub gas_mint_burned_uqtn: u64,
-    pub insurance_overflow_burned_uqtn: u64,
-    pub burned_uqtn: u64,
-    pub burn_recycled_uqtn: u64,
-    pub validator_pool_uqtn: u64,
-    pub signer_pool_uqtn: u64,
-    pub archive_pool_uqtn: u64,
-    pub treasury_pool_uqtn: u64,
-    pub insurance_pool_uqtn: u64,
+    pub gas_mint_burned_urta: u64,
+    pub insurance_overflow_burned_urta: u64,
+    pub burned_urta: u64,
+    pub burn_recycled_urta: u64,
+    pub validator_pool_urta: u64,
+    pub signer_pool_urta: u64,
+    pub archive_pool_urta: u64,
+    pub treasury_pool_urta: u64,
+    pub insurance_pool_urta: u64,
 }
 
 /// Inputs of the Clean-Slate `V8` block state root (`RFC-002 §2.2`).
@@ -212,11 +212,11 @@ pub struct StateRootInputs<'a> {
     pub tx_merkle_root: &'a Hash256,
     pub pending_syscalls_root: &'a Hash256,
     pub receipts_root: &'a Hash256,
-    pub total_supply_uqtn: u64,
-    pub cumulative_burned_uqtn: u64,
+    pub total_supply_urta: u64,
+    pub cumulative_burned_urta: u64,
     pub total_gas_supply: u64,
-    pub gas_mint_rate_uqtn: u64,
-    pub reserve_rate_uqtn: u64,
+    pub gas_mint_rate_urta: u64,
+    pub reserve_rate_urta: u64,
     pub gas_refunded: u64,
     pub emission_slots: u64,
     pub system_ops_root: &'a Hash256,
@@ -225,29 +225,29 @@ pub struct StateRootInputs<'a> {
 }
 
 impl FinalizedPublicBlock {
-    /// Commitment over `pos_seal` and per-block accounting fields (`QTN-BLOCK-ACCOUNTING-V8|`).
+    /// Commitment over `pos_seal` and per-block accounting fields (`RTA-BLOCK-ACCOUNTING-V8|`).
     pub fn compute_accounting_root(a: &BlockAccountingInputs<'_>) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-ACCOUNTING-V8|");
+        sha3::Digest::update(&mut h, b"RTA-BLOCK-ACCOUNTING-V8|");
         sha3::Digest::update(&mut h, a.pos_seal.proposer_account.as_bytes());
         sha3::Digest::update(&mut h, a.pos_seal.epoch.to_be_bytes());
         sha3::Digest::update(&mut h, a.pos_seal.view_round.to_be_bytes());
-        sha3::Digest::update(&mut h, a.pos_seal.total_active_stake_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.pos_seal.base_emission_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.pos_seal.total_active_stake_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.pos_seal.base_emission_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.pos_seal.randao_reveal.as_slice());
         sha3::Digest::update(&mut h, a.pos_seal.next_randao_commit.as_slice());
         sha3::Digest::update(&mut h, (a.tx_count as u64).to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_minted.to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_consumed.to_be_bytes());
-        sha3::Digest::update(&mut h, a.gas_mint_burned_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.insurance_overflow_burned_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.burned_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.burn_recycled_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.validator_pool_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.signer_pool_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.archive_pool_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.treasury_pool_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, a.insurance_pool_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.gas_mint_burned_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.insurance_overflow_burned_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.burned_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.burn_recycled_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.validator_pool_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.signer_pool_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.archive_pool_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.treasury_pool_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.insurance_pool_urta.to_be_bytes());
         sha3::Digest::finalize(h).into()
     }
 
@@ -258,22 +258,22 @@ impl FinalizedPublicBlock {
             tx_count: self.tx_count,
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
-            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
-            burned_uqtn: self.burned_uqtn,
-            burn_recycled_uqtn: self.burn_recycled_uqtn,
-            validator_pool_uqtn: self.validator_pool_uqtn,
-            signer_pool_uqtn: self.signer_pool_uqtn,
-            archive_pool_uqtn: self.archive_pool_uqtn,
-            treasury_pool_uqtn: self.treasury_pool_uqtn,
-            insurance_pool_uqtn: self.insurance_pool_uqtn,
+            gas_mint_burned_urta: self.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
+            burned_urta: self.burned_urta,
+            burn_recycled_urta: self.burn_recycled_urta,
+            validator_pool_urta: self.validator_pool_urta,
+            signer_pool_urta: self.signer_pool_urta,
+            archive_pool_urta: self.archive_pool_urta,
+            treasury_pool_urta: self.treasury_pool_urta,
+            insurance_pool_urta: self.insurance_pool_urta,
         })
     }
 
-    /// Clean-Slate `V8` block state root (domain `QTN-BLOCK-STATE-ROOT-V8|`).
+    /// Clean-Slate `V8` block state root (domain `RTA-BLOCK-STATE-ROOT-V8|`).
     pub fn compute_state_root(i: &StateRootInputs<'_>) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-STATE-ROOT-V8|");
+        sha3::Digest::update(&mut h, b"RTA-BLOCK-STATE-ROOT-V8|");
         hash_str(&mut h, i.chain_id);
         sha3::Digest::update(&mut h, i.height.to_be_bytes());
         sha3::Digest::update(&mut h, i.timestamp_unix_ms.to_be_bytes());
@@ -284,11 +284,11 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, i.tx_merkle_root);
         sha3::Digest::update(&mut h, i.pending_syscalls_root);
         sha3::Digest::update(&mut h, i.receipts_root);
-        sha3::Digest::update(&mut h, i.total_supply_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, i.cumulative_burned_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, i.total_supply_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, i.cumulative_burned_urta.to_be_bytes());
         sha3::Digest::update(&mut h, i.total_gas_supply.to_be_bytes());
-        sha3::Digest::update(&mut h, i.gas_mint_rate_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, i.reserve_rate_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, i.gas_mint_rate_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, i.reserve_rate_urta.to_be_bytes());
         sha3::Digest::update(&mut h, i.gas_refunded.to_be_bytes());
         sha3::Digest::update(&mut h, i.emission_slots.to_be_bytes());
         sha3::Digest::update(&mut h, i.system_ops_root);
@@ -311,11 +311,11 @@ impl FinalizedPublicBlock {
             tx_merkle_root: &self.tx_merkle_root,
             pending_syscalls_root: &self.pending_syscalls_root,
             receipts_root: &self.receipts_root,
-            total_supply_uqtn: self.total_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            total_supply_urta: self.total_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            gas_mint_rate_urta: self.gas_mint_rate_urta,
+            reserve_rate_urta: self.reserve_rate_urta,
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
             system_ops_root: &self.system_ops_root,
@@ -326,7 +326,7 @@ impl FinalizedPublicBlock {
 
     pub fn header_hash(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-HEADER-V8|");
+        sha3::Digest::update(&mut h, b"RTA-BLOCK-HEADER-V8|");
         sha3::Digest::update(&mut h, self.block_state_root);
         sha3::Digest::update(&mut h, *self.fast_plane_finality_sig.c_tilde);
         sha3::Digest::update(&mut h, self.pos_seal.proposer_account.as_bytes());
@@ -346,20 +346,20 @@ impl FinalizedPublicBlock {
             tx_count: self.tx_count,
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
-            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            gas_mint_rate_urta: self.gas_mint_rate_urta,
+            reserve_rate_urta: self.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
-            burned_uqtn: self.burned_uqtn,
-            burn_recycled_uqtn: self.burn_recycled_uqtn,
-            validator_pool_uqtn: self.validator_pool_uqtn,
-            signer_pool_uqtn: self.signer_pool_uqtn,
-            archive_pool_uqtn: self.archive_pool_uqtn,
-            treasury_pool_uqtn: self.treasury_pool_uqtn,
-            insurance_pool_uqtn: self.insurance_pool_uqtn,
-            total_supply_uqtn: self.total_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            gas_mint_burned_urta: self.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
+            burned_urta: self.burned_urta,
+            burn_recycled_urta: self.burn_recycled_urta,
+            validator_pool_urta: self.validator_pool_urta,
+            signer_pool_urta: self.signer_pool_urta,
+            archive_pool_urta: self.archive_pool_urta,
+            treasury_pool_urta: self.treasury_pool_urta,
+            insurance_pool_urta: self.insurance_pool_urta,
+            total_supply_urta: self.total_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
             finality_c_tilde_hex: hex::encode(*self.fast_plane_finality_sig.c_tilde),
             receipt_count: self.delivered_receipts.len(),
             timestamp_unix_ms: self.timestamp_unix_ms,
@@ -505,8 +505,8 @@ pub fn verify_block_body_and_invariants_with_clock(
     if block.emission_slots > crate::clock::MAX_EMISSION_SLOTS_PER_BLOCK {
         return Err("emission_slots out of range".into());
     }
-    if block.emission_slots == 0 && block.pos_seal.base_emission_uqtn != 0 {
-        return Err("zero emission_slots block cannot mint non-zero base_emission_uqtn".into());
+    if block.emission_slots == 0 && block.pos_seal.base_emission_urta != 0 {
+        return Err("zero emission_slots block cannot mint non-zero base_emission_urta".into());
     }
     let expected_state_root = block.recompute_state_root();
     if expected_state_root != block.block_state_root {
@@ -519,33 +519,33 @@ pub fn verify_block_body_and_invariants_with_clock(
     }
     let expected_mint_burn = block
         .gas_minted
-        .checked_mul(block.gas_mint_rate_uqtn)
+        .checked_mul(block.gas_mint_rate_urta)
         .ok_or("BME gas mint burn overflow")?;
-    if block.gas_mint_burned_uqtn != expected_mint_burn {
+    if block.gas_mint_burned_urta != expected_mint_burn {
         return Err("BME gas mint burn invariant violated".into());
     }
     let expected_burned = block
-        .gas_mint_burned_uqtn
-        .checked_add(block.insurance_overflow_burned_uqtn)
+        .gas_mint_burned_urta
+        .checked_add(block.insurance_overflow_burned_urta)
         .ok_or("block burn breakdown overflow")?;
-    if block.burned_uqtn != expected_burned {
+    if block.burned_urta != expected_burned {
         return Err("block burn breakdown invariant violated".into());
     }
-    if block.gas_mint_rate_uqtn < block.reserve_rate_uqtn {
-        return Err("gas_mint_rate_uqtn below reserve_rate_uqtn floor".into());
+    if block.gas_mint_rate_urta < block.reserve_rate_urta {
+        return Err("gas_mint_rate_urta below reserve_rate_urta floor".into());
     }
     let gross_emission = block
         .pos_seal
-        .base_emission_uqtn
-        .checked_add(block.burn_recycled_uqtn)
+        .base_emission_urta
+        .checked_add(block.burn_recycled_urta)
         .ok_or("gross emission overflow")?;
     let distributed = block
-        .validator_pool_uqtn
-        .checked_add(block.signer_pool_uqtn)
-        .and_then(|x| x.checked_add(block.archive_pool_uqtn))
-        .and_then(|x| x.checked_add(block.treasury_pool_uqtn))
-        .and_then(|x| x.checked_add(block.insurance_pool_uqtn))
-        .and_then(|x| x.checked_add(block.insurance_overflow_burned_uqtn))
+        .validator_pool_urta
+        .checked_add(block.signer_pool_urta)
+        .and_then(|x| x.checked_add(block.archive_pool_urta))
+        .and_then(|x| x.checked_add(block.treasury_pool_urta))
+        .and_then(|x| x.checked_add(block.insurance_pool_urta))
+        .and_then(|x| x.checked_add(block.insurance_overflow_burned_urta))
         .ok_or("five-pool emission sum overflow")?;
     if distributed != gross_emission {
         return Err("five-pool emission conservation invariant violated".into());
@@ -607,11 +607,11 @@ pub(crate) fn block_tx_digests(
     }
 }
 
-/// Computes the canonical RFC 9162 leaf hash for a transaction `tx_id` (`mtc_leaf_hash(b"QTN-L1-TX|" || tx_id)`).
+/// Computes the canonical RFC 9162 leaf hash for a transaction `tx_id` (`mtc_leaf_hash(b"RTA-L1-TX|" || tx_id)`).
 #[inline]
 pub fn tx_id_leaf_hash(tx_id: &Hash256) -> Hash256 {
     let mut pre = [0u8; 10 + 32];
-    pre[..10].copy_from_slice(b"QTN-L1-TX|");
+    pre[..10].copy_from_slice(b"RTA-L1-TX|");
     pre[10..].copy_from_slice(tx_id);
     mtc_leaf_hash(&pre)
 }
@@ -679,7 +679,7 @@ pub fn verify_tx_inclusion_proof(
 #[inline]
 pub fn receipt_leaf_hash(receipt: &ThresholdSyscallReceipt) -> Hash256 {
     let mut pre = [0u8; 12 + 32];
-    pre[..12].copy_from_slice(b"QTN-L1-RCPT|");
+    pre[..12].copy_from_slice(b"RTA-L1-RCPT|");
     pre[12..].copy_from_slice(&receipt.digest());
     mtc_leaf_hash(&pre)
 }
@@ -691,7 +691,7 @@ pub fn compute_receipts_subtree_root(receipts: &[ThresholdSyscallReceipt]) -> Ha
 }
 
 // =============================================================================
-// RFC-004 (`QTN-L1-MTB`): Fixed-Size `SimplexHeader`, Surgical PQ SegWit & Canonical Block
+// RFC-004 (`RTA-L1-MTB`): Fixed-Size `SimplexHeader`, Surgical PQ SegWit & Canonical Block
 // =============================================================================
 
 /// Fixed-size (`~460 B`) L1 Simplex BFT consensus header (`RFC-004` §3.2).
@@ -765,7 +765,7 @@ pub struct SimplexHeader {
 pub const SIMPLEX_HEADER_VERSION: u8 = 1;
 
 impl SimplexHeader {
-    /// Canonical SHA-256 digest signed by Simplex `Notarize` / `Finalize` votes (`"QTN-SIMPLEX-HEADER|" || cbor`).
+    /// Canonical SHA-256 digest signed by Simplex `Notarize` / `Finalize` votes (`"RTA-SIMPLEX-HEADER|" || cbor`).
     pub fn simplex_digest(&self) -> Hash256 {
         let bytes = cbor2::to_canonical_vec(self).expect("SimplexHeader canonical CBOR");
         Self::digest_of_raw_cbor(&bytes)
@@ -774,7 +774,7 @@ impl SimplexHeader {
     pub fn digest_of_raw_cbor(raw_cbor: &[u8]) -> Hash256 {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(b"QTN-SIMPLEX-HEADER|");
+        h.update(b"RTA-SIMPLEX-HEADER|");
         h.update(raw_cbor);
         h.finalize().into()
     }
@@ -1010,9 +1010,9 @@ pub enum CanonicalTxPayload {
         #[cbor(key = 9)]
         pq_lock: bool,
         #[cbor(key = 10)]
-        initial_bond_uqtn: u64,
+        initial_bond_urta: u64,
         #[cbor(key = 11)]
-        initial_liquid_uqtn: u64,
+        initial_liquid_urta: u64,
     },
     BatchRegisterAccounts {
         #[cbor(key = 153)]
@@ -1203,7 +1203,7 @@ impl TxWitnessEntry {
     pub fn leaf_hash(&self) -> Hash256 {
         let mut h = <sha2::Sha256 as sha2::Digest>::new();
         sha2::Digest::update(&mut h, [0x00]);
-        sha2::Digest::update(&mut h, b"QTN-L1-TX-WIT|");
+        sha2::Digest::update(&mut h, b"RTA-L1-TX-WIT|");
         if self.beacon_seed.is_none() {
             // Flat ascending integer CBOR keys `1..=4` (`ByteBuf` / `Vec<ByteBuf>`) serialize
             // canonically in one streaming pass with zero heap allocations.
@@ -1238,16 +1238,16 @@ impl SignedPasskeyTx {
                 derivation_nonce,
                 initial_pop,
                 pq_lock,
-                initial_bond_uqtn,
-                initial_liquid_uqtn,
+                initial_bond_urta,
+                initial_liquid_urta,
             } => (
                 CanonicalTxPayload::RegisterAccount {
                     new_account_id: *new_account_id,
                     initial_cred: initial_cred.clone(),
                     derivation_nonce: *derivation_nonce,
                     pq_lock: *pq_lock,
-                    initial_bond_uqtn: *initial_bond_uqtn,
-                    initial_liquid_uqtn: *initial_liquid_uqtn,
+                    initial_bond_urta: *initial_bond_urta,
+                    initial_liquid_urta: *initial_liquid_urta,
                 },
                 Some(initial_pop.clone()),
                 Vec::new(),
@@ -1458,8 +1458,8 @@ impl CanonicalTxEntry {
                 initial_cred,
                 derivation_nonce,
                 pq_lock,
-                initial_bond_uqtn,
-                initial_liquid_uqtn,
+                initial_bond_urta,
+                initial_liquid_urta,
             } => {
                 if !w.dacme_signatures.is_empty() {
                     return Err("TX_WITNESS_MISMATCH: RegisterAccount rejects dacme_signatures".into());
@@ -1474,8 +1474,8 @@ impl CanonicalTxEntry {
                     derivation_nonce: *derivation_nonce,
                     initial_pop: pop,
                     pq_lock: *pq_lock,
-                    initial_bond_uqtn: *initial_bond_uqtn,
-                    initial_liquid_uqtn: *initial_liquid_uqtn,
+                    initial_bond_urta: *initial_bond_urta,
+                    initial_liquid_urta: *initial_liquid_urta,
                 }
             }
             CanonicalTxPayload::BatchRegisterAccounts { reg_items } => {
@@ -1587,16 +1587,16 @@ impl CanonicalTxEntry {
                 initial_cred,
                 derivation_nonce,
                 pq_lock,
-                initial_bond_uqtn,
-                initial_liquid_uqtn,
+                initial_bond_urta,
+                initial_liquid_urta,
             } => SystemPrimitivePayload::RegisterAccount {
                 new_account_id: *new_account_id,
                 initial_cred: initial_cred.clone(),
                 derivation_nonce: *derivation_nonce,
                 initial_pop: ByteBuf::new(),
                 pq_lock: *pq_lock,
-                initial_bond_uqtn: *initial_bond_uqtn,
-                initial_liquid_uqtn: *initial_liquid_uqtn,
+                initial_bond_urta: *initial_bond_urta,
+                initial_liquid_urta: *initial_liquid_urta,
             },
             CanonicalTxPayload::BatchRegisterAccounts { reg_items } => {
                 SystemPrimitivePayload::BatchRegisterAccounts {
@@ -1745,7 +1745,7 @@ impl SysOpWitnessEntry {
         let raw = cbor2::to_canonical_vec(self).expect("SysOpWitnessEntry canonical CBOR");
         let mut h = <sha2::Sha256 as sha2::Digest>::new();
         sha2::Digest::update(&mut h, [0x00]);
-        sha2::Digest::update(&mut h, b"QTN-L1-SYSOP-WIT|");
+        sha2::Digest::update(&mut h, b"RTA-L1-SYSOP-WIT|");
         sha2::Digest::update(&mut h, &raw);
         sha2::Digest::finalize(h).into()
     }
@@ -1866,7 +1866,7 @@ impl CanonicalSysOpEntry {
         let raw = cbor2::to_canonical_vec(self).expect("CanonicalSysOpEntry canonical CBOR");
         let mut h = <sha2::Sha256 as sha2::Digest>::new();
         sha2::Digest::update(&mut h, [0x00]);
-        sha2::Digest::update(&mut h, b"QTN-L1-SYSOP|");
+        sha2::Digest::update(&mut h, b"RTA-L1-SYSOP|");
         sha2::Digest::update(&mut h, &raw);
         sha2::Digest::finalize(h).into()
     }
@@ -2025,20 +2025,20 @@ impl StoredCanonicalBlock {
             tx_count: s.tx_count,
             gas_minted: s.gas_minted,
             gas_consumed: s.gas_consumed,
-            gas_mint_rate_uqtn: s.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: s.reserve_rate_uqtn,
+            gas_mint_rate_urta: s.gas_mint_rate_urta,
+            reserve_rate_urta: s.reserve_rate_urta,
             total_gas_supply: s.total_gas_supply,
-            gas_mint_burned_uqtn: s.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: s.insurance_overflow_burned_uqtn,
-            burned_uqtn: s.burned_uqtn,
-            burn_recycled_uqtn: s.burn_recycled_uqtn,
-            validator_pool_uqtn: s.validator_pool_uqtn,
-            signer_pool_uqtn: s.signer_pool_uqtn,
-            archive_pool_uqtn: s.archive_pool_uqtn,
-            treasury_pool_uqtn: s.treasury_pool_uqtn,
-            insurance_pool_uqtn: s.insurance_pool_uqtn,
-            total_supply_uqtn: s.total_supply_uqtn,
-            cumulative_burned_uqtn: s.cumulative_burned_uqtn,
+            gas_mint_burned_urta: s.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: s.insurance_overflow_burned_urta,
+            burned_urta: s.burned_urta,
+            burn_recycled_urta: s.burn_recycled_urta,
+            validator_pool_urta: s.validator_pool_urta,
+            signer_pool_urta: s.signer_pool_urta,
+            archive_pool_urta: s.archive_pool_urta,
+            treasury_pool_urta: s.treasury_pool_urta,
+            insurance_pool_urta: s.insurance_pool_urta,
+            total_supply_urta: s.total_supply_urta,
+            cumulative_burned_urta: s.cumulative_burned_urta,
             pos_seal: self.pos_seal.clone(),
             fast_plane_finality_sig,
             delivered_receipts: self.delivered_receipts.clone(),
@@ -2166,42 +2166,42 @@ pub(crate) fn replay_mismatch(
         ("gas_minted", a.gas_minted == b.gas_minted),
         ("gas_consumed", a.gas_consumed == b.gas_consumed),
         (
-            "gas_mint_burned_uqtn",
-            a.gas_mint_burned_uqtn == b.gas_mint_burned_uqtn,
+            "gas_mint_burned_urta",
+            a.gas_mint_burned_urta == b.gas_mint_burned_urta,
         ),
-        ("burned_uqtn", a.burned_uqtn == b.burned_uqtn),
+        ("burned_urta", a.burned_urta == b.burned_urta),
         (
-            "burn_recycled_uqtn",
-            a.burn_recycled_uqtn == b.burn_recycled_uqtn,
-        ),
-        (
-            "insurance_overflow_burned_uqtn",
-            a.insurance_overflow_burned_uqtn == b.insurance_overflow_burned_uqtn,
+            "burn_recycled_urta",
+            a.burn_recycled_urta == b.burn_recycled_urta,
         ),
         (
-            "validator_pool_uqtn",
-            a.validator_pool_uqtn == b.validator_pool_uqtn,
-        ),
-        ("signer_pool_uqtn", a.signer_pool_uqtn == b.signer_pool_uqtn),
-        (
-            "archive_pool_uqtn",
-            a.archive_pool_uqtn == b.archive_pool_uqtn,
+            "insurance_overflow_burned_urta",
+            a.insurance_overflow_burned_urta == b.insurance_overflow_burned_urta,
         ),
         (
-            "treasury_pool_uqtn",
-            a.treasury_pool_uqtn == b.treasury_pool_uqtn,
+            "validator_pool_urta",
+            a.validator_pool_urta == b.validator_pool_urta,
+        ),
+        ("signer_pool_urta", a.signer_pool_urta == b.signer_pool_urta),
+        (
+            "archive_pool_urta",
+            a.archive_pool_urta == b.archive_pool_urta,
         ),
         (
-            "insurance_pool_uqtn",
-            a.insurance_pool_uqtn == b.insurance_pool_uqtn,
+            "treasury_pool_urta",
+            a.treasury_pool_urta == b.treasury_pool_urta,
         ),
         (
-            "pos_seal.base_emission_uqtn",
-            a.pos_seal.base_emission_uqtn == b.pos_seal.base_emission_uqtn,
+            "insurance_pool_urta",
+            a.insurance_pool_urta == b.insurance_pool_urta,
         ),
         (
-            "pos_seal.total_active_stake_uqtn",
-            a.pos_seal.total_active_stake_uqtn == b.pos_seal.total_active_stake_uqtn,
+            "pos_seal.base_emission_urta",
+            a.pos_seal.base_emission_urta == b.pos_seal.base_emission_urta,
+        ),
+        (
+            "pos_seal.total_active_stake_urta",
+            a.pos_seal.total_active_stake_urta == b.pos_seal.total_active_stake_urta,
         ),
     ];
     checks.iter().find(|(_, ok)| !ok).map(|(name, _)| *name)
@@ -2283,7 +2283,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
     for w in &samples {
         let raw = cbor2::to_canonical_vec(w).unwrap();
         let mut pre = Vec::with_capacity(14 + raw.len());
-        pre.extend_from_slice(b"QTN-L1-TX-WIT|");
+        pre.extend_from_slice(b"RTA-L1-TX-WIT|");
         pre.extend_from_slice(&raw);
         assert_eq!(w.leaf_hash(), mtc_leaf_hash(&pre));
     }

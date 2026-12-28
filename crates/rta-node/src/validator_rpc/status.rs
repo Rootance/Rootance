@@ -81,7 +81,7 @@ pub(super) fn summary(
         clock_jump_events_total: jumps,
         last_clock_drift_ms: drift,
         proposal_lag_warnings_total: summary.proposal_lag_warnings_total,
-        total_supply_uqtn: summary.total_supply_uqtn,
+        total_supply_urta: summary.total_supply_urta,
         total_gas_supply: summary.total_gas_supply,
         observed_equivocations: summary.observed_equivocations,
         last_storage_commit: commit_view,

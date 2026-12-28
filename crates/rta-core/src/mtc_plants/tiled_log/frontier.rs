@@ -131,8 +131,8 @@ impl MtcDualTrackFrontier {
     }
 
     #[inline]
-    pub const fn default_qtn() -> Self {
-        Self::new(QTN_DEFAULT_PEN)
+    pub const fn default_rta() -> Self {
+        Self::new(RTA_DEFAULT_PEN)
     }
 
     #[inline]
@@ -210,7 +210,7 @@ impl MtcDualTrackFrontier {
             return [0u8; 32];
         }
         let mut h = Sha256::new();
-        h.update(b"QTN-MTC-DUAL-TRACK-ROOT-V3|");
+        h.update(b"RTA-MTC-DUAL-TRACK-ROOT-V3|");
         h.update(self.pen.to_be_bytes());
         h.update(self.track_a.log_number.to_be_bytes());
         h.update(self.track_a.tree_size.to_be_bytes());

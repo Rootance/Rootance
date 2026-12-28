@@ -10,7 +10,7 @@ use fips204::traits::SerDes;
 use rta_core::{
     chain_kernel::{
         derive_account_id, sign_passkey_tx, CosePasskeyAlg, PasskeyCredential,
-        SystemPrimitivePayload, MICRO_QTN,
+        SystemPrimitivePayload, MICRO_RTA,
     },
     system_ops::SystemOp,
 };
@@ -120,7 +120,7 @@ async fn spawn_sim_validator_on(
     timing.epoch = start.epoch;
     start_simplex_engine(
         vctx.child("engine"),
-        format!("qtn-simplex-val-{index}"),
+        format!("rta-simplex-val-{index}"),
         scheme,
         oracle.control(pk),
         automaton,

@@ -28,8 +28,8 @@ fn records_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             chain
                 .apply_system_op(SystemOp::RegisterAccount {
                     account: mid,
-                    add_bond_uqtn: 100 * MICRO_QTN,
-                    add_liquid_uqtn: 100 * MICRO_QTN,
+                    add_bond_urta: 100 * MICRO_RTA,
+                    add_liquid_urta: 100 * MICRO_RTA,
                     credential: PasskeyCredential {
                         webauthn_rp_id_sha256: None,
                         cred_id: "m".into(),
@@ -42,7 +42,7 @@ fn records_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 .unwrap();
             extra_members.push(mid);
         }
-        chain.pending_system_ops.clear();
+        chain.clear_genesis_system_ops();
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x5D; 32]);
         let pk = pk.into_bytes();
         let alg = CosePasskeyAlg::MlDsa65PostQuantum;
@@ -50,8 +50,8 @@ fn records_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: owner,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: 500 * MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: 500 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "owner".into(),
@@ -92,10 +92,10 @@ fn records_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             |nonce, payload| sign_passkey_tx(owner, "owner", nonce, payload, Some(&sk), None);
         let mint = sign(
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: owner,
                 gas_amount: 200,
-                max_burn_uqtn: 100 * MICRO_QTN,
+                max_burn_urta: 100 * MICRO_RTA,
             },
         );
         let reference = |slug: &str, id: u64| CollectionRef {
@@ -363,8 +363,8 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: alice,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: 500 * MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: 500 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "alice-0".into(),
@@ -387,27 +387,27 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
             .unwrap();
 
         // Block 1: Mint Gas + log a certificate record via speculative MerkleizedBatch pipeline.
-        let quote = chain.gas_rate.quote_burn_uqtn(20).unwrap();
+        let quote = chain.gas_rate.quote_burn_urta(20).unwrap();
         let tx1 = sign_passkey_tx(
             alice,
             "alice-0",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: alice,
                 gas_amount: 20,
-                max_burn_uqtn: quote * 2,
+                max_burn_urta: quote * 2,
             },
             Some(&alice_sk),
             None,
         );
         let track_a = MtcCaTrack::TrackAPublicWebPki;
         let tbs_a = (TbsCertLogEntryParams {
-            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
             track: track_a,
             not_before_unix: 1_750_000_000,
             not_after_unix: 1_750_600_000,
-            common_name: "storage.qtn.network".into(),
-            dns_sans: vec!["storage.qtn.network".into()],
+            common_name: "storage.rta.network".into(),
+            dns_sans: vec!["storage.rta.network".into()],
             ip_sans: vec![],
             uri_sans: vec![],
             email_sans: vec![],
@@ -422,10 +422,10 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
         let entry_a = MtcLogEntry::new_tbs_cert(tbs_a);
         let serial_u64 = encode_mtc_serial(1, 0).unwrap();
         let serial = serial_u64.to_be_bytes().to_vec();
-        let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, QTN_DEFAULT_PEN, &serial);
+        let smt_key = leaf_or_mtc_cert_smt_key(&chain.ica_ski, RTA_DEFAULT_PEN, &serial);
         let ct_rec = CtCertRecord {
             serial_bytes: serial.clone().into(),
-            subject_dn: "CN=storage.qtn.network".into(),
+            subject_dn: "CN=storage.rta.network".into(),
             spki_sha256: ByteArray::new([0x33; 32]),
             logged_at_height: 1,
             updated_at_height: 1,
@@ -735,11 +735,11 @@ fn records_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                 credential: owner_cred,
                 derivation_nonce: 0,
                 pq_lock: true,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: 1_000_000 * MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
             })
             .unwrap();
-        ref_chain.pending_system_ops.clear();
+        ref_chain.clear_genesis_system_ops();
         let mut snap = ref_chain.export_ledger_snapshot();
         snap.set_target_gas_per_window(100_000).unwrap();
         snap.schedule_records(1).unwrap();
@@ -771,10 +771,10 @@ fn records_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             owner,
             "k",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: owner,
                 gas_amount: 15_000,
-                max_burn_uqtn: 500_000 * MICRO_QTN,
+                max_burn_urta: 500_000 * MICRO_RTA,
             },
             Some(&owner_sk),
             None,
@@ -1040,7 +1040,7 @@ fn records_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
         let r1 = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
             proposer,
             ts7,
-            paged_chain.staking_rewards.g0.as_deref(),
+            Some(&paged_chain.staking_rewards.header),
             Some(&paged_chain.paged_cache_ref().unwrap().checkpoint_keys),
             None,
             &block7_txs,
@@ -1295,7 +1295,7 @@ fn records_paged_unfinalized_ancestor_write_survives_cache_eviction() {
         val_map.insert(pk0.clone(), val_acct);
 
         let mut template =
-            GenesisTemplate::deterministic("qtn-paged-anc", 0x77, 1_750_000_000_000, val_map);
+            GenesisTemplate::deterministic("rta-paged-anc", 0x77, 1_750_000_000_000, val_map);
         template
             .genesis_snapshot
             .set_target_gas_per_window(100_000)
@@ -1316,8 +1316,8 @@ fn records_paged_unfinalized_ancestor_write_survives_cache_eviction() {
                 },
                 derivation_nonce: 0,
                 pq_lock: true,
-                add_bond_uqtn: 1_000 * MICRO_QTN,
-                add_liquid_uqtn: 1_000_000 * MICRO_QTN,
+                add_bond_urta: 1_000 * MICRO_RTA,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
             })
             .unwrap();
         template.set_genesis_state_from_chain(&mut gchain);
@@ -1376,7 +1376,7 @@ fn records_paged_unfinalized_ancestor_write_survives_cache_eviction() {
 
         let sign_v = |nonce: u64, payload: SystemPrimitivePayload| {
             rta_core::chain_kernel::sign_passkey_tx_for_chain(
-                "qtn-paged-anc",
+                "rta-paged-anc",
                 val_acct,
                 "v0",
                 nonce,
@@ -1422,10 +1422,10 @@ fn records_paged_unfinalized_ancestor_write_survives_cache_eviction() {
         let b1_txs = vec![
             sign_v(
                 1,
-                SystemPrimitivePayload::BurnQtnForGas {
+                SystemPrimitivePayload::BurnRtaForGas {
                     recipient: val_acct,
                     gas_amount: 10_000,
-                    max_burn_uqtn: 200_000 * MICRO_QTN,
+                    max_burn_urta: 200_000 * MICRO_RTA,
                 },
             ),
             sign_v(
@@ -1580,11 +1580,11 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
                 },
                 derivation_nonce: 0,
                 pq_lock: true,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: 500_000 * MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: 500_000 * MICRO_RTA,
             })
             .unwrap();
-        gchain.pending_system_ops.clear();
+        gchain.clear_genesis_system_ops();
         gchain.genesis_unix_ms = 1_000;
         gchain.last_block_timestamp_ms = 1_000;
 
@@ -1615,7 +1615,7 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
                 let mut r1 = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
                     proposer,
                     $ts,
-                    $pc_chain.staking_rewards.g0.as_deref(),
+                    Some(&$pc_chain.staking_rewards.header),
                     Some(&$pc_chain.paged_cache_ref().unwrap().checkpoint_keys),
                     None,
                     &$txs,
@@ -1670,10 +1670,10 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
             faucet,
             "faucet",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: faucet,
                 gas_amount: 2_000,
-                max_burn_uqtn: 100_000 * MICRO_QTN,
+                max_burn_urta: 100_000 * MICRO_RTA,
             },
             Some(&f_sk),
             None,
@@ -1699,8 +1699,8 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
                     },
                     derivation_nonce: idx as u128,
                     pq_lock: true,
-                    initial_bond_uqtn: 0,
-                    initial_liquid_uqtn: if idx == 0 { 50 * MICRO_QTN } else { 0 },
+                    initial_bond_urta: 0,
+                    initial_liquid_urta: if idx == 0 { 50 * MICRO_RTA } else { 0 },
                     initial_received_gas: 4,
                     inline_pq_auth_anchor: Some(
                         InlinePqAuthAnchor::new(
@@ -1856,7 +1856,7 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
             "u",
             1,
             SystemPrimitivePayload::BondStake {
-                amount_uqtn: 20 * MICRO_QTN,
+                amount_urta: 20 * MICRO_RTA,
             },
             Some(&users[0].1),
             None,
@@ -1981,7 +1981,7 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
             "u",
             2,
             SystemPrimitivePayload::InitiateUnbond {
-                amount_uqtn: 20 * MICRO_QTN,
+                amount_urta: 20 * MICRO_RTA,
             },
             Some(&users[0].1),
             None,
@@ -2044,22 +2044,33 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
         ref_chain
             .commit_finalized_state_delta(&delta3, blk3.header_hash(), blk3.to_summary("h3"))
             .unwrap();
-        // While `unbonding_uqtn > 0`, `users[0]` stays resident (`is_resident_core_account == true`):
+        // While `unbonding_urta > 0`, `users[0]` stays resident (`is_resident_core_account == true`):
         assert!(paged_chain.accounts.contains_key(&users[0].0));
 
-        // Block 4 (after 14-day BFT wall-clock cooldown): `ClaimUnbonded` zeroes `users[0]`'s
-        // stake/unbonding weight, demoting `users[0]` back out of resident `Chain.accounts` into
-        // `PagedChainCache` (`total_paged_accounts: 95 -> 96`)!
+        // Block 4 (after 14-day BFT wall-clock cooldown): `ClaimUnbonded` + `ClaimStakingRewards`
+        // zeroes `users[0]`'s stake/unbonding/reward state, collapsing `stake` to `None` and
+        // demoting `users[0]` back out of resident `Chain.accounts` into `PagedChainCache` (`95 -> 96`)!
         let ts4 = 6_000 + rta_core::chain_kernel::UNBOND_COOLDOWN_MS + 2_000;
-        let b4_txs = vec![sign_passkey_tx_for_chain(
-            &ref_chain.chain_id,
-            users[0].0,
-            "u",
-            3,
-            SystemPrimitivePayload::ClaimUnbonded,
-            Some(&users[0].1),
-            None,
-        )];
+        let b4_txs = vec![
+            sign_passkey_tx_for_chain(
+                &ref_chain.chain_id,
+                users[0].0,
+                "u",
+                3,
+                SystemPrimitivePayload::ClaimUnbonded,
+                Some(&users[0].1),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &ref_chain.chain_id,
+                users[0].0,
+                "u",
+                4,
+                SystemPrimitivePayload::ClaimStakingRewards,
+                Some(&users[0].1),
+                None,
+            ),
+        ];
         let pf4 = build_prefetch!(store, paged_chain, ts4, b4_txs);
         let paged_out4 = paged_chain
             .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
@@ -2164,11 +2175,11 @@ fn rfc005_wave_s3_p16m_fourcap_ten_billion_index_root_and_proof_parity() {
             },
             derivation_nonce: 0,
             pq_lock: true,
-            add_bond_uqtn: 100 * MICRO_QTN,
-            add_liquid_uqtn: 500_000 * MICRO_QTN,
+            add_bond_urta: 100 * MICRO_RTA,
+            add_liquid_urta: 500_000 * MICRO_RTA,
         })
         .unwrap();
-        base.pending_system_ops.clear();
+        base.clear_genesis_system_ops();
         base.beacon_window_blocks = 0;
         base.beacon_window_slots = 0;
         base.genesis_unix_ms = 1_000;
@@ -2218,10 +2229,10 @@ fn rfc005_wave_s3_p16m_fourcap_ten_billion_index_root_and_proof_parity() {
             op_acct,
             "op",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: op_acct,
                 gas_amount: 1_000,
-                max_burn_uqtn: 100_000 * MICRO_QTN,
+                max_burn_urta: 100_000 * MICRO_RTA,
             },
             Some(&op_sk),
             None,
@@ -2244,8 +2255,8 @@ fn rfc005_wave_s3_p16m_fourcap_ten_billion_index_root_and_proof_parity() {
                 },
                 derivation_nonce: idx as u128,
                 pq_lock: true,
-                initial_bond_uqtn: 0,
-                initial_liquid_uqtn: 0,
+                initial_bond_urta: 0,
+                initial_liquid_urta: 0,
                 initial_received_gas: 2,
                 inline_pq_auth_anchor: Some(
                     InlinePqAuthAnchor::new(

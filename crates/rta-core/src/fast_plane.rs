@@ -407,7 +407,7 @@ pub struct ConsensusPublicKey {
 impl ConsensusPublicKey {
     pub fn digest(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-FASTPLANE-PK-V3|");
+        sha3::Digest::update(&mut h, b"RTA-FASTPLANE-PK-V3|");
         sha3::Digest::update(&mut h, *self.rho);
         sha3::Digest::update(&mut h, (self.threshold as u32).to_be_bytes());
         sha3::Digest::update(&mut h, (self.num_validators as u32).to_be_bytes());
@@ -555,8 +555,8 @@ impl ConsensusBlockSignature {
         }
 
         // Check 2: `|| (A * z - c * t) - w_commit ||_inf < VERIFY_NORM_BOUND`
-        let a_hat = expand_matrix_ntt_qc::<K_C, L_C>(&pk.rho, b"QTN-FASTPLANE-A-V3/");
-        let c_poly = sample_sparse_poly_qc(&self.c_tilde, b"QTN-FASTPLANE-CHALL-V3/", TAU_C);
+        let a_hat = expand_matrix_ntt_qc::<K_C, L_C>(&pk.rho, b"RTA-FASTPLANE-A-V3/");
+        let c_poly = sample_sparse_poly_qc(&self.c_tilde, b"RTA-FASTPLANE-CHALL-V3/", TAU_C);
         let c_hat = c_poly.ntt();
         let z_arr: [Poly64; L_C] = core::array::from_fn(|j| self.z_resp[j].clone());
         let az = mat_vec_ntt_qc(&a_hat, &z_arr);
@@ -580,7 +580,7 @@ fn compute_fastplane_c_tilde(
     round1_commit_digest: &Hash256,
 ) -> [u8; 32] {
     let mut h = Shake256::default();
-    h.update(b"QTN-BLOCK-CERT-V4|");
+    h.update(b"RTA-BLOCK-CERT-V4|");
     h.update(&[session.purpose as u8]);
     h.update(pk_digest);
     h.update(&session.height.to_be_bytes());
@@ -607,7 +607,7 @@ fn prf_mask_qc(
     coord: u32,
 ) -> Poly64 {
     let mut h = Shake256::default();
-    h.update(b"QTN-FASTPLANE-MASK-V4/");
+    h.update(b"RTA-FASTPLANE-MASK-V4/");
     h.update(&[session.purpose as u8]);
     h.update(set_hash);
     h.update(seed);
@@ -664,7 +664,7 @@ impl FastConsensusPlane {
         assert!(threshold >= 2 && threshold <= num_validators);
         let mut rho = [0u8; 32];
         rng.fill(&mut rho);
-        let a_hat = expand_matrix_ntt_qc::<K_C, L_C>(&rho, b"QTN-FASTPLANE-A-V3/");
+        let a_hat = expand_matrix_ntt_qc::<K_C, L_C>(&rho, b"RTA-FASTPLANE-A-V3/");
 
         // `f + 1` independent dealers summing mod `(2 * ETA_C + 1) = 9` -> exact uniform `U[-4, 4]`.
         let num_dealers = ((num_validators - threshold) + 1).max(2);
@@ -850,7 +850,7 @@ impl FastConsensusPlane {
         // without a per-signer binding factor this does not by itself rule out ROS / Wagner-style
         // concurrent-session attacks (see `ConsensusBlockSignature` caveats).
         let mut ch = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut ch, b"QTN-FASTPLANE-R1-BIND-V4|");
+        sha3::Digest::update(&mut ch, b"RTA-FASTPLANE-R1-BIND-V4|");
         sha3::Digest::update(&mut ch, [session.purpose as u8]);
         sha3::Digest::update(&mut ch, session.height.to_be_bytes());
         sha3::Digest::update(&mut ch, session.view_round.to_be_bytes());
@@ -888,7 +888,7 @@ impl FastConsensusPlane {
             signer_count,
             &round1.round1_commit_digest,
         );
-        let c_hat = sample_sparse_poly_qc(&c_tilde, b"QTN-FASTPLANE-CHALL-V3/", TAU_C).ntt();
+        let c_hat = sample_sparse_poly_qc(&c_tilde, b"RTA-FASTPLANE-CHALL-V3/", TAU_C).ntt();
         let lambdas = lagrange_qc(&round1.signer_set);
         let set_hash = signer_set_digest(&round1.signer_set);
 
@@ -1003,7 +1003,7 @@ impl PqIccsaCredential {
         }
         let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
             issuer_ski,
-            crate::mtc_plants::QTN_DEFAULT_PEN,
+            crate::mtc_plants::RTA_DEFAULT_PEN,
             &self.record_serial,
         );
         let expected_v8_key = cert_state_key(&smt_key);

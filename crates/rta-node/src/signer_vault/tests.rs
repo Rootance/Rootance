@@ -14,7 +14,7 @@ fn consumed_nonce_frame_is_exact_128_bytes_and_roundtrips() {
         7,
         42_001,
         3,
-        *b"QTN-TBS",
+        *b"RTA-TBS",
     );
     let bytes = f.encode();
     assert_eq!(bytes.len(), 128);
@@ -895,7 +895,7 @@ fn staged_pool_survives_restart_and_needs_finalized_commitment() {
     );
     let first = replenish_tkd_perturbation_pool_dev(&mut replicas, 1, &mut rng).unwrap()[0];
     let dir = std::env::temp_dir().join(format!(
-        "qtn-stage-test-{}-{}",
+        "rta-stage-test-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));

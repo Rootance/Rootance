@@ -10,16 +10,13 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 2)]
     pub height: u64,
     #[cbor(key = 3)]
-    pub total_liquid_and_locked_supply_uqtn: u64,
+    pub total_liquid_and_locked_supply_urta: u64,
     #[cbor(key = 4)]
-    pub cumulative_burned_uqtn: u64,
+    pub cumulative_burned_urta: u64,
     #[cbor(key = 5)]
-    pub cumulative_slashed_uqtn: u64,
+    pub cumulative_slashed_urta: u64,
     #[cbor(key = 6)]
     pub accounts: Vec<PasskeyAccountState>,
-    #[cbor(key = 7)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub delegations: Vec<(AccountId, AccountId, u64)>,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cert_owners: Vec<(ByteBuf, AccountId)>,
@@ -147,9 +144,6 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 51)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_rows: Vec<ByteBuf>,
-    #[cbor(key = 52)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
     #[cbor(key = 53)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stake_rows: Vec<ByteBuf>,
@@ -170,42 +164,16 @@ impl ChainLedgerSnapshot {
             AccountId::TREASURY_POOL,
         ]
         .into_iter()
-        .map(|sys_acct| PasskeyAccountState {
-            account_id: sys_acct,
-            credentials: BTreeMap::new(),
-            pq_lock: true,
-            key_epoch: 1,
-            tx_nonce: 0,
-            locked_bond_uqtn: 0,
-            delegated_uqtn: 0,
-            unbonding_uqtn: 0,
-            unbond_unlock_height: 0,
-            liquid_uqtn: 0,
-            minted_gas: 0,
-            received_gas: 0,
-            guardian_account: None,
-            guardian_policy_ref: None,
-            pending_recovery: None,
-            recovery_frozen_until_unix_ms: 0,
-            is_l2_signer: false,
-            randao_nonce: 0,
-            randao_commit: ByteArray::new([0u8; 32]),
-            unbond_unlock_unix_ms: 0,
-            stake_sheet: None,
-            locked_governance_gas: 0,
-            locked_storage_gas: 0,
-            inline_pq_auth_anchor: None,
-        })
+        .map(PasskeyAccountState::empty_system_pool)
         .collect();
         let reg = CertRegistryLedger::new();
         Self {
             chain_id: chain_id.into(),
             height: 0,
-            total_liquid_and_locked_supply_uqtn: 0,
-            cumulative_burned_uqtn: 0,
-            cumulative_slashed_uqtn: 0,
+            total_liquid_and_locked_supply_urta: 0,
+            cumulative_burned_urta: 0,
+            cumulative_slashed_urta: 0,
             accounts,
-            delegations: Vec::new(),
             cert_owners: Vec::new(),
             smt_snapshot: reg.to_snapshot(),
             threshold_accounting: crate::threshold::Accounting::genesis(master_key_id),
@@ -250,7 +218,6 @@ impl ChainLedgerSnapshot {
             tkd_directory: None,
             records: None,
             app_rows: Vec::new(),
-            g0_cutover: None,
             stake_rows: Vec::new(),
             governed_dacme: None,
         }
@@ -276,7 +243,6 @@ impl Chain {
         self.require_full_state()?;
         let smt_snapshot = self.cert_registry.try_to_snapshot()?;
         Ok(ChainLedgerSnapshot {
-            g0_cutover: self.g0_cutover.clone(),
             stake_rows: self
                 .stake_rows
                 .values()
@@ -294,15 +260,10 @@ impl Chain {
                 .collect::<Result<_, _>>()?,
             chain_id: self.chain_id.clone(),
             height: self.height,
-            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: self.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
+            cumulative_slashed_urta: self.cumulative_slashed_urta,
             accounts: self.accounts.values().cloned().collect(),
-            delegations: self
-                .delegations
-                .iter()
-                .map(|((d, v), amt)| (*d, *v, *amt))
-                .collect(),
             cert_owners: self
                 .cert_owners
                 .iter()
@@ -820,18 +781,18 @@ impl Chain {
         if snap.gas_rate.target_gas_per_window == 0 {
             return Err("corrupt snapshot: gas_rate.target_gas_per_window must be > 0".into());
         }
-        if snap.gas_rate.reserve_rate_uqtn < MIN_GAS_MINT_RATE_UQTN
-            || snap.gas_rate.reserve_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+        if snap.gas_rate.reserve_rate_urta < MIN_GAS_MINT_RATE_URTA
+            || snap.gas_rate.reserve_rate_urta > MAX_GAS_MINT_RATE_URTA
         {
-            return Err("corrupt snapshot: gas_rate.reserve_rate_uqtn out of bounds".into());
+            return Err("corrupt snapshot: gas_rate.reserve_rate_urta out of bounds".into());
         }
-        if snap.gas_rate.mint_rate_uqtn < snap.gas_rate.reserve_rate_uqtn
-            || snap.gas_rate.mint_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+        if snap.gas_rate.mint_rate_urta < snap.gas_rate.reserve_rate_urta
+            || snap.gas_rate.mint_rate_urta > MAX_GAS_MINT_RATE_URTA
         {
-            return Err("corrupt snapshot: gas_rate.mint_rate_uqtn out of bounds".into());
+            return Err("corrupt snapshot: gas_rate.mint_rate_urta out of bounds".into());
         }
         for (_, r) in &snap.reserve_rate_votes {
-            if *r < MIN_GAS_MINT_RATE_UQTN || *r > MAX_GAS_MINT_RATE_UQTN {
+            if *r < MIN_GAS_MINT_RATE_URTA || *r > MAX_GAS_MINT_RATE_URTA {
                 return Err("corrupt snapshot: reserve_rate_vote out of bounds".into());
             }
         }
@@ -875,15 +836,13 @@ impl Chain {
             .ok_or("corrupt snapshot: gas balance sum overflow")?;
         crate::records::check_roster(snap.records, snap.governed_dacme.as_ref())?;
         let (stake_rows, app_rows) = if skip_paged_rows_validation {
-            if let Some(ref h) = snap.staking_rewards.g0 {
-                h.validate(snap.height, snap.last_block_timestamp_ms)?;
-            }
+            snap.validate_stake_ledger_with_predecoded(None, true)?;
             if let Some(q) = snap.records {
                 q.validate(snap.height, snap.total_gas_supply)?;
             }
             (BTreeMap::new(), BTreeMap::new())
         } else {
-            let sr = snap.validate_g0_with_predecoded(predecoded_stake)?;
+            let sr = snap.validate_stake_ledger_with_predecoded(predecoded_stake, false)?;
             let ar = crate::records::restore_rows_with_predecoded(
                 &snap.app_rows,
                 predecoded_apps,
@@ -935,13 +894,17 @@ impl Chain {
             snap.accounts
                 .iter()
                 .find(|a| a.account_id == id)
-                .map(|a| a.liquid_uqtn)
+                .map(|a| a.liquid_urta)
                 .unwrap_or(0)
         };
-        if pending_v.checked_add(snap.staking_rewards.validator_carry_uqtn)
-            != Some(pool_balance(self.validator_pool_account))
-            || pending_s.checked_add(snap.staking_rewards.signer_carry_uqtn)
-                != Some(pool_balance(self.signer_pool_account))
+        let total_v = pending_v
+            .checked_add(snap.staking_rewards.validator_carry_urta)
+            .ok_or("corrupt snapshot: pending staking reward + carry overflow")?;
+        let total_s = pending_s
+            .checked_add(snap.staking_rewards.signer_carry_urta)
+            .ok_or("corrupt snapshot: pending staking reward + carry overflow")?;
+        if total_v != pool_balance(self.validator_pool_account)
+            || total_s != pool_balance(self.signer_pool_account)
         {
             return Err("corrupt snapshot: reward pools do not equal pending rewards + carry".into());
         }
@@ -977,9 +940,9 @@ impl Chain {
         }
         self.chain_id = snap.chain_id;
         self.height = snap.height;
-        self.total_liquid_and_locked_supply_uqtn = snap.total_liquid_and_locked_supply_uqtn;
-        self.cumulative_burned_uqtn = snap.cumulative_burned_uqtn;
-        self.cumulative_slashed_uqtn = snap.cumulative_slashed_uqtn;
+        self.total_liquid_and_locked_supply_urta = snap.total_liquid_and_locked_supply_urta;
+        self.cumulative_burned_urta = snap.cumulative_burned_urta;
+        self.cumulative_slashed_urta = snap.cumulative_slashed_urta;
         self.total_gas_supply = snap.total_gas_supply;
         if let Some(d) = snap.governed_dacme {
             self.install_dacme_roster(crate::records::dacme_map(&d));
@@ -987,7 +950,6 @@ impl Chain {
             self.dacme_attestor_pks = initial;
         }
         self.records = snap.records;
-        self.g0_cutover = snap.g0_cutover;
         self.stake_rows = stake_rows.into();
         self.app_rows = app_rows.into();
         self.cumulative_gas_minted = snap.cumulative_gas_minted;
@@ -1000,11 +962,6 @@ impl Chain {
             .accounts
             .into_iter()
             .map(|a| (a.account_id, a))
-            .collect();
-        self.delegations = snap
-            .delegations
-            .into_iter()
-            .map(|(d, v, amt)| ((d, v), amt))
             .collect();
         self.cert_owners = snap
             .cert_owners

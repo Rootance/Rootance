@@ -228,7 +228,7 @@ impl ConsensusState {
                 let bonded = c
                     .accounts
                     .get(&id)
-                    .is_some_and(|a| a.signer_bond() >= rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN);
+                    .is_some_and(|a| a.signer_bond() >= rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA);
                 reg.active &= bonded;
                 (id, reg)
             };
@@ -524,7 +524,7 @@ impl ConsensusState {
                 &st.randao_master_seed,
                 &st.canonical_chain.chain_id,
                 proposer,
-                acct.randao_nonce,
+                acct.randao_nonce(),
             )
         });
         let _ = st

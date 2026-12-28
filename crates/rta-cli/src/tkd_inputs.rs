@@ -287,7 +287,7 @@ mod tests {
             retired_effective_height: None,
             authority: None,
         };
-        let path = env::temp_dir().join(format!("qtn-utc-record-{}.cbor", std::process::id()));
+        let path = env::temp_dir().join(format!("rta-utc-record-{}.cbor", std::process::id()));
         let args = [
             "--mpk",
             "mpk.cbor",

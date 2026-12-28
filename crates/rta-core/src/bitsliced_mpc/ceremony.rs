@@ -79,7 +79,7 @@ pub fn run_replica_peer_presig_ceremony(
     let mut session_id = [0u8; 32];
     {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-P2P-DEALERLESS-PRESIG-V4|");
+        h.update(b"RTA-P2P-DEALERLESS-PRESIG-V4|");
         h.update(transcript.key_id.as_bytes());
         h.update([transcript.key_slot_tag]);
         h.update(transcript.generation.to_be_bytes());
@@ -282,7 +282,7 @@ pub fn compute_peer_online_session_id(
     ctx: &[u8],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-P2P-PRIVATE-ONLINE-SIGN-V4|");
+    h.update(b"RTA-P2P-PRIVATE-ONLINE-SIGN-V4|");
     h.update(transcript.key_id.as_bytes());
     h.update([transcript.key_slot_tag]);
     h.update(transcript.generation.to_be_bytes());
@@ -364,7 +364,7 @@ where
     let num_dealers = engine.num_dealers;
     let my_idx = engine.my_idx;
     let mut echo_hasher = Sha3_256::new();
-    echo_hasher.update(b"QTN-P2P-ONLINE-ECHO-V4|");
+    echo_hasher.update(b"RTA-P2P-ONLINE-ECHO-V4|");
     echo_hasher.update(session_id);
 
     let mut rejected_slots_zeroized = 0usize;

@@ -145,7 +145,7 @@ cargo build --profile ci -p rta-core -p rta-cli
 
 # 2. 在终端 2 运行实机 ACME v2 + PLANTS MTC 签发与 Landmark 升级测试套件
 #    （也可将任意标准 RFC 8555 ACME v2 客户端指向 http://127.0.0.1:18880/acme/directory）
-QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
+RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 
 # 3. 拉取 Track A 的 RFC 9925 无签名 MTC CA、共签/吊销源与标准 C2SP 检查点
 ./target/ci/rta-cli mtc tree-head

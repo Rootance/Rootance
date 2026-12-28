@@ -134,7 +134,7 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             w0_rx,
         );
 
-        // Prepare a funded user Passkey transaction (`BurnQtnForGas` + `AnchorTimestampDigest`) so cold blocks carry real 3.3 KB PQ witnesses!
+        // Prepare a funded user Passkey transaction (`BurnRtaForGas` + `AnchorTimestampDigest`) so cold blocks carry real 3.3 KB PQ witnesses!
         let sender_sk = schemes[0].signing_key().unwrap().clone();
         let (_, fips_sk) = <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(
             sender_sk.seed_bytes(),
@@ -146,10 +146,10 @@ fn wave_l1_3_hot_auth_pruning_landmark_wots_stark_and_cold_catchup_from_genesis(
             sender_acct,
             "val-0",
             1,
-            rta_core::chain_kernel::SystemPrimitivePayload::BurnQtnForGas {
+            rta_core::chain_kernel::SystemPrimitivePayload::BurnRtaForGas {
                 recipient: sender_acct,
                 gas_amount: 10,
-                max_burn_uqtn: 50 * rta_core::chain_kernel::MICRO_QTN,
+                max_burn_urta: 50 * rta_core::chain_kernel::MICRO_RTA,
             },
             Some(&fips_sk),
             None,

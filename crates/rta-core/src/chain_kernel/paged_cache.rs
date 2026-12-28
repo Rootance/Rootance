@@ -11,7 +11,7 @@ use crate::records::{
     VoteWeightSource, BULLETINS, CONFIG_KEY, COUNCIL, FORMAL_SLOT, G2_TABLES, MANDATES,
     STAGED_SLOT, UPGRADE,
 };
-use crate::stake::{G0Header, StakeKey, StakeObject, StakeRow};
+use crate::stake::{StakeHeader, StakeKey, StakeObject, StakeRow};
 
 /// Default hot row cache memory ceiling (`256 MiB`) for `APPC`/`APPR`/`STKE`/`STKCP` entries.
 pub const DEFAULT_PAGED_ROW_CACHE_BYTES: usize = 256 * 1024 * 1024;
@@ -418,12 +418,12 @@ pub struct Round1PrefetchPlan {
 }
 
 fn add_open_window_stake_checkpoints(
-    g0: Option<&G0Header>,
+    stake_header: Option<&StakeHeader>,
     stake_keys: &mut BTreeSet<StakeKey>,
     primary: AccountId,
     secondary: Option<AccountId>,
 ) {
-    let Some(h) = g0 else {
+    let Some(h) = stake_header else {
         return;
     };
     for w in &h.windows {
@@ -583,15 +583,15 @@ fn add_governance_action_target_keys(
 
 fn collect_single_tx_round1(
     tx: &SignedPasskeyTx,
-    g0: Option<&G0Header>,
+    stake_header: Option<&StakeHeader>,
     plan: &mut Round1PrefetchPlan,
 ) {
     plan.account_ids.insert(tx.sender);
     let global_k = crate::state_delta::global_state_key();
     let sender_acct_k = crate::state_delta::acct_state_key(&tx.sender);
 
-    // Global stake adjustments (e.g. G0 activation / proposer / slashing) may touch Global checkpoint.
-    add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, tx.sender, None);
+    // Global stake adjustments (e.g. proposer / slashing) may touch Global checkpoint.
+    add_open_window_stake_checkpoints(stake_header, &mut plan.stake_keys, tx.sender, None);
 
     match &tx.payload {
         SystemPrimitivePayload::Records { request } => {
@@ -718,7 +718,7 @@ fn collect_single_tx_round1(
                                 _ => None,
                             };
                             add_open_window_stake_checkpoints(
-                                g0,
+                                stake_header,
                                 &mut plan.stake_keys,
                                 tx.sender,
                                 val_opt,
@@ -746,7 +746,7 @@ fn collect_single_tx_round1(
                                 }
                             }
                             add_open_window_stake_checkpoints(
-                                g0,
+                                stake_header,
                                 &mut plan.stake_keys,
                                 opening.voter,
                                 val_opt,
@@ -813,7 +813,7 @@ fn collect_single_tx_round1(
             plan.stake_keys
                 .insert(StakeKey::Delegation(tx.sender, *validator_account));
             add_open_window_stake_checkpoints(
-                g0,
+                stake_header,
                 &mut plan.stake_keys,
                 tx.sender,
                 Some(*validator_account),
@@ -831,13 +831,13 @@ fn collect_single_tx_round1(
             plan.stake_keys
                 .insert(StakeKey::Delegation(tx.sender, *new_validator_account));
             add_open_window_stake_checkpoints(
-                g0,
+                stake_header,
                 &mut plan.stake_keys,
                 tx.sender,
                 Some(*validator_account),
             );
             add_open_window_stake_checkpoints(
-                g0,
+                stake_header,
                 &mut plan.stake_keys,
                 tx.sender,
                 Some(*new_validator_account),
@@ -848,30 +848,35 @@ fn collect_single_tx_round1(
         } => {
             plan.account_ids.insert(*culprit_account);
             add_open_window_stake_checkpoints(
-                g0,
+                stake_header,
                 &mut plan.stake_keys,
                 *culprit_account,
                 None,
             );
         }
-        SystemPrimitivePayload::TransferQtn { to, .. }
+        SystemPrimitivePayload::TransferRta { to, .. }
         | SystemPrimitivePayload::TransferGas { to, .. } => {
             plan.account_ids.insert(*to);
         }
-        SystemPrimitivePayload::BurnQtnForGas { recipient, .. } => {
+        SystemPrimitivePayload::BurnRtaForGas { recipient, .. } => {
             plan.account_ids.insert(*recipient);
         }
         SystemPrimitivePayload::RegisterAccount {
             new_account_id, ..
         } => {
             plan.account_ids.insert(*new_account_id);
-            add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, *new_account_id, None);
+            add_open_window_stake_checkpoints(
+                stake_header,
+                &mut plan.stake_keys,
+                *new_account_id,
+                None,
+            );
         }
         SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
             for item in reg_items {
                 plan.account_ids.insert(item.new_account_id);
                 add_open_window_stake_checkpoints(
-                    g0,
+                    stake_header,
                     &mut plan.stake_keys,
                     item.new_account_id,
                     None,
@@ -906,16 +911,21 @@ fn collect_single_tx_round1(
                 plan.app_keys.insert(*pref.collection_key);
             }
         }
+        SystemPrimitivePayload::ProposeCommitteeRotation {
+            target_members, ..
+        } => {
+            plan.account_ids.extend(target_members.values().copied());
+        }
         _ => {}
     }
 }
 
 /// Extracts all direct static Round-1 keys (`app_keys`, `stake_keys`, `account_ids`, and `<= 64`
-/// expired G0 checkpoint keys) for a block candidate set.
+/// expired stake checkpoint keys) for a block candidate set.
 pub fn collect_block_prefetch_round1(
     proposer_account: AccountId,
     timestamp_unix_ms: u64,
-    g0: Option<&G0Header>,
+    stake_header: Option<&StakeHeader>,
     checkpoint_index: Option<&BTreeSet<StakeKey>>,
     full_stake_base: Option<&BTreeMap<StakeKey, StakeRow>>,
     candidate_txs: &[SignedPasskeyTx],
@@ -923,9 +933,9 @@ pub fn collect_block_prefetch_round1(
 ) -> Round1PrefetchPlan {
     let mut plan = Round1PrefetchPlan::default();
     plan.account_ids.insert(proposer_account);
-    add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, proposer_account, None);
+    add_open_window_stake_checkpoints(stake_header, &mut plan.stake_keys, proposer_account, None);
 
-    if let Some(h) = g0 {
+    if let Some(h) = stake_header {
         if let Some(idx) = checkpoint_index {
             plan.expired_checkpoints = h.select_expired_checkpoints(idx, timestamp_unix_ms);
         } else if let Some(base) = full_stake_base {
@@ -950,12 +960,12 @@ pub fn collect_block_prefetch_round1(
     }
 
     for tx in candidate_txs {
-        collect_single_tx_round1(tx, g0, &mut plan);
+        collect_single_tx_round1(tx, stake_header, &mut plan);
     }
     for ord in candidate_orders {
-        collect_single_tx_round1(&ord.request, g0, &mut plan);
+        collect_single_tx_round1(&ord.request, stake_header, &mut plan);
         if let Some(ref fee) = ord.fee {
-            collect_single_tx_round1(fee, g0, &mut plan);
+            collect_single_tx_round1(fee, stake_header, &mut plan);
         }
     }
     plan
@@ -1132,7 +1142,7 @@ pub fn collect_recovery_execution_round2_keys<'a>(
         if !targets.contains(aid) {
             continue;
         }
-        if let Some(pending) = acct.pending_recovery.as_deref() {
+        if let Some(pending) = acct.pending_recovery() {
             if let Some(pref) = pending.policy_ref {
                 if !already_planned_apps.contains(&*pref.collection_key) {
                     extra_apps.insert(*pref.collection_key);
@@ -1149,16 +1159,9 @@ pub fn collect_recovery_execution_round2_keys<'a>(
 }
 
 impl Chain {
-    /// G0 reconciles every legacy account at the approved parent and writes its opening sheet.
-    /// Until that cutover executes, keep legacy accounts resident; afterwards only accounts with
-    /// consensus or staking duties stay resident.
+    /// Only accounts with system/consensus/staking/governance duties stay resident in paged mode.
     pub fn keep_account_resident(&self, acct: &PasskeyAccountState) -> bool {
         is_resident_core_account(acct)
-            || (self.staking_rewards.g0.is_none()
-                && self
-                    .g0_cutover
-                    .as_ref()
-                    .is_some_and(|p| self.height < p.height))
     }
     /// Collects ambient accounts referenced by in-flight pending threshold syscalls, active
     /// dispute records, and queued/block `SystemOp`s so Stage 1–3 never miss an unpaged caller/payer.
@@ -1321,7 +1324,7 @@ impl Chain {
         let mut r1 = collect_block_prefetch_round1(
             proposer_account,
             timestamp_unix_ms,
-            self.staking_rewards.g0.as_deref(),
+            Some(&self.staking_rewards.header),
             None,
             Some(&self.stake_rows),
             candidate_txs,

@@ -14,7 +14,7 @@ Rootance 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆
 
 - **I-1（全局唯一命名空间）**：链上状态、HTTP/CBOR RPC 与 ACME v2 网关共用同一套账户标识，不存在第二类账户 ID。
 - **I-2（严格三态双射）**：原始字节（`[u8; 16]`）、无符号整数（`u128`）与规范 22 字符 Base64URL 字符串之间构成精确的 1 对 1 双射；不存在两个不同字符串解码为同一个 `AccountId`。
-- **I-3（大端保序同构）**：`a.to_bytes() < b.to_bytes()` $\iff$ `a.to_u128() < b.to_u128()`。所有确定性内存排序（`BTreeMap`、`OverlayMap`、范围扫描）均以此数值/字节序为准；统一活跃状态树键按 `Sha256("QTN-STATE-V8|ACCT|" || id_bytes)` 承诺入 `state_root`。
+- **I-3（大端保序同构）**：`a.to_bytes() < b.to_bytes()` $\iff$ `a.to_u128() < b.to_u128()`。所有确定性内存排序（`BTreeMap`、`OverlayMap`、范围扫描）均以此数值/字节序为准；统一活跃状态树键按 `Sha256("RTA-STATE-V8|ACCT|" || id_bytes)` 承诺入 `state_root`。
 - **I-4（系统保留区隔离）**：`0..=u32::MAX` 区间永久保留给协议内部使用，禁止任何用户注册。
 - **I-5（可验证派生与密钥持有证明）**：所有用户账户必须由 `derive_account_id(alg, canonical_pk, nonce: u128)` 派生，且不属于系统保留区、未被占用，并在开户时证明私钥持有（链上 `RegisterAccount` 强制 `COSE_Sign1` PoP；ACME `new-account` 由外层 JWS 签名证明）。
 - **I-6（永久占位与密钥解耦）**：账户一旦注册上链，`AccountId` 永不随密钥轮换或后量子升级而改变，且永不删除或回收重注册。
@@ -76,7 +76,7 @@ Rootance 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆
 
 ### 2.4 防误输、`-` 开头与 DNS 标签处理
 
-- **防误输保护**：`TransferQtn` 要求收款账户必须已上链注册。即使全网达到 $N = 10^9$ 个活跃账户，手误改错 1 个字符撞中其他已注册账户的概率仅为 $10^9 / 2^{128} \approx 2.9 \times 10^{-30}$。离线 UX/二维码可附加可选 4 字符校验和 `URL_SAFE_NO_PAD(SHA3-256("QTN-ADDR-CHK|" || raw_16)[0..3])`（如 `qtn:<22-b64url>?chk=<4-b64url>`）。
+- **防误输保护**：`TransferRta` 要求收款账户必须已上链注册。即使全网达到 $N = 10^9$ 个活跃账户，手误改错 1 个字符撞中其他已注册账户的概率仅为 $10^9 / 2^{128} \approx 2.9 \times 10^{-30}$。离线 UX/二维码可附加可选 4 字符校验和 `URL_SAFE_NO_PAD(SHA3-256("RTA-ADDR-CHK|" || raw_16)[0..3])`（如 `rta:<22-b64url>?chk=<4-b64url>`）。
 - **全量无截断展示**：22 字符足够紧凑，UI 与 CLI 应始终完整展示全部字符，避免截断导致的地址投毒攻击。
 - **连字符 `-` 开头**：约 $1/64 \approx 1.56\%$ 的随机 ID 以 `-` 开头，CLI 工具必须支持 `--flag=<value>` 语法（以及允许 `-` 开头的位置参数值）。
 - **DNS 标签**：Base64URL 区分大小写且含 `_`，不得直接作为 RFC 1035 DNS 标签使用；需嵌入 DNS 时应显式转换为小写 Hex（32 字符）或 Base32Hex（26 字符）。
@@ -120,7 +120,7 @@ Rootance 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆
 | `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 7% 合规与审计国库池（硬顶 10%） |
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | 单机 Devnet 默认出块者 |
 | `VALIDATOR_POOL` | `6` | `00000000000000000000000000000006` | `AAAAAAAAAAAAAAAAAAAABg` | 35% L1 验证者 / 委托人奖励池（按自质押 + 委托出的质押比例计入） |
-| `SYS_QTN` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::qtn` 模块标识 |
+| `SYS_RTA` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::rta` 模块标识 |
 | `SYS_PQ_TKD` | `257` (`0x101`) | `00000000000000000000000000000101` | `AAAAAAAAAAAAAAAAAAABAQ` | `sys::pq_tkd` 模块标识 |
 | `SYS_MTC_CT` | `258` (`0x102`) | `00000000000000000000000000000102` | `AAAAAAAAAAAAAAAAAAABAg` | `sys::mtc_ct` 模块标识 |
 | `SYS_DACME` | `259` (`0x103`) | `00000000000000000000000000000103` | `AAAAAAAAAAAAAAAAAAABAw` | `sys::dacme` 模块标识 |
@@ -138,7 +138,7 @@ Rootance 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆
 | :--- | :---: | :---: | :--- |
 | `RegisterAccount` / `/acme/new-account` / `/chain/faucet` | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | 作为交易 `sender` | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
-| `TransferQtn`（`to`）/ `BurnQtnForGas`（`recipient`）/ `TransferGas`（`to`） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
+| `TransferRta`（`to`）/ `BurnRtaForGas`（`recipient`）/ `TransferGas`（`to`） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | `SetGuardianRecovery`（`guardian_account`）/ `StageAccountRecovery`（目标及替换凭证） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | `DelegateStake` / `RedelegateStake`（`validator_account` / `new_validator_account`） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | 区块奖励分配 / Slashing 入池（内核内部） | 拒绝 | 允许 | — |
@@ -162,7 +162,7 @@ Rootance 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆
 ### 4.2 派生公式
 
 ```text
-domain   = b"QTN-ACCOUNT-ID|"                       // 15 字节 ASCII 域标签（永久固定）
+domain   = b"RTA-ACCOUNT-ID|"                       // 15 字节 ASCII 域标签（永久固定）
 alg_be   = (alg as i32).to_be_bytes()               //  4 字节大端有符号 int32
 pk_len   = (pk_bytes.len() as u32).to_be_bytes()    //  4 字节大端无符号 uint32
 nonce_be = nonce.to_be_bytes()                      // 16 字节大端无符号 uint128
@@ -202,7 +202,7 @@ id_bytes = digest[0..16]                            // 取前 128 bit（NIST SP 
 | 前缀长度 $k$ | 严格大小写 ($64^k$) | ~16 核 CPU 耗时 | 纯字母忽略大小写 ($32^k$) | ~16 核 CPU 耗时 |
 | :---: | :---: | :---: | :---: | :---: |
 | `2`（如 `QT`） | $4{,}096$ | `< 0.1 ms` | $1{,}024$ | `< 0.1 ms` |
-| `3`（如 `QTN`） | $262{,}144$ | `~1.3 ms` | $32{,}768$ | `~0.2 ms` |
+| `3`（如 `RTA`） | $262{,}144$ | `~1.3 ms` | $32{,}768$ | `~0.2 ms` |
 | `4`（如 `PAND`） | $16.8 \times 10^6$ | `~0.08 s` | $1.05 \times 10^6$ | `~5 ms` |
 | `5`（如 `PANDA`） | $1.07 \times 10^9$ | `~5.4 s` | $33.6 \times 10^6$ | `~0.17 s` |
 | `6`（如 `PANDA_`） | $68.7 \times 10^9$ | `~5.7 min` | $1.07 \times 10^9$ | `~5.4 s` |
@@ -218,7 +218,7 @@ id_bytes = digest[0..16]                            // 取前 128 bit（NIST SP 
 ```mermaid
 flowchart LR
     ID["AccountId\n16B / u128 / 22 字符 Base64URL"]
-    L1["AccountState（链上唯一事实来源）\ncredentials + pq_lock + key_epoch + tx_nonce\n余额 / 质押 / 解押 / gas (minted+received) / 守护者"]
+    L1["AccountState（链上唯一事实来源）\n键 1..=11 热核心：credentials + pq_lock + epoch/nonce + liquid_urta + gas\n键 12..=15 按需冷扩展：stake / vesting / recovery / validator_consensus"]
     ACME["AcmeAccountMeta（网关协议视图）\nactive_cred_id / thumbprint\ncontacts（链下 PII） / status / sponsor_id"]
     OWN["全系统归属索引（value = AccountId）\nchain.cert_owners · chain.identity_registry\ncert_id_to_account · orders · authzs"]
 
@@ -230,20 +230,24 @@ flowchart LR
 
 ### 5.1 链上 `AccountState`（唯一事实来源）
 
-提交至统一状态根（`state_root`）下的 `QTN-STATE-V8|ACCT|` 命名空间，轻客户端可据此针对已终局区块校验单个账户的存在性或不存在性（`GET /chain/account/{id}/proof`、`rta-cli verify account-proof`）：
+提交至统一状态根（`state_root`）下的 `RTA-STATE-V8|ACCT|` 命名空间，轻客户端可据此针对已终局区块校验单个账户的存在性或不存在性（`GET /chain/account/{id}/proof`、`rta-cli verify account-proof`）。`AccountState` 采用**紧凑 15 键 CBOR 布局（`1..=15`）**，将高频鉴权与余额核心字段（`1..=11`）同四项按需分配的 `Option<Box<...>>` 冷扩展（`12..=15`，为空时在内存与线上编码中完全省略）严格解耦：
 
-- **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
-- **四态资金、分层质押与 `RANDAO` 状态（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_unix_ms`（CBOR key `26`，按 BFT 物理时钟强制执行的解锁毫秒时间戳；无墙钟快照回退 `unbond_unlock_height`）、`is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**），以及提案者无状态种子 `RANDAO` 字段 `randao_nonce: u64`（key `24`）+ `randao_commit: [u8; 32]`（key `25`）。
-- **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久销毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
-- [可验证记录](verifiable-records.zh-CN.md)的 `locked_storage_gas` 使用键 27，零值省略。此余额不可消费或转赠，解锁时只退回 `received_gas`。账户查询的 `total_gas` 仅含可用余额。
-- [PQ-Auth](verifiable-records-reference.zh-CN.md#pq-auth-设备登录与恢复)为守护策略、未决换钥和否决冻结截止时间保留键 28–30。单一守护人与策略互斥。绑定 RP 的注册使用覆盖注册持有证明挑战的 Q4 断言。增添和恢复混合凭证都须出示两份签名。恢复后 16 字节账户 ID 不变。ACME JWS 仅接受未绑定 RP 的凭证。
-- [分源质押](verifiable-records-reference.zh-CN.md#分源质押)增加可选账户键 31，分别记录 L1 和 L2 本金、转出与转入委托、日期、解绑槽和两池分红游标。旧余额字段是可核对的投影。16 字节账户 ID 及其派生规则不变。待封存的系统质押变更会在表内暂存原验证者权重和剩余新增本金，结算时按父权重计息并清除。
-- [团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)使用账户键 32 记录 `locked_governance_gas`，零值省略。非零时在账户摘要中追加 `QTN-GOV-LOCK-V1|` 和 8 字节大端金额。提案押金与键 27 的存储锁定额分账。退还时计入提案人可消费、不可转出的 `received_gas`。
-- 可选账户键 33 保存 PQ-Auth 内联锚点。存在锚点时，账户摘要追加 `QTN-INLINE-PQ-AUTH-V1|`、8 字节大端长度及锚点的有序 CBOR 编码。账户在撤销凭证、守护恢复、ACME 换钥及治理轮换后均须保留至少一把 PQ 凭证。
-- 团队安装时可用权限位 16 和至少 72 小时延迟开启[凭证交割](verifiable-records-reference.zh-CN.md#协议治理)。票据绑定账户密钥纪元。每把新钥均需证明持有，交割保留 PQ 锁，替换整套凭证并立即使同块预验证缓存失效。
-- [密封投票](verifiable-records-reference.zh-CN.md#密封投票)提案人的治理锁定额还包含一笔具名公共提取的 50 Gas。成功入队只收取一次，未动用的部分在预约结束时退入原提案人的接收 Gas。
-- **质押奖励**在旧规则下按户记入 `REWARD`。G0 后该行保留旧账未领额，新增收益由质押表游标与 `GLOBAL` 指数共同确定。单机节点的 `GET /chain/account/{id}` 用 `pending_validator_rewards_uqtn` 和 `pending_signer_rewards_uqtn` 返回合并后的可领整单位。使用 `ClaimStakingRewards` 提取。
-- `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
+- **身份与认证（`1..=6`）**：`account_id`（`1`，`AccountId`）、`credentials`（`2`，`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`3`，`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`4`，`u64`）、`tx_nonce`（`5`，`u64`）以及可选 `inline_pq_auth_anchor`（`6`，零建表模式 0 PQ-Auth 内联根锚点；带锚点账户在撤销凭证、守护恢复、ACME 换钥及治理轮换后均须保留至少一把后量子凭证）。
+- **原生流通余额与纯 BME 单跳 `Gas`（`7..=11`，`1 RTA = 1_000_000 uRTA`）**：
+  - `liquid_urta`（`7`，`u64`）：原生流通 `uRTA` 余额（对外支出时同时受 `vesting` 未解锁底线约束）。
+  - `minted_gas`（`8`，`u64`，可转 1 次，由 `BurnRtaForGas` 100% 永久销毁 `RTA` 铸入）与 `received_gas`（`9`，`u64`，0 跳、仅可消费，由 `TransferGas` 转入或押金退回；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
+  - `locked_storage_gas`（`10`，[可验证记录](verifiable-records.zh-CN.md)可退存储保证金，零值省略）与 `locked_governance_gas`（`11`，[团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)提案/选票托管金，含[密封投票](verifiable-records-reference.zh-CN.md#密封投票)具名公共提取预留的 50 Gas，零值省略）。账户 `total_gas` 仅统计可消费余额（`minted_gas + received_gas`）。
+- **按需分源质押与 `Q64.64` 惰性分红扩展（`12`，`stake: Option<Box<AccountStakeState>>`）**：
+  - 自创世第 0 块原生启用（[分源质押](verifiable-records-reference.zh-CN.md#分源质押)）：独立维护 `l1_self_bond_urta` + `l1_self_warmup`、`l2_signer_bond_urta`、`outbound_delegated_urta`、`inbound_delegated_urta` + `inbound_warmup`、最多 8 个按来源隔离的 `unbonding` 冷却批次（L1 验证/委托按 BFT 物理时钟执行 **14 天**冷却，L2 门限签名者自绑执行 **28 天**冷却）、`validator` 与 `signer` 两池 `Q64.64` F1 分红游标、待封块 `pending_system` 及 `l2_reward_active`。
+  - **在任委员会 `SIGNER_POOL`（40%）计权门控**：仅当账户当前属于至少一个活跃 `CommitteeEpochState`（`Root`、`Ica` 或 `Tkd`）**且** `NS_SIGNER` 中 `active == true`（未被罚没禁闭）时，`l2_reward_active` 为 `true` 并按 `1x` `l2_signer_bond_urta` 计入 `SIGNER_POOL` 权重（兼任多槽不重复放大）；未入选委员会的登记节点及被罚没禁闭节点在 `SIGNER_POOL` 权重为 `0`。
+  - **零质押自动折叠**：当全部本金、转入/转出委托、冷却槽、在任委员会状态及已结整单位奖励均归零时，亚微单位小数余数自动回收至全局 `F1Pool`，`stake` 自动折叠回 `None`（允许账户移出常驻内存并分页落盘）。
+- **按需悬崖 + 线性归属锁仓扩展（`13`，`vesting: Option<Box<VestingSchedule>>`）**：
+  - 记录 `(initial_locked_urta, start_unix_ms, cliff_unix_ms, end_unix_ms)`。锁仓期内本金可自由参与质押、委托、转委托与解押，且 `ClaimStakingRewards` 领取的质押收益位于 `unvested_floor(now_ms)` 之上、立即可自由支配。
+  - 所有对外扣减（`TransferRta`、`BurnRtaForGas`、`RegisterAccount` / `BatchRegisterAccounts` 注资、网关/EAB 代付烧币、治理 `AccountTreasurySpend`）统一强制 `post_tx_own_total >= unvested_floor(now_ms)`（违者拒绝并返回 `VESTING_LOCKED`）。共识罚没自动将 `initial_locked_urta` 下调至剩余 `own_total_urta`，归属期结束（`now >= end_unix_ms`）后的首次对外扣减自动清除 `vesting = None`。
+- **按需守护恢复与验证者 `RANDAO` 扩展（`14..=15`）**：
+  - `recovery`（`14`，`Option<Box<AccountRecoveryState>>`）：互斥保存单一 `guardian_account` 或 [PQ-Auth](verifiable-records-reference.zh-CN.md#pq-auth-设备登录与恢复) `guardian_policy_ref`、`pending_recovery` 与 `recovery_frozen_until_unix_ms`（同时支持至少 72 小时延迟的治理[凭证交割](verifiable-records-reference.zh-CN.md#协议治理)）。
+  - `validator_consensus`（`15`，`Option<Box<ValidatorConsensusState>>`）：仅在出块验证者账户上按需分配无状态种子 `RANDAO` 字段 `randao_nonce: u64` 与 `randao_commit: [u8; 32]`。
+- `derivation_nonce` 仅在开户时一次性校验，不存储在 `AccountState` 中。
 
 ### 5.2 网关 `AcmeAccountMeta`（链下协议视图）
 
@@ -253,7 +257,7 @@ flowchart LR
 - `active_cred_id`：指向链上 `AccountState.credentials` 中当前绑定给 ACME 的凭证。
 - `thumbprint`：RFC 7638 JWK 指纹缓存，用于反向查找（遵循 RFC 8555 在活跃 ACME 账户间保持唯一）。
 - `contacts`：链下联系信息（如 `mailto:`），不上链以满足隐私最小化。
-- `status`：`valid` | `deactivated`。停用 ACME 接入**不会**冻结链上 `QTN` 余额与质押。
+- `status`：`valid` | `deactivated`。停用 ACME 接入**不会**冻结链上 `RTA` 余额与质押。
 - `sponsor_id`：可选 Web2 EAB Sponsor 标识，指向标准已注册链上 `AccountId`。
 
 由于 ACME JWS 验签**直接读取链上 `AccountState` 的 `credentials[active_cred_id]` 与 `pq_lock`**，链上开启 `pq_lock` 或吊销凭证会立即在 ACME 网关生效，不存在状态分裂。
@@ -296,9 +300,9 @@ sequenceDiagram
 
 **链上 `RegisterAccount` PoP 封装（`initial_pop`）**：
 - 由 `initial_cred` 私钥签发的 RFC 9052 `COSE_Sign1`（`ML-DSA-65` 使用 `alg = -49`、上下文 `b"webauthn-cose-49-mldsa65-rfc9964"`；`ES256` 使用 `alg = -7`）。
-- **Payload**：`SHA3-256("QTN-ACCOUNT-POP-V5|" || len_str(chain_id) || new_account_id[16] || nonce_be128 || len_str(cred_id) || pq_lock_u8)`。
-- **External AAD**：`"QTN-COSE-POP-V5|" || u32be(len(chain_id)) || chain_id || new_account_id[16] || nonce_be128`。
-- **安全作用**：防止 mempool 抢注篡改 `cred_id`/`pq_lock`，并防止将初始注资误锁入无私钥公钥的黑洞。可选启用的 PQ-Auth（`Q4`）RP 绑定 WebAuthn 凭证（`-65570` 混合与绑定 RP 的 `ES256`）通过 WebAuthn 断言信封以角色 `QTN-WEBAUTHN-REGISTER-V1` 签署相同摘要。
+- **Payload**：`SHA3-256("RTA-ACCOUNT-POP-V5|" || len_str(chain_id) || new_account_id[16] || nonce_be128 || len_str(cred_id) || pq_lock_u8)`。
+- **External AAD**：`"RTA-COSE-POP-V5|" || u32be(len(chain_id)) || chain_id || new_account_id[16] || nonce_be128`。
+- **安全作用**：防止 mempool 抢注篡改 `cred_id`/`pq_lock`，并防止将初始注资误锁入无私钥公钥的黑洞。可选启用的 PQ-Auth（`Q4`）RP 绑定 WebAuthn 凭证（`-65570` 混合与绑定 RP 的 `ES256`）通过 WebAuthn 断言信封以角色 `RTA-WEBAUTHN-REGISTER-V1` 签署相同摘要。
 
 **ACME `POST /acme/key-change`（RFC 8555 §7.3.5）**：
 - 直接读取链上 `AccountState.pq_lock`，若已开启或本次请求开启 `pqLock`，则拒绝经典 `ES256` 新密钥。
@@ -312,7 +316,7 @@ sequenceDiagram
 | 攻击类型 | 经典复杂度 | 量子复杂度 | 协议防线 | 残余风险 |
 | :--- | :---: | :---: | :--- | :---: |
 | **目标原像 / 第二原像**（针对指定 `AccountId` 伪造 `(pk', nonce')`） | $2^{128}$ | $2^{64}$ 串行 Grover 深度 | 已注册账户不可覆盖；交易鉴权校验链上完整公钥（`ML-DSA-65` FIPS 204 L3） | **极低** |
-| **多目标原像**（碰中 $N = 2^{30}$ 账户中的任意一个） | $2^{98}$ | $2^{49}$ 串行 Grover 深度 | 已注册账户免疫接管；`TransferQtn` 禁止向未注册地址转账 | **极低** |
+| **多目标原像**（碰中 $N = 2^{30}$ 账户中的任意一个） | $2^{98}$ | $2^{49}$ 串行 Grover 深度 | 已注册账户免疫接管；`TransferRta` 禁止向未注册地址转账 | **极低** |
 | **离线双密钥生日碰撞**（同一攻击者构造同 ID 的 `(pk1, n1)` 与 `(pk2, n2)`） | $2^{64}$ | $O(2^{42.7})$ BHT（QRAM）/ $\sim 2^{51.2}$ CNS | 账户永久占位不回收 + 禁止向未注册地址转账，封堵预生成地址欺诈（counterfactual fraud） | **低 / 可控** |
 | **Mempool 开户抢注** | $O(1)$ | $O(1)$ | `AccountId` 绑定公钥；强制 `COSE_Sign1` PoP（或 ACME JWS）阻止篡改 `cred_id` 与 `pq_lock` | **已缓解** |
 | **编码延展性**（末尾填充位 / 65B P-256 / JS 浮点精度） | $O(1)$ | $O(1)$ | 严格限定第 22 字符 ∈ `{A, Q, g, w}`、33B 压缩 SEC1、`u128` JSON 走字符串 & CBOR 走 `bstr(16)` | **已消除** |
@@ -327,42 +331,42 @@ sequenceDiagram
 
 | 域分离标签 | 用途 |
 | :--- | :--- |
-| `QTN-ACCOUNT-ID\|` | `derive_account_id(alg, canonical_pk, nonce)` |
-| `QTN-ADDR-CHK\|` | 可选 4 字符 Base64URL UX 校验和 |
-| `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
-| `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
-| `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-STATE-V8\|<NS>\|` | 统一 22 命名空间 `StateDb` 状态键域分离前缀（含 `NS_TPK` 与 `NS_STAKE_CHECKPOINT`；[RFC-002](storage-architecture-rfc.zh-CN.md)） |
-| `QTN-RANDAO-MASTER-SEED-V1\|` / `QTN-RANDAO-SECRET-V1\|` / `QTN-RANDAO-COMMIT-V1\|` | 验证者无状态种子 `RANDAO` 派生与哈希承诺校验 |
-| `QTN-FAST-BEACON-V1\|` / `QTN-STRONG-BEACON-V1\|` / `QTN-RANDOM-TAPE-V1\|` | 逐块 `FastBeacon`、按轮次终局确认的 `StrongBeacon` 与 `derive_onchain_randomness` 派生 |
-| `QTN-TKD-PUBLIC-TPK-SEED-V1\|` | 确定性公开 `RLWE-2048` 传输密钥对 `derive_public_transport_keypair` |
-| `QTN-STATE-ROOT-V9-EMPTY\|` | 单机空状态的状态根 |
-| `QTN-STATE-LEAF-V9\|` / `QTN-STATE-NODE-V9\|` | 单机状态树叶子与分支节点域标签（`state_tree.rs`） |
-| `QTN-PASSKEY-TX\|` | `SignedPasskeyTx::signing_digest()` |
-| `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
-| `QTN-L1-TX\|` / `QTN-L1-TX-WIT\|` | RFC 9162 规范交易与分离见证子树叶域标签（`0x00 \|\| tag \|\| ...`） |
-| `QTN-L1-SYSOP\|` / `QTN-L1-SYSOP-WIT\|` | RFC 9162 规范系统操作与分离见证子树叶域标签 |
-| `QTN-GATEWAY-OP-V7\|` | 统一网关扣费结算摘要 |
-| `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)`（门限 X.509 序列号） |
-| `QTN-BLOCK-ACCOUNTING-V8\|` | 单块 E-RoT 排放、销毁回收与五池分账账务根（`block.rs`） |
-| `QTN-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
-| `QTN-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
-| `QTN-MTC-DUAL-TRACK-ROOT-V3\|` | 双轨 IETF PLANTS 高度-8 瓦片透明日志承诺根（`ct_mmb_root`） |
-| `QTN-THRESHOLD-21\|` | Simplex 门限协议订单、选票与证据的带长度前缀 SHA3-256 域标签 |
-| `QTN-SIG-SHARE-V1\|` | `WireSigShareBundle` 副本 `COSE_Sign1` `external_aad` |
-| `QTN-WIRE-SIG-SHARE-DIGEST-V3\|` | `WireSigShareBundle::canonical_digest()`（签名载荷与双签欺诈证明） |
-| `QTN-SLOT-MASK-V1\|` | `WireSlotMaskOpening` 副本 `COSE_Sign1` `external_aad` |
-| `QTN-WIRE-SLOT-MASK-DIGEST-V3\|` | `WireSlotMaskOpening::canonical_digest()`（争议槽位掩码揭示） |
-| `QTN-PAIRWISE-MASK-V1\|` / `QTN-WIRE-PAIRWISE-MASK-DIGEST-V1\|` | 成对掩码 AEAD `external_aad` 与规范摘要 |
-| `QTN-RESHARE-SELFTEST-V2\|` | `compute_reshare_selftest_digest()`（Epoch 激活自检消息摘要） |
-| `QTN-TKD-SELFTEST-ATTEST-V1\|` | `TkdSelfTestAttestation` 成员 `ML-DSA-65` 共签载荷（上下文 `qtn-tkd-selftest-v1`） |
-| `QTN-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` 子份额 `ChaCha20-Poly1305` AEAD 密钥派生（`crates/rta-zk`） |
-| `QTN-OFFLINE-AEAD-KEY-21\|` | 离线投递密钥，绑定会话、接收者密钥指纹、共享密钥及 KEM 密文 |
-| `QTN-RESHARE-SUBSHARE-AAD-V2\|` | `ML-KEM-768` 子份额 AEAD 关联数据，绑定 `(rotation_id, slot, epoch, dealer, receiver, D_{i,j})` |
-| `QTN-ZK-RESHARE-DEAL-FS-V3-KB\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/rta-zk`） |
-| `QTN-ZK-RESHARE-ACC-FS-V3-KB\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/rta-zk`） |
-| `QTN-ZK-SIGN-DISPUTE-FS-V4-ZERO-Z\|` | Plonky3 `SignDisputeAir` Fiat-Shamir 挑战种子（`-V3-KB\|` 保留用于辅助检查） |
-| `QTN-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 计数器模式 XOF（31-bit `KoalaBear` 5 次扩域 $\mathbb{F}_{p^5}$ 与格环挑战采样） |
+| `RTA-ACCOUNT-ID\|` | `derive_account_id(alg, canonical_pk, nonce)` |
+| `RTA-ADDR-CHK\|` | 可选 4 字符 Base64URL UX 校验和 |
+| `RTA-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
+| `RTA-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
+| `RTA-ACCT-V6\|` | `AccountState::canonical_hash()` |
+| `RTA-STATE-V8\|<NS>\|` | 统一 21 命名空间 `StateDb` 状态键域分离前缀（含 `NS_TPK` 与 `NS_STAKE_CHECKPOINT`；[RFC-002](storage-architecture-rfc.zh-CN.md)） |
+| `RTA-RANDAO-MASTER-SEED-V1\|` / `RTA-RANDAO-SECRET-V1\|` / `RTA-RANDAO-COMMIT-V1\|` | 验证者无状态种子 `RANDAO` 派生与哈希承诺校验 |
+| `RTA-FAST-BEACON-V1\|` / `RTA-STRONG-BEACON-V1\|` / `RTA-RANDOM-TAPE-V1\|` | 逐块 `FastBeacon`、按轮次终局确认的 `StrongBeacon` 与 `derive_onchain_randomness` 派生 |
+| `RTA-TKD-PUBLIC-TPK-SEED-V1\|` | 确定性公开 `RLWE-2048` 传输密钥对 `derive_public_transport_keypair` |
+| `RTA-STATE-ROOT-V9-EMPTY\|` | 单机空状态的状态根 |
+| `RTA-STATE-LEAF-V9\|` / `RTA-STATE-NODE-V9\|` | 单机状态树叶子与分支节点域标签（`state_tree.rs`） |
+| `RTA-PASSKEY-TX\|` | `SignedPasskeyTx::signing_digest()` |
+| `RTA-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
+| `RTA-L1-TX\|` / `RTA-L1-TX-WIT\|` | RFC 9162 规范交易与分离见证子树叶域标签（`0x00 \|\| tag \|\| ...`） |
+| `RTA-L1-SYSOP\|` / `RTA-L1-SYSOP-WIT\|` | RFC 9162 规范系统操作与分离见证子树叶域标签 |
+| `RTA-GATEWAY-OP-V7\|` | 统一网关扣费结算摘要 |
+| `RTA-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)`（门限 X.509 序列号） |
+| `RTA-BLOCK-ACCOUNTING-V8\|` | 单块 E-RoT 排放、销毁回收与五池分账账务根（`block.rs`） |
+| `RTA-BLOCK-STATE-ROOT-V8\|` | `FinalizedPublicBlock::compute_state_root()` |
+| `RTA-BLOCK-HEADER-V8\|` | `FinalizedPublicBlock::header_hash()` |
+| `RTA-MTC-DUAL-TRACK-ROOT-V3\|` | 双轨 IETF PLANTS 高度-8 瓦片透明日志承诺根（`ct_mmb_root`） |
+| `RTA-THRESHOLD-21\|` | Simplex 门限协议订单、选票与证据的带长度前缀 SHA3-256 域标签 |
+| `RTA-SIG-SHARE-V1\|` | `WireSigShareBundle` 副本 `COSE_Sign1` `external_aad` |
+| `RTA-WIRE-SIG-SHARE-DIGEST-V3\|` | `WireSigShareBundle::canonical_digest()`（签名载荷与双签欺诈证明） |
+| `RTA-SLOT-MASK-V1\|` | `WireSlotMaskOpening` 副本 `COSE_Sign1` `external_aad` |
+| `RTA-WIRE-SLOT-MASK-DIGEST-V3\|` | `WireSlotMaskOpening::canonical_digest()`（争议槽位掩码揭示） |
+| `RTA-PAIRWISE-MASK-V1\|` / `RTA-WIRE-PAIRWISE-MASK-DIGEST-V1\|` | 成对掩码 AEAD `external_aad` 与规范摘要 |
+| `RTA-RESHARE-SELFTEST-V2\|` | `compute_reshare_selftest_digest()`（Epoch 激活自检消息摘要） |
+| `RTA-TKD-SELFTEST-ATTEST-V1\|` | `TkdSelfTestAttestation` 成员 `ML-DSA-65` 共签载荷（上下文 `rta-tkd-selftest-v1`） |
+| `RTA-RESHARE-AEAD-KEY-V1\|` | `ML-KEM-768` 子份额 `ChaCha20-Poly1305` AEAD 密钥派生（`crates/rta-zk`） |
+| `RTA-OFFLINE-AEAD-KEY-21\|` | 离线投递密钥，绑定会话、接收者密钥指纹、共享密钥及 KEM 密文 |
+| `RTA-RESHARE-SUBSHARE-AAD-V2\|` | `ML-KEM-768` 子份额 AEAD 关联数据，绑定 `(rotation_id, slot, epoch, dealer, receiver, D_{i,j})` |
+| `RTA-ZK-RESHARE-DEAL-FS-V3-KB\|` | Plonky3 `ReshareDealAir` Fiat-Shamir 挑战种子（`crates/rta-zk`） |
+| `RTA-ZK-RESHARE-ACC-FS-V3-KB\|` | Plonky3 `ReshareAccAir` Fiat-Shamir 挑战种子（`crates/rta-zk`） |
+| `RTA-ZK-SIGN-DISPUTE-FS-V4-ZERO-Z\|` | Plonky3 `SignDisputeAir` Fiat-Shamir 挑战种子（`-V3-KB\|` 保留用于辅助检查） |
+| `RTA-ZK-FS-XOF-V1\|` | `FsChallengeStream` SHA3-256 计数器模式 XOF（31-bit `KoalaBear` 5 次扩域 $\mathbb{F}_{p^5}$ 与格环挑战采样） |
 | `QSHR` / `QSUB` / `QNON` / `QSGQ` / `QVTR` / `QVPT` / `QVEX` | 4 字节 `ascii_tag4` `Poseidon2KoalaBear<16>` 域标签（`poseidon.rs`），分别对应 $C_i^{(e)}$、$D_{i,j}$、$Y_i^{(b,s)}$、$C_Q$ 以及 Module-MP12 `PQ-TKD` 陷门、扰动与提取承诺 |
 
 ---
@@ -376,12 +380,12 @@ sequenceDiagram
 
 | `nonce` (`u128`) | 16 字节 Hex | `u128`（十进制） | 22 字符 Base64URL | 说明 |
 | :---: | :--- | :--- | :--- | :--- |
-| `0` | `b53b233a14e8c90bef47c8606bab34ec` | `240897327237764001863865502740890989804` | `tTsjOhToyQvvR8hga6s07A` | 默认账户 |
-| `1` | `f35135f0fe31a5e3e18fe438081a08c3` | `323424073082413088369426380524348901571` | `81E18P4xpePhj-Q4CBoIww` | 第 2 个子账户 |
-| `316877` | `41335dcdb7fc690cda70e454652248b2` | `86666529428612165166772144076600002738` | `QTNdzbf8aQzacORUZSJIsg` | `QTN` 前缀靓号 |
+| `0` | `770c39e1cf459cabf6200c224a82ca70` | `158241613048538933437657121252098361968` | `dww54c9FnKv2IAwiSoLKcA` | 默认账户 |
+| `1` | `662317c476f8b6e04b6ae35c8a4606d9` | `135763468021070783157804913459703711449` | `ZiMXxHb4tuBLauNcikYG2Q` | 第 2 个子账户 |
+| `340302` | `453013abc3ca354b961a8e26d281d0de` | `91966360932761157887941889343447224542` | `RTATq8PKNUuWGo4m0oHQ3g` | `RTA` 前缀靓号 |
 
 **ML-DSA-65（`alg = -49`）— 公式校验输入 `[0x00; 1952]`** *(仅用于核验哈希拼接，非合法 FIPS 204 公钥)*：
-- `nonce = 0` → `hex = 7df6c35fb8cdacf7690fd4c172277db4` · `u128 = 167434767154056091051538960570059816372` · `b64u = ffbDX7jNrPdpD9TBcid9tA`
+- `nonce = 0` → `hex = dbf26e03e5c02ed7f9a56c3ab133ba34` · `u128 = 292359698290507295897928893968030087732` · `b64u = 2_JuA-XALtf5pWw6sTO6NA`
 
 **边界向量**：
 - `u128::MAX` → `hex = ffffffffffffffffffffffffffffffff` → `b64u = _____________________w`

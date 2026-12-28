@@ -272,7 +272,7 @@ impl BeaconMemberBatchVault {
         let digest = share.signing_digest(chain_id);
         let (_, sk) = ml_dsa_65::KG::keygen_from_seed(auth_sk_seed);
         let sig = sk
-            .try_sign(&digest, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+            .try_sign(&digest, b"RTA-BEACON-PKE-REVEAL-SIG-V1")
             .map_err(|_| "BEACON_REVEAL_SIGN_FAILED".to_string())?;
         share.auth_sig = ByteBuf::from(sig.to_vec());
         Ok(share)

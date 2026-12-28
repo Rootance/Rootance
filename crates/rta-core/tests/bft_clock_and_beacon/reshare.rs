@@ -59,20 +59,20 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         }
     }
     let (alice, _, sk_a) =
-        register_pq_account(&mut c, &mut rng, "alice", 5_000 * MICRO_QTN, MICRO_QTN);
+        register_pq_account(&mut c, &mut rng, "alice", 5_000 * MICRO_RTA, MICRO_RTA);
     let (bob, _, sk_b) =
-        register_pq_account(&mut c, &mut rng, "bob", 5_000 * MICRO_QTN, MICRO_QTN);
+        register_pq_account(&mut c, &mut rng, "bob", 5_000 * MICRO_RTA, MICRO_RTA);
     for acct in [alice, bob] {
         c.apply_system_op(SystemOp::FaucetCredit {
             account: acct,
             opening: None,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 0,
+            add_bond_urta: 0,
+            add_liquid_urta: 0,
             add_gas: 1_000,
         })
         .unwrap();
     }
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     // `[P0-2]` regression: keep `tkd_policy == None` (legacy `K_0` unprovisioned!) while
     // `signed_genesis = true` so registered multi-masters `K_1..K_16` operate purely on their own budget!
     c.threshold_accounting.tkd_policy = None;
@@ -87,8 +87,10 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     );
     let randao_seed = [0x77; 32];
     let reveal0 = derive_randao_step(&randao_seed, &c.chain_id, alice, 0).0;
-    c.accounts.get_mut(&alice).unwrap().randao_commit =
-        compute_randao_commit(&c.chain_id, alice, 0, &reveal0).into();
+    c.accounts
+        .get_mut(&alice)
+        .unwrap()
+        .set_randao_commit(compute_randao_commit(&c.chain_id, alice, 0, &reveal0));
 
     let books1 = setup_pairwise_prf_network(4, &mut rng);
     let (mpk, shares1) = run_pq_tkd_dkg_with_rho(
@@ -190,7 +192,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             &randao_seed,
             &c.chain_id,
             alice,
-            c.accounts[&alice].randao_nonce,
+            c.accounts[&alice].randao_nonce(),
         );
         c.execute_simplex_block_with_randao(
             alice,
@@ -246,7 +248,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         &mut c,
         vec![SystemOp::RegisterTkdMaster {
             master_record: rec,
-            readiness_signatures: sign_quorum(&ready_d, b"QTN-TKD-MASTER-READY-SIG-V1"),
+            readiness_signatures: sign_quorum(&ready_d, b"RTA-TKD-MASTER-READY-SIG-V1"),
         }],
         vec![tx_a, tx_b],
     ));
@@ -419,7 +421,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
         &randao_seed,
         &c.chain_id,
         alice,
-        c.accounts[&alice].randao_nonce,
+        c.accounts[&alice].randao_nonce(),
     );
     let filt = c
         .prepare_simplex_block_filtered_with_randao(
@@ -491,9 +493,9 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             master_anchors,
             master_pairs,
             master_capacities: [(ByteArray::new(key), 3)].into(),
-            outgoing_signatures: sign_quorum(&dh, b"QTN-TKD-HANDOVER-OUTGOING-V1"),
+            outgoing_signatures: sign_quorum(&dh, b"RTA-TKD-HANDOVER-OUTGOING-V1"),
             test_keys,
-            readiness_signatures: sign_quorum(&ready, b"QTN-TKD-BATCH-HANDOVER-SIG-V2"),
+            readiness_signatures: sign_quorum(&ready, b"RTA-TKD-BATCH-HANDOVER-SIG-V2"),
         }],
         vec![],
     ));
@@ -760,14 +762,14 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
                 target_epoch: 2,
                 new_pool_slots: 5,
                 anchor_commitments: anchors2_repl1,
-                readiness_signatures: sign_quorum(&repl_d1, b"QTN-TKD-MASTER-REPLENISH-SIG-V1"),
+                readiness_signatures: sign_quorum(&repl_d1, b"RTA-TKD-MASTER-REPLENISH-SIG-V1"),
             },
             SystemOp::ReplenishTkdMasterPool {
                 target_master_key_id: key.into(),
                 target_epoch: 2,
                 new_pool_slots: 6,
                 anchor_commitments: anchors2_repl.clone(),
-                readiness_signatures: sign_quorum(&repl_d2, b"QTN-TKD-MASTER-REPLENISH-SIG-V1"),
+                readiness_signatures: sign_quorum(&repl_d2, b"RTA-TKD-MASTER-REPLENISH-SIG-V1"),
             },
         ],
         vec![tx_c],

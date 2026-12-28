@@ -7,50 +7,48 @@ pub(crate) fn test_account_template() -> AccountState {
         pq_lock: true,
         key_epoch: 1,
         tx_nonce: 0,
-        locked_bond_uqtn: 0,
-        delegated_uqtn: 0,
-        unbonding_uqtn: 0,
-        unbond_unlock_height: 0,
-        liquid_uqtn: 0,
+        inline_pq_auth_anchor: None,
+        liquid_urta: 0,
         minted_gas: 0,
         received_gas: 0,
-        guardian_account: None,
-        guardian_policy_ref: None,
-        pending_recovery: None,
-        recovery_frozen_until_unix_ms: 0,
-        is_l2_signer: false,
-        randao_nonce: 0,
-        randao_commit: ByteArray::new([0u8; 32]),
-        unbond_unlock_unix_ms: 0,
-        stake_sheet: None,
-        locked_governance_gas: 0,
         locked_storage_gas: 0,
-        inline_pq_auth_anchor: None,
+        locked_governance_gas: 0,
+        stake: None,
+        vesting: None,
+        recovery: None,
+        validator_consensus: None,
     }
 }
 
 #[test]
 fn handover_reserve_expires_and_never_holds_surplus() {
+    use crate::stake::{AccountStakeState, UnbondSource, UnbondTranche};
     let mut acct = test_account_template();
-    acct.unbond_unlock_height = 17;
-    acct.unbond_unlock_unix_ms = 50;
-    acct.unbonding_uqtn = MIN_L2_SIGNER_BOND_UQTN + 1;
-    acct.locked_bond_uqtn = MIN_L2_SIGNER_BOND_UQTN - 7;
+    let mut stake = AccountStakeState::default();
+    stake.l2_signer_bond_urta = MIN_L2_SIGNER_BOND_URTA - 7;
+    stake.unbonding.push(UnbondTranche {
+        source: UnbondSource::L2SignerSelf,
+        amount_urta: MIN_L2_SIGNER_BOND_URTA + 1,
+        unlock_height: 17,
+        unlock_unix_ms: 50,
+        previous: None,
+    });
+    acct.stake = Some(Box::new(stake));
     let reserve = Chain::handover_reserve;
     assert_eq!(reserve(&acct, true, false, u64::MAX, 17), 7);
     assert_eq!(reserve(&acct, true, false, 0, 17 + EPOCH_BLOCKS), 0);
     assert_eq!(reserve(&acct, true, true, 50, u64::MAX), 7);
     assert_eq!(reserve(&acct, true, true, 50 + EPOCH_BLOCKS * SLOT_MS, 0), 0);
     assert_eq!(reserve(&acct, false, true, 50, 0), 0);
-    acct.locked_bond_uqtn += 7;
+    acct.stake.as_mut().unwrap().l2_signer_bond_urta += 7;
     assert_eq!(reserve(&acct, true, true, 50, 0), 0);
 }
 
 #[test]
-fn block_rewards_index_tracks_edits_and_undo_with_100k_accounts() {
-    use std::{hint::black_box, time::Instant};
+fn block_rewards_f1_index_distributes_o1_with_100k_accounts() {
+    use std::time::Instant;
     let template = test_account_template();
-    let mut accounts: IndexedAccounts = (0..100_000u128)
+    let accounts: IndexedAccounts = (0..100_000u128)
         .map(|i| {
             let id = AccountId::from_u128((1 << 40) + i);
             (
@@ -62,49 +60,16 @@ fn block_rewards_index_tracks_edits_and_undo_with_100k_accounts() {
             )
         })
         .collect();
-    let id = template.account_id;
-    accounts.get_mut(&id).unwrap().locked_bond_uqtn = 42;
-    accounts.get_mut(&id).unwrap().is_l2_signer = true;
-    assert_eq!(accounts.active_len(), 1);
-    let mut overlay = OverlayMap::new(&accounts);
-    overlay.get_mut(&id).unwrap().locked_bond_uqtn = 0;
-    let undo = accounts.apply_reversible(overlay.detach());
-    assert_eq!(accounts.active_len(), 0);
-    accounts.apply(undo);
-    assert_eq!(accounts.active_len(), 1);
-    let t = Instant::now();
-    for _ in 0..10 {
-        assert_eq!(
-            black_box(
-                accounts
-                    .values()
-                    .map(crate::rewards::validator_weight)
-                    .sum::<u64>()
-            ),
-            42
-        );
-        assert_eq!(
-            black_box(
-                accounts
-                    .values()
-                    .map(crate::rewards::signer_weight)
-                    .sum::<u64>()
-            ),
-            42
-        );
-    }
-    let scan = t.elapsed() / 10;
-    let base = crate::rewards::StakingRewardLedger::default();
+    assert_eq!(accounts.len(), 100_000);
+    let mut base = crate::rewards::StakingRewardLedger::default();
+    base.header.reweight([0, 0], [42, 42]).unwrap();
     let t = Instant::now();
     for _ in 0..1000 {
         let mut rewards = crate::mtc_plants::RewardLedgerOverlay::new(&base);
-        let touched = rewards
-            .distribute_block_tracking(&accounts, 35, 40)
-            .unwrap();
-        assert!(touched.contains(&id));
+        rewards.distribute_block(35, 40).unwrap();
     }
     eprintln!(
-        "100k accounts / 1 staker: two scans {scan:?}, indexed distribution {:?}",
+        "100k accounts / 1 staker: O(1) F1 index distribution {:?}",
         t.elapsed() / 1000
     );
 }
@@ -164,39 +129,39 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             derivation_nonce: 42,
             initial_pop: vec![1, 2, 3].into(),
             pq_lock: true,
-            initial_bond_uqtn: 42,
-            initial_liquid_uqtn: 42,
+            initial_bond_urta: 42,
+            initial_liquid_urta: 42,
         },
-        P::TransferQtn {
+        P::TransferRta {
             to: id,
-            amount_uqtn: 42,
+            amount_urta: 42,
         },
-        P::BondStake { amount_uqtn: 42 },
-        P::BondL2SignerStake { amount_uqtn: 42 },
-        P::InitiateL2Unbond { amount_uqtn: 42 },
+        P::BondStake { amount_urta: 42 },
+        P::BondL2SignerStake { amount_urta: 42 },
+        P::InitiateL2Unbond { amount_urta: 42 },
         P::RedelegateStake {
             validator_account: id,
             new_validator_account: AccountId::from_u128(2 << 40),
-            amount_uqtn: 42,
+            amount_urta: 42,
         },
-        P::BurnQtnForGas {
+        P::BurnRtaForGas {
             recipient: id,
             gas_amount: 42,
-            max_burn_uqtn: 42,
+            max_burn_urta: 42,
         },
         P::TransferGas { to: id, amount: 42 },
         P::DelegateStake {
             validator_account: id,
-            amount_uqtn: 42,
+            amount_urta: 42,
         },
         P::UndelegateStake {
             validator_account: id,
-            amount_uqtn: 42,
+            amount_urta: 42,
         },
         P::SetReserveGasRateVote {
-            reserve_rate_uqtn: 42,
+            reserve_rate_urta: 42,
         },
-        P::InitiateUnbond { amount_uqtn: 42 },
+        P::InitiateUnbond { amount_urta: 42 },
         P::ClaimUnbonded,
         P::ClaimStakingRewards,
         P::CallAppVaultDerive {
@@ -406,8 +371,8 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
                 initial_cred: cred.clone(),
                 derivation_nonce: 42,
                 pq_lock: true,
-                initial_bond_uqtn: 0,
-                initial_liquid_uqtn: 10,
+                initial_bond_urta: 0,
+                initial_liquid_urta: 10,
                 initial_received_gas: 3,
                 inline_pq_auth_anchor: Some(
                     crate::records::InlinePqAuthAnchor::new(

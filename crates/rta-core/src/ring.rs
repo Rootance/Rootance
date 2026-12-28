@@ -48,7 +48,7 @@ fn absorb_len_prefixed(h: &mut Shake256, bytes: &[u8]) {
 }
 
 /// Derives an independent, domain-separated 32-byte sub-seed from a long-term master seed:
-/// `SHAKE256("QTN-GENESIS-SUBSEED-V1|" || len(label) || label || master)`.
+/// `SHAKE256("RTA-GENESIS-SUBSEED-V1|" || len(label) || label || master)`.
 ///
 /// Every deterministic genesis key component (Root/ICA DKG, mirror witnesses, fast-plane BFT keys,
 /// `PQ-TKD` DKG, coordinator identity, sponsor keys, MAC keys) consumes its OWN sub-seed, so the
@@ -56,7 +56,7 @@ fn absorb_len_prefixed(h: &mut Shake256, bytes: &[u8]) {
 /// (e.g. rejection-sampling retries inside a signing ceremony).
 pub fn derive_subseed(master: &[u8; 32], label: &str) -> [u8; 32] {
     let mut h = Shake256::default();
-    h.update(b"QTN-GENESIS-SUBSEED-V1|");
+    h.update(b"RTA-GENESIS-SUBSEED-V1|");
     absorb_len_prefixed(&mut h, label.as_bytes());
     h.update(master);
     let mut out = [0u8; 32];
@@ -76,7 +76,7 @@ pub fn subseed_rng(master: &[u8; 32], label: &str) -> ChaCha20Rng {
 static HEDGED_RNG_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Hedged nonce RNG for every signing / pre-signature ceremony:
-/// `SHAKE256("QTN-HEDGED-NONCE-RNG-V1|" || label || secret || 32 B fresh OS entropy ||
+/// `SHAKE256("RTA-HEDGED-NONCE-RNG-V1|" || label || secret || 32 B fresh OS entropy ||
 /// process-wide counter || wall-clock nanos || pid)`.
 ///
 /// Mixing fresh OS randomness guarantees that replaying a deterministic genesis seed (e.g. a
@@ -93,7 +93,7 @@ pub fn hedged_rng(label: &str, secret: &[u8]) -> ChaCha20Rng {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let mut h = Shake256::default();
-    h.update(b"QTN-HEDGED-NONCE-RNG-V1|");
+    h.update(b"RTA-HEDGED-NONCE-RNG-V1|");
     absorb_len_prefixed(&mut h, label.as_bytes());
     absorb_len_prefixed(&mut h, secret);
     h.update(&os_entropy);

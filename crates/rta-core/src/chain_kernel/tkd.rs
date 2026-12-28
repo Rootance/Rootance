@@ -73,7 +73,7 @@ impl HandoverChecks {
             self.threshold,
             &self.outgoing,
             digest,
-            b"QTN-TKD-HANDOVER-OUTGOING-V1",
+            b"RTA-TKD-HANDOVER-OUTGOING-V1",
             signatures,
         )?;
         let scope = format!("chain:{chain}|tkd-handover:{epoch}");
@@ -326,7 +326,7 @@ impl BeaconOpPreflight {
                     all_member_auth_pks,
                     roster_ids,
                     &digest,
-                    b"QTN-TKD-MASTER-READY-SIG-V1",
+                    b"RTA-TKD-MASTER-READY-SIG-V1",
                     readiness_signatures,
                 )?;
                 rec.mpk.validate()?;
@@ -463,7 +463,7 @@ impl BeaconOpPreflight {
                     *threshold,
                     auth_pks,
                     &digest,
-                    b"QTN-TKD-MASTER-STATUS-SIG-V1",
+                    b"RTA-TKD-MASTER-STATUS-SIG-V1",
                     readiness_signatures,
                 )
             }
@@ -536,7 +536,7 @@ impl BeaconOpPreflight {
                     all_member_auth_pks,
                     roster_ids,
                     &Chain::tkd_handover_readiness_digest(&digest, test_keys)?,
-                    b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
+                    b"RTA-TKD-BATCH-HANDOVER-SIG-V2",
                     readiness_signatures,
                 )?;
                 checks.verify(
@@ -599,7 +599,7 @@ impl BeaconOpPreflight {
                     current_anchors,
                     anchor_commitments,
                     &digest,
-                    b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
+                    b"RTA-TKD-MASTER-REPLENISH-SIG-V1",
                     readiness_signatures,
                 )
             }
@@ -654,7 +654,7 @@ impl BeaconOpPreflight {
                     *threshold,
                     auth_pks,
                     &digest,
-                    b"QTN-TKD-MASTER-PLAN-SIG-V1",
+                    b"RTA-TKD-MASTER-PLAN-SIG-V1",
                     readiness_signatures,
                 )
             }
@@ -783,7 +783,7 @@ impl Chain {
         } else {
             height < deadline_h.saturating_add(EPOCH_BLOCKS)
         };
-        let gap = MIN_L2_SIGNER_BOND_UQTN.saturating_sub(acct.signer_bond());
+        let gap = MIN_L2_SIGNER_BOND_URTA.saturating_sub(acct.signer_bond());
         if active_authority && within_grace && gap <= cooling {
             gap
         } else {
@@ -816,7 +816,7 @@ impl Chain {
                     && self.accounts.get(acct).is_some_and(|a| {
                         a.signer_bond()
                             .saturating_add(Self::handover_reserve(a, true, clocked, ts, h))
-                            >= MIN_L2_SIGNER_BOND_UQTN
+                            >= MIN_L2_SIGNER_BOND_URTA
                     })
             }) {
                 outgoing.insert(id, *reg.auth_pk);
@@ -861,7 +861,7 @@ impl Chain {
         let raw = cbor2::to_canonical_vec(rec)
             .map_err(|e| format!("TKD_MASTER_READINESS_CBOR: {e}"))?;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-MASTER-READY-V1|");
+        h.update(b"RTA-TKD-MASTER-READY-V1|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(&raw);
@@ -881,7 +881,7 @@ impl Chain {
         let raw = cbor2::to_canonical_vec(&(master_anchors, master_pairs, master_capacities))
             .map_err(|e| format!("TKD_BATCH_HANDOVER_CBOR: {e}"))?;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-BATCH-HANDOVER-V3|");
+        h.update(b"RTA-TKD-BATCH-HANDOVER-V3|");
         h.update(roster_root);
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
@@ -898,7 +898,7 @@ impl Chain {
     ) -> Result<Hash256, String> {
         use sha3::Digest;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-HANDOVER-READINESS-V1|");
+        h.update(b"RTA-TKD-HANDOVER-READINESS-V1|");
         h.update(challenge);
         h.update(cbor2::to_canonical_vec(tests).map_err(|e| e.to_string())?);
         Ok(h.finalize().into())
@@ -916,7 +916,7 @@ impl Chain {
         let raw = cbor2::to_canonical_vec(anchor_commitments)
             .map_err(|e| format!("TKD_MASTER_REPLENISH_CBOR: {e}"))?;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-MASTER-REPLENISH-V1|");
+        h.update(b"RTA-TKD-MASTER-REPLENISH-V1|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(target_master_key_id);
@@ -937,7 +937,7 @@ impl Chain {
         let raw = cbor2::to_canonical_vec(&(purpose, target_generation))
             .map_err(|e| format!("TKD_MASTER_PLAN_CBOR: {e}"))?;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-MASTER-PLAN-V1|");
+        h.update(b"RTA-TKD-MASTER-PLAN-V1|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(height.to_be_bytes());
@@ -1718,7 +1718,7 @@ impl Chain {
             &self.l2_all_committee_member_auth_pks(),
             &roster_ids,
             &digest,
-            b"QTN-TKD-MASTER-READY-SIG-V1",
+            b"RTA-TKD-MASTER-READY-SIG-V1",
             readiness_signatures,
         )?;
         rec.mpk.validate()?;
@@ -1907,7 +1907,7 @@ impl Chain {
         let status_raw = cbor2::to_canonical_vec(&new_status)
             .map_err(|e| format!("TKD_STATUS_TRANSITION_CBOR: {e}"))?;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-MASTER-STATUS-V1|");
+        h.update(b"RTA-TKD-MASTER-STATUS-V1|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(target_master_key_id);
@@ -1982,7 +1982,7 @@ impl Chain {
         )?;
         self.verify_tkd_committee_quorum_sigs(
             &digest,
-            b"QTN-TKD-MASTER-STATUS-SIG-V1",
+            b"RTA-TKD-MASTER-STATUS-SIG-V1",
             readiness_signatures,
         )?;
         if matches!(new_status, MasterLifecycleStatus::Retired { .. }) {
@@ -2084,7 +2084,7 @@ impl Chain {
             &current_anchors,
             anchor_commitments,
             &digest,
-            b"QTN-TKD-MASTER-REPLENISH-SIG-V1",
+            b"RTA-TKD-MASTER-REPLENISH-SIG-V1",
             readiness_signatures,
         )?;
         let min_inflight_slot = self
@@ -2202,7 +2202,7 @@ impl Chain {
             &self.l2_all_committee_member_auth_pks(),
             &roster_ids,
             &Self::tkd_handover_readiness_digest(&digest, test_keys)?,
-            b"QTN-TKD-BATCH-HANDOVER-SIG-V2",
+            b"RTA-TKD-BATCH-HANDOVER-SIG-V2",
             readiness_signatures,
         )?;
         let next_authority = self.current_master_authority()?;
@@ -2281,7 +2281,7 @@ impl Chain {
         )?;
         self.verify_tkd_committee_quorum_sigs(
             &digest,
-            b"QTN-TKD-MASTER-PLAN-SIG-V1",
+            b"RTA-TKD-MASTER-PLAN-SIG-V1",
             readiness_signatures,
         )?;
         self.beacon_entries.insert(

@@ -75,7 +75,7 @@ impl NetworkedP2pCluster {
                         let msg =
                             dacme_statement_bytes(id, order_id, domain, &att.verified_key_auth);
                         if att.verified_key_auth == expected_key_auth
-                            && pk.verify(&msg, &sig_arr, b"qtn-dacme-v3")
+                            && pk.verify(&msg, &sig_arr, b"rta-dacme-v3")
                         {
                             Some(att)
                         } else {
@@ -138,7 +138,7 @@ impl NetworkedP2pCluster {
                         let msg =
                             dacme_statement_bytes(id, order_id, domain, &att.verified_key_auth);
                         if att.verified_key_auth == expected_txt_digest
-                            && pk.verify(&msg, &sig_arr, b"qtn-dacme-v3")
+                            && pk.verify(&msg, &sig_arr, b"rta-dacme-v3")
                         {
                             Some(att)
                         } else {

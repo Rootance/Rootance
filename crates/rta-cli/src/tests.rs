@@ -87,7 +87,7 @@ fn tkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
                     break;
                 }
             }
-            let body = br#"{"chainId":"qtn-devnet-1"}"#;
+            let body = br#"{"chainId":"rta-devnet-1"}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -97,14 +97,14 @@ fn tkd_chain_id_online_checks_gateway_and_zero_deadline_expires_cleanly() {
         }
     });
 
-    let mismatch_args = vec!["--chain-id".into(), "qtn-wrong-9".into()];
+    let mismatch_args = vec!["--chain-id".into(), "rta-wrong-9".into()];
     let err = tkd_chain_id(&mismatch_args, &url, false).unwrap_err();
     assert!(err.contains("does not match gateway chain"), "{err}");
 
-    let ok_args = vec!["--chain-id".into(), "qtn-devnet-1".into()];
+    let ok_args = vec!["--chain-id".into(), "rta-devnet-1".into()];
     assert_eq!(
         tkd_chain_id(&ok_args, &url, false).unwrap(),
-        "qtn-devnet-1"
+        "rta-devnet-1"
     );
     server.join().unwrap();
 
@@ -196,7 +196,7 @@ fn account_tsa_and_beacon_fetch_use_the_same_proof_options() {
 
 #[test]
 fn keyfile_json_and_cbor_round_trip_without_format_mixing() {
-    let dir = std::env::temp_dir().join(format!("qtn-kf-wire-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rta-kf-wire-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let json_path = dir.join("alice.json");
@@ -264,8 +264,8 @@ fn mtc_prefers_tls_and_unpinned_inspection_requires_explicit_flag() {
 
 #[test]
 fn trusted_validator_file_must_agree_with_its_digest() {
-    let json_file = std::env::temp_dir().join(format!("qtn-roster-{}.json", std::process::id()));
-    let cbor_file = std::env::temp_dir().join(format!("qtn-roster-{}.cbor", std::process::id()));
+    let json_file = std::env::temp_dir().join(format!("rta-roster-{}.json", std::process::id()));
+    let cbor_file = std::env::temp_dir().join(format!("rta-roster-{}.cbor", std::process::id()));
     let roster = [[7u8; 1952]];
     let digest = compute_simplex_validator_set_digest(&roster);
     for pin in [[0u8; 32], digest] {
@@ -332,8 +332,8 @@ pub(super) fn first_header() -> rta_core::block::SimplexHeader {
 #[test]
 fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
     use rta_core::committee::{
-        encode_commonware_varint_u64, qtn_mldsa65_namespaced_payload, QTN_COMMONWARE_MLDSA65_CTX,
-        QTN_SIMPLEX_BASE_NAMESPACE,
+        encode_commonware_varint_u64, rta_mldsa65_namespaced_payload, RTA_COMMONWARE_MLDSA65_CTX,
+        RTA_SIMPLEX_BASE_NAMESPACE,
     };
     use rta_core::light_client::{
         test_stark_landmark, AccountProofResponse, QmdbStateProof, SimplexProofAuthCbor,
@@ -344,20 +344,20 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
     let id = AccountId::from_u128(1 << 80);
     let mut header = first_header();
     let root: [u8; 32] =
-        hex::decode("9f1a27c39099cfda522cb5fd16e293922edc42ae9304c6a09d0be32fb121e0c2")
+        hex::decode("f748c1ab016c33bfa5b726f1c6e67c6975fca6d759054506528f3031c52bd60b")
             .unwrap()
             .try_into()
             .unwrap();
     header.state_root = root.into();
     let proof_bytes = hex::decode(concat!(
         "a169496e636c7573696f6ea201581d02a5015000000000000100000000000000",
-        "000000040105070a182a0b050258c6020c000000000000000000000000000000",
-        "000000000000000000000000000000000400028475d2c425784e24901ff9087b",
-        "a0cba593cfab173db627c3fdc2b0fc5254aa44f85121f2cb81025823a232d446",
+        "0000000401050707182a08050258c6020c000000000000000000000000000000",
+        "00000000000000000000000000000000040002b15e4b42e1f4aae3ea33f821a3",
+        "c635ed338c71ad5bbdd2f96b60f629d199ee57f85121f2cb81025823a232d446",
         "d446b8a6dd33b386e4daf13a509564fa75a11b00012c50785a40875293a2bbac",
-        "e907621c10bbc81775e43e53c485cd4100543c28159a4a5c463546fb19bf5e86",
-        "f6a3d5895f3a8d6ec7a0708eef94ecea0fb4604e8e52f2fa635111828e77bc88",
-        "fd38933ec749323a7c356734f2dee17035af5aefd1"
+        "e907621c10bbc81775e43e53c485cd4100543c281508a3729d49f29bacafe5b9",
+        "d86e03f454a667f1316cad7680de9cfb938f90c34a6e4b8285ab134954d425b7",
+        "c8477f4fc3bd807c564894b889dfff7307f788db44"
     ))
     .unwrap();
     let qmdb_proof: QmdbStateProof = cbor2::from_slice(&proof_bytes).unwrap();
@@ -377,7 +377,7 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
             inclusion_proof: vec![].into(),
         },
     };
-    let dir = std::env::temp_dir().join(format!("qtn-account-proof-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rta-account-proof-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("proof");
     let json_file = dir.join("proof.json");
@@ -393,7 +393,7 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
     let check = |report: Value| {
         assert_eq!(report["status"], "VALID");
         assert_eq!(report["accountId"], id.to_string());
-        assert_eq!(report["account"]["liquidUqtn"], 42);
+        assert_eq!(report["account"]["liquidUrta"], 42);
         assert_eq!(report["account"]["txNonce"], 7);
         assert_eq!(report["exists"], true);
     };
@@ -493,9 +493,9 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
         encode_commonware_varint_u64(n, &mut subject);
     }
     subject.extend_from_slice(&header.simplex_digest());
-    let ns = [QTN_SIMPLEX_BASE_NAMESPACE, b"_FINALIZE"].concat();
-    let payload = qtn_mldsa65_namespaced_payload(&ns, &subject);
-    let signature = sk.try_sign(&payload, QTN_COMMONWARE_MLDSA65_CTX).unwrap();
+    let ns = [RTA_SIMPLEX_BASE_NAMESPACE, b"_FINALIZE"].concat();
+    let payload = rta_mldsa65_namespaced_payload(&ns, &subject);
+    let signature = sk.try_sign(&payload, RTA_COMMONWARE_MLDSA65_CTX).unwrap();
     env.auth = SimplexProofAuthCbor::Mldsa65 {
         validator_set_digest: digest.into(),
         validator_pks: vec![pk.to_vec().into()],
@@ -504,7 +504,7 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
     };
     // Forged display fields in AccountProofResponse JSON MUST be rejected!
     let mut forged_acct = proven_acct.clone();
-    forged_acct.liquid_uqtn = 123456;
+    forged_acct.liquid_urta = 123456;
     let forged_resp = AccountProofResponse {
         account_id: id,
         exists: true,
@@ -627,7 +627,7 @@ fn verify_tkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
     let key_id = mpk.master_key_id().unwrap();
     let mpk_cbor = cbor2::to_canonical_vec(&mpk).unwrap();
 
-    let dir = std::env::temp_dir().join(format!("qtn-verify-tkd-key-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rta-verify-tkd-key-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let out_mpk = dir.join("mpk.cbor");
     let landmarks_file = dir.join("landmarks.cbor");
@@ -639,19 +639,19 @@ fn verify_tkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
         let g = GlobalEconomicsState {
             height: header.height,
             last_block_timestamp_ms: header.timestamp_unix_ms,
-            total_liquid_and_locked_supply_uqtn: 0,
-            cumulative_burned_uqtn: 0,
-            cumulative_slashed_uqtn: 0,
+            total_liquid_and_locked_supply_urta: 0,
+            cumulative_burned_urta: 0,
+            cumulative_slashed_urta: 0,
             total_gas_supply: 0,
-            g0: None,
+            stake_header: Default::default(),
             records: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,
             gas_rate: GasRateState::genesis(header.height),
             emission_ema: EmissionEmaState::genesis(header.height),
-            validator_reward_carry_uqtn: 0,
-            signer_reward_carry_uqtn: 0,
+            validator_reward_carry_urta: 0,
+            signer_reward_carry_urta: 0,
             next_call_id: 1,
             threshold_accounting: accounting,
             next_bundle_id: 1,
@@ -851,17 +851,17 @@ fn cbor_burn_gas_quotes_and_submits_in_selected_format_and_surfaces_http_errors(
         is_system_reserved: false,
         system_id: None,
         pq_lock: false,
-        is_l2_signer: false,
+        l2_reward_active: false,
         key_epoch: 1,
         tx_nonce: 3,
-        liquid_uqtn: 10_000_000,
-        locked_bond_uqtn: 0,
-        stake_sheet: None,
-        unbond_unlock_unix_ms: 0,
-        delegated_uqtn: 0,
-        delegated_in_as_validator_uqtn: None,
-        unbonding_uqtn: 0,
-        unbond_unlock_height: 0,
+        liquid_urta: 10_000_000,
+        l1_self_bond_urta: 0,
+        l2_signer_bond_urta: 0,
+        stake: None,
+        outbound_delegated_urta: 0,
+        inbound_delegated_urta: 0,
+        unbonding_total_urta: 0,
+        vesting: None,
         minted_gas: 0,
         received_gas: 0,
         locked_governance_gas: 0,
@@ -871,9 +871,9 @@ fn cbor_burn_gas_quotes_and_submits_in_selected_format_and_surfaces_http_errors(
         guardian_policy_ref: None,
         pending_recovery: None,
         recovery_frozen_until_unix_ms: 0,
-        reserve_rate_vote_uqtn: None,
-        pending_validator_rewards_uqtn: None,
-        pending_signer_rewards_uqtn: None,
+        reserve_rate_vote_urta: None,
+        pending_validator_rewards_urta: None,
+        pending_signer_rewards_urta: None,
         credential_count: 1,
         credentials: vec![],
         delegations: vec![],
@@ -886,7 +886,7 @@ fn cbor_burn_gas_quotes_and_submits_in_selected_format_and_surfaces_http_errors(
     let status_body = WireFormat::Cbor
         .encode(&json!({
             "chainId": "standalone",
-            "gas": { "nextBlockMintRateUqtn": 1_000u64 },
+            "gas": { "nextBlockMintRateUrta": 1_000u64 },
         }))
         .unwrap();
     let adm_body = WireFormat::Cbor
@@ -947,14 +947,14 @@ fn cbor_burn_gas_quotes_and_submits_in_selected_format_and_surfaces_http_errors(
                     WireFormat::Cbor.decode(&req_body).unwrap();
                 assert_eq!(tx.nonce, 4);
                 match tx.payload {
-                    SystemPrimitivePayload::BurnQtnForGas {
+                    SystemPrimitivePayload::BurnRtaForGas {
                         gas_amount,
-                        max_burn_uqtn,
+                        max_burn_urta,
                         ..
                     } => {
                         assert_eq!(gas_amount, 5);
-                        // 0 gas on account => inline-mint 5 + 1 = 6 Gas @ 1000 uQTN + 12.5% slippage = 6750
-                        assert_eq!(max_burn_uqtn, 6_750);
+                        // 0 gas on account => inline-mint 5 + 1 = 6 Gas @ 1000 uRTA + 12.5% slippage = 6750
+                        assert_eq!(max_burn_urta, 6_750);
                     }
                     other => panic!("unexpected payload: {other:?}"),
                 }

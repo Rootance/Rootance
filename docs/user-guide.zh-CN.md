@@ -50,7 +50,7 @@ python3 -B scripts/accept_threshold_light.py
 ./target/ci/rta-core
 pip install "cryptography>=50.0"
 python3 -B scripts/verify_openssl.py
-QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
+RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 ```
 
 编译完成后将产出 5 个独立可执行文件：
@@ -98,7 +98,7 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 
 按 `Ctrl+C` 停止节点后，**使用同一 `--data-dir ./my-rta-devnet` 重启**：根 CA、已注册账户、`pq_lock` 状态、物理墙钟槽时钟、已签发证书、双层 CRL、MTC 窗口编号、待结算系统操作日志以及每个副本的 WAL 防重放墓碑均完整恢复。
 
-关于 G0 分源质押、既有账本迁移、G1/G2/G3 治理仪式、组织（`OV`/`EV`）测试证书及多机 `PQ-TKD` 订单工作流，请跳转至 [§8 进阶治理、组织凭证与多机运维工作流](#8-进阶治理组织凭证与多机运维工作流)。
+关于原生分源质押、G1/G2/G3 治理仪式、组织（`OV`/`EV`）测试证书及多机 `PQ-TKD` 订单工作流，请跳转至 [§8 进阶治理、组织凭证与多机运维工作流](#8-进阶治理组织凭证与多机运维工作流)。
 
 ---
 
@@ -130,7 +130,7 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 
 ### 2.4 区块、系统操作与可重放性
 
-- 在线区块携带可还原的用户交易，以及全部 **29 类强类型系统操作**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、高度-8 瓦片 MTC 日志追加/轮换/清理、证书注册表记录与归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、临时信标批次注册/种子提交/结算、多主钥 `PQ-TKD` 生命周期/交接/争议操作、后量子 TSA 时间戳锚定、公共 UTC 时间锁密钥归档，以及 Simplex 门限命令与网关订单），统一由区块状态根（`QTN-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
+- 在线区块携带可还原的用户交易，以及全部 **29 类强类型系统操作**（水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、高度-8 瓦片 MTC 日志追加/轮换/清理、证书注册表记录与归属、身份绑定与取代、吊销、`keyChange`、验证者罚没、临时信标批次注册/种子提交/结算、多主钥 `PQ-TKD` 生命周期/交接/争议操作、后量子 TSA 时间戳锚定、公共 UTC 时间锁密钥归档，以及 Simplex 门限命令与网关订单），统一由区块状态根（`RTA-BLOCK-STATE-ROOT-V8|`）承诺。网关绝不会绕过区块直接修改账本。
 - 已认证 L1 验证者通过 `SubmitBeaconSeed` 签名交易补交种子需支付 `50 Gas`，提议者系统操作免费。任意账户对同一摘要重复提交经认证的 TSA 请求均可免费获取原始锚点。
 - `GET /chain/blocks` 的 `system_op_kinds` 字段列出每块包含的系统操作类型；`GET /chain/block/{h}` 在区块仍保留于内存时（最近 128 块）返回完整区块体。
 - `Chain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
@@ -158,18 +158,18 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 | `--mtc-landmark-interval-secs <SECS>` | `3600`              | 后台发布地标、轮换和清理日志的间隔秒数。设为 `0` 可关闭后台调度，ACME finalize 仍会检查条目数阈值。 |
 | `--mtc-max-log-age-days <DAYS>` | `30`                      | 首个地标发布满指定天数且地标覆盖全部条目后，后台调度器轮换日志（`0` 表示不按时间轮换）。旧日志的最后一张证书过期超过 7 天后可清理。 |
 | `--mtc-max-log-entries <N>`  | `0`（关闭）                  | 按条目数轮换的阈值。并发订单可能使条目数超过阈值。关闭后台调度后，finalize 仅在地标覆盖全部条目时轮换。 |
-| `--dev`                      | 关闭                         | **仅限本机开发**：等价于 `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`，并启用公开测试运维口令 `qtn-devnet-operator-token-v3` |
+| `--dev`                      | 关闭                         | **仅限本机开发**：等价于 `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`，并启用公开测试运维口令 `rta-devnet-operator-token-v3` |
 | `--loopback-http01`          | 关闭                         | 对**任意域名**都向 `127.0.0.1:<http01-port>` 发起 HTTP-01 校验（仅限本机测试）                               |
 | `--http01-port <PORT>`       | `18881`                      | 回环 HTTP-01 测试端口                                                                                       |
 | `--enable-faucet`            | 关闭                         | 开启无鉴权的 `POST /chain/faucet`                                                                           |
-| `--auto-fund`                | 关闭                         | 新建非 EAB ACME 账户的欢迎赠送（50 QTN + 1,000 Gas）                                                        |
-| `--devnet-sponsor`           | 关闭                         | 注册公开已知的 `devnet-sponsor-1` EAB 密钥（`qtn-devnet-sponsor-hmac-secret-v4`，创世预充 `10,000 QTN`）     |
+| `--auto-fund`                | 关闭                         | 新建非 EAB ACME 账户的欢迎赠送（50 RTA + 1,000 Gas）                                                        |
+| `--devnet-sponsor`           | 关闭                         | 注册公开已知的 `devnet-sponsor-1` EAB 密钥（`rta-devnet-sponsor-hmac-secret-v4`，创世预充 `10,000 RTA`）     |
 
 > `--public-http01`、`--strict-billing`、`--no-faucet` 仍可传入以兼容旧脚本，但已是默认行为（空操作）。启动时节点会醒目打印所有已开启的不安全开发选项。
 
 ### 3.2 前置 HTTPS 反向代理（Caddy 示例）
 
-> **安全警告**：严禁将开启了 `--dev`（会激活免鉴权水龙头、回环 HTTP-01、公开测试 EAB 密钥 `devnet-sponsor-1` 以及公开测试运维口令 `qtn-devnet-operator-token-v3`）的实例暴露到公网。请始终传入高强度随机 `--operator-token`，并在反向代理侧严格限制访问来源。
+> **安全警告**：严禁将开启了 `--dev`（会激活免鉴权水龙头、回环 HTTP-01、公开测试 EAB 密钥 `devnet-sponsor-1` 以及公开测试运维口令 `rta-devnet-operator-token-v3`）的实例暴露到公网。请始终传入高强度随机 `--operator-token`，并在反向代理侧严格限制访问来源。
 
 ```bash
 ./target/ci/rta-core --serve --dev-single-host-direct-sign --dev \
@@ -203,7 +203,7 @@ acme.example.org {
 | **CSR 公钥算法**        | **MTC** Profile 采用 **`ML-DSA-44`**（RFC 9881 OID `2.16.840.1.101.3.4.3.17`，参数省略）；传统 X.509 Profile 采用 **`ML-DSA-65`**（OID `2.16.840.1.101.3.4.3.18`，参数省略） | 需使用 OpenSSL 3.5+ / 4.1+ 或 `cryptography>=50.0` 生成 `ML-DSA-44` / `ML-DSA-65` PKCS#10 CSR |
 | **质询类型**            | `http-01`、`dns-01`（含泛域名 `*.example.com`）                                                                                                  | 泛域名仅开放 `dns-01`；`http-01` 多节点并行校验并要求 **全部 SAN 的重叠法定人数 ≥ 9/13**                                                     |
 | **CAA（RFC 8659）**     | `issue` / `issuewild`、CNAME 链、critical 标志                                                                                                   | 发证机构标识为 `rootance.org`；校验在挑战前进行，finalize 时要求结果不超过 8 小时（BR §3.2.2.8）                                     |
-| **外部账户绑定（EAB）** | `HS256`（RFC 8555 §7.3.4）                                                                                                                       | 绑定后由 Sponsor 账户自动代付并销毁 `QTN`                                                                                                    |
+| **外部账户绑定（EAB）** | `HS256`（RFC 8555 §7.3.4）                                                                                                                       | 绑定后由 Sponsor 账户自动代付并销毁 `RTA`                                                                                                    |
 | **X.509 与 MTC 扩展**   | 126-bit 随机 X.509 序列号（或确定性 `(log_number << 48) \| index` MTC 序列号）、严格 EKU 隔离、**CDP**（X.509 叶证书 → `/pki/crl.pem`，ICA → 根 CA 签发的 `/pki/root-crl.pem`；MTC 吊销 → CA 签名的 `/pki/mtc/{track}/cosigners.json`）、**AIA `caIssuers`**（`/pki/ica.pem`）、MTC CA 日志前缀发现扩展（`1.3.6.1.4.1.64829.2.2`） | DV 证书自动剥离未验证的 `O`/`C` 字段，拒绝未验证邮箱 SAN；有效期含首尾计算 |
 
 ### 4.2 证书 Profile 选型（`/acme/new-order` 的 `profile` 字段）
@@ -231,8 +231,8 @@ acme.example.org {
 3. **`POST /acme/new-account`** 使用 `ML-DSA-65` 或 `ES256` JWK 开户（可选附带 `externalAccountBinding`）。链上账户以 `RegisterAccount` 系统操作写入区块。
 4. **`POST /acme/new-order`** 提交 `identifiers`（`dns` 及 Track B `uri`）与 `profile`。
 5. **`POST /acme/authz/{id}`** → 部署 `http-01` 文件（`/.well-known/acme-challenge/{token}` 内容 `{token}.{thumbprint}`）或 `dns-01` TXT 记录（`_acme-challenge.{base_domain}` 内容 `base64url(SHA256(keyAuth))`）→ **`POST /acme/chall/{id}`**：先做 CAA 校验（禁止时返回 `urn:ietf:params:acme:error:caa`），随后 13 节点 dACME 并行核验（网络 I/O 不持有全局锁；仅 `pending` 状态的授权可触发）。
-6. **`POST /acme/finalize/{id}`** 在 MTC Profile（`mtc*`）下提交 `ML-DSA-44` DER CSR，在传统 X.509 Profile 下提交 `ML-DSA-65` DER CSR。节点依次：确认 CAA 结果在 8 小时内 → 只读预检 `Gas` 余额或 EAB Sponsor（短期 `mtc`/`mtc-track-b` 扣 `2 Gas`，X.509 `shortlived` 扣 `80 Gas`，90 天 X.509 扣 `120 Gas`）→ 生成 `AppendMtcLogEntry` 并向外部独立 Mirror Cosigner 收集 `CosignedSubtree` 协签（Track A 镜像法定人数 `< 2` 时严格失败关闭，不降级）或执行 `9-of-13` 门限 X.509 签名 → 在**同一区块**中原子写入证书记录、证书归属、身份绑定与手续费。签名失败或镜像不足不扣费、不留“幽灵”记录。返回 `certificate`、`qtnSerialHex`、`qtnAriCertId`（基于 DER `AKI` + 最短 DER 序列号计算的 RFC 9773 ID）与 `qtnFeeReceipt`。
-7. **`GET /acme/renewal-info/{qtnAriCertId}`**（RFC 9773 ARI）：正常证书返回 2/3 生命周期处的建议续期窗口（附 `Retry-After: 21600`）；**一旦证书被吊销，建议窗口立即切换为 `[now, now + 1h]`**。
+6. **`POST /acme/finalize/{id}`** 在 MTC Profile（`mtc*`）下提交 `ML-DSA-44` DER CSR，在传统 X.509 Profile 下提交 `ML-DSA-65` DER CSR。节点依次：确认 CAA 结果在 8 小时内 → 只读预检 `Gas` 余额或 EAB Sponsor（短期 `mtc`/`mtc-track-b` 扣 `2 Gas`，X.509 `shortlived` 扣 `80 Gas`，90 天 X.509 扣 `120 Gas`）→ 生成 `AppendMtcLogEntry` 并向外部独立 Mirror Cosigner 收集 `CosignedSubtree` 协签（Track A 镜像法定人数 `< 2` 时严格失败关闭，不降级）或执行 `9-of-13` 门限 X.509 签名 → 在**同一区块**中原子写入证书记录、证书归属、身份绑定与手续费。签名失败或镜像不足不扣费、不留“幽灵”记录。返回 `certificate`、`rtaSerialHex`、`rtaAriCertId`（基于 DER `AKI` + 最短 DER 序列号计算的 RFC 9773 ID）与 `rtaFeeReceipt`。
+7. **`GET /acme/renewal-info/{rtaAriCertId}`**（RFC 9773 ARI）：正常证书返回 2/3 生命周期处的建议续期窗口（附 `Retry-After: 21600`）；**一旦证书被吊销，建议窗口立即切换为 `[now, now + 1h]`**。
 8. **`POST /acme/revoke-cert`** 接受原因码 `0, 1, 3, 4, 5, 9`，其余值返回 `badRevocationReason`。网关先记录吊销操作，再更新 ARI。吊销传统 X.509 叶证书时重签签发 CA 的 CRL，吊销 MTC 时更新对应轨道的签名吊销状态。
 9. **`POST /acme/key-change`**（RFC 8555 §7.3.5）：通过嵌套内层 JWS 将 `ES256` 账户无损升级至 `ML-DSA-65`（内层 payload 加 `"pqLock": true` 可同步开启不可逆量子棘轮）。
 
@@ -429,8 +429,7 @@ sleep 3
 | `audit-smt`           | 导出证书注册表全量记录与吊销日期                   | `[--url <url>]`                                                                                      |
 | `reserve-votes`       | 查询验证者储备底价投票                             | `[--url <url>]`                                                                                      |
 | `genesis`             | 生成或检视多机签名创世规范                         | 详见 [门限协议 21](threshold-protocol-21.zh-CN.md)                                                   |
-| `stake-audit`         | 核对 G0 分源质押快照与迁移联署票据                 | `--snapshot <f> --mapping <f> --height <H> [--genesis-digest <hex>] [--votes <list>] [--out <f>]`    |
-| `tx`                  | Passkey 交易：`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond-l2`、`unbond-l2`、`redelegate`、`claim`、`claim-rewards`、`replenish-tkd`、`submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]`（`replenish-tkd` / `submit-tkd-dispute` 使用 `--file <f.json\|cbor>`） |
+| `tx`                  | Passkey 交易：`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond`、`unbond`、`bond-l2`、`unbond-l2`、`delegate`、`undelegate`、`redelegate`、`claim`、`claim-rewards`、`replenish-tkd`、`submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]`（`replenish-tkd` / `submit-tkd-dispute` 使用 `--file <f.json\|cbor>`） |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | 详见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                |
 | `mtc`                 | `tree-head`（`--cbor`）/ `ca` / `cosigners` / `checkpoint` / `landmarks` | 仅 `tree-head` 支持 `--cbor` / `--format cbor`；其余返回 PEM、JSON 或 C2SP `text/plain` |
 | `mtc-verify`          | 带时钟锚定的 12 步 IETF PLANTS 离线校验器          | `--cert <pem> --ca <pem> --cosigners <json>`（或显式 `--allow-unpinned`）                            |
@@ -441,7 +440,7 @@ sleep 3
 | `pq-auth`               | `pq-auth vectors` 公开互通向量核验                   | 切勿传入私密种子；详见 [§8](#8-进阶治理组织凭证与多机运维工作流)                                     |
 | `verify`              | 离线密码学校验：`cert` / `mtc` / `account-proof` / `timestamp-token` | `--cert`/`--issuer`、`--cert --ca --cosigners`、`--id`/`--proof` 或 `--token <f> [--file <f>] [--trusted-pk <f>]` |
 
-> **浏览器 WebAuthn / 平台级 Passkey 说明**：`POST /chain/tx` 直接校验包裹 `SignedPasskeyTx::signing_digest()` 的标准 RFC 9052 `COSE_Sign1`（`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`）。浏览器与设备端原生 WebAuthn 断言（`authenticatorData || SHA256(clientDataJSON)`）已通过 PQ-Auth SDK 层（`@rootance/pq-auth`）提供支持；链内核直接验签分支列入主网路线图。
+> **浏览器 WebAuthn / 平台级 Passkey 说明**：`POST /chain/tx` 直接校验包裹 `SignedPasskeyTx::signing_digest()` 的标准 RFC 9052 `COSE_Sign1`（`external_aad = "RTA-COSE-TX-V5|" || chain_id || sender || nonce`）。浏览器与设备端原生 WebAuthn 断言（`authenticatorData || SHA256(clientDataJSON)`）已通过 PQ-Auth SDK 层（`@rootance/pq-auth`）提供支持；链内核直接验签分支列入主网路线图。
 
 ---
 
@@ -471,20 +470,20 @@ sleep 3
 
 | 指标名                                                                           | 类型            | 含义                                               |
 | :------------------------------------------------------------------------------- | :-------------- | :------------------------------------------------- |
-| `qtn_block_height`                                                               | gauge           | 当前已终局 PoS-BFT 区块高度（与 2 秒物理墙钟槽解耦） |
-| `qtn_mtc_window_id`                                                              | gauge           | 当前滚动双轨 MTC 检查点窗口 ID                     |
-| `qtn_active_certificates` / `qtn_revoked_certificates`                           | gauge           | 活跃 / 已吊销证书注册表记录数（`O(1)` 计数）       |
-| `qtn_presig_bundles_available`                                                   | gauge           | 当前可用 `9-of-13` 预签名包数量（低于 2 自动补池） |
-| `qtn_presig_refills_total`                                                       | counter         | 累计自动补充预签名包数量                           |
-| `qtn_total_supply_uqtn` / `qtn_active_stake_uqtn`                                | gauge           | 总供应量 / 活跃质押+委托量（`uQTN`）               |
-| `qtn_cumulative_burned_uqtn`                                                     | counter         | 累计永久销毁量（`uQTN`）                           |
-| `qtn_gas_mint_rate_uqtn` / `qtn_gas_reserve_rate_uqtn`                           | gauge           | 当前 `QTN→Gas` 汇率 / BFT 验证者保留底价 `r_reserve` |
-| `qtn_base_block_reward_uqtn` / `qtn_burn_recycled_per_block_uqtn`                | gauge           | 当前平滑基础块奖励 / 30d EMA 每块销毁回收奖励        |
-| `qtn_ema_daily_burned_uqtn` / `qtn_gas_supply_total`                             | gauge           | 30 天 EMA 日销毁量（`uQTN`）/ 全网未消耗 `Gas` 总量  |
-| `qtn_gas_minted_total` / `qtn_gas_consumed_total`                                | counter         | 累计铸造 / 累计消耗 `Gas` 总量                     |
-| `qtn_accounts_total` / `qtn_http_requests_total`                                 | gauge / counter | 链上账户数 / HTTP 请求总数                         |
-| `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_tkd_derived_total` | counter         | 签发 / 吊销 / `TKD` 派生计数                     |
-| `qtn_tkd_perturbation_slots_available`                                         | gauge           | 活跃副本中可用的最少 `PQ-TKD` 扰动槽位数         |
+| `rta_block_height`                                                               | gauge           | 当前已终局 PoS-BFT 区块高度（与 2 秒物理墙钟槽解耦） |
+| `rta_mtc_window_id`                                                              | gauge           | 当前滚动双轨 MTC 检查点窗口 ID                     |
+| `rta_active_certificates` / `rta_revoked_certificates`                           | gauge           | 活跃 / 已吊销证书注册表记录数（`O(1)` 计数）       |
+| `rta_presig_bundles_available`                                                   | gauge           | 当前可用 `9-of-13` 预签名包数量（低于 2 自动补池） |
+| `rta_presig_refills_total`                                                       | counter         | 累计自动补充预签名包数量                           |
+| `rta_total_supply_urta` / `rta_active_stake_urta`                                | gauge           | 总供应量 / 活跃质押+委托量（`uRTA`）               |
+| `rta_cumulative_burned_urta`                                                     | counter         | 累计永久销毁量（`uRTA`）                           |
+| `rta_gas_mint_rate_urta` / `rta_gas_reserve_rate_urta`                           | gauge           | 当前 `RTA→Gas` 汇率 / BFT 验证者保留底价 `r_reserve` |
+| `rta_base_block_reward_urta` / `rta_burn_recycled_per_block_urta`                | gauge           | 当前平滑基础块奖励 / 30d EMA 每块销毁回收奖励        |
+| `rta_ema_daily_burned_urta` / `rta_gas_supply_total`                             | gauge           | 30 天 EMA 日销毁量（`uRTA`）/ 全网未消耗 `Gas` 总量  |
+| `rta_gas_minted_total` / `rta_gas_consumed_total`                                | counter         | 累计铸造 / 累计消耗 `Gas` 总量                     |
+| `rta_accounts_total` / `rta_http_requests_total`                                 | gauge / counter | 链上账户数 / HTTP 请求总数                         |
+| `rta_certs_issued_total` / `rta_certs_revoked_total` / `rta_tkd_derived_total` | counter         | 签发 / 吊销 / `TKD` 派生计数                     |
+| `rta_tkd_perturbation_slots_available`                                         | gauge           | 活跃副本中可用的最少 `PQ-TKD` 扰动槽位数         |
 
 ### 7.3 三级成熟度分层与主网路线图
 
@@ -500,9 +499,9 @@ sleep 3
 
 ## 8. 进阶治理、组织凭证与多机运维工作流
 
-### G0 测试链上的分源质押
+### 分源质押、转委托与归属期锁仓
 
-先向运营方确认[分源质押已激活](verifiable-records-reference.zh-CN.md#分源质押)。每项新交易收 1 Gas，金额单位为 QTN，支持小数。`bond` 与 `unbond` 操作 L1，签名者另用 L2 专用命令。转委托保留原入账日期，同一份额 14 天内不能再转。
+[分源质押记账](verifiable-records-reference.zh-CN.md#分源质押)自创世第 0 块原生启用。每项质押交易收 `1 Gas`，金额单位为 `RTA`（支持小数）：`bond` 与 `unbond` 操作 L1 验证者自绑（`14 天`物理冷却），`bond-l2` 与 `unbond-l2` 操作 L2 门限签名者自绑（`28 天`物理冷却），`redelegate` 在不损失原入账日期的前提下转移委托份额并登记 14 天原验证者锁定期。
 
 ```bash
 rta-cli tx bond-l2 --key key.json --amount 100
@@ -510,21 +509,7 @@ rta-cli tx unbond-l2 --key key.json --amount 1
 rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
 ```
 
-在 `stake_sheet` 查看各份额的截止时间。`tx claim` 领取可解锁份额，`tx claim-rewards` 提取已累积的整单位奖励。离线核对高度 1000 的父快照可用 `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。该命令只输出清单，不执行迁移。
-
-### 既有账本的 G0 迁移
-
-在约定的终局父块停止参与共识，成套备份数据库与日志。沿用数据格式和签名创世均匹配的验证节点目录。本流程用于兼容账本的记账规则变更，不转换早期原型磁盘格式。每名验证者须保留非零 L1 自绑，每名在任签名者须达到 L2 最低自绑。`GENESIS` 为已固定的创世摘要。各节点独立核对同一份无待处理操作的 H−1 快照和分源文件，逐一比对输出的 `approvalDigest`，再将它赋给 `APPROVAL`。Bash 数组 `validator_flags` 包含该节点日常使用的启动参数和完整节点名单。沿用各节点的本地签名配置。
-
-```bash
-audit=(stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001 --genesis-digest "$GENESIS")
-rta-cli "${audit[@]}" --out unsigned.cbor
-rta-validator "${validator_flags[@]}" --sign-g0 "$APPROVAL" vote.cose
-rta-cli "${audit[@]}" --votes "$VOTES" --out approved.cbor
-rta-validator "${validator_flags[@]}" --g0-cutover approved.cbor
-```
-
-每名投票人分别执行签名步骤，签署人工审阅过的指定摘要后退出。按命令输出的从 1 开始的编号收集文件。例如四节点测试中收集三票可设置 `VOTES=1=one.cose,2=two.cose,3=three.cose`。每次使用新的输出文件。各节点分发同一份批准文件。导入前核对 BFT 法定人数、创世、父块头、高度和账务，全部通过才同步批准元数据。原签名创世和 H−1 状态根保持不变。再次启动时可以省略导入选项，节点会重验已存批准。仅在 H 前可协调各节点使用 `--withdraw-g0 "$APPROVAL"` 重启撤回批准。H 已终局后须保留提交状态并按正常共识恢复流程处理，不得让单个验证节点跨终局块回退。
+通过 `rta-cli account`（`GET /chain/account/{id}`）查看 `stake`（以及可选 `vesting` / `spendable_liquid_urta`）中各批次的解锁截止时间与 `l2_reward_active` 状态。`tx claim` 领取已到期冷却份额，`tx claim-rewards` 提取已累积的整单位 `uRTA` 奖励（即便本金处于 `VestingSchedule` 锁仓期，领取的奖励也可立即自由支配）。
 
 ### G1 团队投票
 
@@ -615,7 +600,7 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 
 使用 `rta-cli threshold order --file order.json --url URL`（或 `--format cbor` 搭配 `--cbor-file order.cbor`）提交签名订单。CLI 在联系网关前检查所有参数。提交命令接受一个订单文件和一个可选 URL。请在 `threshold status` 中使用 `--aggregate-out`、`--delivery-out` 和核验参数。
 
-用 `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥列表（JSON 或 CBOR），零依赖 `rta-cli` 直接在进程内离线核验终局证明（`Landmark`、`Stark` 或 `Mldsa65`）与 QMDB 状态证明，无需额外部署 `rta-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `QTN_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
+用 `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` 核验指定高度的包含证明。固定本地信任的验证者公钥列表（JSON 或 CBOR），零依赖 `rta-cli` 直接在进程内离线核验终局证明（`Landmark`、`Stark` 或 `Mldsa65`）与 QMDB 状态证明，无需额外部署 `rta-validator`。省略密钥列表时输出标明未核验。历史证明不能证明状态仍是最新。部署验证者通过 `RTA_VALIDATOR_SEED` 传入种子。`--key-seed` 只供 `--dev` 使用。
 
 ### 测试组织证书
 

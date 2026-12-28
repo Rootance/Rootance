@@ -458,7 +458,7 @@ mod tests {
         let mut certs: BTreeMap<Hash256, CtCertRecord> = BTreeMap::new();
 
         // 1. Unregistered `urn:` and non-web `did:` MUST be rejected (`V02`)!
-        for uri in ["urn:qtn:service:vault", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"] {
+        for uri in ["urn:rta:service:vault", "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"] {
             let err = authorize_tkd_verified_domain_extraction(
                 &reg,
                 &certs,
@@ -475,7 +475,7 @@ mod tests {
         // 2. Active unexpired `urn:` binding succeeds for owner, fails for other account, fails after expiry or revocation!
         let k_urn = [0x11u8; 32];
         reg.insert(
-            "urn:qtn:service:vault".into(),
+            "urn:rta:service:vault".into(),
             IdentityRegistration {
                 owner: alice,
                 record_key: ByteArray::new(k_urn),
@@ -499,7 +499,7 @@ mod tests {
         assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
-            "urn:qtn:service:vault",
+            "urn:rta:service:vault",
             alice,
             200,
             false,
@@ -510,7 +510,7 @@ mod tests {
         assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
-            "urn:qtn:service:vault",
+            "urn:rta:service:vault",
             mallory,
             100,
             false,
@@ -522,7 +522,7 @@ mod tests {
         assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
-            "urn:qtn:service:vault",
+            "urn:rta:service:vault",
             alice,
             201,
             false,
@@ -535,7 +535,7 @@ mod tests {
         assert!(authorize_tkd_verified_domain_extraction(
             &reg,
             &certs,
-            "urn:qtn:service:vault",
+            "urn:rta:service:vault",
             alice,
             150,
             false,

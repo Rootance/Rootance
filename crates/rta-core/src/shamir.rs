@@ -237,7 +237,7 @@ pub fn signer_set_digest(signer_set: &[NodeId]) -> [u8; 32] {
     let mut sorted = signer_set.to_vec();
     sorted.sort_unstable();
     let mut h = Shake256::default();
-    h.update(b"qtn-signer-set-v3/");
+    h.update(b"rta-signer-set-v3/");
     h.update(&(sorted.len() as u32).to_le_bytes());
     for id in sorted {
         h.update(&id.to_le_bytes());
@@ -258,7 +258,7 @@ fn prf_poly(
     coord_idx: u32,
 ) -> Poly {
     let mut h = Shake256::default();
-    h.update(b"qtn-pairwise-mask-v3/");
+    h.update(b"rta-pairwise-mask-v3/");
     h.update(&(domain.len() as u32).to_le_bytes());
     h.update(domain);
     h.update(set_hash);
@@ -361,7 +361,7 @@ pub fn derive_pair_slot_mask_from_seed<const N: usize>(
 }
 
 /// Canonical on-chain SHA3-256 commitment to the shared pairwise PRF seed between `node_a` and
-/// `node_b` in `(key_slot_tag, epoch)` (`QTN-PAIRWISE-SEED-COM-V1|`), invariant to argument order.
+/// `node_b` in `(key_slot_tag, epoch)` (`RTA-PAIRWISE-SEED-COM-V1|`), invariant to argument order.
 pub fn compute_pairwise_seed_commitment(
     key_slot_tag: u8,
     epoch: u64,
@@ -375,7 +375,7 @@ pub fn compute_pairwise_seed_commitment(
         (node_b, node_a)
     };
     let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
-    sha3::Digest::update(&mut h, b"QTN-PAIRWISE-SEED-COM-V1|");
+    sha3::Digest::update(&mut h, b"RTA-PAIRWISE-SEED-COM-V1|");
     sha3::Digest::update(&mut h, [key_slot_tag]);
     sha3::Digest::update(&mut h, epoch.to_be_bytes());
     sha3::Digest::update(&mut h, lo.to_be_bytes());
@@ -493,7 +493,7 @@ mod tests {
     fn signer_set_digest_is_order_independent_and_set_bound() {
         assert_eq!(
             hex::encode(signer_set_digest(&[1, 2, 3])),
-            "78d817b014a4fa0b2ec0f25a41da232ec5f176d0f100bbe395f0a420af272562"
+            "d1673a86cbe41ee0985b6232a94bca999a9334845adac3d1250615c02b0478c7"
         );
         assert_eq!(signer_set_digest(&[3, 1, 2]), signer_set_digest(&[1, 2, 3]));
         assert_ne!(signer_set_digest(&[1, 2, 3]), signer_set_digest(&[1, 2, 4]));

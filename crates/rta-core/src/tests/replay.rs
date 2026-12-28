@@ -11,33 +11,91 @@ fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
     let val_acct = AccountId::GATEWAY_PROPOSER;
     assert_eq!(chain.clock, ChainClock::Manual);
 
-    // 1. Stakers earn pro rata: validator pool by bond (+ delegated), signer pool by L2 bond.
-    let (val, val_sk) = open_test_staker(&mut chain, &mut rng, "val", 300 * MICRO_QTN);
-    let (sig, sig_sk) = open_test_staker(&mut chain, &mut rng, "sig", 100 * MICRO_QTN);
+    // 1. Stakers earn pro rata: validator pool by bond (+ delegated), signer pool strictly by
+    //    active committee L2 signers (non-committee L2 registrants earn 0 SIGNER_POOL).
+    let (val, val_sk) = open_test_staker(&mut chain, &mut rng, "val", 300 * MICRO_RTA);
+    let (sig, sig_sk) = open_test_staker(&mut chain, &mut rng, "sig", 100 * MICRO_RTA);
+    chain.seed_genesis_l2_signer_bond(sig, 100 * MICRO_RTA).unwrap();
+    let (sig2, _sig2_sk) = open_test_l2_staker(&mut chain, &mut rng, "sig2", 100 * MICRO_RTA);
+    let (standby, _standby_sk) =
+        open_test_l2_staker(&mut chain, &mut rng, "standby", 100 * MICRO_RTA);
     let (idle, idle_sk) = open_test_staker(&mut chain, &mut rng, "idle", 0);
-    chain.set_l2_signer_status(sig, true).unwrap();
+    for (idx, acct) in [sig, sig2, standby].into_iter().enumerate() {
+        let (ek, _) = rta_zk::ml_kem_768_keygen_from_seed([idx as u8 + 1; 32], [idx as u8 + 9; 32]);
+        let (apk, _) = keygen_ml_dsa_65(&mut rng);
+        chain.l2_signers.insert(
+            acct,
+            crate::committee::L2SignerRegistration {
+                account: acct,
+                auth_pk: serde_bytes::ByteArray::new(apk.into_bytes()),
+                kem_ek: serde_bytes::ByteBuf::from(ek.to_vec()),
+                endpoint_hint: "127.0.0.1:9100".into(),
+                registered_height: 0,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+    }
+    chain
+        .bootstrap_committee_epoch(crate::committee::CommitteeEpochState {
+            key_slot: crate::committee::ThresholdKeySlot::Ica,
+            epoch: 1,
+            threshold: 2,
+            public_key_bytes: serde_bytes::ByteBuf::from(chain.ica_transcript.pk_bytes.to_vec()),
+            members: [(1, sig), (2, sig2)].into(),
+            share_commitments: [
+                (1, serde_bytes::ByteArray::new([1; 32])),
+                (2, serde_bytes::ByteArray::new([2; 32])),
+            ]
+            .into(),
+            transport_keys: Default::default(),
+            pending_reshare: None,
+            pairwise_seed_commitments: Default::default(),
+            pair_versions: Default::default(),
+            active_signing_disputes: Default::default(),
+        })
+        .unwrap();
+    chain.clear_genesis_system_ops();
+    assert!(chain.accounts[&sig].l2_reward_active());
+    assert!(chain.accounts[&sig2].l2_reward_active());
+    assert!(!chain.accounts[&standby].l2_reward_active());
+
     let b1 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
-    assert!(b1.validator_pool_uqtn > 0 && b1.signer_pool_uqtn > 0);
+    assert!(b1.validator_pool_urta > 0 && b1.signer_pool_urta > 0);
     assert_reward_pools_solvent(&chain);
-    let pv = chain.staking_rewards.pending[&val];
-    let ps = chain.staking_rewards.pending[&sig];
-    assert!(pv.validator_uqtn > 0 && pv.signer_uqtn == 0);
-    assert!(ps.signer_uqtn > 0, "the L2 signer earns from the 40% signer pool");
-    assert!(pv.validator_uqtn.abs_diff(3 * ps.validator_uqtn) <= 3, "300:100 bond ratio");
-    assert!(!chain.staking_rewards.pending.contains_key(&idle));
-    assert!(!chain.staking_rewards.pending.contains_key(&AccountId::VALIDATOR_POOL));
+    let pv = chain.staking_reward_balance(&val).unwrap();
+    let ps = chain.staking_reward_balance(&sig).unwrap();
+    let ps2 = chain.staking_reward_balance(&sig2).unwrap();
+    assert!(pv.validator_urta > 0 && pv.signer_urta == 0);
+    assert!(ps.signer_urta > 0, "active committee L2 signer earns from the 40% signer pool");
+    assert_eq!((ps2.validator_urta, ps2.signer_urta), (0, ps.signer_urta));
+    assert!(pv.validator_urta.abs_diff(3 * ps.validator_urta) <= 3, "300:100 bond ratio");
+    assert_eq!(
+        chain.staking_reward_balance(&standby).unwrap(),
+        Default::default()
+    );
+    assert_eq!(
+        chain.staking_reward_balance(&idle).unwrap(),
+        Default::default()
+    );
+    assert_eq!(
+        chain
+            .staking_reward_balance(&AccountId::VALIDATOR_POOL)
+            .unwrap(),
+        Default::default()
+    );
 
     // 2. ClaimStakingRewards pays exactly the pending balance (rewards of the claim block are
     //    distributed after the transactions) and keeps both pools solvent.
-    let liquid_before = chain.accounts[&val].liquid_uqtn;
+    let liquid_before = chain.accounts[&val].liquid_urta;
     let claimable = pv.total().unwrap();
-    let carry_before = chain.staking_rewards.validator_carry_uqtn;
+    let carry_before = chain.staking_rewards.validator_carry_urta;
     let claim = sign_passkey_tx(val, "val", 1, SystemPrimitivePayload::ClaimStakingRewards, Some(&val_sk), None);
     let b2 = chain.produce_and_finalize_block(val_acct, vec![claim]).unwrap();
-    assert_eq!(chain.accounts[&val].liquid_uqtn, liquid_before + claimable);
+    assert_eq!(chain.accounts[&val].liquid_urta, liquid_before + claimable);
     assert_reward_pools_solvent(&chain);
-    let after = chain.staking_rewards.pending[&val];
-    assert!(after.validator_uqtn > 0 && after.validator_uqtn <= b2.validator_pool_uqtn + carry_before);
+    let after = chain.staking_reward_balance(&val).unwrap();
+    assert!(after.validator_urta > 0 && after.validator_urta <= b2.validator_pool_urta + carry_before);
     // Nothing to claim -> rejected (and nothing is charged).
     let empty = sign_passkey_tx(idle, "idle", 1, SystemPrimitivePayload::ClaimStakingRewards, Some(&idle_sk), None);
     assert!(chain
@@ -59,7 +117,7 @@ fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
     assert!(b4.height >= b3.height + idle_slots);
     assert_eq!(b4.emission_slots, b4.height - b3.height);
     assert!(b4.timestamp_unix_ms >= b3.timestamp_unix_ms);
-    assert!(b4.validator_pool_uqtn > 500 * b3.validator_pool_uqtn, "emission is paid per elapsed slot");
+    assert!(b4.validator_pool_urta > 500 * b3.validator_pool_urta, "emission is paid per elapsed slot");
     verify_finalized_block(&b4, Some(&b3), &chain.fast_consensus.pk).unwrap();
     // A burst within the same slot advances one height per block (one slot of emission).
     let b5 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
@@ -115,11 +173,11 @@ fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
     assert!(verify_account_proof_json(&bundle, Some(&sig), None).unwrap_err().contains("expected"));
     assert!(verify_account_proof_json(&bundle, None, Some(&[0u8; 32])).unwrap_err().contains("UNTRUSTED_KEY"));
     let mut inflated = chain.accounts[&val].clone();
-    inflated.liquid_uqtn += 1_000 * MICRO_QTN;
+    inflated.liquid_urta += 1_000 * MICRO_RTA;
     for (path, value) in [
         ("/account", crate::wire_codec::to_json_value(&inflated).unwrap()),
         ("/account_state_hash", serde_json::json!(hex::encode(inflated.canonical_hash()))),
-        ("/proof/Standalone/finality/header/total_supply_uqtn", serde_json::json!(last.total_supply_uqtn + 1)),
+        ("/proof/Standalone/finality/header/total_supply_urta", serde_json::json!(last.total_supply_urta + 1)),
         ("/proof/Standalone/finality/header/height", serde_json::json!(last.height + 1)),
     ] {
         let mut forged = bundle.clone();
@@ -133,7 +191,7 @@ fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
     let bytes = to_canonical_compact_vec(&snap).unwrap();
     let back: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
     let mut corrupt: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
-    corrupt.staking_rewards.validator_carry_uqtn += 1;
+    corrupt.staking_rewards.validator_carry_urta += 1;
     let (mut chain2, _) = boot_headless_test_chain();
     chain2.tkd_mpk = chain.tkd_mpk.clone();
     let h2 = chain2.height;
@@ -178,8 +236,8 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
         .apply_system_op(SystemOp::FaucetCredit {
             account: alice,
             opening: Some(a_open),
-            add_bond_uqtn: 50 * MICRO_QTN,
-            add_liquid_uqtn: 20 * MICRO_QTN,
+            add_bond_urta: 50 * MICRO_RTA,
+            add_liquid_urta: 20 * MICRO_RTA,
             add_gas: 0,
         })
         .unwrap();
@@ -191,11 +249,11 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
     let (b_pk, b_sk) = keygen_ml_dsa_65(&mut rng);
     let b_pk_b = b_pk.into_bytes();
     let bob = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &b_pk_b, 0);
-    let quote = chain.gas_rate.quote_burn_uqtn(100).unwrap();
+    let quote = chain.gas_rate.quote_burn_urta(100).unwrap();
     let open_bob = SystemOp::RegisterAccount {
         account: bob,
-        add_bond_uqtn: 0,
-        add_liquid_uqtn: 5 * MICRO_QTN + quote,
+        add_bond_urta: 0,
+        add_liquid_urta: 5 * MICRO_RTA + quote,
         credential: mldsa_cred("b-pq", &b_pk_b),
         derivation_nonce: 0,
         pq_lock: true,
@@ -209,7 +267,7 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
                 note: "acme-new-account".into(),
                 ops: vec![
                     open_bob.clone(),
-                    SystemOp::MintGasByBurn { payer: bob, recipient: bob, gas_amount: 100, max_burn_uqtn: quote - 1 },
+                    SystemOp::MintGasByBurn { payer: bob, recipient: bob, gas_amount: 100, max_burn_urta: quote - 1 },
                 ],
                 ..Default::default()
             },
@@ -226,7 +284,7 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
                 note: "acme-new-account".into(),
                 ops: vec![
                     open_bob,
-                    SystemOp::MintGasByBurn { payer: bob, recipient: bob, gas_amount: 100, max_burn_uqtn: quote },
+                    SystemOp::MintGasByBurn { payer: bob, recipient: bob, gas_amount: 100, max_burn_urta: quote },
                 ],
                 ..Default::default()
             },
@@ -239,7 +297,7 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
 
     // 2. Transaction block: Gas burn, an identity record (serial derived from the block
     //    entropy), a threshold X.509 syscall and a transfer.
-    let rate = chain.gas_rate.mint_rate_uqtn;
+    let rate = chain.gas_rate.mint_rate_urta;
     let dom = "replay.dmsg.net".to_string();
     let (c_pk, _) = keygen_ml_dsa_65(&mut rng);
     let c_pk_b = c_pk.into_bytes();
@@ -267,10 +325,10 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
             vec![
                 tx(
                     1,
-                    SystemPrimitivePayload::BurnQtnForGas {
+                    SystemPrimitivePayload::BurnRtaForGas {
                         recipient: alice,
                         gas_amount: 600,
-                        max_burn_uqtn: 601 * rate,
+                        max_burn_urta: 601 * rate,
                     },
                 ),
                 tx(
@@ -301,9 +359,9 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
                 ),
                 tx(
                     4,
-                    SystemPrimitivePayload::TransferQtn {
+                    SystemPrimitivePayload::TransferRta {
                         to: bob,
-                        amount_uqtn: MICRO_QTN,
+                        amount_urta: MICRO_RTA,
                     },
                 ),
             ],
@@ -422,7 +480,7 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
     assert_eq!(replica.last_block_header_hash, chain.last_block_header_hash);
     assert_eq!(replica.cert_registry.root(), chain.cert_registry.root());
     assert_eq!(replica.v8_state_root(), chain.v8_state_root());
-    assert_eq!(replica.total_liquid_and_locked_supply_uqtn, chain.total_liquid_and_locked_supply_uqtn);
+    assert_eq!(replica.total_liquid_and_locked_supply_urta, chain.total_liquid_and_locked_supply_urta);
     assert!(replica.pending_system_ops.is_empty() && replica.pending_syscalls.is_empty());
 
     // 8. Tampering is rejected: body commitments, divergent starting state, wrong order.
@@ -430,18 +488,26 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
     forged.txs.pop();
     assert!(verify_finalized_block(&forged, None, &pk).unwrap_err().contains("tx_merkle_root"));
     let mut forged = blocks[0].clone();
-    if let SystemOp::FaucetCredit { add_liquid_uqtn, .. } = &mut forged.system_ops[0] {
-        *add_liquid_uqtn += 1;
+    if let SystemOp::FaucetCredit { add_liquid_urta, .. } = &mut forged.system_ops[0] {
+        *add_liquid_urta += 1;
     }
     assert!(verify_finalized_block(&forged, None, &pk).unwrap_err().contains("system_ops_root"));
     let mut skewed = genesis();
-    skewed.cumulative_burned_uqtn += 1;
+    skewed.cumulative_burned_urta += 1;
     let err = fresh_replica(skewed).replay_block(&blocks[0], &pk).unwrap_err();
     assert!(err.contains("REPLAY_DIVERGED"), "{err}");
     let err = fresh_replica(genesis()).replay_block(&blocks[1], &pk).unwrap_err();
     assert!(err.contains("REPLAY_LINKAGE"), "{err}");
     let mut no_journal = genesis();
     no_journal.pending_system_ops.clear();
+    assert!(boot_headless_replica_from(&chain)
+        .restore_ledger_snapshot(no_journal.clone())
+        .is_err());
+    for acct in &mut no_journal.accounts {
+        if let Some(s) = acct.stake.as_mut() {
+            s.pending_system = None;
+        }
+    }
     let err = fresh_replica(no_journal).replay_block(&blocks[0], &pk).unwrap_err();
     assert!(!err.is_empty());
 }
@@ -462,8 +528,8 @@ fn gateway_block_charges_every_payer_and_replays() {
             .apply_system_op(SystemOp::FaucetCredit {
                 account: id,
                 opening: Some(opening),
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: liquid,
+                add_bond_urta: 0,
+                add_liquid_urta: liquid,
                 add_gas: gas,
             })
             .unwrap();
@@ -471,7 +537,7 @@ fn gateway_block_charges_every_payer_and_replays() {
     };
     let prepaid = open(10, 0);
     let customer = open(0, 0);
-    let sponsor = open(1, 50 * MICRO_QTN);
+    let sponsor = open(1, 50 * MICRO_RTA);
     chain.produce_and_finalize_block(proposer, vec![]).unwrap();
     let genesis = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
 
@@ -513,12 +579,12 @@ fn gateway_block_charges_every_payer_and_replays() {
     let (blk, receipts) = chain
         .settle_gateway_fees(proposer, fees, vec![], None)
         .unwrap();
-    let rate = blk.gas_mint_rate_uqtn;
+    let rate = blk.gas_mint_rate_urta;
     assert_eq!((blk.gas_consumed, blk.gas_minted, blk.tx_count), (6, 2, 3));
-    assert_eq!(blk.gas_mint_burned_uqtn, 2 * rate);
+    assert_eq!(blk.gas_mint_burned_urta, 2 * rate);
     let summary: Vec<_> = receipts
         .iter()
-        .map(|r| (r.payer_account, r.gas_consumed, r.gas_minted, r.total_burned_uqtn))
+        .map(|r| (r.payer_account, r.gas_consumed, r.gas_minted, r.total_burned_urta))
         .collect();
     assert_eq!(
         summary,

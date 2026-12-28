@@ -31,7 +31,7 @@ use rta_core::acme_server::{
 use rta_core::block::{L1LandmarkAuthProof, L1LandmarkRecord};
 use rta_core::chain_kernel::{
     sign_account_registration_pop, sign_passkey_tx_for_chain, AccountId, CosePasskeyAlg,
-    PasskeyCredential, SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_QTN,
+    PasskeyCredential, SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_RTA,
 };
 use rta_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use rta_core::light_client::{
@@ -87,7 +87,6 @@ mod verify;
 mod tkd;
 mod gov;
 mod ov_ev;
-mod stake;
 mod tkd_delivery;
 mod tkd_inputs;
 
@@ -347,7 +346,7 @@ fn submit_idempotent_tkd_derive_jws(
     resp_fmt: WireFormat,
 ) -> Result<Vec<u8>, String> {
     let mut idem_preimage = Vec::with_capacity(22 + payload_json.len());
-    idem_preimage.extend_from_slice(b"QTN-CLI-TKD-IDEM-V1|");
+    idem_preimage.extend_from_slice(b"RTA-CLI-TKD-IDEM-V1|");
     idem_preimage.extend_from_slice(payload_json);
     let idem_key = hex::encode(sha3_256_digest(&idem_preimage));
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -665,26 +664,26 @@ fn parse_account_id(s: &str) -> Result<AccountId, String> {
     AccountId::from_base64url(s.trim()).map_err(|e| e.to_string())
 }
 
-fn parse_qtn_to_uqtn(s: &str) -> Result<u64, String> {
+fn parse_rta_to_urta(s: &str) -> Result<u64, String> {
     let trimmed = s.trim();
     if let Some((whole_s, frac_s)) = trimmed.split_once('.') {
         let whole: u64 = if whole_s.is_empty() {
             0
         } else {
-            whole_s.parse().map_err(|_| format!("bad QTN amount '{}'", s))?
+            whole_s.parse().map_err(|_| format!("bad RTA amount '{}'", s))?
         };
         if frac_s.len() > 6 || !frac_s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("QTN supports at most 6 decimal places: '{}'", s));
+            return Err(format!("RTA supports at most 6 decimal places: '{}'", s));
         }
         let padded = format!("{:0<6}", frac_s);
         let frac: u64 = padded.parse().unwrap();
         whole
-            .checked_mul(MICRO_QTN)
+            .checked_mul(MICRO_RTA)
             .and_then(|v| v.checked_add(frac))
-            .ok_or("QTN amount overflow".into())
+            .ok_or("RTA amount overflow".into())
     } else {
-        let whole: u64 = trimmed.parse().map_err(|_| format!("bad QTN amount '{}'", s))?;
-        whole.checked_mul(MICRO_QTN).ok_or("QTN amount overflow".into())
+        let whole: u64 = trimmed.parse().map_err(|_| format!("bad RTA amount '{}'", s))?;
+        whole.checked_mul(MICRO_RTA).ok_or("RTA amount overflow".into())
     }
 }
 
@@ -1073,7 +1072,7 @@ COMMANDS:
       Register (verifying derivation_nonce) or fund an account on a local devnet node.
 
   account (--key <key.json> | --id <22-b64url>)
-      Inspect QTN balances, prepaid Gas balance, nonce, pq_lock, delegations, and COSE_Key CBOR.
+      Inspect RTA balances, prepaid Gas balance, nonce, pq_lock, delegations, and COSE_Key CBOR.
 
   blocks [--from 0] [--limit 20]
       List finalized PoS-BFT block summaries.
@@ -1105,34 +1104,30 @@ COMMANDS:
   gov sign-approval|sign-pop --tx <cbor> --expect-digest <hex> --chain-id <id> --key <file> [--index <i>] --out <sig>
   gov verify-binary --proof <cbor> --chain-id <id> --platform <target> --binary <path> --min-height <h> [--landmark <cbor>] [pinned trust]
 
-  stake-audit --snapshot <ledger.cbor> --mapping <sources.cbor> --height <H>
-      [--genesis-digest <hex> --out <plan.cbor> [--votes <1=file,2=file,...>]]
-      Review a trusted H-1 parent and print the G0 reconciliation without applying it.
-
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
         replenish-tkd  --cbor-file <pool.cbor> (committee-approved capacity change)
         submit-tkd-dispute --cbor-file <dispute.cbor> (submit staged post-delivery TKD dispute STARK proof)
-        burn-gas         --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250]
-                         (100% permanent QTN burn -> 1-hop minted_gas; works even at 0 Gas balance!)
+        burn-gas         --gas <UNITS> [--to <22-b64url>] [--max-rta <RTA>] [--slippage-bps 1250]
+                         (100% permanent RTA burn -> 1-hop minted_gas; works even at 0 Gas balance!)
         transfer-gas     --to <22-b64url> --gas <UNITS>
                          (1-hop transfer: sender.minted_gas -> recipient.received_gas, non-retransferable)
-        set-reserve-rate --rate <QTN>
-                         (validator Passkey vote on next 24h epoch r_reserve floor, in QTN per 1 Gas)
-        transfer         --to <22-b64url> --amount <QTN>
-        bond             --amount <QTN>
-        bond-l2          --amount <QTN> (G0 signer collateral)
-        unbond-l2        --amount <QTN> (G0 signer cooldown)
-        redelegate       --validator <from> --to-validator <to> --amount <QTN> (G0)
-        unbond           --amount <QTN>
+        set-reserve-rate --rate <RTA>
+                         (validator Passkey vote on next 24h epoch r_reserve floor, in RTA per 1 Gas)
+        transfer         --to <22-b64url> --amount <RTA>
+        bond             --amount <RTA>
+        bond-l2          --amount <RTA> (G0 signer collateral)
+        unbond-l2        --amount <RTA> (G0 signer cooldown)
+        redelegate       --validator <from> --to-validator <to> --amount <RTA> (G0)
+        unbond           --amount <RTA>
         claim            (withdraw matured unbonding stake)
         claim-rewards    (withdraw pending validator / L2 signer staking rewards)
-        delegate         --validator <22-b64url> --amount <QTN>
-        undelegate       --validator <22-b64url> --amount <QTN>
+        delegate         --validator <22-b64url> --amount <RTA>
+        undelegate       --validator <22-b64url> --amount <RTA>
         add-key          --new-key <new.json> [--enable-pq-lock]
         revoke-key       --cred-id <id>
         set-guardian     --guardian <22-b64url | none>
-        register-account --new-key <new.json> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]
+        register-account --new-key <new.json> [--bond <RTA>] [--liquid <RTA>] [--pq-lock]
                          (automatically attaches mandatory COSE_Sign1 PoP signed by --new-key)
 
     iccsa <register|rotate|get|revoke>
@@ -1710,18 +1705,21 @@ fn load_cli_simplex_trust_bundle(args: &[String]) -> Result<CliSimplexTrustOwned
 
 fn account_summary(a: &rta_core::chain_kernel::AccountState) -> Value {
     json!({
-        "liquidUqtn": a.liquid_uqtn,
-        "stakeSheet": a.stake_sheet,
+        "liquidUrta": a.liquid_urta,
+        "stake": a.stake,
+        "vesting": a.vesting,
         "lockedGovernanceGas": a.locked_governance_gas,
-        "lockedBondUqtn": a.locked_bond_uqtn,
-        "delegatedUqtn": a.delegated_uqtn,
-        "unbondingUqtn": a.unbonding_uqtn,
+        "l1SelfBondUrta": a.validator_bond(),
+        "l2SignerBondUrta": a.signer_bond(),
+        "outboundDelegatedUrta": a.outbound_delegated(),
+        "inboundDelegatedUrta": a.inbound_delegated(),
+        "unbondingTotalUrta": a.unbonding_total(),
         "mintedGas": a.minted_gas,
         "receivedGas": a.received_gas,
         "txNonce": a.tx_nonce,
         "keyEpoch": a.key_epoch,
         "pqLock": a.pq_lock,
-        "isL2Signer": a.is_l2_signer,
+        "l2RewardActive": a.l2_reward_active(),
         "credentials": a.credentials.len(),
     })
 }
@@ -2000,7 +1998,6 @@ fn run() -> Result<(), String> {
 
     match args[0].as_str() {
         "genesis" => run_genesis_cli(&args)?,
-        "stake-audit" => println!("{}", stake::audit(&args)?),
         "pq-auth" if args.len() == 2 && args[1] == "vectors" => {
             println!("{}", rta_core::records::pq_auth_vectors()?);
         }
@@ -2047,7 +2044,7 @@ fn records_q4_cli_interop_vectors() {
 #[test]
 fn genesis_cli_sets_target_gas_and_protects_source_snapshot() {
     let snap = rta_core::chain_kernel::ChainLedgerSnapshot::empty_unsealed_genesis(
-        "qtn-cli-gen",
+        "rta-cli-gen",
         [0x33; 32],
     );
     let dir = std::env::temp_dir().join(format!("rta-cli-gen-test-{}", std::process::id()));

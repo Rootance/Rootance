@@ -151,7 +151,7 @@ fn sig_share_cose_aad(
     let set_hash = signer_set_digest(signer_set);
     let tbs_hash: [u8; 32] = Sha3_256::digest(tbs_der).into();
     let mut aad = Vec::with_capacity(17 + 4 + 8 + 32 + 32);
-    aad.extend_from_slice(b"QTN-SIG-SHARE-V1|");
+    aad.extend_from_slice(b"RTA-SIG-SHARE-V1|");
     aad.extend_from_slice(&node_id.to_be_bytes());
     aad.extend_from_slice(&bundle_id.to_be_bytes());
     aad.extend_from_slice(&set_hash);
@@ -167,7 +167,7 @@ fn slot_mask_cose_aad(
 ) -> Vec<u8> {
     let set_hash = signer_set_digest(signer_set);
     let mut aad = Vec::with_capacity(17 + 4 + 8 + 8 + 32);
-    aad.extend_from_slice(b"QTN-SLOT-MASK-V1|");
+    aad.extend_from_slice(b"RTA-SLOT-MASK-V1|");
     aad.extend_from_slice(&node_id.to_be_bytes());
     aad.extend_from_slice(&bundle_id.to_be_bytes());
     aad.extend_from_slice(&(slot_idx as u64).to_be_bytes());
@@ -179,7 +179,7 @@ fn slot_mask_cose_aad(
 /// into [`WireSigShareBundle::slots_w1_digest`] and checked by on-chain `OpenSigningDispute`.
 pub fn slot_w1_digest(w1_encoded: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-SLOT-W1-DIGEST-V1|");
+    h.update(b"RTA-SLOT-W1-DIGEST-V1|");
     h.update(w1_encoded);
     h.finalize().into()
 }
@@ -200,7 +200,7 @@ pub fn slot_nonce_manifest_digest(
     nonce_commitments: &BTreeMap<NodeId, ByteArray<32>>,
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-SLOT-NONCE-MANIFEST-V1|");
+    h.update(b"RTA-SLOT-NONCE-MANIFEST-V1|");
     h.update(bundle_id.to_be_bytes());
     h.update(slot_idx.to_be_bytes());
     h.update(slot_w1_digest(w1_encoded));
@@ -248,7 +248,7 @@ impl WireSigShareBundle {
     /// slots_w1_digest, slots_nonce_commitment, slots_nonce_manifest_digest)`.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-WIRE-SIG-SHARE-DIGEST-V3|");
+        h.update(b"RTA-WIRE-SIG-SHARE-DIGEST-V3|");
         h.update(self.node_id.to_be_bytes());
         h.update(self.bundle_id.to_be_bytes());
         h.update((self.masked_z_shares.len() as u64).to_be_bytes());
@@ -309,7 +309,7 @@ impl WireSigShareBundle {
         };
         let digest = wire.canonical_digest();
         let aad = sig_share_cose_aad(b.node_id, b.bundle_id, signer_set, tbs_der);
-        let kid = format!("qtn-replica-{}", b.node_id);
+        let kid = format!("rta-replica-{}", b.node_id);
         let signer = MlDsa65CoseSigner {
             kid: kid.as_bytes(),
             ctx: THRESHOLD_SIG_SHARE_COSE_CTX,
@@ -428,7 +428,7 @@ impl WireSlotMaskOpening {
     /// Deterministic SHA3-256 digest of `(node_id, bundle_id, slot_idx, mask_z)`.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-WIRE-SLOT-MASK-DIGEST-V3|");
+        h.update(b"RTA-WIRE-SLOT-MASK-DIGEST-V3|");
         h.update(self.node_id.to_be_bytes());
         h.update(self.bundle_id.to_be_bytes());
         h.update((self.slot_idx as u64).to_be_bytes());
@@ -461,7 +461,7 @@ impl WireSlotMaskOpening {
             opening.slot_idx,
             signer_set,
         );
-        let kid = format!("qtn-replica-{}", opening.node_id);
+        let kid = format!("rta-replica-{}", opening.node_id);
         let signer = MlDsa65CoseSigner {
             kid: kid.as_bytes(),
             ctx: DISPUTED_SLOT_MASK_COSE_CTX,
@@ -540,7 +540,7 @@ fn pairwise_mask_cose_aad(
 ) -> Vec<u8> {
     let set_hash = signer_set_digest(signer_set);
     let mut aad = Vec::with_capacity(21 + 4 + 8 + 4 + 32);
-    aad.extend_from_slice(b"QTN-PAIRWISE-MASK-V1|");
+    aad.extend_from_slice(b"RTA-PAIRWISE-MASK-V1|");
     aad.extend_from_slice(&node_id.to_be_bytes());
     aad.extend_from_slice(&bundle_id.to_be_bytes());
     aad.extend_from_slice(&slot_idx.to_be_bytes());
@@ -574,7 +574,7 @@ impl WirePairwiseMaskOpening {
     /// Deterministic SHA3-256 digest of `(node_id, bundle_id, slot_idx, pairwise_z)`.
     pub fn canonical_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-WIRE-PAIRWISE-MASK-DIGEST-V1|");
+        h.update(b"RTA-WIRE-PAIRWISE-MASK-DIGEST-V1|");
         h.update(self.node_id.to_be_bytes());
         h.update(self.bundle_id.to_be_bytes());
         h.update(self.slot_idx.to_be_bytes());
@@ -613,7 +613,7 @@ impl WirePairwiseMaskOpening {
         };
         let digest = wire.canonical_digest();
         let aad = pairwise_mask_cose_aad(node_id, bundle_id, slot_idx, signer_set);
-        let kid = format!("qtn-replica-{}", node_id);
+        let kid = format!("rta-replica-{}", node_id);
         let signer = MlDsa65CoseSigner {
             kid: kid.as_bytes(),
             ctx: PAIRWISE_SLOT_MASK_COSE_CTX,

@@ -10,7 +10,7 @@ final class Vectors: XCTestCase {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../../pq-auth-vectors.json")
         let expected = try JSONDecoder().decode([String:String].self, from: Data(contentsOf: url))
-        let site = try Site(chain: "qtn-test", account: Data(0..<16), generation: 7,
+        let site = try Site(chain: "rta-test", account: Data(0..<16), generation: 7,
             origin: "https://app.example.test", persona: 0x01020304, siteEpoch: 0x0102030405060708)
         let root = Data(0..<96)
         XCTAssertEqual(try hex(site.blindTag(root: root)), expected["blind"])
@@ -46,7 +46,7 @@ final class Vectors: XCTestCase {
         XCTAssertEqual(hex(nonce), "c3c30da3c23f48f923adc1e0")
 
         let bundle = try PqCtapSyncBundle(
-            chain: "qtn-test",
+            chain: "rta-test",
             account: seq(16, 1),
             activeGen: 7,
             rootSecret: seq(96, 0),
@@ -57,7 +57,7 @@ final class Vectors: XCTestCase {
         )
         XCTAssertEqual(
             hex(sealed),
-            "31c528c02b93d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce88251a3c92a539681f6f4b6ee38c49c20ec54"
+            "31c52bc02493d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce8825145efa1c4a9ed5c06006e6b9a2c7020b8"
         )
         let opened = try PqCtapSyncCrypto.openWithKemSecret(
             kemSharedSecret: kemSs, qr: qr, ctSha256: ctSha256, ciphertextAndTag: sealed

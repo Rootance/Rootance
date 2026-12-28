@@ -45,11 +45,11 @@ flowchart TB
 
 | 支柱组件 | Commonware 具体类型 | 承载数据 | 核心读写与证明特征 |
 | :--- | :--- | :--- | :--- |
-| **`StateDb`** | `PartitionedDb<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, FourCap, 3, 32, S>`（`TenBillionScaleStateDb`；笔记本多节点仿真使用 `P = 2` `SimPartitionedStateDb`） | 全部活跃可变账本状态（22 个 `QTN-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；生产模式 `16,777,216` 分区（`P = 3` + 4 字节 `FourCap` = `56-bit` 有序前缀，单键索引内存仅 `~12 B`，约 `85.9 亿` 键内联无溢写），与 `P = 2` 仿真模式产出逐比特完全一致的 `StateDb::root()`、`KeyValueProof` 与 `ExclusionProof`。 |
+| **`StateDb`** | `PartitionedDb<mmb::Family, E, FixedBytes<32>, Vec<u8>, Sha256, FourCap, 3, 32, S>`（`TenBillionScaleStateDb`；笔记本多节点仿真使用 `P = 2` `SimPartitionedStateDb`） | 全部活跃可变账本状态（21 个 `RTA-STATE-V8` 命名空间） | 纯追加日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接；生产模式 `16,777,216` 分区（`P = 3` + 4 字节 `FourCap` = `56-bit` 有序前缀，单键索引内存仅 `~12 B`，约 `85.9 亿` 键内联无溢写），与 `P = 2` 仿真模式产出逐比特完全一致的 `StateDb::root()`、`KeyValueProof` 与 `ExclusionProof`。 |
 | **`ColdCanonicalArchive` + `PrunableAuthArchive`** | `archive::prunable::Archive` / `archive::immutable::Archive`（`zstd` 级别 `3`）+ 永久追加式 `LandmarkAnchorStore`（`journal::contiguous::variable::Journal`；`HeadMeta` `META_PREFIX_LANDMARK = 4` 仅保存热窗口裁剪水位） | `ColdCanonicalArchive` 存放外科手术式后量子分离见证后的紧凑 `StoredCanonicalBlock`（体积缩减 `92–96%`）；`PrunableAuthArchive` 仅保留最近 24 小时热窗口（`AUTH_HOT_RETENTION_BLOCKS = 43,200`）内的 `MlDsa65Certificate` 与 `DetachedWitnessBundle`；永久 `L1LandmarkRecord`（58-query `Stark` 或 `QuorumCert`）锚定冷追块与 `< 1 KB` 0 签名地标证明 | 零 Compaction 写放大，按 `height` 与 `simplex_digest` 双索引并受 Window-A 可见性屏障保护；落后超 24 小时的节点通过 `BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block` 无死锁追平。 |
-| **`L1HeaderTiledLog`（`parent_header_log_root`）** | 高度-8（`8,192 B` 不可变瓦片）RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>`（彻底取代原 `BlockMmb`） | 按高度递增的 32 字节终局区块头叶哈希 `mtc_leaf_hash(b"QTN-L1-HDR|" \|\| SimplexHeader.simplex_digest())`（`leaf_idx = H - 1`） | 单树大一统：跨代祖先终局证明（`< 1.1 KB` `SimplexAncestryProof`）、`< 1 KB` 0 签名地标证明、`/chain/tlog/tile/*` 静态瓦片与 `rta-cli` 离线校验（`< 2 µs`，严格零 `commonware-*` 依赖）共享同一套纯 SHA-256 RFC 9162 代码。 |
+| **`L1HeaderTiledLog`（`parent_header_log_root`）** | 高度-8（`8,192 B` 不可变瓦片）RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>`（彻底取代原 `BlockMmb`） | 按高度递增的 32 字节终局区块头叶哈希 `mtc_leaf_hash(b"RTA-L1-HDR|" \|\| SimplexHeader.simplex_digest())`（`leaf_idx = H - 1`） | 单树大一统：跨代祖先终局证明（`< 1.1 KB` `SimplexAncestryProof`）、`< 1 KB` 0 签名地标证明、`/chain/tlog/tile/*` 静态瓦片与 `rta-cli` 离线校验（`< 2 µs`，严格零 `commonware-*` 依赖）共享同一套纯 SHA-256 RFC 9162 代码。 |
 | **`MtcTiledLogStore`（`ct_mmb_root`）** | 高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨日志存储 + `journal::contiguous::variable::Journal<E, Vec<u8>>`（按 `leaf_ordinal` 定序） | 按块内执行顺序追加的 `AppendedMtcEntry`（`Track A log 1..=32768` 与 `Track B log 32769..=65535` 规范 `MTCLogEntry` 流） | 投机期 `3,104 B` `Copy` `MtcDualTrackFrontier` 实现单机网关与 Simplex 共识 `ct_mmb_root` 逐比特统一；原生提供 `AnchoredMtcInclusionProof`、`C2SP tlog-tiles` 静态瓦片服务与按代退休、后台删除目录。 |
-| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | 前缀 `0..=7`：`0` `GenesisStaticAnchor`（含 `ica_transcript_pk_sha256`）、`1` `CommitAnchor` 镜像、`2` 创世 Simplex 摘要、`3` 分块 `PersistedEngineMtcAux`（多代际 MTC 检查点、地标、轮换与退役区间）、`4` 地标热窗口裁剪水位、`5` `G0` 法定人数迁移批准、`6` 待结算 MTC 元数据、`7` 分页索引标记 | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验。 |
+| **`HeadMeta`** | `metadata::Metadata<E, U64, Vec<u8>>` | 前缀 `0..=7`（`5` 已退役）：`0` `GenesisStaticAnchor`（含 `ica_transcript_pk_sha256`）、`1` `CommitAnchor` 镜像、`2` 创世 Simplex 摘要、`3` 分块 `PersistedEngineMtcAux`（多代际 MTC 检查点、地标、轮换与退役区间）、`4` 地标热窗口裁剪水位、`6` 待结算 MTC 元数据、`7` 分页索引标记 | Left/Right 双 Blob 乒乓覆写 + `CRC32` 校验。 |
 
 `GET /chain/tlog/landmarks` 默认返回最近 8 个地标，按 ID 升序排列。使用 `?after=0` 从头读取，每页最多 8 条。下一页的 `after` 取上一页的最后一个 ID，空页表示结束。CLI 自动翻页。
 
@@ -61,26 +61,26 @@ flowchart TB
 
 - 彻底删除 `crates/rta-core/src/merkle.rs`（旧 `accounts_root`）以及 `storage_engine.rs` 中的 `snapshot_checkpoint_key`、`ct_leaf_index_key`、`simplex_digest_key`、`block_body_key`、`archived_ct_keys`。
 - 物理删除 `crates/rta-core/src/smt_ct.rs` 与 `crates/rta-core/src/mtc_cqrp.rs`，将原 256 层稀疏默克尔树全面切换为 `crates/rta-core/src/mtc_plants/`（`draft-ietf-plants-merkle-tree-certs`）、零全表拷贝 `OverlayMap` / `CertRegistryOverlay` 与高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨 `MtcTiledLogStore`。
-- 区块头升级为 `QTN-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根（其中 `block_mmb_root` 映射自已取代 `BlockMmb` 的 RFC 9162 `L1HeaderTiledLog` 根 `parent_header_log_root`）；`rta-cli` 保持零 `commonware-*` 依赖。
+- 区块头升级为 `RTA-BLOCK-STATE-ROOT-V8|`，直接承诺 `(state_root, block_mmb_root, ct_mmb_root)` 三大根（其中 `block_mmb_root` 映射自已取代 `BlockMmb` 的 RFC 9162 `L1HeaderTiledLog` 根 `parent_header_log_root`）；`rta-cli` 保持零 `commonware-*` 依赖。
 
 ### 2.3 零索引无状态见证验证模式（`StatelessWitnessValidator`）
 
 `StatelessWitnessValidator<E, S>` 是使用紧凑日志重放已认证区块的库接口。验证节点进程使用带索引的 StateDb。十亿键容量仍是设计目标。
 
-- **见证生成端（`StorageEngine::build_stateless_block_witness`）**：基于父块已提交的 `parent_state_root` 运行确定性两轮 `BlockPrefetchContext` 键发现算法，为 `GLOBAL` 以及本块触及的全部非常驻普通账户、`APPC`/`APPR` 应用行与 `G0` 质押行提取自验证 `VerifiableStateProof`（`KeyValueProof` 或 `ExclusionProof`），组装为紧凑 `StatelessBlockWitness`。
+- **见证生成端（`StorageEngine::build_stateless_block_witness`）**：基于父块已提交的 `parent_state_root` 运行确定性两轮 `BlockPrefetchContext` 键发现算法，为 `GLOBAL` 以及本块触及的全部非常驻普通账户、`APPC`/`APPR` 应用行与 `DELEG`/`STKCP` 质押行提取自验证 `VerifiableStateProof`（`KeyValueProof` 或 `ExclusionProof`），组装为紧凑 `StatelessBlockWitness`。
 - **零索引验证端（`StatelessWitnessValidator::verify_and_apply_block`）**：跨块持有 `0` 个 `PartitionedDb` 分区与 `0` 条常驻普通账户 / 应用行 / 质押行（`Chain::strip_to_stateless_core`），先针对本地锚定的 `head_state_root` 逐条密码学核验块前状态证明，再独立重算两轮必需键集以拒绝任何漏报或重复注入的恶意见证，随后调用无见证 `Chain::replay_canonical_block_with_prefetch` 复核全部共识与 E-RoT 守恒不变量，并将紧凑状态转移摘要 `StatelessTransitionRecord` 追加写入 Commonware 仅保留 `O(log H)` 峰值的 `qmdb::keyless::variable::CompactDb<mmb::Family, E, Vec<u8>, Sha256, S>`（自动推进 `inactivity_floor` 裁剪历史日志）。
 
-调用方须先验证区块头的终局证明。见证用于核验父状态行，执行后的 QMDB 根取自已认证的区块头。重启时，检查点的高度和区块头哈希必须同时匹配日志。G0 质押迁移在获批的父高度读取全部旧账户进行核对，迁移块终局后普通账户恢复分页。需要完整快照或单机状态证明时，从 StateDb 以非分页模式恢复。分页验证节点直接从 StateDb 提供证明。
+调用方须先验证区块头的终局证明。见证用于核验父状态行，执行后的 QMDB 根取自已认证的区块头。重启时，检查点的高度和区块头哈希必须同时匹配日志。需要完整快照或单机状态证明时，从 StateDb 以非分页模式恢复。分页验证节点直接从 StateDb 提供证明。
 
-## 3. `StateDb` 22 命名空间规范、`p16m + FourCap` 索引与 `NS_ACCT` 分页
+## 3. `StateDb` 21 命名空间规范、`p16m + FourCap` 索引与 `NS_ACCT` 分页
 
-生产模式 `StateDb`（`TenBillionScaleStateDb`）按 32 字节键的前 3 字节 `key[0..3]` 路由至 `16,777,216` 个分区（在 Commonware 每分区 `512` 键溢写阈值内可内联容纳约 `85.9 亿` 键），并以 `FourCap`（`u32`）紧凑编码后续 4 字节 `key[3..7]`，构成 `56-bit`（`7 B`）有序前缀，将单键内存索引开销压降至 `~12 B/键`（多节点单机仿真模式 `SimPartitionedStateDb` 采用 `P = 2` + `FourCap` 以避免在 16 GB 开发机上为多个仿真节点预分配 `1,677 万` 个分区头，且两者的 `StateDb::root()` 与状态证明逐比特恒等）。所有键统一采用 **`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`**（`FixedBytes<32>`），值编码携带标签与规范键原像。启用 `--app-cache-mb > 0`（`PagedChainCache`）时，无质押普通用户账户（`!is_resident_core_account`）随 `APPC`/`APPR`/`STKE`/`STKCP` 一并移出常驻内存，`HeadMeta` 前缀 `7`（`PersistedPagedCoreIndex`）记录精确的 `total_paged_accounts`、`total_app_rows` 与 `total_stake_rows`，`ChainAuthSnapshot` 则将热 `rpds` 账户树限制在 `<= 16,384` 户并配合 `64 MiB` 冷 QMDB 预热缓存工作。
+生产模式 `StateDb`（`TenBillionScaleStateDb`）按 32 字节键的前 3 字节 `key[0..3]` 路由至 `16,777,216` 个分区（在 Commonware 每分区 `512` 键溢写阈值内可内联容纳约 `85.9 亿` 键），并以 `FourCap`（`u32`）紧凑编码后续 4 字节 `key[3..7]`，构成 `56-bit`（`7 B`）有序前缀，将单键内存索引开销压降至 `~12 B/键`（多节点单机仿真模式 `SimPartitionedStateDb` 采用 `P = 2` + `FourCap` 以避免在 16 GB 开发机上为多个仿真节点预分配 `1,677 万` 个分区头，且两者的 `StateDb::root()` 与状态证明逐比特恒等）。所有键统一采用 **`Sha256("RTA-STATE-V8|<NS>|" || canonical_id)`**（`FixedBytes<32>`），值编码携带标签与规范键原像。启用 `--app-cache-mb > 0`（`PagedChainCache`）时，无质押普通用户账户（`!is_resident_core_account`）随 `APPC`/`APPR`/`STKE`/`STKCP` 一并移出常驻内存，`HeadMeta` 前缀 `7`（`PersistedPagedCoreIndex`）记录精确的 `total_paged_accounts`、`total_app_rows` 与 `total_stake_rows`，`ChainAuthSnapshot` 则将热 `rpds` 账户树限制在 `<= 16,384` 户并配合 `64 MiB` 冷 QMDB 预热缓存工作。
 
 | 逻辑域标签 (`<NS>`) | 键原像 (`canonical_id`) | 值结构 | 轻客户端证明语义 |
 | :--- | :--- | :--- | :--- |
 | `GLOBAL` | 空串 `b""` | 大小有界的 `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
-| `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额、质押、Gas 和凭证。`ExclusionProof` 证明账户未注册。[PQ-Auth](verifiable-records-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 4 绑定 RP，账户键 28–30 承诺守护策略、未决恢复和冻结截止时间，账户键 33 承诺可选的紧凑 `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
-| `DELEG` | 委托人 16 字节 ‖ 验证者 16 字节 | 旧金额或 G0 `0x17` 委托边 | H 前后键不变。逐份保存本金、日期与原验证者责任，归零删除。 |
+| `ACCT` | `AccountId`（`16 B`） | `AccountState`（键 `1..=15`） | `KeyValueProof` 证明流通余额、Gas、凭证及按需扩展 `stake`（键 `12`）、`vesting`（键 `13`）、`recovery`（键 `14`）、`validator_consensus`（键 `15`）。`ExclusionProof` 证明账户未注册。[PQ-Auth](verifiable-records-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 `4` 绑定 RP，账户键 `14` 承诺守护/策略恢复，账户键 `6` 承诺可选的紧凑 `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
+| `DELEG` | 委托人 16 字节 ‖ 验证者 16 字节 | `0x17` 带日期分批委托边 | 逐份（`1..=8` 份）保存本金、入账日期与 14 天原验证者责任，归零删除。 |
 | `STKCP` | 规范 CBOR `[window_id, object]` | `0x18` 检查点 | 证明旧本金和成熟权重，含零值。活动窗口未写入检查点时还需验证当前对象的证明。 |
 | `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |
 | `CERT` | `cert_smt_key(issuer_ski, serial_be)`（`32 B`） | `PersistedCertState { owner, record, revocation_date }` | 单键统一证书状态与归属：`KeyValueProof` 证明当前 `Active` 或 `Revoked`；`ExclusionProof` 证明序列号从未签发 |
@@ -92,7 +92,6 @@ flowchart TB
 | `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [可验证记录](verifiable-records.zh-CN.md)的实例、策略序号、行数、托管池和可选派生守卫（键 12）及固定组织模板摘要（键 21）。 |
 | `APPR` | APPC 前像 ‖ 槽号 ‖ 带长度的记录键 | `0x16` 记录 | 正式槽 `0x00` 与暂存槽 `0x01` 分别证明，恢复时核对键前像和所属实例。 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
-| `REWARD` | `AccountId`（16 字节） | 旧验证者与签名者待领额 | 均为零时删除。G0 起还须读取同根的 `ACCT` 与 `GLOBAL` 来计算指数应计额。 |
 | `SYSCALL` | `call_id`（`8 B` 大端） | `PendingThresholdSyscall`（完成后 `delete`） | 证明进行中的终局后门限签名 / `PQ-TKD` 系统调用 |
 | `RECEIPT` | `call_id`（`8 B` 大端） | `SyscallReceipt` | 证明已落盘的异步门限签名 / `PQ-TKD` 回执 |
 | `SYSOP` | `seq`（`8 B` 大端） | `SystemOp`（打包入块后 `delete`） | 持久化排队待封块的网关系统操作 |
@@ -103,9 +102,9 @@ flowchart TB
 
 在 `BEACON` 命名空间下，TKD 预留记录的键原像为 `"TKR|" ‖ K ‖ account_16B`，主钥计划的键原像为 `"TKP|" ‖ purpose_tag ‖ generation_be8`。用途标签占 1 字节，代号按大端序编码。
 
-[分源质押](verifiable-records-reference.zh-CN.md#分源质押)连同 `NS_TPK` 将键表扩至 **22 个命名空间和 25 个值标签**（`0x01..=0x19`；`TPK` 共用 `0x11`）。`ACCT` 键 31 存放分源余额和分红游标，`GLOBAL` 键 41 承诺计划摘要、全网历史、两池指数和窗口目录。迁移时全量重写用户质押表，在原键替换旧委托边。后续增量只包含触及的键，包括检查点删除。恢复前核验静态计划、账户投影、分源总额、检查点计数和精确缩放后的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。 已有账本在 HeadMeta 前缀 5、索引 0 保存法定人数联署的批准文件。恢复时用固定验证者集合重验，原创世锚点保持不变。
+创世原生[分源质押](verifiable-records-reference.zh-CN.md#分源质押)连同 `NS_TPK` 使状态表固定为 **21 个命名空间和 24 个值标签**（退役旧 `NS_REWARD`；`TPK` 共用 `0x11`）。`ACCT` 键 `12`（`stake`）按需存放分源质押、冷却批次、`l2_reward_active` 和两池 `Q64.64` 分红游标（归零自动折叠回 `None`）；`ACCT` 键 `13`（`vesting`）存放可选悬崖/线性归属锁仓；`GLOBAL` 键 `41`（`stake_header`）承诺全网 L1 预热历史、两池 `F1Pool` 指数和治理检查点窗口目录。增量仅包含触及的键（含检查点删除）。恢复前严格核验供应量守恒、在任委员会 `l2_reward_active` 资格、委托边汇总、检查点计数与精确缩放的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。
 
-[团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)复用 `APPC` 键 15–17 记录模块绑定、成员权重槽和活跃总权重。`APPR` 以可选键 13 区分配置、提案、不可改写的选票及可更新的代理槽。账户键 32 和 `GLOBAL` 40/9 承诺提案押金。恢复时检查表实例、名册总额、未结计票、选票行数、在途押金和原生窗口。开发期存储封装已更新，请使用新数据目录并成套保留旧快照、日志和密钥。
+[团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)复用 `APPC` 键 15–17 记录模块绑定、成员权重槽和活跃总权重。`APPR` 以可选键 13 区分配置、提案、不可改写的选票及可更新的代理槽。账户键 `11` 和 `GLOBAL` 40/9 承诺提案押金。恢复时检查表实例、名册总额、未结计票、选票行数、在途押金和原生窗口。开发期存储封装已更新，请使用新数据目录并成套保留旧快照、日志和密钥。
 
 [协议治理](verifiable-records-reference.zh-CN.md#协议治理)预留六个连续的系统表。交割后，完整 dACME 名录存放在独立的 `DACME` 键下（空原像，值标签 `0x19`），账本快照字段 54 也保留一份。`GLOBAL` 只在可验证记录经济状态字段 11 的运行状态中承诺其摘要，恢复时据此核对名录。APPC 键 22 和正式记录、候选记录的键 14、12 固定存储单价。旧单价的零值省略。启用前重建不兼容的原型快照。 dACME 检查点可选键 5 记录区间内名录变更的生效高度与编号列表。解密授权提案键 20 保存原否决守卫。
 
@@ -157,14 +156,14 @@ flowchart TB
 
 ## 7. 可验证 RPC 路由与生产调优参数
 
-`rta-validator` 暴露 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--app-cache-mb <MB>`（默认 `128`；`0` 表示不分页全内存的可验证记录/G0 热行缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 线程池与 `StateDb` `init_concurrency`），并在 `validator_rpc.rs` 提供同构 JSON / CBOR **自验证锚定证明载荷**与三层终局证明（`Landmark` / `Stark` / `Mldsa65`；账户、证书和状态条目使用 `StateProofEnvelope`，区块头与 MTC 响应携带 `anchor_height`、`block_summary`、`certified_digest`、`certificate` 与 `simplex_block`；无状态 `rta-gateway` 经 `/chain/*` 自动故障转移代理）：
+`rta-validator` 暴露 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--app-cache-mb <MB>`（默认 `128`；`0` 表示不分页全内存的可验证记录/质押热行缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 线程池与 `StateDb` `init_concurrency`），并在 `validator_rpc.rs` 提供同构 JSON / CBOR **自验证锚定证明载荷**与三层终局证明（`Landmark` / `Stark` / `Mldsa65`；账户、证书和状态条目使用 `StateProofEnvelope`，区块头与 MTC 响应携带 `anchor_height`、`block_summary`、`certified_digest`、`certificate` 与 `simplex_block`；无状态 `rta-gateway` 经 `/chain/*` 自动故障转移代理）：
 
 - `GET /rpc/account/{id}/proof`（网关：`/chain/account/{id}/proof`）：返回自验证账户 `StateDb` `KeyValueProof`（存在时附解码账户状态）或 `ExclusionProof`（未注册）。
 - `GET /rpc/cert/{smt_key_hex}/proof`（网关：`/chain/cert/{smt_key_hex}/proof`）：返回自验证证书 `KeyValueProof`（直接证明当前为 `active` 或 `revoked`）或 `ExclusionProof`（证明 `never_issued`）。
-- `GET /rpc/state/proof/{state_key_hex}`（网关：`/chain/state/proof/{state_key_hex}`）：任意 32 字节 `QTN-STATE-V8` 状态键的通用存在/不存在自验证证明。
+- `GET /rpc/state/proof/{state_key_hex}`（网关：`/chain/state/proof/{state_key_hex}`）：任意 32 字节 `RTA-STATE-V8` 状态键的通用存在/不存在自验证证明。
 - `GET /rpc/randomness/{latest,{height},round/{round}}`（网关：`/chain/randomness/*`）：自验证后量子 `drand` 级随机信标载荷（经 `NS_GLOBAL` 锚定的实时 `FastBeacon` 与经 `NS_BEACON` 锚定的 `StrongBeaconRecord`）。
 - `GET /rpc/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]`（网关：`/chain/timelock/utc/{unlock_unix_secs}[?key_id=<hex>]`）：受 BFT 物理时钟门控的公共 UTC 时间锁密钥查询（到点前返回 `425 Too Early` + `Retry-After`；`PublicTimelockKeyRecord` 归档入 `NS_BEACON` 旧键 `"TL|"` 或按主密钥隔离键 `"TL2|" || K || secs` 后返回 `200 OK` + `Cache-Control: public, max-age=31536000, immutable`）。链上多主密钥目录与记录存储在 `NS_TKD_KEY`（`id = [0]` `TkdDirectorySummary`、`id = [1, K]` `MasterBudget`、`id = [2, K]` `TkdMasterRecord`）。
-- `GET /rpc/mmb/block/{leaf_idx}/proof`（网关：`/chain/mmb/block/{leaf_idx}/proof`）：自验证 RFC 9162 `L1HeaderTiledLog` 包含证明（取代已退役的 `BlockMmb`），直接锚定至终局头块的 `parent_header_log_root`（对应 `QTN-BLOCK-STATE-ROOT-V8|` 摘要中的 `block_mmb_root`）。
+- `GET /rpc/mmb/block/{leaf_idx}/proof`（网关：`/chain/mmb/block/{leaf_idx}/proof`）：自验证 RFC 9162 `L1HeaderTiledLog` 包含证明（取代已退役的 `BlockMmb`），直接锚定至终局头块的 `parent_header_log_root`（对应 `RTA-BLOCK-STATE-ROOT-V8|` 摘要中的 `block_mmb_root`）。
 - `GET /rpc/mmb/ct/{leaf_idx}/proof?track={track-a|track-b}[&log={log_no}]`（网关：`/chain/mmb/ct/{leaf_idx}/proof?track={track-a|track-b}[&log={log_no}]`）：自验证按轨 `AnchoredMtcInclusionProof`（RFC 9162 / IETF PLANTS §4.4 子树包含证明 + 姊妹轨道树头 + `historical_generations_digest`），直接锚定校验终局区块头的 `ct_mmb_root`；同时 `GET /rpc/mtc/{track}/{log_no}/*`（网关：`/mtc/{track}/{log_no}/*`）提供 `c2sp.org/signed-note` 检查点、地标、一致性证明与 `8,192 B` 不可变瓦片（区分 `immutable` 与 `no-store` `Cache-Control` 响应头）。
 
 <a id="recovery-of-imported-tkd-masters"></a>

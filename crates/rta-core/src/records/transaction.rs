@@ -4,8 +4,8 @@ use crate::ring::{PK_BYTES, SIG_BYTES};
 use fips204::traits::Verifier;
 use sha2::{Digest, Sha256};
 
-pub const ACCOUNT_SIGNATURE_CONTEXT: &[u8] = b"QTN-RECORDS-ACCOUNT-V1";
-pub const RAW_SIGNATURE_CONTEXT: &[u8] = b"QTN-RECORDS-RAW-V1";
+pub const ACCOUNT_SIGNATURE_CONTEXT: &[u8] = b"RTA-RECORDS-ACCOUNT-V1";
+pub const RAW_SIGNATURE_CONTEXT: &[u8] = b"RTA-RECORDS-RAW-V1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AccountCoSignerClaim {
@@ -374,7 +374,7 @@ pub(crate) fn compute_record_witness_digest(w: Option<&RecordAuthWitnessBundle>)
         return [0u8; 32];
     };
     let mut h = Sha256::new();
-    h.update(b"QTN-RECORDS-WITNESS-DIGEST-V1|");
+    h.update(b"RTA-RECORDS-WITNESS-DIGEST-V1|");
     h.update((w.co_signatures.len() as u32).to_be_bytes());
     for s in &w.co_signatures {
         h.update((s.len() as u32).to_be_bytes());

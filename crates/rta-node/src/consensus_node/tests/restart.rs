@@ -228,6 +228,7 @@ fn certify_waits_for_authentic_block_chain_and_durable_storage_before_finalize_v
             })
             .unwrap();
             let _ = peer0_tx.send(Recipients::One(pks[1].clone()), IoBuf::from(msg), true);
+            context.sleep(Duration::from_millis(25)).await;
         }
         context.sleep(Duration::from_millis(30)).await;
         assert!(
@@ -247,6 +248,7 @@ fn certify_waits_for_authentic_block_chain_and_durable_storage_before_finalize_v
         );
 
         bf_handle.abort();
+        let _ = bf_handle.await;
         drop(val1_auto);
         let _ = committer_handle.await;
 

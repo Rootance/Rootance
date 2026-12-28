@@ -8,7 +8,7 @@ use fips204::traits::SerDes;
 use rta_core::{
     chain_kernel::{
         derive_account_id, sign_passkey_tx, CosePasskeyAlg, PasskeyCredential,
-        SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_QTN,
+        SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_RTA,
     },
     system_ops::SystemOp,
 };
@@ -431,8 +431,8 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: alice_acct,
-            add_bond_uqtn: 50 * MICRO_QTN,
-            add_liquid_uqtn: 20 * MICRO_QTN,
+            add_bond_urta: 50 * MICRO_RTA,
+            add_liquid_urta: 20 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "alice-pq".into(),
@@ -443,7 +443,7 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
             pq_lock: true,
         })
         .unwrap();
-    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = chain.next_block_gas_mint_rate_urta();
     template.set_genesis_state_from_chain(&mut chain);
 
     let scheme =
@@ -468,7 +468,7 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
 
     let gw_handle = spawn_gateway_edge_server(GatewayEdgeConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
-        public_base_url: "https://edge.qtn.test".into(),
+        public_base_url: "https://edge.rta.test".into(),
         upstream_validators: vec![dead_port.to_string(), val_handle.local_addr.to_string()],
         acme_upstream: None,
         upstream_timeout: Duration::from_secs(2),
@@ -490,7 +490,7 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
         forward_http_once(&gw, "GET", &acct_path, "", &[], Duration::from_secs(2)).unwrap();
     assert_eq!(st, 200);
     let acct_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(acct_json["liquid_uqtn"], 20 * MICRO_QTN);
+    assert_eq!(acct_json["liquid_urta"], 20 * MICRO_RTA);
     assert_eq!(acct_json["pq_lock"], true);
 
     // 3. Valid Passkey-signed tx submitted via stateless gateway lands in validator mempool.
@@ -500,10 +500,10 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
         alice_acct,
         "alice-pq",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: alice_acct,
             gas_amount: 10,
-            max_burn_uqtn: 15 * mint_rate,
+            max_burn_urta: 15 * mint_rate,
         },
         Some(&alice_fips_sk),
         None,
@@ -645,8 +645,8 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: 50 * MICRO_QTN,
-                add_liquid_uqtn: 50 * MICRO_QTN,
+                add_bond_urta: 50 * MICRO_RTA,
+                add_liquid_urta: 50 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: format!("user-{i}"),
@@ -658,7 +658,7 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
             })
             .unwrap();
     }
-    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = chain.next_block_gas_mint_rate_urta();
     template.set_genesis_state_from_chain(&mut chain);
 
     let mut states = Vec::new();
@@ -686,7 +686,7 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
 
     let gw_handle = spawn_gateway_edge_server(GatewayEdgeConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
-        public_base_url: "https://edge-w4.qtn.test".into(),
+        public_base_url: "https://edge-w4.rta.test".into(),
         upstream_validators: upstream_urls,
         acme_upstream: None,
         upstream_timeout: Duration::from_secs(3),
@@ -701,10 +701,10 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
         user_accts[0],
         "user-0",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: user_accts[0],
             gas_amount: 5,
-            max_burn_uqtn: 10 * mint_rate,
+            max_burn_urta: 10 * mint_rate,
         },
         Some(&fips0),
         None,
@@ -746,10 +746,10 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
         user_accts[1],
         "user-1",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: user_accts[1],
             gas_amount: 5,
-            max_burn_uqtn: 10 * mint_rate,
+            max_burn_urta: 10 * mint_rate,
         },
         Some(&fips1),
         None,
@@ -760,10 +760,10 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
         user_accts[2],
         "user-2",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: user_accts[2],
             gas_amount: 5,
-            max_burn_uqtn: 10 * mint_rate,
+            max_burn_urta: 10 * mint_rate,
         },
         Some(&fips2),
         None,
@@ -941,8 +941,8 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: user_acct,
-            add_bond_uqtn: 50 * MICRO_QTN,
-            add_liquid_uqtn: 50 * MICRO_QTN,
+            add_bond_urta: 50 * MICRO_RTA,
+            add_liquid_urta: 50 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "user".into(),
@@ -953,7 +953,7 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
             pq_lock: true,
         })
         .unwrap();
-    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = chain.next_block_gas_mint_rate_urta();
     template.set_genesis_state_from_chain(&mut chain);
 
     let mut states = Vec::new();
@@ -981,7 +981,7 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
 
     let gw_handle = spawn_gateway_edge_server(GatewayEdgeConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
-        public_base_url: "https://edge-limits.qtn.test".into(),
+        public_base_url: "https://edge-limits.rta.test".into(),
         upstream_validators: upstream_urls,
         acme_upstream: None,
         upstream_timeout: Duration::from_secs(3),
@@ -1029,10 +1029,10 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
         user_acct,
         "user",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: user_acct,
             gas_amount: 5,
-            max_burn_uqtn: 10 * mint_rate,
+            max_burn_urta: 10 * mint_rate,
         },
         Some(&fips_sk),
         None,

@@ -12,6 +12,7 @@ impl Chain {
         staged: &ExecutionOverlay<'_>,
     ) -> Result<Plan, String> {
         let BlockContext {
+            stake_time,
             new_height,
             timestamp_unix_ms,
             ..
@@ -20,19 +21,55 @@ impl Chain {
 
         let mut unbond_reserve: u64 = 0;
         match &tx.payload {
-            SystemPrimitivePayload::RedelegateStake { amount_uqtn, .. }
-            | SystemPrimitivePayload::InitiateL2Unbond { amount_uqtn }
-            | SystemPrimitivePayload::BondL2SignerStake { amount_uqtn }
-            | SystemPrimitivePayload::BondStake { amount_uqtn } => {
-                if *amount_uqtn == 0 {
+            SystemPrimitivePayload::BondStake { amount_urta } => {
+                if *amount_urta == 0 {
                     return Err("bond amount must be > 0".into());
+                }
+            }
+            SystemPrimitivePayload::BondL2SignerStake { amount_urta } => {
+                if *amount_urta == 0 {
+                    return Err("bond amount must be > 0".into());
+                }
+                if staged
+                    .maps
+                    .l2_signers
+                    .get(&tx.sender)
+                    .is_some_and(|r| !r.active)
+                {
+                    return Err(
+                        "L2_SIGNER_JAILED_AFTER_SLASH: jailed L2 signer cannot bond additional L2 stake"
+                            .into(),
+                    );
+                }
+            }
+            SystemPrimitivePayload::InitiateL2Unbond { amount_urta } => {
+                let acct = &staged.maps.accounts[&tx.sender];
+                if *amount_urta == 0 || acct.signer_bond() < *amount_urta {
+                    return Err("invalid L2 unbond amount".into());
+                }
+            }
+            SystemPrimitivePayload::RedelegateStake {
+                validator_account,
+                new_validator_account,
+                amount_urta,
+            } => {
+                if *amount_urta == 0 {
+                    return Err("bond amount must be > 0".into());
+                }
+                if *new_validator_account == *validator_account
+                    || new_validator_account.is_system_reserved()
+                {
+                    return Err("invalid redelegation target".into());
+                }
+                if !staged.maps.accounts.contains_key(new_validator_account) {
+                    return Err("missing new validator".into());
                 }
             }
             SystemPrimitivePayload::DelegateStake {
                 validator_account,
-                amount_uqtn,
+                amount_urta,
             } => {
-                if *amount_uqtn == 0 {
+                if *amount_urta == 0 {
                     return Err("delegation amount must be > 0".into());
                 }
                 if validator_account.is_system_reserved() {
@@ -47,43 +84,38 @@ impl Chain {
             }
             SystemPrimitivePayload::UndelegateStake {
                 validator_account,
-                amount_uqtn,
+                amount_urta,
             } => {
-                let cur = staged
+                let cur = match staged
                     .maps
-                    .delegations
-                    .get(&(tx.sender, *validator_account))
-                    .copied()
-                    .unwrap_or(0);
-                if *amount_uqtn == 0 || (staged.maps.rewards.g0.is_none() && cur < *amount_uqtn) {
+                    .stake
+                    .get(&StakeKey::Delegation(tx.sender, *validator_account))
+                {
+                    Some(StakeRow::Delegation { stake, .. }) => stake
+                        .lots
+                        .iter()
+                        .fold(0u64, |acc, l| acc.saturating_add(l.amount_urta)),
+                    _ => 0,
+                };
+                if *amount_urta == 0 || cur < *amount_urta {
                     return Err(format!(
                         "invalid undelegate amount: requested {}, delegated {}",
-                        amount_uqtn, cur
+                        amount_urta, cur
                     ));
                 }
             }
-            SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
+            SystemPrimitivePayload::InitiateUnbond { amount_urta } => {
                 let acct = &staged.maps.accounts[&tx.sender];
-                if *amount_uqtn == 0 || acct.validator_bond() < *amount_uqtn {
+                if *amount_urta == 0 || acct.validator_bond() < *amount_urta {
                     return Err("invalid unbond amount".into());
                 }
             }
             SystemPrimitivePayload::ClaimStakingRewards => {
-                let mut balance = staged
-                    .maps
-                    .rewards
-                    .pending
-                    .get(&tx.sender)
-                    .copied()
-                    .unwrap_or_default();
-                if let Some(h) = &staged.maps.rewards.g0 {
-                    let acct = &staged.maps.accounts[&tx.sender];
-                    balance = acct
-                        .stake_sheet
-                        .as_ref()
-                        .ok_or("missing G0 sheet")?
-                        .pending(h, acct.is_l2_signer, balance)?;
-                }
+                let acct = &staged.maps.accounts[&tx.sender];
+                let balance = match &acct.stake {
+                    Some(s) => s.pending(&staged.maps.rewards.header)?,
+                    None => StakingRewardBalance::default(),
+                };
                 let pending = balance.total().ok_or("reward total overflow")?;
                 if pending == 0 {
                     return Err("NO_STAKING_REWARDS: nothing to claim".into());
@@ -91,7 +123,8 @@ impl Chain {
             }
             SystemPrimitivePayload::ClaimUnbonded => {
                 let acct = &staged.maps.accounts[&tx.sender];
-                if acct.unbonding_uqtn == 0 {
+                let total_unbonding = acct.unbonding_total();
+                if total_unbonding == 0 {
                     return Err("no unbonding balance to claim".into());
                 }
                 unbond_reserve = Self::handover_reserve(
@@ -110,7 +143,7 @@ impl Chain {
                     timestamp_unix_ms,
                     new_height,
                 );
-                if unbond_reserve == acct.unbonding_uqtn {
+                if unbond_reserve > 0 && unbond_reserve >= total_unbonding {
                     return Err("TKD_HANDOVER_BOND_LOCKED".into());
                 }
                 // `B05`: Keep unbonding stake locked while the account has an unsettled
@@ -128,21 +161,11 @@ impl Chain {
                             .into(),
                     );
                 }
-                if staged.maps.rewards.g0.is_some() {
-                    // Claim only matured source tranches in the transition.
-                } else if self.genesis_unix_ms > 0 {
-                    if timestamp_unix_ms < acct.unbond_unlock_unix_ms {
-                        return Err(format!(
-                            "UNBOND_COOLDOWN_ACTIVE: unlocks at BFT UTC {} ms (current {} ms)",
-                            acct.unbond_unlock_unix_ms, timestamp_unix_ms
-                        ));
-                    }
-                } else if new_height < acct.unbond_unlock_height {
-                    return Err(format!(
-                        "UNBOND_COOLDOWN_ACTIVE: unlocks at block #{} (current #{})",
-                        acct.unbond_unlock_height, new_height
-                    ));
-                }
+                let _ = acct
+                    .stake
+                    .as_ref()
+                    .ok_or("no unbonding balance to claim")?
+                    .preview_claim(stake_time, unbond_reserve)?;
             }
             _ => return Err("invalid staking action".into()),
         }
@@ -157,17 +180,11 @@ impl Chain {
         tx_dirty: &mut DirtyStateTracker,
         plan: Plan,
     ) -> Result<(), String> {
-        let BlockContext {
-            stake_time,
-            new_height,
-            timestamp_unix_ms,
-            ..
-        } = *ctx.block;
-
+        let stake_time = ctx.block.stake_time;
         let Plan { unbond_reserve } = plan;
         match tx.payload {
-            ref action if action.stake_action() && staged.maps.rewards.g0.is_some() => {
-                staged.maps.rewards.g0.as_mut().unwrap().apply(
+            ref action if action.stake_action() => {
+                staged.maps.rewards.header.apply(
                     &mut staged.maps.stake,
                     &mut staged.maps.accounts,
                     tx_dirty,
@@ -177,138 +194,34 @@ impl Chain {
                     unbond_reserve,
                 )?;
             }
-            SystemPrimitivePayload::BondL2SignerStake { .. }
-            | SystemPrimitivePayload::InitiateL2Unbond { .. }
-            | SystemPrimitivePayload::RedelegateStake { .. } => return Err("G0 inactive".into()),
-            SystemPrimitivePayload::BondStake { amount_uqtn } => {
-                let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                acct.liquid_uqtn -= amount_uqtn;
-                acct.locked_bond_uqtn = acct
-                    .locked_bond_uqtn
-                    .checked_add(amount_uqtn)
-                    .ok_or("bond overflow")?;
-            }
-            SystemPrimitivePayload::DelegateStake {
-                validator_account,
-                amount_uqtn,
-            } => {
-                tx_dirty.delegations.insert((tx.sender, validator_account));
-                let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                acct.liquid_uqtn -= amount_uqtn;
-                acct.delegated_uqtn = acct
-                    .delegated_uqtn
-                    .checked_add(amount_uqtn)
-                    .ok_or("delegated overflow")?;
-                let entry = staged
-                    .maps
-                    .delegations
-                    .entry_or_default((tx.sender, validator_account));
-                *entry = entry
-                    .checked_add(amount_uqtn)
-                    .ok_or("validator delegation overflow")?;
-            }
-            SystemPrimitivePayload::UndelegateStake {
-                validator_account,
-                amount_uqtn,
-            } => {
-                tx_dirty.delegations.insert((tx.sender, validator_account));
-                let entry = staged
-                    .maps
-                    .delegations
-                    .get_mut(&(tx.sender, validator_account))
-                    .unwrap();
-                *entry -= amount_uqtn;
-                if *entry == 0 {
-                    staged
-                        .maps
-                        .delegations
-                        .remove(&(tx.sender, validator_account));
-                }
-                let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                acct.delegated_uqtn -= amount_uqtn;
-                acct.unbonding_uqtn = acct
-                    .unbonding_uqtn
-                    .checked_add(amount_uqtn)
-                    .ok_or("unbonding overflow")?;
-                let unlock = new_height
-                    .checked_add(UNBOND_COOLDOWN_BLOCKS)
-                    .ok_or("cooldown overflow")?;
-                let unlock_ms = timestamp_unix_ms
-                    .checked_add(UNBOND_COOLDOWN_MS)
-                    .ok_or("cooldown ms overflow")?;
-                acct.unbond_unlock_height = acct.unbond_unlock_height.max(unlock);
-                acct.unbond_unlock_unix_ms = acct.unbond_unlock_unix_ms.max(unlock_ms);
-            }
-            SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
-                let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                acct.locked_bond_uqtn -= amount_uqtn;
-                acct.unbonding_uqtn = acct
-                    .unbonding_uqtn
-                    .checked_add(amount_uqtn)
-                    .ok_or("unbonding overflow")?;
-                let (cooldown, cooldown_ms) = if acct.is_l2_signer {
-                    (
-                        L2_SIGNER_UNBOND_COOLDOWN_BLOCKS,
-                        L2_SIGNER_UNBOND_COOLDOWN_MS,
-                    )
-                } else {
-                    (UNBOND_COOLDOWN_BLOCKS, UNBOND_COOLDOWN_MS)
-                };
-                let unlock = new_height
-                    .checked_add(cooldown)
-                    .ok_or("cooldown overflow")?;
-                let unlock_ms = timestamp_unix_ms
-                    .checked_add(cooldown_ms)
-                    .ok_or("cooldown ms overflow")?;
-                acct.unbond_unlock_height = acct.unbond_unlock_height.max(unlock);
-                acct.unbond_unlock_unix_ms = acct.unbond_unlock_unix_ms.max(unlock_ms);
-            }
             SystemPrimitivePayload::ClaimStakingRewards => {
-                tx_dirty.staking_rewards.insert(tx.sender);
                 tx_dirty.accounts.insert(self.validator_pool_account);
                 tx_dirty.accounts.insert(self.signer_pool_account);
-                let mut bal = staged
+                let bal = staged
                     .maps
                     .rewards
-                    .pending
-                    .remove(&tx.sender)
-                    .unwrap_or_default();
-                if let Some(h) = staged.maps.rewards.g0.as_mut() {
-                    bal = h.claim(staged.maps.accounts.get_mut(&tx.sender).unwrap(), bal)?;
-                }
+                    .header
+                    .claim(staged.maps.accounts.get_mut(&tx.sender).unwrap())?;
                 let total = bal.total().ok_or("reward total overflow")?;
                 for (pool, amt) in [
-                    (self.validator_pool_account, bal.validator_uqtn),
-                    (self.signer_pool_account, bal.signer_uqtn),
+                    (self.validator_pool_account, bal.validator_urta),
+                    (self.signer_pool_account, bal.signer_urta),
                 ] {
                     let p = staged
                         .maps
                         .accounts
                         .get_mut(&pool)
                         .ok_or("reward pool missing")?;
-                    p.liquid_uqtn = p
-                        .liquid_uqtn
+                    p.liquid_urta = p
+                        .liquid_urta
                         .checked_sub(amt)
                         .ok_or("REWARD_POOL_INSOLVENT: pool balance below pending rewards")?;
                 }
                 let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                acct.liquid_uqtn = acct
-                    .liquid_uqtn
+                acct.liquid_urta = acct
+                    .liquid_urta
                     .checked_add(total)
                     .ok_or("liquid overflow")?;
-            }
-            SystemPrimitivePayload::ClaimUnbonded => {
-                let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                let amt = acct
-                    .unbonding_uqtn
-                    .checked_sub(unbond_reserve)
-                    .ok_or("invalid handover reserve")?;
-                acct.unbonding_uqtn = unbond_reserve;
-                if unbond_reserve == 0 {
-                    acct.unbond_unlock_height = 0;
-                    acct.unbond_unlock_unix_ms = 0;
-                }
-                acct.liquid_uqtn = acct.liquid_uqtn.checked_add(amt).ok_or("liquid overflow")?;
             }
             _ => return Err("invalid staking action".into()),
         }

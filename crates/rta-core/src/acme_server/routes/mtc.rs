@@ -509,7 +509,7 @@ pub(in crate::acme_server) fn by_track(
             };
             let Some(provided_tok) = extract_operator_bearer_token(req) else {
                 let body = serde_json::to_vec_pretty(&json!({
-                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-QTN-Operator-Token"
+                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-RTA-Operator-Token"
                 }))
                 .unwrap();
                 write_http_response(stream, 401, "Unauthorized", "application/json", &[], &body);
@@ -592,7 +592,7 @@ pub(in crate::acme_server) fn by_track(
             };
             let Some(provided_tok) = extract_operator_bearer_token(req) else {
                 let body = serde_json::to_vec_pretty(&json!({
-                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-QTN-Operator-Token"
+                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-RTA-Operator-Token"
                 }))
                 .unwrap();
                 write_http_response(stream, 401, "Unauthorized", "application/json", &[], &body);
@@ -637,7 +637,7 @@ pub(in crate::acme_server) fn by_track(
             };
             let Some(provided_tok) = extract_operator_bearer_token(req) else {
                 let body = serde_json::to_vec_pretty(&json!({
-                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-QTN-Operator-Token"
+                    "error": "OPERATOR_AUTH_REQUIRED: pass Authorization: Bearer <token> or X-RTA-Operator-Token"
                 }))
                 .unwrap();
                 write_http_response(stream, 401, "Unauthorized", "application/json", &[], &body);
@@ -777,7 +777,7 @@ pub(in crate::acme_server) fn by_track(
                         return;
                     };
                     let raw_pem = to_pem("CERTIFICATE", &lm_der);
-                    let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+                    let ca_id = track.ca_id(RTA_DEFAULT_PEN);
                     let (ctype, out_body) = if wants_props {
                         match format_mtc_pem_with_properties(&raw_pem, &ca_id, log_number, Some(lm_no)) {
                             Ok(with_props) => ("application/pem-certificate-chain-with-properties", with_props),
@@ -871,7 +871,7 @@ pub(in crate::acme_server) fn by_track(
                     st.persist_snapshot();
                     raw_pem
                 };
-                let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+                let ca_id = track.ca_id(RTA_DEFAULT_PEN);
                 let (ctype, out_body) = if wants_props {
                     match format_mtc_pem_with_properties(&pem, &ca_id, log_number, None) {
                         Ok(with_props) => ("application/pem-certificate-chain-with-properties", with_props),

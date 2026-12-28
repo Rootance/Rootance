@@ -103,11 +103,6 @@ pub(crate) fn reconcile_governance(
                 {
                     return Err("missing voter".into())
                 }
-                VoteWeightSource::NativeL1MatureStake
-                    if !spec.ns_owner.is_gov() && s.staking_rewards.g0.is_none() =>
-                {
-                    return Err("native electorate without G0".into())
-                }
                 _ => {}
             }
             configs.insert(b.config_instance, (spec, state));
@@ -408,19 +403,8 @@ pub(crate) fn reconcile_governance(
             }
         }
     }
-    let windows = s
-        .staking_rewards
-        .g0
-        .as_ref()
-        .map(|h| h.windows.as_slice())
-        .unwrap_or_default();
+    let windows = s.staking_rewards.header.windows.as_slice();
     for w in windows {
-        if s.g0_cutover
-            .as_ref()
-            .is_some_and(|c| c.mapping.observations.contains(&w.observation))
-        {
-            continue;
-        }
         if w.end_ms > now {
             let p = proposals
                 .get(&w.observation.id)
@@ -483,11 +467,7 @@ pub(crate) fn reconcile_governance(
             return Err("G3 count mismatch".into());
         }
         if p.native && now < p.deadline_ms {
-            let h = s
-                .staking_rewards
-                .g0
-                .as_deref()
-                .ok_or("missing native stake ledger")?;
+            let h = &s.staking_rewards.header;
             let w = windows
                 .iter()
                 .find(|w| w.observation.id == id)
@@ -495,9 +475,6 @@ pub(crate) fn reconcile_governance(
             if p.observation()? != w.observation
                 || w.started_ms != p.start_ms
                 || w.denominator != p.tally.quorum_denominator
-                || s.g0_cutover
-                    .as_ref()
-                    .is_some_and(|c| c.mapping.observations.contains(&w.observation))
             {
                 return Err("wrong native checkpoint coordinates".into());
             }
@@ -633,7 +610,7 @@ fn check_votes(
             }
             VoteRole::Delegator { validator } if p.native => {
                 let slot = proxies.entry(validator).or_default();
-                slot.overridden_delegated_uqtn = sum(slot.overridden_delegated_uqtn, weight)?;
+                slot.overridden_delegated_urta = sum(slot.overridden_delegated_urta, weight)?;
                 if let Some(c) = choice {
                     tally.credit(c, weight)?;
                 }
@@ -680,7 +657,7 @@ fn check_votes(
             };
             slot.vote(&mut scratch, VoteChoice::Abstain, 0, w)?;
             if let Some(c) = choice {
-                tally.credit(c, slot.effective_counted_uqtn)?;
+                tally.credit(c, slot.effective_counted_urta)?;
             }
         } else {
             slot.vote(

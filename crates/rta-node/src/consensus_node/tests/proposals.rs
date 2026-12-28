@@ -22,8 +22,8 @@ fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: user,
-            add_bond_uqtn: MICRO_QTN,
-            add_liquid_uqtn: 10 * MICRO_QTN,
+            add_bond_urta: MICRO_RTA,
+            add_liquid_urta: 10 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "user-0".into(),
@@ -40,10 +40,10 @@ fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
         user,
         "user-0",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: user,
             gas_amount: 1,
-            max_burn_uqtn: MICRO_QTN,
+            max_burn_urta: MICRO_RTA,
         },
         Some(&fips),
         None,
@@ -59,7 +59,7 @@ fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
     assert!(micro_batch_tx_admissible(&auth, &tx));
     assert!(!micro_batch_tx_admissible(&auth, &forged));
 
-    chain.accounts.get_mut(&user).unwrap().locked_bond_uqtn = 0;
+    chain.accounts.get_mut(&user).unwrap().stake = None;
     let cold = chain.accounts[&user].clone();
     chain.enable_paged_row_cache(0, true, false);
     let auth = ChainAuthSnapshot::from_chain(&chain);
@@ -133,8 +133,8 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
             genesis_chain
                 .apply_system_op(SystemOp::RegisterAccount {
                     account: val_accts[pk],
-                    add_bond_uqtn: 1_000 * MICRO_QTN,
-                    add_liquid_uqtn: 50 * MICRO_QTN,
+                    add_bond_urta: 1_000 * MICRO_RTA,
+                    add_liquid_urta: 50 * MICRO_RTA,
                     credential: PasskeyCredential {
                         webauthn_rp_id_sha256: None,
                         cred_id: format!("val-{i}"),
@@ -153,8 +153,8 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
         genesis_chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: alice_acct,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: 50 * MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: 50 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "alice-pq".into(),
@@ -166,7 +166,7 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
             })
             .unwrap();
         template.set_genesis_state_from_chain(&mut genesis_chain);
-        let mint_rate = genesis_chain.next_block_gas_mint_rate_uqtn();
+        let mint_rate = genesis_chain.next_block_gas_mint_rate_urta();
 
         // Boot simulated authenticated P2P network across all 4 validators.
         let (sim_net, oracle) = SimNetwork::new_with_peers(
@@ -201,17 +201,17 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
         let mut states = Vec::new();
         let mut waiters = Vec::new();
 
-        // Prepare a real ML-DSA-65 Passkey tx for Alice (BurnQtnForGas).
+        // Prepare a real ML-DSA-65 Passkey tx for Alice (BurnRtaForGas).
         let alice_fips_sk =
             fips204::ml_dsa_65::PrivateKey::try_from_bytes(*alice_sk.raw_sk_bytes()).unwrap();
         let alice_tx = sign_passkey_tx(
             alice_acct,
             "alice-pq",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: alice_acct,
                 gas_amount: 25,
-                max_burn_uqtn: 30 * mint_rate,
+                max_burn_urta: 30 * mint_rate,
             },
             Some(&alice_fips_sk),
             None,
@@ -264,7 +264,7 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
             }
         }
 
-        // Alice's BurnQtnForGas tx landed and every validator's QMDB/MMR committed!
+        // Alice's BurnRtaForGas tx landed and every validator's QMDB/MMR committed!
         for i in 0..n {
             let st = states[i].lock().unwrap();
             let snap = st.canonical_snapshot();
@@ -302,8 +302,8 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
     genesis_chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: alice,
-            add_bond_uqtn: 100 * MICRO_QTN,
-            add_liquid_uqtn: 50 * MICRO_QTN,
+            add_bond_urta: 100 * MICRO_RTA,
+            add_liquid_urta: 50 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "alice-pq".into(),
@@ -315,7 +315,7 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
         })
         .unwrap();
     template.set_genesis_state_from_chain(&mut genesis_chain);
-    let mint_rate = genesis_chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = genesis_chain.next_block_gas_mint_rate_urta();
     let genesis_digest = template.genesis_digest();
 
     // Two txs sharing nonce 1: only one can ever land, the other must leave the mempool.
@@ -326,10 +326,10 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
             alice,
             "alice-pq",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: alice,
                 gas_amount,
-                max_burn_uqtn: 30 * mint_rate,
+                max_burn_urta: 30 * mint_rate,
             },
             Some(&alice_fips_sk),
             None,
@@ -394,8 +394,8 @@ fn idle_leader_wakes_and_rejects_stale_empty_prebuild() {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: sender,
-                add_bond_uqtn: 10 * MICRO_QTN,
-                add_liquid_uqtn: MICRO_QTN,
+                add_bond_urta: 10 * MICRO_RTA,
+                add_liquid_urta: MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "idle".into(),
@@ -471,10 +471,10 @@ fn idle_leader_wakes_and_rejects_stale_empty_prebuild() {
             sender,
             "idle",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: sender,
                 gas_amount: 5,
-                max_burn_uqtn: MICRO_QTN,
+                max_burn_urta: MICRO_RTA,
             },
             Some(&sk),
             None,
@@ -541,7 +541,7 @@ fn micro_batch_rejects_unbound_or_malformed_seed_announcements() {
     assert!(!accepts(&batch(&[valid.clone(), valid])));
     assert!(!accepts(&batch(&[SystemOp::SlashValidator {
         account,
-        slash_uqtn: 1
+        slash_urta: 1
     }])));
     assert!(!accepts(&batch(&[seed(
         template.validator_accounts[other],
@@ -579,8 +579,8 @@ fn compact_beacon_seed_batch_is_small_and_reconstructs_exact_witness() {
         genesis
             .apply_system_op(SystemOp::RegisterAccount {
                 account,
-                add_bond_uqtn: 100 * MICRO_QTN,
-                add_liquid_uqtn: MICRO_QTN,
+                add_bond_urta: 100 * MICRO_RTA,
+                add_liquid_urta: MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "proposer".into(),
@@ -844,8 +844,8 @@ fn forged_stale_nonce_rejected_and_primary_sticky_tx_to_batch_resists_withholdin
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: user,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 10 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 10 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "u-0".into(),
@@ -863,10 +863,10 @@ fn forged_stale_nonce_rejected_and_primary_sticky_tx_to_batch_resists_withholdin
         user,
         "u-0",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: user,
             gas_amount: 1,
-            max_burn_uqtn: MICRO_QTN,
+            max_burn_urta: MICRO_RTA,
         },
         Some(&fips),
         None,
@@ -1217,8 +1217,8 @@ fn cached_tx_auth_rejects_a_replaced_witness_signature() {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: user,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 10 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 10 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "u-0".into(),
@@ -1236,10 +1236,10 @@ fn cached_tx_auth_rejects_a_replaced_witness_signature() {
         user,
         "u-0",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: user,
             gas_amount: 1,
-            max_burn_uqtn: MICRO_QTN,
+            max_burn_urta: MICRO_RTA,
         },
         Some(&fips),
         None,
@@ -1285,13 +1285,13 @@ fn cached_tx_auth_rejects_a_replaced_witness_signature() {
     let mut other = ConsensusState::new(template.clone(), schemes[1].clone());
     assert_eq!(filtered(&mut other, tx.clone()), 1);
     let mut edited = tx.clone();
-    if let SystemPrimitivePayload::BurnQtnForGas { gas_amount, .. } = &mut edited.payload {
+    if let SystemPrimitivePayload::BurnRtaForGas { gas_amount, .. } = &mut edited.payload {
         *gas_amount += 1;
     }
     assert_eq!(filtered(&mut other, edited), 0);
     // A different snapshot can have the same key epoch but a different credential.
     {
-        let mut account = other.canonical_chain.accounts.get_mut(&user).unwrap();
+        let account = other.canonical_chain.accounts.get_mut(&user).unwrap();
         account.credentials.get_mut("u-0").unwrap().public_key_bytes =
             ctx.leader.as_array().to_vec().into();
     }

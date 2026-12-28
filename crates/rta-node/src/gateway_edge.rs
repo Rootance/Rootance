@@ -286,22 +286,31 @@ impl UpstreamKeepAlivePool {
 }
 
 fn upstream_response_body_limit(method: &str, path: &str) -> usize {
+    let route = path.split('?').next().unwrap_or(path);
     if method == "GET"
-        && (path.starts_with("/rpc/threshold/")
-            || path.starts_with("/rpc/block/")
-            || path.starts_with("/rpc/randomness/")
-            || path.starts_with("/rpc/timelock/")
-            || path.starts_with("/rpc/tsa/")
-            || path.starts_with("/rpc/validators")
-            || path.starts_with("/rpc/tlog/")
-            || path.starts_with("/rpc/tx/")
-            || path.starts_with("/rpc/app/")
-            || path.starts_with("/rpc/state/proof/")
-            || path.starts_with("/rpc/mtc/")
-            || path.starts_with("/mtc/")
-            || path.starts_with("/pki/tkd/keys")
-            || path.starts_with("/rpc/tkd/keys")
-            || path.ends_with("/proof"))
+        && (route.starts_with("/rpc/threshold/")
+            || route.starts_with("/rpc/block/")
+            || route.starts_with("/chain/block/")
+            || route.starts_with("/rpc/randomness/")
+            || route.starts_with("/chain/randomness/")
+            || route.starts_with("/rpc/timelock/")
+            || route.starts_with("/chain/timelock/")
+            || route.starts_with("/rpc/tsa/")
+            || route.starts_with("/rpc/validators")
+            || route.starts_with("/chain/validators")
+            || route.starts_with("/rpc/tlog/")
+            || route.starts_with("/chain/tlog/")
+            || route.starts_with("/rpc/tx/")
+            || route.starts_with("/chain/tx/")
+            || route.starts_with("/rpc/app/")
+            || route.starts_with("/chain/app/")
+            || route.starts_with("/rpc/state/proof/")
+            || route.starts_with("/chain/state/proof/")
+            || route.starts_with("/rpc/mtc/")
+            || route.starts_with("/mtc/")
+            || route.starts_with("/pki/tkd/keys")
+            || route.starts_with("/rpc/tkd/keys")
+            || route.ends_with("/proof"))
     {
         16 * 1024 * 1024
     } else {
@@ -655,28 +664,7 @@ fn forward_http_once_with_headers_and_accept(
     let mut chunk = [0u8; 4096];
     // Proof bundles include a hex-encoded full proposal, finalization and
     // both raw and typed encodings of the Current inclusion proof.
-    let limit = if method == "GET"
-        && (path.starts_with("/rpc/threshold/")
-            || path.starts_with("/rpc/block/")
-            || path.starts_with("/rpc/randomness/")
-            || path.starts_with("/rpc/timelock/")
-            || path.starts_with("/rpc/tsa/")
-            || path.starts_with("/rpc/validators")
-            || path.starts_with("/rpc/tlog/")
-            || path.starts_with("/rpc/tx/")
-            || path.starts_with("/rpc/app/")
-            || path.starts_with("/rpc/state/proof/")
-            || path.starts_with("/chain/state/proof/")
-            || path.starts_with("/rpc/mtc/")
-            || path.starts_with("/mtc/")
-            || path.starts_with("/pki/tkd/keys")
-            || path.starts_with("/rpc/tkd/keys")
-            || path.ends_with("/proof"))
-    {
-        16 * 1024 * 1024
-    } else {
-        MAX_RPC_BODY_BYTES
-    } + 16 * 1024;
+    let limit = upstream_response_body_limit(method, path) + 16 * 1024;
     loop {
         match conn.read(&mut chunk) {
             Ok(0) => break,

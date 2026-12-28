@@ -326,7 +326,7 @@ pub fn generate_masked_perturbation_pool_parallel(
             .map(|offset| {
                 let slot_id = start_slot_id + offset as u64;
                 let mut h = Sha3Hasher::new();
-                h.update(b"QTN-TKD-PAR-PERTURB-SLOT-V1|");
+                h.update(b"RTA-TKD-PAR-PERTURB-SLOT-V1|");
                 h.update(seed_ref);
                 h.update(epoch.to_be_bytes());
                 h.update(slot_id.to_be_bytes());

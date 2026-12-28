@@ -62,7 +62,7 @@ fn verified_anchor_cache() -> &'static Mutex<VecDeque<VerifiedAnchorCacheEntry>>
 
 fn compute_trust_fingerprint(chain_id: &str, trust: &SimplexVerifierTrust<'_>) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"QTN-SDK-TRUST-FP-V1|");
+    h.update(b"RTA-SDK-TRUST-FP-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update([u8::from(trust.allow_unpinned)]);
@@ -656,7 +656,7 @@ mod tests {
         lms.insert(
             3,
             TrustedLandmarkAnchor {
-                chain_id: "qtn-test".into(),
+                chain_id: "rta-test".into(),
                 landmark_id: 3,
                 tree_size: 64,
                 post_header_log_root: ByteArray::new([0x22; 32]),
@@ -666,7 +666,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client = LocalClient {
             addr,
-            chain_id: "qtn-test",
+            chain_id: "rta-test",
             trust: SimplexVerifierTrust {
                 cached_validator_pks: Some(&dummy_pks),
                 trusted_landmarks: Some(&lms),
@@ -796,7 +796,7 @@ mod tests {
         lms.insert(
             3,
             TrustedLandmarkAnchor {
-                chain_id: "qtn-test".into(),
+                chain_id: "rta-test".into(),
                 landmark_id: 3,
                 tree_size: 64,
                 post_header_log_root: ByteArray::new([0x22; 32]),
@@ -806,7 +806,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client = LocalClient {
             addr,
-            chain_id: "qtn-test",
+            chain_id: "rta-test",
             trust: SimplexVerifierTrust {
                 cached_validator_pks: Some(&dummy_pks),
                 trusted_landmarks: Some(&lms),

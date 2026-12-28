@@ -8,23 +8,23 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
     chain.last_block_timestamp_ms = genesis_ms;
 
     let (val1, _, val1_sk) =
-        register_pq_account(&mut chain, &mut rng, "val1", 500 * MICRO_QTN, 20 * MICRO_QTN);
-    chain.pending_system_ops.clear();
+        register_pq_account(&mut chain, &mut rng, "val1", 500 * MICRO_RTA, 20 * MICRO_RTA);
+    chain.clear_genesis_system_ops();
 
     let val1_seed = derive_validator_randao_master_seed(&[0xA1; 32]);
     let (r0, _) = derive_randao_step(&val1_seed, &chain.chain_id, val1, 0);
     let c0 = compute_randao_commit(&chain.chain_id, val1, 0, &r0);
-    chain.accounts.get_mut(&val1).unwrap().randao_commit = ByteArray::new(c0);
+    chain.accounts.get_mut(&val1).unwrap().set_randao_commit(c0);
 
-    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = chain.next_block_gas_mint_rate_urta();
     let burn_tx = sign_passkey_tx(
         val1,
         "val1",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: val1,
             gas_amount: 40,
-            max_burn_uqtn: 50 * mint_rate,
+            max_burn_urta: 50 * mint_rate,
         },
         Some(&val1_sk),
         None,
@@ -63,7 +63,7 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
     //    total emission across all 5 blocks equals ONE single 2-second slot!
     let mut burst_blocks = Vec::new();
     for i in 0..5u64 {
-        let nonce = chain.accounts[&val1].randao_nonce;
+        let nonce = chain.accounts[&val1].randao_nonce();
         let (rk, ck_next) = derive_randao_step(&val1_seed, &chain.chain_id, val1, nonce);
         let txs = if i == 0 {
             vec![burn_tx.clone()]
@@ -84,14 +84,14 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
             .unwrap();
         if i == 0 {
             assert_eq!(blk.emission_slots, 1);
-            assert!(blk.pos_seal.base_emission_uqtn > 0);
+            assert!(blk.pos_seal.base_emission_urta > 0);
         } else {
             assert_eq!(
                 blk.emission_slots, 0,
                 "same-slot burst block #{} must emit 0 slots",
                 blk.height
             );
-            assert_eq!(blk.pos_seal.base_emission_uqtn, 0);
+            assert_eq!(blk.pos_seal.base_emission_urta, 0);
         }
         assert_eq!(blk.block_entropy, chain.fast_beacon);
         burst_blocks.push(blk);
@@ -113,7 +113,7 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
     tampered.pos_seal.randao_reveal[0] ^= 0x80;
     assert_ne!(tampered.recompute_state_root(), tampered.block_state_root);
 
-    // 3. Physical wall-clock unbonding cooldown (`unbond_unlock_unix_ms`):
+    // 3. Physical wall-clock unbonding cooldown (`unlock_unix_ms`):
     let unbond_ts = genesis_ms + 4_000;
     let (rk5, ck6) = derive_randao_step(&val1_seed, &chain.chain_id, val1, 5);
     let unbond_tx = sign_passkey_tx(
@@ -121,7 +121,7 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
         "val1",
         2,
         SystemPrimitivePayload::InitiateUnbond {
-            amount_uqtn: 100 * MICRO_QTN,
+            amount_urta: 100 * MICRO_RTA,
         },
         Some(&val1_sk),
         None,
@@ -139,7 +139,12 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
         )
         .unwrap();
     assert_eq!(
-        chain.accounts[&val1].unbond_unlock_unix_ms,
+        chain.accounts[&val1]
+            .stake
+            .as_ref()
+            .unwrap()
+            .unbonding[0]
+            .unlock_unix_ms,
         unbond_ts + UNBOND_COOLDOWN_MS
     );
 
@@ -169,7 +174,7 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
         "got: {early_err}"
     );
 
-    let liq_before = chain.accounts[&val1].liquid_uqtn;
+    let liq_before = chain.accounts[&val1].liquid_urta;
     let blk_unlocked = chain
         .execute_simplex_block_with_randao(
             val1,
@@ -184,8 +189,8 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
         .unwrap();
     assert_eq!(blk_unlocked.height, 7);
     assert_eq!(
-        chain.accounts[&val1].liquid_uqtn,
-        liq_before + 100 * MICRO_QTN
+        chain.accounts[&val1].liquid_urta,
+        liq_before + 100 * MICRO_RTA
     );
 
     // 4. Unbiased Fisher-Yates dACME attestor subset selection determinism & uniqueness:
@@ -230,17 +235,17 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     chain.genesis_unix_ms = genesis_ms;
     chain.last_block_timestamp_ms = genesis_ms;
     let (alice, _, alice_sk) =
-        register_pq_account(&mut chain, &mut rng, "alice", 500 * MICRO_QTN, 200 * MICRO_QTN);
-    chain.pending_system_ops.clear();
-    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+        register_pq_account(&mut chain, &mut rng, "alice", 500 * MICRO_RTA, 200 * MICRO_RTA);
+    chain.clear_genesis_system_ops();
+    let mint_rate = chain.next_block_gas_mint_rate_urta();
     let burn_tx = sign_passkey_tx(
         alice,
         "alice",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: alice,
             gas_amount: 50,
-            max_burn_uqtn: 60 * mint_rate,
+            max_burn_urta: 60 * mint_rate,
         },
         Some(&alice_sk),
         None,
@@ -323,7 +328,7 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     )
     .unwrap();
     let mut forged = blk_standalone.clone();
-    forged.pos_seal.base_emission_uqtn += 1;
+    forged.pos_seal.base_emission_urta += 1;
     assert!(verify_finalized_block_with_clock(
         &forged,
         Some(&blk2),
@@ -381,18 +386,18 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
         settled_strong_beacon: None,
     };
     let hdr_digest = simplex_hdr.simplex_digest();
-    let mut fin_ns = rta_core::committee::QTN_SIMPLEX_BASE_NAMESPACE.to_vec();
+    let mut fin_ns = rta_core::committee::RTA_SIMPLEX_BASE_NAMESPACE.to_vec();
     fin_ns.extend_from_slice(b"_FINALIZE");
     let mut fin_msg = Vec::new();
     fin_msg.push(0u8); // epoch = 0
     fin_msg.push(1u8); // view = 1
     fin_msg.push(0u8); // parent_view = 0
     fin_msg.extend_from_slice(&hdr_digest);
-    let fin_payload = rta_core::committee::qtn_mldsa65_namespaced_payload(&fin_ns, &fin_msg);
+    let fin_payload = rta_core::committee::rta_mldsa65_namespaced_payload(&fin_ns, &fin_msg);
     let mut signatures = Vec::new();
     for (idx, (_, sk)) in vals.iter().take(3).enumerate() {
         let sig = sk
-            .try_sign(&fin_payload, rta_core::committee::QTN_COMMONWARE_MLDSA65_CTX)
+            .try_sign(&fin_payload, rta_core::committee::RTA_COMMONWARE_MLDSA65_CTX)
             .unwrap();
         signatures.push((idx as u16, ByteBuf::from(sig.to_vec())));
     }
@@ -466,13 +471,13 @@ fn gateway_burn_tracks_wall_slots_across_bursts_and_idle_days() {
     use rta_core::chain_kernel::{EPOCH_BLOCKS, GAS_RATE_WINDOW_BLOCKS};
     let (mut chain, mut rng) = build_headless_test_chain(0xDEC7);
     let (payer, _, _) =
-        register_pq_account(&mut chain, &mut rng, "burn", 50 * MICRO_QTN, 10 * MICRO_QTN);
+        register_pq_account(&mut chain, &mut rng, "burn", 50 * MICRO_RTA, 10 * MICRO_RTA);
     chain.genesis_unix_ms = 1_750_000_000_000;
     let burn = SystemOp::MintGasByBurn {
         payer,
         recipient: payer,
         gas_amount: 2,
-        max_burn_uqtn: MICRO_QTN,
+        max_burn_urta: MICRO_RTA,
     };
     chain.height = EPOCH_BLOCKS;
     chain.last_block_timestamp_ms = chain.genesis_unix_ms + 250;

@@ -55,7 +55,7 @@ flowchart LR
 
 - **自适应双节拍出块**：当交易池有业务请求排队时，Simplex 自动切入 **`250 ms` 突发节拍**（`MIN_BURST_PACE_MS`）实现亚秒级确认；网络空闲时维持 **`2,000 ms` 稳态心跳**（`TARGET_SIMPLEX_PACE_MS`），确保时间锁与链上时钟即使在零用户交易时也平稳前进。
 - **物理墙钟槽解耦**：协议时间窗口、委员会退出冷却期限以及 `StrongBeacon` 收集周期均按**流逝的 2 秒物理墙钟槽**推进，而非原始区块高度。同一 2 秒窗口内连续打出的 4 个 `250 ms` 快块，只有第 1 块推进 `1` 个槽位，其余 3 块的槽差均为 **`0`**——既享受极速吞吐，又不压缩任何安全窗口。
-- **物理毫秒级解押冷却（`unbond_unlock_unix_ms`）**：L1 验证/委托的 **14 天**（`1,209,600,000 ms`）与 L2 门限签名者的 **28 天**（`2,419,200,000 ms`）解押锁定期严格按链上 BFT 物理毫秒时间戳执行，快块刷高度无法缩短一秒钟安全期。
+- **物理毫秒级解押冷却（`unlock_unix_ms`）**：各分源解押冷却批次严格按链上 BFT 物理毫秒时间戳执行 **14 天**（L1 验证/委托，`1,209,600,000 ms`）与 **28 天**（L2 门限签名者，`2,419,200,000 ms`）锁定期，快块刷高度无法缩短一秒钟安全期。
 - [分源质押](verifiable-records-reference.zh-CN.md#分源质押)分来源记录解锁时间。仅无时钟测试快照使用高度。双重身份账户可领取已到期的 L1 份额，L2 继续冷却。成熟权重使用的 UTC 日不会使解锁时间提前。信标资格和罚没使用 L1 质押。
 - [团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)按区块时间戳判断投票、否决和执行。投票在截止时刻结束，解锁时可执行，执行窗不含结束时刻。原生快照使用提案提交时的 UTC 日和块内最终接受序号。
 - [协议治理](verifiable-records-reference.zh-CN.md#协议治理)只允许在空闲轮次修改信标名录和窗口。升级计划同时检查承诺的高度和 BFT 时间戳。连续快速出块无法缩短准备期。
@@ -106,7 +106,7 @@ sequenceDiagram
 传统 `RANDAO` 要求验证节点预先在硬盘上算好一百万层倒序哈希链——一旦服务器换盘或主备切换弄丢进度，节点就会因交不出上一层哈希而卡死。
 
 Rootance 改用**无状态种子前向单步承诺（Stateless-Seed Forward Commitment）**：
-- 验证节点在本地无需维护任何易损哈希表，第 $k$ 次出块时直接由主种子微秒级即时算出当轮揭示值 $r_k = \text{SHA3-256}(\text{"QTN-RANDAO-SECRET-V1|"} \parallel \text{seed} \parallel \text{chain\_id} \parallel \text{acct} \parallel k)$ 与下一轮承诺 $C_{k+1} = \text{SHA3-256}(\text{"QTN-RANDAO-COMMIT-V1|"} \parallel \dots \parallel r_{k+1})$。
+- 验证节点在本地无需维护任何易损哈希表，第 $k$ 次出块时直接由主种子微秒级即时算出当轮揭示值 $r_k = \text{SHA3-256}(\text{"RTA-RANDAO-SECRET-V1|"} \parallel \text{seed} \parallel \text{chain\_id} \parallel \text{acct} \parallel k)$ 与下一轮承诺 $C_{k+1} = \text{SHA3-256}(\text{"RTA-RANDAO-COMMIT-V1|"} \parallel \dots \parallel r_{k+1})$。
 - 链上状态机核对 $\text{SHA3-256}(\dots \parallel k \parallel r_k) == \text{AccountState.randao\_commit}$（漏交或错交哪怕 1 比特均触发 `INVALID_RANDAO_REVEAL` 拒块），随后推进 `randao_nonce = k + 1`，并将 $r_k$ 与**父状态**中的 `latest_strong_beacon` 混合生成当块 `fast_beacon`（即 `block.block_entropy`；若本块结算了新轮次强信标，新强信标自下一块进入 `fast_beacon`）。
 
 ### 3.2 冻结种子集合与一次性门限揭示
@@ -123,8 +123,8 @@ Rootance 改用**无状态种子前向单步承诺（Stateless-Seed Forward Comm
 
 - 任何外部程序可通过 `GET /chain/randomness/latest`、`GET /chain/randomness/{height}` 或 `GET /chain/randomness/round/{round}` 拉取附带轻客户端证明的随机信标载荷（返回同构 JSON 或 CBOR `BeaconProofEnvelope` 信封——涵盖带已认证摘要/窗口字段的单机默克尔证明，以及多机三层 Simplex `Landmark`、`Stark` 与 `Mldsa65` 终局证明）。
 - 按业务场景选用独立随机派生函数：
-  - 针对块头/最新查询调用 `derive_onchain_randomness`（域标签 `"QTN-RANDOM-TAPE-V1|"`，绑定 `(chain_id, height, fast_beacon, latest_strong_beacon, app_domain, app_context)`）；
-  - 针对按轮次查询调用 `derive_strong_beacon_round_randomness`（域标签 `"QTN-STRONG-BEACON-DERIVE-V1|"`，绑定 `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)`，保证同一业务输入不随查询时刻变化，且拒绝从 `weak == true` 轮次派生）。
+  - 针对块头/最新查询调用 `derive_onchain_randomness`（域标签 `"RTA-RANDOM-TAPE-V1|"`，绑定 `(chain_id, height, fast_beacon, latest_strong_beacon, app_domain, app_context)`）；
+  - 针对按轮次查询调用 `derive_strong_beacon_round_randomness`（域标签 `"RTA-STRONG-BEACON-DERIVE-V1|"`，绑定 `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)`，保证同一业务输入不随查询时刻变化，且拒绝从 `weak == true` 轮次派生）。
 - 在 Rootance 内部，**X.509 证书 126-bit 序列号**、**`dACME` 多视角域名核验节点无偏 Fisher-Yates 抽样**与**委员会换届自检挑战值**已全部接入该信标。
 
 dACME 的见证池共有 `n` 个节点，抽样数量为 `min(n, max(13, bft_quorum(n) + 4))`。若只抽取部分节点，同一域名的所有见证必须签署相同的 `issued_at_height`。每 32 个高度保存一个检查点。验证者按签发高度所在区间的信标和候选节点编号重算抽样，覆盖完整的 14,400 块有效期。扩容后仍使用当前公钥和当前完整见证池的法定人数。13 人和 14 人池均使用全集，法定人数分别为 9 和 10。
@@ -195,7 +195,7 @@ curl -s http://127.0.0.1:18880/pki/tkd/mpk -o /tmp/mpk.json
 UNLOCK_UTC=$(($(date +%s) + 3))
 ./target/ci/rta-cli tkd timelock-encrypt \
   --mpk /tmp/mpk.json \
-  --chain-id qtn-sovereign-devnet-5 \
+  --chain-id rta-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "将在 UTC $UNLOCK_UTC 准时自动解禁的后量子机密！" \
   --out /tmp/sealed.ct.json

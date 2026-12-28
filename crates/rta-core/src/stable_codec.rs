@@ -195,7 +195,7 @@ pub struct PasskeyCredentialRepr {
     #[cbor(key = 1)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cred_id: Option<String>,
-    /// Signed COSE algorithm ID, including the QTN-private hybrid value -65570.
+    /// Signed COSE algorithm ID, including the RTA-private hybrid value -65570.
     #[cbor(key = 2)]
     pub alg: i32,
     #[cbor(key = 3)]
@@ -250,62 +250,35 @@ pub struct AccountStateRepr {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub tx_nonce: u64,
     #[cbor(key = 6)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub locked_bond_uqtn: u64,
-    #[cbor(key = 7)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub delegated_uqtn: u64,
-    #[cbor(key = 8)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub unbonding_uqtn: u64,
-    #[cbor(key = 9)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub unbond_unlock_height: u64,
-    #[cbor(key = 10)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub liquid_uqtn: u64,
-    #[cbor(key = 11)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub minted_gas: u64,
-    #[cbor(key = 12)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub received_gas: u64,
-    #[cbor(key = 13)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_account: Option<AccountId>,
-    #[cbor(key = 14)]
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub is_l2_signer: bool,
-    #[cbor(key = 24)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub randao_nonce: u64,
-    #[cbor(key = 25)]
-    #[serde(default, skip_serializing_if = "is_zero_bytes32")]
-    pub randao_commit: Bytes32,
-    #[cbor(key = 26)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub unbond_unlock_unix_ms: u64,
-    #[cbor(key = 27)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub locked_storage_gas: u64,
-    #[cbor(key = 28)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_policy_ref: Option<crate::records::GuardianPolicyRef>,
-    #[cbor(key = 29)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_recovery: Option<Box<crate::records::PendingAccountRecovery>>,
-    #[cbor(key = 30)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub recovery_frozen_until_unix_ms: u64,
-    #[cbor(key = 31)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stake_sheet: Option<Box<crate::stake::StakeSheet>>,
-    #[cbor(key = 32)]
-    #[serde(default, skip_serializing_if = "crate::records::zero")]
-    pub locked_governance_gas: u64,
-    #[cbor(key = 33)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_pq_auth_anchor: Option<crate::records::InlinePqAuthAnchor>,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub liquid_urta: u64,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub minted_gas: u64,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub received_gas: u64,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub locked_storage_gas: u64,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub locked_governance_gas: u64,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stake: Option<Box<crate::stake::AccountStakeState>>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vesting: Option<Box<crate::stake::VestingSchedule>>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Box<crate::records::AccountRecoveryState>>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_consensus: Option<Box<crate::chain_kernel::ValidatorConsensusState>>,
 }
 
 impl AccountStateRepr {
@@ -320,25 +293,16 @@ impl AccountStateRepr {
             pq_lock: acct.pq_lock,
             key_epoch: acct.key_epoch,
             tx_nonce: acct.tx_nonce,
-            locked_bond_uqtn: acct.locked_bond_uqtn,
-            delegated_uqtn: acct.delegated_uqtn,
-            unbonding_uqtn: acct.unbonding_uqtn,
-            unbond_unlock_height: acct.unbond_unlock_height,
-            liquid_uqtn: acct.liquid_uqtn,
+            inline_pq_auth_anchor: acct.inline_pq_auth_anchor.clone(),
+            liquid_urta: acct.liquid_urta,
             minted_gas: acct.minted_gas,
             received_gas: acct.received_gas,
-            guardian_account: acct.guardian_account,
-            guardian_policy_ref: acct.guardian_policy_ref,
-            pending_recovery: acct.pending_recovery.clone(),
-            recovery_frozen_until_unix_ms: acct.recovery_frozen_until_unix_ms,
-            is_l2_signer: acct.is_l2_signer,
-            randao_nonce: acct.randao_nonce,
-            randao_commit: acct.randao_commit,
-            unbond_unlock_unix_ms: acct.unbond_unlock_unix_ms,
-            stake_sheet: acct.stake_sheet.clone(),
-            locked_governance_gas: acct.locked_governance_gas,
             locked_storage_gas: acct.locked_storage_gas,
-            inline_pq_auth_anchor: acct.inline_pq_auth_anchor.clone(),
+            locked_governance_gas: acct.locked_governance_gas,
+            stake: acct.stake.clone(),
+            vesting: acct.vesting.clone(),
+            recovery: acct.recovery.clone(),
+            validator_consensus: acct.validator_consensus.clone(),
         }
     }
 
@@ -348,34 +312,39 @@ impl AccountStateRepr {
             let cred = repr.into_credential(cid.clone())?;
             credentials.insert(cid, cred);
         }
-        let account = AccountState {
+        if self.stake.as_ref().is_some_and(|s| s.is_collapsible()) {
+            return Err("non-canonical collapsible AccountStakeState in CBOR".into());
+        }
+        if self.recovery.as_ref().is_some_and(|r| r.is_empty()) {
+            return Err("non-canonical empty AccountRecoveryState in CBOR".into());
+        }
+        if self
+            .validator_consensus
+            .as_ref()
+            .is_some_and(|v| v.is_empty())
+        {
+            return Err("non-canonical empty ValidatorConsensusState in CBOR".into());
+        }
+        if let Some(v) = &self.vesting {
+            v.validate()?;
+        }
+        Ok(AccountState {
             account_id: self.account_id.unwrap_or(key_account_id),
             credentials,
             pq_lock: self.pq_lock,
             key_epoch: self.key_epoch,
             tx_nonce: self.tx_nonce,
-            locked_bond_uqtn: self.locked_bond_uqtn,
-            delegated_uqtn: self.delegated_uqtn,
-            unbonding_uqtn: self.unbonding_uqtn,
-            unbond_unlock_height: self.unbond_unlock_height,
-            liquid_uqtn: self.liquid_uqtn,
+            inline_pq_auth_anchor: self.inline_pq_auth_anchor,
+            liquid_urta: self.liquid_urta,
             minted_gas: self.minted_gas,
             received_gas: self.received_gas,
-            guardian_account: self.guardian_account,
-            guardian_policy_ref: self.guardian_policy_ref,
-            pending_recovery: self.pending_recovery.clone(),
-            recovery_frozen_until_unix_ms: self.recovery_frozen_until_unix_ms,
-            is_l2_signer: self.is_l2_signer,
-            randao_nonce: self.randao_nonce,
-            randao_commit: self.randao_commit,
-            unbond_unlock_unix_ms: self.unbond_unlock_unix_ms,
-            stake_sheet: self.stake_sheet,
-            locked_governance_gas: self.locked_governance_gas,
             locked_storage_gas: self.locked_storage_gas,
-            inline_pq_auth_anchor: self.inline_pq_auth_anchor,
-        };
-        account.check_projection()?;
-        Ok(account)
+            locked_governance_gas: self.locked_governance_gas,
+            stake: self.stake,
+            vesting: self.vesting,
+            recovery: self.recovery,
+            validator_consensus: self.validator_consensus,
+        })
     }
 }
 
@@ -383,7 +352,9 @@ impl StableCodec for AccountState {
     type Repr = AccountStateRepr;
 
     fn to_repr(&self) -> Result<Self::Repr, String> {
-        self.check_projection()?;
+        if self.stake.as_ref().is_some_and(|s| s.is_collapsible()) {
+            return Err("non-canonical collapsible AccountStakeState".into());
+        }
         let mut repr = AccountStateRepr::for_store(self);
         repr.account_id = Some(self.account_id);
         Ok(repr)
@@ -597,44 +568,44 @@ pub struct FinalizedBlockSummaryRepr {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub gas_consumed: u64,
     #[cbor(key = 11)]
-    pub gas_mint_rate_uqtn: u64,
+    pub gas_mint_rate_urta: u64,
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub total_gas_supply: u64,
     #[cbor(key = 13)]
-    pub reserve_rate_uqtn: u64,
+    pub reserve_rate_urta: u64,
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub gas_mint_burned_uqtn: u64,
+    pub gas_mint_burned_urta: u64,
     #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub insurance_overflow_burned_uqtn: u64,
+    pub insurance_overflow_burned_urta: u64,
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub burned_uqtn: u64,
+    pub burned_urta: u64,
     #[cbor(key = 17)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub burn_recycled_uqtn: u64,
+    pub burn_recycled_urta: u64,
     #[cbor(key = 18)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub validator_pool_uqtn: u64,
+    pub validator_pool_urta: u64,
     #[cbor(key = 19)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub signer_pool_uqtn: u64,
+    pub signer_pool_urta: u64,
     #[cbor(key = 20)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub archive_pool_uqtn: u64,
+    pub archive_pool_urta: u64,
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub treasury_pool_uqtn: u64,
+    pub treasury_pool_urta: u64,
     #[cbor(key = 22)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub insurance_pool_uqtn: u64,
+    pub insurance_pool_urta: u64,
     #[cbor(key = 23)]
-    pub total_supply_uqtn: u64,
+    pub total_supply_urta: u64,
     #[cbor(key = 24)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub cumulative_burned_uqtn: u64,
+    pub cumulative_burned_urta: u64,
     #[cbor(key = 25)]
     pub finality_c_tilde: Bytes32,
     #[cbor(key = 26)]
@@ -687,20 +658,20 @@ impl StableCodec for FinalizedBlockSummary {
             tx_count: self.tx_count as u64,
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
-            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
+            gas_mint_rate_urta: self.gas_mint_rate_urta,
             total_gas_supply: self.total_gas_supply,
-            reserve_rate_uqtn: self.reserve_rate_uqtn,
-            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
-            burned_uqtn: self.burned_uqtn,
-            burn_recycled_uqtn: self.burn_recycled_uqtn,
-            validator_pool_uqtn: self.validator_pool_uqtn,
-            signer_pool_uqtn: self.signer_pool_uqtn,
-            archive_pool_uqtn: self.archive_pool_uqtn,
-            treasury_pool_uqtn: self.treasury_pool_uqtn,
-            insurance_pool_uqtn: self.insurance_pool_uqtn,
-            total_supply_uqtn: self.total_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            reserve_rate_urta: self.reserve_rate_urta,
+            gas_mint_burned_urta: self.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
+            burned_urta: self.burned_urta,
+            burn_recycled_urta: self.burn_recycled_urta,
+            validator_pool_urta: self.validator_pool_urta,
+            signer_pool_urta: self.signer_pool_urta,
+            archive_pool_urta: self.archive_pool_urta,
+            treasury_pool_urta: self.treasury_pool_urta,
+            insurance_pool_urta: self.insurance_pool_urta,
+            total_supply_urta: self.total_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
             finality_c_tilde: decode_hex_array::<32>(
                 &self.finality_c_tilde_hex,
                 "finality_c_tilde_hex",
@@ -734,20 +705,20 @@ impl StableCodec for FinalizedBlockSummary {
             tx_count: u64_to_usize(repr.tx_count, "tx_count")?,
             gas_minted: repr.gas_minted,
             gas_consumed: repr.gas_consumed,
-            gas_mint_rate_uqtn: repr.gas_mint_rate_uqtn,
+            gas_mint_rate_urta: repr.gas_mint_rate_urta,
             total_gas_supply: repr.total_gas_supply,
-            reserve_rate_uqtn: repr.reserve_rate_uqtn,
-            gas_mint_burned_uqtn: repr.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: repr.insurance_overflow_burned_uqtn,
-            burned_uqtn: repr.burned_uqtn,
-            burn_recycled_uqtn: repr.burn_recycled_uqtn,
-            validator_pool_uqtn: repr.validator_pool_uqtn,
-            signer_pool_uqtn: repr.signer_pool_uqtn,
-            archive_pool_uqtn: repr.archive_pool_uqtn,
-            treasury_pool_uqtn: repr.treasury_pool_uqtn,
-            insurance_pool_uqtn: repr.insurance_pool_uqtn,
-            total_supply_uqtn: repr.total_supply_uqtn,
-            cumulative_burned_uqtn: repr.cumulative_burned_uqtn,
+            reserve_rate_urta: repr.reserve_rate_urta,
+            gas_mint_burned_urta: repr.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: repr.insurance_overflow_burned_urta,
+            burned_urta: repr.burned_urta,
+            burn_recycled_urta: repr.burn_recycled_urta,
+            validator_pool_urta: repr.validator_pool_urta,
+            signer_pool_urta: repr.signer_pool_urta,
+            archive_pool_urta: repr.archive_pool_urta,
+            treasury_pool_urta: repr.treasury_pool_urta,
+            insurance_pool_urta: repr.insurance_pool_urta,
+            total_supply_urta: repr.total_supply_urta,
+            cumulative_burned_urta: repr.cumulative_burned_urta,
             finality_c_tilde_hex: hex::encode(*repr.finality_c_tilde),
             receipt_count: u64_to_usize(repr.receipt_count, "receipt_count")?,
             note: repr.note,
@@ -1206,7 +1177,7 @@ pub struct GasRateStateRepr {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub window_index: u64,
     #[cbor(key = 2)]
-    pub mint_rate_uqtn: u64,
+    pub mint_rate_urta: u64,
     #[cbor(key = 3)]
     pub target_gas_per_window: u64,
     #[cbor(key = 4)]
@@ -1219,7 +1190,7 @@ pub struct GasRateStateRepr {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub reserve_epoch: u64,
     #[cbor(key = 7)]
-    pub reserve_rate_uqtn: u64,
+    pub reserve_rate_urta: u64,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub window_open_height: u64,
@@ -1231,12 +1202,12 @@ impl StableCodec for GasRateState {
     fn to_repr(&self) -> Result<Self::Repr, String> {
         Ok(GasRateStateRepr {
             window_index: self.window_index,
-            mint_rate_uqtn: self.mint_rate_uqtn,
+            mint_rate_urta: self.mint_rate_urta,
             target_gas_per_window: self.target_gas_per_window,
             window_gas_minted: self.window_gas_minted,
             window_gas_consumed: self.window_gas_consumed,
             reserve_epoch: self.reserve_epoch,
-            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            reserve_rate_urta: self.reserve_rate_urta,
             window_open_height: self.window_open_height,
         })
     }
@@ -1244,12 +1215,12 @@ impl StableCodec for GasRateState {
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
         Ok(Self {
             window_index: repr.window_index,
-            mint_rate_uqtn: repr.mint_rate_uqtn,
+            mint_rate_urta: repr.mint_rate_urta,
             target_gas_per_window: repr.target_gas_per_window,
             window_gas_minted: repr.window_gas_minted,
             window_gas_consumed: repr.window_gas_consumed,
             reserve_epoch: repr.reserve_epoch,
-            reserve_rate_uqtn: repr.reserve_rate_uqtn,
+            reserve_rate_urta: repr.reserve_rate_urta,
             window_open_height: repr.window_open_height,
         })
     }
@@ -1262,10 +1233,10 @@ pub struct EmissionEmaStateRepr {
     pub ema_epoch: u64,
     #[cbor(key = 2)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub epoch_burned_uqtn: u64,
+    pub epoch_burned_urta: u64,
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub ema_daily_burned_uqtn: u64,
+    pub ema_daily_burned_urta: u64,
 }
 
 impl StableCodec for EmissionEmaState {
@@ -1274,16 +1245,16 @@ impl StableCodec for EmissionEmaState {
     fn to_repr(&self) -> Result<Self::Repr, String> {
         Ok(EmissionEmaStateRepr {
             ema_epoch: self.ema_epoch,
-            epoch_burned_uqtn: self.epoch_burned_uqtn,
-            ema_daily_burned_uqtn: self.ema_daily_burned_uqtn,
+            epoch_burned_urta: self.epoch_burned_urta,
+            ema_daily_burned_urta: self.ema_daily_burned_urta,
         })
     }
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
         Ok(Self {
             ema_epoch: repr.ema_epoch,
-            epoch_burned_uqtn: repr.epoch_burned_uqtn,
-            ema_daily_burned_uqtn: repr.ema_daily_burned_uqtn,
+            epoch_burned_urta: repr.epoch_burned_urta,
+            ema_daily_burned_urta: repr.ema_daily_burned_urta,
         })
     }
 }
@@ -1295,19 +1266,16 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 2)]
     pub height: u64,
     #[cbor(key = 3)]
-    pub total_liquid_and_locked_supply_uqtn: u64,
+    pub total_liquid_and_locked_supply_urta: u64,
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub cumulative_burned_uqtn: u64,
+    pub cumulative_burned_urta: u64,
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub cumulative_slashed_uqtn: u64,
+    pub cumulative_slashed_urta: u64,
     #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<AccountId, AccountStateRepr>,
-    #[cbor(key = 7)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub delegations: Vec<(AccountId, AccountId, u64)>,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cert_owners: BTreeMap<ByteBuf, AccountId>,
@@ -1441,9 +1409,6 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 51)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_rows: Vec<ByteBuf>,
-    #[cbor(key = 52)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
     #[cbor(key = 53)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stake_rows: Vec<ByteBuf>,
@@ -1471,15 +1436,14 @@ impl StableCodec for ChainLedgerSnapshot {
         Ok(ChainLedgerSnapshotRepr {
             chain_id: self.chain_id.clone(),
             height: self.height,
-            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: self.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
+            cumulative_slashed_urta: self.cumulative_slashed_urta,
             accounts: self
                 .accounts
                 .iter()
                 .map(|a| (a.account_id, AccountStateRepr::for_store(a)))
                 .collect(),
-            delegations: self.delegations.clone(),
             cert_owners: self.cert_owners.iter().cloned().collect(),
             smt_snapshot: self.smt_snapshot.to_repr()?,
             next_call_id: self.next_call_id,
@@ -1523,7 +1487,6 @@ impl StableCodec for ChainLedgerSnapshot {
             tkd_masters: self.tkd_masters.clone(),
             tkd_directory: self.tkd_directory.clone(),
             records: self.records,
-            g0_cutover: self.g0_cutover.clone(),
             stake_rows: self.stake_rows.clone(),
             governed_dacme: self.governed_dacme.clone(),
             app_rows: self.app_rows.clone(),
@@ -1550,11 +1513,10 @@ impl StableCodec for ChainLedgerSnapshot {
         Ok(Self {
             chain_id: repr.chain_id,
             height: repr.height,
-            total_liquid_and_locked_supply_uqtn: repr.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: repr.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: repr.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: repr.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: repr.cumulative_burned_urta,
+            cumulative_slashed_urta: repr.cumulative_slashed_urta,
             accounts,
-            delegations: repr.delegations,
             cert_owners: repr.cert_owners.into_iter().collect(),
             smt_snapshot: CertRegistrySnapshot::from_repr(repr.smt_snapshot)?,
             next_call_id: repr.next_call_id,
@@ -1598,7 +1560,6 @@ impl StableCodec for ChainLedgerSnapshot {
             tkd_masters: repr.tkd_masters,
             tkd_directory: repr.tkd_directory,
             records: repr.records,
-            g0_cutover: repr.g0_cutover,
             stake_rows: repr.stake_rows,
             governed_dacme: repr.governed_dacme,
             app_rows: repr.app_rows,

@@ -277,8 +277,8 @@
 			})
 			const finJson = (await finResp.json()) as {
 				certificate?: string
-				qtnSerialHex?: string
-				qtnAriCertId?: string
+				rtaSerialHex?: string
+				rtaAriCertId?: string
 				detail?: string
 			}
 			nonce = finResp.headers.get('replay-nonce') ?? (await fetchNonce())
@@ -289,11 +289,11 @@
 				path: `/acme/${finSubpath}`,
 				status: finResp.status,
 				durationMs: Math.round(performance.now() - tFin),
-				summary: finJson.qtnSerialHex
-					? `Settled in 1 block · serial 0x${finJson.qtnSerialHex}`
+				summary: finJson.rtaSerialHex
+					? `Settled in 1 block · serial 0x${finJson.rtaSerialHex}`
 					: (finJson.detail ?? 'Finalize failed')
 			})
-			if (!finResp.ok || !finJson.certificate || !finJson.qtnSerialHex) {
+			if (!finResp.ok || !finJson.certificate || !finJson.rtaSerialHex) {
 				throw new Error(finJson.detail ?? `finalize HTTP ${finResp.status}`)
 			}
 
@@ -334,8 +334,8 @@
 				sessionId: keys.sessionId,
 				accountId: acctJson.accountId,
 				uriSan,
-				serialHex: finJson.qtnSerialHex,
-				ariCertId: finJson.qtnAriCertId ?? null,
+				serialHex: finJson.rtaSerialHex,
+				ariCertId: finJson.rtaAriCertId ?? null,
 				certId,
 				standalonePem,
 				standaloneBytes,

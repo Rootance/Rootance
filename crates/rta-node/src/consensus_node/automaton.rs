@@ -6,6 +6,16 @@ use super::*;
 /// lost to a finalized one and no longer matters.
 const STORAGE_ERROR: &str = "storage: ";
 
+impl<S: P2pSender<Name = MlDsa65PublicKey>> Drop for SimplexAutomaton<S> {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.backfill_sender) == 1 {
+            if let Ok(mut st) = self.state.lock() {
+                st.archive_sender = None;
+            }
+        }
+    }
+}
+
 impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
     pub fn new(
         state: Arc<Mutex<ConsensusState>>,

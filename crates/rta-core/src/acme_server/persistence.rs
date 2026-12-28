@@ -785,33 +785,33 @@ struct PersistedWalBlockCbor {
     #[cbor(key = 13)]
     gas_consumed: u64,
     #[cbor(key = 14)]
-    gas_mint_rate_uqtn: u64,
+    gas_mint_rate_urta: u64,
     #[cbor(key = 15)]
-    reserve_rate_uqtn: u64,
+    reserve_rate_urta: u64,
     #[cbor(key = 16)]
     total_gas_supply: u64,
     #[cbor(key = 17)]
-    gas_mint_burned_uqtn: u64,
+    gas_mint_burned_urta: u64,
     #[cbor(key = 18)]
-    insurance_overflow_burned_uqtn: u64,
+    insurance_overflow_burned_urta: u64,
     #[cbor(key = 19)]
-    burned_uqtn: u64,
+    burned_urta: u64,
     #[cbor(key = 20)]
-    burn_recycled_uqtn: u64,
+    burn_recycled_urta: u64,
     #[cbor(key = 21)]
-    validator_pool_uqtn: u64,
+    validator_pool_urta: u64,
     #[cbor(key = 22)]
-    signer_pool_uqtn: u64,
+    signer_pool_urta: u64,
     #[cbor(key = 23)]
-    archive_pool_uqtn: u64,
+    archive_pool_urta: u64,
     #[cbor(key = 24)]
-    treasury_pool_uqtn: u64,
+    treasury_pool_urta: u64,
     #[cbor(key = 25)]
-    insurance_pool_uqtn: u64,
+    insurance_pool_urta: u64,
     #[cbor(key = 26)]
-    total_supply_uqtn: u64,
+    total_supply_urta: u64,
     #[cbor(key = 27)]
-    cumulative_burned_uqtn: u64,
+    cumulative_burned_urta: u64,
     #[cbor(key = 28)]
     pos_seal: crate::block::ServiceStakedPosSeal,
     #[cbor(key = 29)]
@@ -861,20 +861,20 @@ impl PersistedWalBlockCbor {
             tx_count: b.tx_count as u64,
             gas_minted: b.gas_minted,
             gas_consumed: b.gas_consumed,
-            gas_mint_rate_uqtn: b.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: b.reserve_rate_uqtn,
+            gas_mint_rate_urta: b.gas_mint_rate_urta,
+            reserve_rate_urta: b.reserve_rate_urta,
             total_gas_supply: b.total_gas_supply,
-            gas_mint_burned_uqtn: b.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: b.insurance_overflow_burned_uqtn,
-            burned_uqtn: b.burned_uqtn,
-            burn_recycled_uqtn: b.burn_recycled_uqtn,
-            validator_pool_uqtn: b.validator_pool_uqtn,
-            signer_pool_uqtn: b.signer_pool_uqtn,
-            archive_pool_uqtn: b.archive_pool_uqtn,
-            treasury_pool_uqtn: b.treasury_pool_uqtn,
-            insurance_pool_uqtn: b.insurance_pool_uqtn,
-            total_supply_uqtn: b.total_supply_uqtn,
-            cumulative_burned_uqtn: b.cumulative_burned_uqtn,
+            gas_mint_burned_urta: b.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: b.insurance_overflow_burned_urta,
+            burned_urta: b.burned_urta,
+            burn_recycled_urta: b.burn_recycled_urta,
+            validator_pool_urta: b.validator_pool_urta,
+            signer_pool_urta: b.signer_pool_urta,
+            archive_pool_urta: b.archive_pool_urta,
+            treasury_pool_urta: b.treasury_pool_urta,
+            insurance_pool_urta: b.insurance_pool_urta,
+            total_supply_urta: b.total_supply_urta,
+            cumulative_burned_urta: b.cumulative_burned_urta,
             pos_seal: b.pos_seal.clone(),
             fast_plane_finality_sig: b.fast_plane_finality_sig.clone(),
             delivered_receipts,
@@ -910,20 +910,20 @@ impl PersistedWalBlockCbor {
             tx_count: self.tx_count as usize,
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
-            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            gas_mint_rate_urta: self.gas_mint_rate_urta,
+            reserve_rate_urta: self.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
-            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
-            burned_uqtn: self.burned_uqtn,
-            burn_recycled_uqtn: self.burn_recycled_uqtn,
-            validator_pool_uqtn: self.validator_pool_uqtn,
-            signer_pool_uqtn: self.signer_pool_uqtn,
-            archive_pool_uqtn: self.archive_pool_uqtn,
-            treasury_pool_uqtn: self.treasury_pool_uqtn,
-            insurance_pool_uqtn: self.insurance_pool_uqtn,
-            total_supply_uqtn: self.total_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            gas_mint_burned_urta: self.gas_mint_burned_urta,
+            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
+            burned_urta: self.burned_urta,
+            burn_recycled_urta: self.burn_recycled_urta,
+            validator_pool_urta: self.validator_pool_urta,
+            signer_pool_urta: self.signer_pool_urta,
+            archive_pool_urta: self.archive_pool_urta,
+            treasury_pool_urta: self.treasury_pool_urta,
+            insurance_pool_urta: self.insurance_pool_urta,
+            total_supply_urta: self.total_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
             pos_seal: self.pos_seal,
             fast_plane_finality_sig: self.fast_plane_finality_sig,
             delivered_receipts,
@@ -1209,7 +1209,7 @@ pub(super) fn replay_gateway_wal_if_exists(
 
 #[test]
 fn one_wal_sync_covers_earlier_frames_and_a_failed_one_forces_a_snapshot() {
-    let dir = std::env::temp_dir().join(format!("qtn-wal-sync-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rta-wal-sync-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     super::bootstrap::seed_cached_test_data_dir(&dir).unwrap();
     let (_, shared, handle) = start_gateway_with_config(GatewayConfig {

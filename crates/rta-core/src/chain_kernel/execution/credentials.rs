@@ -142,8 +142,8 @@ impl Chain {
                 derivation_nonce,
                 initial_pop,
                 pq_lock,
-                initial_bond_uqtn,
-                initial_liquid_uqtn,
+                initial_bond_urta,
+                initial_liquid_urta,
             } => {
                 validate_passkey_credential(initial_cred)?;
                 verify_user_account_derivation(
@@ -175,8 +175,8 @@ impl Chain {
                         q4,
                     )?;
                 }
-                initial_bond_uqtn
-                    .checked_add(*initial_liquid_uqtn)
+                initial_bond_urta
+                    .checked_add(*initial_liquid_urta)
                     .ok_or("initial account funding overflow")?;
             }
             SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } => {
@@ -193,7 +193,7 @@ impl Chain {
                 }
                 inline_anchor.validate_transition_from(acct.inline_pq_auth_anchor.as_ref())?;
                 // Setting the first anchor must leave any staged recovery restorable.
-                if let Some(pending) = &acct.pending_recovery {
+                if let Some(pending) = acct.pending_recovery() {
                     crate::records::replacement(
                         &pending.proposed_credentials,
                         acct.pq_lock || pending.enable_pq_lock,
@@ -215,7 +215,7 @@ impl Chain {
                     );
                 }
                 let mut seen_new = BTreeSet::new();
-                let mut total_qtn = 0u64;
+                let mut total_rta = 0u64;
                 let mut total_seed_gas = 0u64;
                 for (item, pop) in reg_items.iter().zip(reg_initial_pops) {
                     if item.new_account_id == tx.sender || !seen_new.insert(item.new_account_id) {
@@ -263,12 +263,12 @@ impl Chain {
                             q4,
                         )?;
                     }
-                    let item_qtn = item
-                        .initial_bond_uqtn
-                        .checked_add(item.initial_liquid_uqtn)
+                    let item_rta = item
+                        .initial_bond_urta
+                        .checked_add(item.initial_liquid_urta)
                         .ok_or("initial account funding overflow")?;
-                    total_qtn = total_qtn
-                        .checked_add(item_qtn)
+                    total_rta = total_rta
+                        .checked_add(item_rta)
                         .ok_or("batch account funding overflow")?;
                     total_seed_gas = total_seed_gas
                         .checked_add(item.initial_received_gas)
@@ -338,10 +338,8 @@ impl Chain {
                 guardian_policy_ref,
             } => {
                 let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                acct.guardian_account = guardian_account;
-                acct.guardian_policy_ref = guardian_policy_ref;
+                acct.set_guardian_config(guardian_account, guardian_policy_ref, q4.is_some());
                 if q4.is_some() {
-                    acct.recovery_frozen_until_unix_ms = 0;
                     acct.bump_credential_epoch()?;
                 }
             }
@@ -352,15 +350,14 @@ impl Chain {
                     .accounts
                     .get_mut(&recovery.target)
                     .ok_or("unknown recovery target")?;
-                target.pending_recovery = Some(pending_recovery.ok_or("missing recovery plan")?);
-                target.recovery_frozen_until_unix_ms = 0;
+                target.set_pending_recovery(pending_recovery.ok_or("missing recovery plan")?);
             }
             SystemPrimitivePayload::VetoAccountRecovery { .. } => {
                 let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                acct.pending_recovery = None;
-                acct.recovery_frozen_until_unix_ms = timestamp_unix_ms
+                let frozen_until = timestamp_unix_ms
                     .checked_add(crate::records::RECOVERY_FREEZE_MS)
                     .ok_or("recovery freeze overflow")?;
+                acct.veto_pending_recovery(frozen_until);
             }
             SystemPrimitivePayload::ExecuteAccountRecovery {
                 recovery_target, ..
@@ -371,7 +368,7 @@ impl Chain {
                     .accounts
                     .get_mut(&recovery_target)
                     .ok_or("unknown recovery target")?;
-                let pending = target.pending_recovery.take().ok_or("missing recovery")?;
+                let pending = target.take_pending_recovery().ok_or("missing recovery")?;
                 target.credentials = pending
                     .proposed_credentials
                     .into_iter()
@@ -384,19 +381,19 @@ impl Chain {
                 new_account_id,
                 initial_cred,
                 pq_lock,
-                initial_bond_uqtn,
-                initial_liquid_uqtn,
+                initial_bond_urta,
+                initial_liquid_urta,
                 ..
             } => {
                 tx_dirty.accounts.insert(new_account_id);
                 tx_dirty.newly_created_accounts.insert(new_account_id);
-                let total_fund = initial_bond_uqtn + initial_liquid_uqtn;
+                let total_fund = initial_bond_urta + initial_liquid_urta;
                 staged
                     .maps
                     .accounts
                     .get_mut(&tx.sender)
                     .unwrap()
-                    .liquid_uqtn -= total_fund;
+                    .debit_unlocked_liquid(total_fund, timestamp_unix_ms)?;
                 let mut credentials = BTreeMap::new();
                 credentials.insert(initial_cred.cred_id.clone(), initial_cred);
                 staged.maps.accounts.insert(
@@ -407,43 +404,27 @@ impl Chain {
                         pq_lock,
                         key_epoch: 1,
                         tx_nonce: 0,
-                        locked_bond_uqtn: if staged.maps.rewards.g0.is_some() {
-                            0
-                        } else {
-                            initial_bond_uqtn
-                        },
-                        delegated_uqtn: 0,
-                        unbonding_uqtn: 0,
-                        unbond_unlock_height: 0,
-                        liquid_uqtn: initial_liquid_uqtn,
+                        inline_pq_auth_anchor: None,
+                        liquid_urta: initial_liquid_urta,
                         minted_gas: 0,
                         received_gas: 0,
-                        guardian_account: None,
-                        guardian_policy_ref: None,
-                        pending_recovery: None,
-                        recovery_frozen_until_unix_ms: 0,
-                        is_l2_signer: false,
-                        randao_nonce: 0,
-                        randao_commit: ByteArray::new([0u8; 32]),
-                        unbond_unlock_unix_ms: 0,
-                        stake_sheet: None,
-                        locked_governance_gas: 0,
                         locked_storage_gas: 0,
-                        inline_pq_auth_anchor: None,
+                        locked_governance_gas: 0,
+                        stake: None,
+                        vesting: None,
+                        recovery: None,
+                        validator_consensus: None,
                     },
                 );
-                if let Some(h) = staged.maps.rewards.g0.as_mut() {
+                if initial_bond_urta != 0 {
                     let a = staged.maps.accounts.get_mut(&new_account_id).unwrap();
-                    a.stake_sheet = Some(Box::default());
-                    if initial_bond_uqtn != 0 {
-                        h.bond(
-                            &mut staged.maps.stake,
-                            a,
-                            initial_bond_uqtn,
-                            false,
-                            stake_time,
-                        )?;
-                    }
+                    staged.maps.rewards.header.bond(
+                        &mut staged.maps.stake,
+                        a,
+                        initial_bond_urta,
+                        false,
+                        stake_time,
+                    )?;
                 }
             }
             SystemPrimitivePayload::SetInlinePqAuthAnchor { inline_anchor } => {
@@ -451,15 +432,15 @@ impl Chain {
                 acct.inline_pq_auth_anchor = Some(inline_anchor);
             }
             SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
-                let mut total_qtn = 0u64;
+                let mut total_rta = 0u64;
                 let mut total_seed_gas = 0u64;
                 for item in &reg_items {
-                    total_qtn += item.initial_bond_uqtn + item.initial_liquid_uqtn;
+                    total_rta += item.initial_bond_urta + item.initial_liquid_urta;
                     total_seed_gas += item.initial_received_gas;
                 }
                 {
                     let sender_acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                    sender_acct.liquid_uqtn -= total_qtn;
+                    sender_acct.debit_unlocked_liquid(total_rta, timestamp_unix_ms)?;
                     if total_seed_gas > 0 {
                         if sender_acct.minted_gas < total_seed_gas {
                             return Err("INSUFFICIENT_MINTED_GAS: batch 1-hop seed underflow".into());
@@ -467,7 +448,6 @@ impl Chain {
                         sender_acct.minted_gas -= total_seed_gas;
                     }
                 }
-                let g0_active = staged.maps.rewards.g0.is_some();
                 for item in reg_items {
                     tx_dirty.accounts.insert(item.new_account_id);
                     tx_dirty
@@ -483,39 +463,27 @@ impl Chain {
                             pq_lock: item.pq_lock,
                             key_epoch: 1,
                             tx_nonce: 0,
-                            locked_bond_uqtn: if g0_active { 0 } else { item.initial_bond_uqtn },
-                            delegated_uqtn: 0,
-                            unbonding_uqtn: 0,
-                            unbond_unlock_height: 0,
-                            liquid_uqtn: item.initial_liquid_uqtn,
+                            inline_pq_auth_anchor: item.inline_pq_auth_anchor,
+                            liquid_urta: item.initial_liquid_urta,
                             minted_gas: 0,
                             received_gas: item.initial_received_gas,
-                            guardian_account: None,
-                            guardian_policy_ref: None,
-                            pending_recovery: None,
-                            recovery_frozen_until_unix_ms: 0,
-                            is_l2_signer: false,
-                            randao_nonce: 0,
-                            randao_commit: ByteArray::new([0u8; 32]),
-                            unbond_unlock_unix_ms: 0,
-                            stake_sheet: None,
-                            locked_governance_gas: 0,
                             locked_storage_gas: 0,
-                            inline_pq_auth_anchor: item.inline_pq_auth_anchor,
+                            locked_governance_gas: 0,
+                            stake: None,
+                            vesting: None,
+                            recovery: None,
+                            validator_consensus: None,
                         },
                     );
-                    if let Some(h) = staged.maps.rewards.g0.as_mut() {
+                    if item.initial_bond_urta != 0 {
                         let a = staged.maps.accounts.get_mut(&item.new_account_id).unwrap();
-                        a.stake_sheet = Some(Box::default());
-                        if item.initial_bond_uqtn != 0 {
-                            h.bond(
-                                &mut staged.maps.stake,
-                                a,
-                                item.initial_bond_uqtn,
-                                false,
-                                stake_time,
-                            )?;
-                        }
+                        staged.maps.rewards.header.bond(
+                            &mut staged.maps.stake,
+                            a,
+                            item.initial_bond_urta,
+                            false,
+                            stake_time,
+                        )?;
                     }
                 }
             }

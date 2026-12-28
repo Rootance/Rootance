@@ -49,7 +49,7 @@ pub(crate) fn verified_test_dealing<'a>(
 fn legacy_first_reveal_repairs_live_shards_from_verified_dealing() {
     let chain = "legacy-reveal-repair";
     let dir =
-        std::env::temp_dir().join(format!("qtn-beacon-old-repair-{}", std::process::id()));
+        std::env::temp_dir().join(format!("rta-beacon-old-repair-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let member =
         SignerVaultData::generate_fresh_tkd(1, 1, Zeroizing::new(vec![]), BTreeMap::new());
@@ -137,7 +137,7 @@ fn storage_batch(
 fn first_reveal_pins_unsigned_batch_through_directory_retry_and_share_repair() {
     let chain = "file-test";
     let dir =
-        std::env::temp_dir().join(format!("qtn-beacon-first-reveal-{}", std::process::id()));
+        std::env::temp_dir().join(format!("rta-beacon-first-reveal-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let member = SignerVaultData::generate_fresh_tkd(
         1,
@@ -196,7 +196,7 @@ fn first_reveal_pins_unsigned_batch_through_directory_retry_and_share_repair() {
 fn beacon_file_recovery_defers_unreadable_header_and_keeps_retirement_floor() {
     let chain = "file-test";
     let dir = std::env::temp_dir().join(format!(
-        "qtn-beacon-floor-{}-{}",
+        "rta-beacon-floor-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -257,7 +257,7 @@ fn beacon_file_recovery_defers_unreadable_header_and_keeps_retirement_floor() {
 fn beacon_file_reconnect_validates_every_round_and_removes_old_generation() {
     let chain = "file-test";
     let dir = std::env::temp_dir().join(format!(
-        "qtn-beacon-reconnect-{}-{}",
+        "rta-beacon-reconnect-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -336,7 +336,7 @@ fn accept_binds_verified_transcript_on_sign_enforces_strict_erasure_and_kem_dk_r
 
     let chain_id = "rta-signer-beacon-vault-test";
     let dir = std::env::temp_dir().join(format!(
-        "qtn-beacon-vault-test-{}-{}",
+        "rta-beacon-vault-test-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -880,7 +880,7 @@ fn regression_p1_1_p2_4_p2_5_p2_7_reactivation_sync_failure_crash_and_recovery()
 
     let chain_id = "rta-signer-beacon-regression-test";
     let dir = std::env::temp_dir().join(format!(
-        "qtn-beacon-reg-test-{}-{}",
+        "rta-beacon-reg-test-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -1217,7 +1217,7 @@ fn regression_p1_1_p2_4_p2_5_p2_7_reactivation_sync_failure_crash_and_recovery()
 fn beacon_batch_isolation_reveal_reconnect_and_start_round_switch() {
     let chain = "file-test";
     let dir = std::env::temp_dir().join(format!(
-        "qtn-beacon-iso-{}-{}",
+        "rta-beacon-iso-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));

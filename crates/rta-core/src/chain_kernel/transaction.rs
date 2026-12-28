@@ -34,10 +34,10 @@ pub struct AccountRegistrationItem {
     pub pq_lock: bool,
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
-    pub initial_bond_uqtn: u64,
+    pub initial_bond_urta: u64,
     #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
-    pub initial_liquid_uqtn: u64,
+    pub initial_liquid_urta: u64,
     /// Strict 1-hop `Gas` transfer (`tx.sender.minted_gas -> new_account.received_gas`, consume-only).
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
@@ -48,7 +48,7 @@ pub struct AccountRegistrationItem {
     pub inline_pq_auth_anchor: Option<crate::records::InlinePqAuthAnchor>,
 }
 
-/// First-class On-Chain System Primitives (`sys::qtn`).
+/// First-class On-Chain System Primitives (`sys::rta`).
 /// Calling module scope (`caller_module_id`) is kernel-injected — never user-spoofable.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum SystemPrimitivePayload {
@@ -113,31 +113,31 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 9)]
         pq_lock: bool,
         #[cbor(key = 10)]
-        initial_bond_uqtn: u64,
+        initial_bond_urta: u64,
         #[cbor(key = 11)]
-        initial_liquid_uqtn: u64,
+        initial_liquid_urta: u64,
     },
-    /// Transfers liquid `QTN` tokens.
-    TransferQtn {
+    /// Transfers liquid `RTA` tokens.
+    TransferRta {
         #[cbor(key = 12)]
         to: AccountId,
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
-    /// Moves liquid `QTN` into self-bonded PoS stake (`locked_bond_uqtn`), securing validator
+    /// Moves liquid `RTA` into L1 self-bonded PoS stake (`l1_self_bond_urta`), securing validator
     /// consensus and slashing collateral (14-day cooldown; does NOT mint free `Gas`).
     BondStake {
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
-    /// Add independent L2 collateral after a reviewed G0 cutover.
+    /// Moves liquid `RTA` into independent L2 threshold signer bond (`l2_signer_bond_urta`, 28-day cooldown).
     BondL2SignerStake {
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
     InitiateL2Unbond {
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
     RedelegateStake {
         #[cbor(key = 14)]
@@ -145,20 +145,20 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 105)]
         new_validator_account: AccountId,
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
-    /// Unidirectional pure-BME `QTN -> Gas` burn-and-mint primitive.
-    /// Permanently burns `QTN` at the active capacity-anchored `mint_rate_uqtn` to credit
+    /// Unidirectional pure-BME `RTA -> Gas` burn-and-mint primitive.
+    /// Permanently burns `RTA` at the active capacity-anchored `mint_rate_urta` to credit
     /// 1-hop transferable `minted_gas` to `recipient` (self or third-party top-up).
     /// If `sender.total_gas() == 0`, automatically mints & consumes the `1 Gas` tx execution fee
-    /// inline (included inside `max_burn_uqtn`) so funded `QTN` accounts can never soft-lock.
-    BurnQtnForGas {
+    /// inline (included inside `max_burn_urta`) so funded `RTA` accounts can never soft-lock.
+    BurnRtaForGas {
         #[cbor(key = 30)]
         recipient: AccountId,
         #[cbor(key = 31)]
         gas_amount: u64,
         #[cbor(key = 32)]
-        max_burn_uqtn: u64,
+        max_burn_urta: u64,
     },
     /// One-hop `Gas` transfer (`sender.minted_gas -> to.received_gas`).
     /// Transferred `Gas` lands in `to.received_gas` (consume-only, cannot be re-transferred),
@@ -169,35 +169,35 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 33)]
         amount: u64,
     },
-    /// Delegates liquid `QTN` to an L1 PoS-BFT validator account.
+    /// Delegates liquid `RTA` to an L1 PoS-BFT validator account.
     DelegateStake {
         #[cbor(key = 14)]
         validator_account: AccountId,
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
     /// Undelegates stake from a validator into the 14-day unbonding cooldown queue.
     UndelegateStake {
         #[cbor(key = 14)]
         validator_account: AccountId,
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
-    /// Submits or updates the validator's on-chain `r_reserve` minimum `Gas` rate vote (`uQTN/Gas`).
+    /// Submits or updates the validator's on-chain `r_reserve` minimum `Gas` rate vote (`uRTA/Gas`).
     /// Signed with the validator's Passkey (`COSE_Sign1`), enabling mobile operator apps to tune
     /// `r_reserve` live with zero SSH access and zero validator daemon restarts!
     SetReserveGasRateVote {
         #[cbor(key = 34)]
-        reserve_rate_uqtn: u64,
+        reserve_rate_urta: u64,
     },
-    /// Initiates refundable PoS bond withdrawal (14-day cooldown for L1, 28-day for L2 signers).
+    /// Initiates refundable L1 PoS self-bond withdrawal (14-day cooldown).
     InitiateUnbond {
         #[cbor(key = 13)]
-        amount_uqtn: u64,
+        amount_urta: u64,
     },
-    /// Claims cooled-down unbonded `QTN` once `height >= unbond_unlock_height`.
+    /// Claims matured unbonded `RTA` tranches once `now_ms >= unlock_unix_ms` (or `height >= unlock_height` on clockless snapshots).
     ClaimUnbonded,
-    /// Withdraws the caller's pending staking rewards (validator + L2 signer pools) to liquid `QTN`.
+    /// Withdraws the caller's pending staking rewards (validator + L2 signer pools) to liquid `RTA`.
     ClaimStakingRewards,
     /// Invokes `sys::pq_tkd_derive` scoped to `"sys:tkd::dmsg-vault"` (requires valid ZK proof).
     CallAppVaultDerive {
@@ -671,7 +671,7 @@ pub(super) fn hash_ordered_threshold_value(domain: &str, value: &impl Serialize)
 
 fn tx_digest_prefix(chain_id: &str, sender: AccountId, cred_id: &str, nonce: u64) -> Sha3_256 {
     let mut h = <Sha3_256 as sha3::Digest>::new();
-    sha3::Digest::update(&mut h, b"QTN-PASSKEY-TX|");
+    sha3::Digest::update(&mut h, b"RTA-PASSKEY-TX|");
     hash_str(&mut h, chain_id);
     sha3::Digest::update(&mut h, sender.as_bytes());
     hash_str(&mut h, cred_id);
@@ -697,16 +697,16 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             initial_cred,
             derivation_nonce,
             pq_lock,
-            initial_bond_uqtn,
-            initial_liquid_uqtn,
+            initial_bond_urta,
+            initial_liquid_urta,
         } => hash_registration(
             &mut h,
             new_account_id,
             initial_cred,
             derivation_nonce,
             pq_lock,
-            initial_bond_uqtn,
-            initial_liquid_uqtn,
+            initial_bond_urta,
+            initial_liquid_urta,
         ),
         CanonicalTxPayload::BatchRegisterAccounts { reg_items } => {
             hash_batch_registrations(&mut h, reg_items);
@@ -777,8 +777,8 @@ fn hash_registration(
     initial_cred: &PasskeyCredential,
     derivation_nonce: &u128,
     pq_lock: &bool,
-    initial_bond_uqtn: &u64,
-    initial_liquid_uqtn: &u64,
+    initial_bond_urta: &u64,
+    initial_liquid_urta: &u64,
 ) {
     sha3::Digest::update(h, [0x0C]);
     sha3::Digest::update(h, new_account_id.as_bytes());
@@ -787,8 +787,8 @@ fn hash_registration(
     hash_bytes(h, &initial_cred.public_key_bytes);
     sha3::Digest::update(h, derivation_nonce.to_be_bytes());
     sha3::Digest::update(h, [u8::from(*pq_lock)]);
-    sha3::Digest::update(h, initial_bond_uqtn.to_be_bytes());
-    sha3::Digest::update(h, initial_liquid_uqtn.to_be_bytes());
+    sha3::Digest::update(h, initial_bond_urta.to_be_bytes());
+    sha3::Digest::update(h, initial_liquid_urta.to_be_bytes());
     if let Some(rp) = initial_cred.webauthn_rp_id_sha256 {
         sha3::Digest::update(h, *rp);
     }
@@ -988,82 +988,82 @@ fn signed_payload_digest(
             derivation_nonce,
             initial_pop: _,
             pq_lock,
-            initial_bond_uqtn,
-            initial_liquid_uqtn,
+            initial_bond_urta,
+            initial_liquid_urta,
         } => hash_registration(
             &mut h,
             new_account_id,
             initial_cred,
             derivation_nonce,
             pq_lock,
-            initial_bond_uqtn,
-            initial_liquid_uqtn,
+            initial_bond_urta,
+            initial_liquid_urta,
         ),
-        SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
+        SystemPrimitivePayload::TransferRta { to, amount_urta } => {
             sha3::Digest::update(&mut h, [0x02]);
             sha3::Digest::update(&mut h, to);
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
-        SystemPrimitivePayload::BondL2SignerStake { amount_uqtn } => {
+        SystemPrimitivePayload::BondL2SignerStake { amount_urta } => {
             sha3::Digest::update(&mut h, [0x2f]);
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
-        SystemPrimitivePayload::InitiateL2Unbond { amount_uqtn } => {
+        SystemPrimitivePayload::InitiateL2Unbond { amount_urta } => {
             sha3::Digest::update(&mut h, [0x30]);
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
         SystemPrimitivePayload::RedelegateStake {
             validator_account,
             new_validator_account,
-            amount_uqtn,
+            amount_urta,
         } => {
             sha3::Digest::update(&mut h, [0x31]);
             sha3::Digest::update(&mut h, validator_account.as_bytes());
             sha3::Digest::update(&mut h, new_validator_account.as_bytes());
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
-        SystemPrimitivePayload::BondStake { amount_uqtn } => {
+        SystemPrimitivePayload::BondStake { amount_urta } => {
             sha3::Digest::update(&mut h, [0x0D]);
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient,
             gas_amount,
-            max_burn_uqtn,
+            max_burn_urta,
         } => {
             sha3::Digest::update(&mut h, [0x11]);
             sha3::Digest::update(&mut h, recipient);
             sha3::Digest::update(&mut h, gas_amount.to_be_bytes());
-            sha3::Digest::update(&mut h, max_burn_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, max_burn_urta.to_be_bytes());
         }
         SystemPrimitivePayload::TransferGas { to, amount } => {
             sha3::Digest::update(&mut h, [0x12]);
             sha3::Digest::update(&mut h, to);
             sha3::Digest::update(&mut h, amount.to_be_bytes());
         }
-        SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
+        SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_urta } => {
             sha3::Digest::update(&mut h, [0x13]);
-            sha3::Digest::update(&mut h, reserve_rate_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, reserve_rate_urta.to_be_bytes());
         }
         SystemPrimitivePayload::DelegateStake {
             validator_account,
-            amount_uqtn,
+            amount_urta,
         } => {
             sha3::Digest::update(&mut h, [0x0E]);
             sha3::Digest::update(&mut h, validator_account);
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
         SystemPrimitivePayload::UndelegateStake {
             validator_account,
-            amount_uqtn,
+            amount_urta,
         } => {
             sha3::Digest::update(&mut h, [0x0F]);
             sha3::Digest::update(&mut h, validator_account);
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
-        SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
+        SystemPrimitivePayload::InitiateUnbond { amount_urta } => {
             sha3::Digest::update(&mut h, [0x03]);
-            sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
         }
         SystemPrimitivePayload::ClaimUnbonded => {
             sha3::Digest::update(&mut h, [0x04]);
@@ -1546,7 +1546,7 @@ impl cose2::Verifier for PasskeyEs256Verifier<'_> {
 
 fn tx_cose_aad(chain_id: &str, sender: &AccountId, nonce: u64) -> Vec<u8> {
     let mut aad = Vec::with_capacity(48 + chain_id.len());
-    aad.extend_from_slice(b"QTN-COSE-TX-V5|");
+    aad.extend_from_slice(b"RTA-COSE-TX-V5|");
     aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
     aad.extend_from_slice(chain_id.as_bytes());
     aad.extend_from_slice(sender.as_bytes());
@@ -1587,7 +1587,7 @@ pub fn account_registration_item_pop_digest(
     inline_pq_auth_anchor: Option<&crate::records::InlinePqAuthAnchor>,
 ) -> [u8; 32] {
     let mut h = <Sha3_256 as sha3::Digest>::new();
-    sha3::Digest::update(&mut h, b"QTN-ACCOUNT-POP-V5|");
+    sha3::Digest::update(&mut h, b"RTA-ACCOUNT-POP-V5|");
     hash_str(&mut h, chain_id);
     sha3::Digest::update(&mut h, new_account_id.as_bytes());
     sha3::Digest::update(&mut h, derivation_nonce.to_be_bytes());
@@ -1613,7 +1613,7 @@ fn account_pop_cose_aad(
     derivation_nonce: u128,
 ) -> Vec<u8> {
     let mut aad = Vec::with_capacity(64 + chain_id.len());
-    aad.extend_from_slice(b"QTN-COSE-POP-V5|");
+    aad.extend_from_slice(b"RTA-COSE-POP-V5|");
     aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
     aad.extend_from_slice(chain_id.as_bytes());
     aad.extend_from_slice(new_account_id.as_bytes());
@@ -2005,7 +2005,6 @@ pub struct ChainAuthSnapshot {
     /// Present only in full-RAM mode; `None` in paged QMDB mode so `ChainAuthSnapshot` never holds
     /// an unbounded `O(N_apps)` key set in memory.
     live_app_keys: Option<rpds::RedBlackTreeSetSync<Hash256>>,
-    g0_height: Option<u64>,
     pub chain_id: String,
     pub height: u64,
     records: Option<crate::records::RecordsEconomics>,
@@ -2052,7 +2051,7 @@ impl ChainAuthSnapshot {
         for (serial, owner) in chain.cert_owners.iter() {
             let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
                 &chain.ica_ski,
-                QTN_DEFAULT_PEN,
+                RTA_DEFAULT_PEN,
                 serial,
             );
             if chain
@@ -2095,7 +2094,6 @@ impl ChainAuthSnapshot {
             live_app_keys,
             chain_id: chain.chain_id.clone(),
             height: chain.height,
-            g0_height: chain.g0_cutover.as_ref().map(|p| p.height),
             records: chain.records,
             is_paged,
             accounts,
@@ -2179,7 +2177,6 @@ impl ChainAuthSnapshot {
             live_app_keys,
             chain_id: self.chain_id.clone(),
             height: delta.global_economics.height,
-            g0_height: self.g0_height,
             records: delta.global_economics.records,
             is_paged: self.is_paged,
             accounts: next,
@@ -2311,9 +2308,6 @@ impl ChainAuthSnapshot {
         ),
         String,
     > {
-        if tx.payload.requires_g0() && self.g0_height.is_none_or(|h| self.height.saturating_add(1)<h) {
-            return Err("G0 inactive".into());
-        }
         let acct_arc = self
             .get_account_arc(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
@@ -2558,8 +2552,7 @@ impl ChainAuthSnapshot {
         match &tx.payload {
             SystemPrimitivePayload::VetoAccountRecovery { recovery_id } => {
                 if !acct
-                    .pending_recovery
-                    .as_ref()
+                    .pending_recovery()
                     .is_some_and(|r| r.recovery_id == *recovery_id)
                 {
                     return Err("ZERO_GAS_TARGET_MISSING: no matching pending recovery".into());
@@ -2582,7 +2575,7 @@ impl ChainAuthSnapshot {
                 }
                 let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
                     &self.ica_ski,
-                    QTN_DEFAULT_PEN,
+                    RTA_DEFAULT_PEN,
                     serial_be,
                 );
                 if self.live_certs.get(&smt_key) != Some(&tx.sender) {

@@ -178,7 +178,7 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
         true,
     );
     chain
-        .faucet_credit_devnet(sender_id, Some(opening), 0, 500 * MICRO_QTN, 2_000)
+        .faucet_credit_devnet(sender_id, Some(opening), 0, 500 * MICRO_RTA, 2_000)
         .unwrap();
     chain
         .pending_syscalls
@@ -404,30 +404,21 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
     assert!(AggregatedEncryptedTkdShare::from_repr(bad_tkd).is_err());
 
     let bad_acct = AccountStateRepr {
-        stake_sheet: None,
-        locked_governance_gas: 0,
-        locked_storage_gas: 0,
         account_id: None,
         credentials: BTreeMap::new(),
         pq_lock: false,
         key_epoch: 0,
         tx_nonce: 0,
-        locked_bond_uqtn: 0,
-        delegated_uqtn: 0,
-        unbonding_uqtn: 0,
-        unbond_unlock_height: 0,
-        liquid_uqtn: 0,
+        liquid_urta: 0,
         minted_gas: 0,
         received_gas: 0,
-        guardian_account: None,
-        guardian_policy_ref: None,
-        pending_recovery: None,
-        recovery_frozen_until_unix_ms: 0,
-        is_l2_signer: false,
-        randao_nonce: 0,
-        randao_commit: ByteArray::new([0u8; 32]),
-        unbond_unlock_unix_ms: 0,
+        locked_storage_gas: 0,
+        locked_governance_gas: 0,
         inline_pq_auth_anchor: None,
+        stake: None,
+        vesting: None,
+        recovery: None,
+        validator_consensus: None,
     };
     assert!(crate::chain_kernel::AccountState::from_repr(bad_acct).is_err());
 }

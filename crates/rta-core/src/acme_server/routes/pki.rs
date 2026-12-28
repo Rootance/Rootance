@@ -95,7 +95,7 @@ pub(in crate::acme_server) fn status(
             st.chain.public_bundle_queue.len(),
             st.mtc_window_id,
             st.config.data_dir.is_some(),
-            st.chain.cumulative_burned_uqtn,
+            st.chain.cumulative_burned_urta,
         )
     };
     let payload = json!({
@@ -108,7 +108,7 @@ pub(in crate::acme_server) fn status(
         "availablePreSigBundles": q_len,
         "autoReplenishEnabled": true,
         "persistentStorageEnabled": persisted,
-        "cumulativeBurnedUqtn": burned,
+        "cumulativeBurnedUrta": burned,
         "gatewayHoldsZeroSecretShares": true,
         "p2pRpcAuthEnforced": true,
         "onlineP2pNodes": health.len(),

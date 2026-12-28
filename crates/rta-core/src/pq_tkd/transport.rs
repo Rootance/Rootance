@@ -31,7 +31,7 @@ pub fn expand_transport_public_key_matrices(
 > {
     let b_polys = unpack_poly_vec_mp12_30(&tpk.b_tpk_packed, TKD_TPK_BLOCKS * TKD_K_TPK)?;
     let mut ha = Shake256::default();
-    ha.update(b"QTN-TKD-TPK-A-V3|");
+    ha.update(b"RTA-TKD-TPK-A-V3|");
     ha.update(&*tpk.rho_tpk);
     let mut xofa = ha.finalize_xof();
     let a_base: [PolyMp12; TKD_K_TPK] = core::array::from_fn(|_| sample_uniform_poly_xof(&mut xofa));
@@ -151,7 +151,7 @@ pub fn generate_transport_keypair<R: Rng>(
     rng.fill(&mut secret_seed);
 
     let mut ha = Shake256::default();
-    ha.update(b"QTN-TKD-TPK-A-V3|");
+    ha.update(b"RTA-TKD-TPK-A-V3|");
     ha.update(&rho_tpk);
     let mut xofa = ha.finalize_xof();
     let a_base: [PolyMp12; TKD_K_TPK] = core::array::from_fn(|_| sample_uniform_poly_xof(&mut xofa));
@@ -165,10 +165,10 @@ pub fn generate_transport_keypair<R: Rng>(
     let mut b_polys = Vec::with_capacity(TKD_TPK_BLOCKS * TKD_K_TPK);
     let multiplier = TransportMultiplier::new(&a_base);
     let tsk = PqTransportSecretKey::new(box_array_from_fn(|blk| {
-        sample_dense_ternary_2048(&secret_seed, b"QTN-TKD-TPK-S-V4|", blk as u8)
+        sample_dense_ternary_2048(&secret_seed, b"RTA-TKD-TPK-S-V4|", blk as u8)
     }));
     for blk in 0..TKD_TPK_BLOCKS {
-        let mut e_blk = sample_dense_ternary_2048(&secret_seed, b"QTN-TKD-TPK-E-V4|", blk as u8);
+        let mut e_blk = sample_dense_ternary_2048(&secret_seed, b"RTA-TKD-TPK-E-V4|", blk as u8);
         let mut prod = multiplier.mul(&tsk.0.ntt[blk]);
         for u in 0..TKD_K_TPK {
             let e_poly = PolyMp12(core::array::from_fn(|m| signed_to_mp12(e_blk[u][m] as i64)));
@@ -203,7 +203,7 @@ pub fn verify_transport_keypair(
 ) -> Result<(), String> {
     let b_polys = unpack_poly_vec_mp12_30(&tpk.b_tpk_packed, TKD_TPK_BLOCKS * TKD_K_TPK)?;
     let mut ha = Shake256::default();
-    ha.update(b"QTN-TKD-TPK-A-V3|");
+    ha.update(b"RTA-TKD-TPK-A-V3|");
     ha.update(&*tpk.rho_tpk);
     let mut xofa = ha.finalize_xof();
     let a_base: [PolyMp12; TKD_K_TPK] =
@@ -252,7 +252,7 @@ pub fn derive_public_transport_rho(
     identity: &str,
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-PUBLIC-TPK-SEED-V1|");
+    h.update(b"RTA-TKD-PUBLIC-TPK-SEED-V1|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update((enforced_scope.len() as u32).to_be_bytes());
@@ -331,7 +331,7 @@ mod tests {
         // `s_blk = [1; 2048]` (`s_weight = 2048 > MAX_TPK_BLOCK_HAMMING_WEIGHT = 1250`).
         let rho_tpk = *honest_tpk.rho_tpk;
         let mut ha = Shake256::default();
-        ha.update(b"QTN-TKD-TPK-A-V3|");
+        ha.update(b"RTA-TKD-TPK-A-V3|");
         ha.update(&rho_tpk);
         let mut xofa = ha.finalize_xof();
         let a_base: [PolyMp12; TKD_K_TPK] =

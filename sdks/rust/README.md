@@ -52,7 +52,7 @@ Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expecte
 
 ### Mobile bridge
 
-The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pq_auth_site_identity` accepts fixed-width input bytes and returns only the site public key, subject and blind tag. Level 2 requires a separate 32-byte seed. `pq_auth_public_vectors` has no private inputs. Compare its output with `rta-cli pq-auth vectors` and [the shared fixture](../pq-auth-vectors.json). The fixture uses root bytes 0 through 95, independent bytes 96 through 127, account bytes 0 through 15, chain `qtn-test`, generation 7, origin `https://app.example.test`, persona `0x01020304` and epoch `0x0102030405060708`.
+The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pq_auth_site_identity` accepts fixed-width input bytes and returns only the site public key, subject and blind tag. Level 2 requires a separate 32-byte seed. `pq_auth_public_vectors` has no private inputs. Compare its output with `rta-cli pq-auth vectors` and [the shared fixture](../pq-auth-vectors.json). The fixture uses root bytes 0 through 95, independent bytes 96 through 127, account bytes 0 through 15, chain `rta-test`, generation 7, origin `https://app.example.test`, persona `0x01020304` and epoch `0x0102030405060708`.
 
 Run from the workspace root.
 

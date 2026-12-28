@@ -178,7 +178,7 @@ pub fn sign_beacon_batch_manifest(
     let digest = manifest.signing_digest(chain_id)?;
     let (_, sk) = ml_dsa_65::KG::keygen_from_seed(auth_sk_seed);
     let sig = sk
-        .try_sign(&digest, b"QTN-BEACON-BATCH-SIG-V1")
+        .try_sign(&digest, b"RTA-BEACON-BATCH-SIG-V1")
         .map_err(|_| "BEACON_BATCH_SIGN_FAILED".to_string())?;
     Ok(ByteBuf::from(sig.to_vec()))
 }
@@ -203,7 +203,7 @@ pub fn verify_beacon_batch_signature_with_digest(
     let sig: [u8; crate::ring::SIG_BYTES] = sig_bytes
         .try_into()
         .map_err(|_| "INVALID_BEACON_BATCH_SIG_LEN".to_string())?;
-    if !pk.verify(digest, &sig, b"QTN-BEACON-BATCH-SIG-V1") {
+    if !pk.verify(digest, &sig, b"RTA-BEACON-BATCH-SIG-V1") {
         return Err(format!("INVALID_BEACON_BATCH_SIG: node_id={node_id}"));
     }
     Ok(())

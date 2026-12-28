@@ -178,24 +178,24 @@ PQ-Auth 只在显式启用的测试链上运行。它依赖条件密钥派生，
 
 ### 建库、报价和首次同步
 
-面向十亿级用户部署（`RFC-005`），普通账户默认采用**零建表内联锚点路径**：`BatchRegisterAccounts`（单笔批量注册 `1..=32` 户，条目键 `8` 携带可选 `inline_pq_auth_anchor`，附带分离见证 `batch_initial_pops` 与从发送者 `minted_gas` 单跳划拨的可选 `initial_received_gas`，费用 `1 + N + anchor_count` Gas）以及 `SetInlinePqAuthAnchor`（键 `152`，`1 Gas`）直接将紧凑 `InlinePqAuthAnchor`（无提示时 `~78–110 B`，至多附带两条 `<= 96 B` 可打印 ASCII 提示）承诺在 `PasskeyAccountState`（`NS_ACCT` 键 `33`）上，无需创建 `APPC`/`APPR` 表或锁定存储押金（`Vault::resolve_root_prefer_inline`）。仅在需要按站点保存 Level 2 独立锚点或沿用集合布局时，才使用 `MonotonicSeq`、`RecordCreatorPayer` 和号主守卫创建 `self:<owner>/pq-auth-vault`，按已终局证明固定实例号。[Rust SDK](../sdks/rust/src/pq_auth/vault.rs) 将主种子、盲化盐、主体秘密各 32 字节组成 96 字节根载荷。Level 2 为每站独立生成随机的 32 字节种子，锚点键为 `site:g<generation>:<blind-tag-hex>`。根载荷不含站点列表，须另存站点配置、persona 和站点纪元。
+面向十亿级用户部署（`RFC-005`），普通账户默认采用**零建表内联锚点路径**：`BatchRegisterAccounts`（单笔批量注册 `1..=32` 户，条目键 `8` 携带可选 `inline_pq_auth_anchor`，附带分离见证 `batch_initial_pops` 与从发送者 `minted_gas` 单跳划拨的可选 `initial_received_gas`，费用 `1 + N + anchor_count` Gas）以及 `SetInlinePqAuthAnchor`（键 `152`，`1 Gas`）直接将紧凑 `InlinePqAuthAnchor`（无提示时 `~78–110 B`，至多附带两条 `<= 96 B` 可打印 ASCII 提示）承诺在 `AccountState`（`NS_ACCT` 键 `6`）上，无需创建 `APPC`/`APPR` 表或锁定存储押金（`Vault::resolve_root_prefer_inline`）。仅在需要按站点保存 Level 2 独立锚点或沿用集合布局时，才使用 `MonotonicSeq`、`RecordCreatorPayer` 和号主守卫创建 `self:<owner>/pq-auth-vault`，按已终局证明固定实例号。[Rust SDK](../sdks/rust/src/pq_auth/vault.rs) 将主种子、盲化盐、主体秘密各 32 字节组成 96 字节根载荷。Level 2 为每站独立生成随机的 32 字节种子，锚点键为 `site:g<generation>:<blind-tag-hex>`。根载荷不含站点列表，须另存站点配置、persona 和站点纪元。
 
 1. 从经认证目录选择 Active 身份主钥（全局 `Purpose::Identity` 或按 `AccountId` 前 `1..=10` 位路由的一致性前缀分片 `Purpose::IdentitySharded`），以 `AccountPrivate { owner }` 封装。根载荷使用 `pq-auth/vault-v1/g<generation>`，独立站点使用 `pq-auth/site/g<generation>/<blind-tag-hex>`。保留原始头部和完整规范信封的 SHA3-256。
 2. 模式 0 将信封保存在链下（集合清单支持最多两条各 128 个 UTF-8 字节的检索提示，`InlinePqAuthAnchor` 支持最多两条各 `<= 96 B` 可打印 ASCII 提示，并另备独立副本），适用于所有公共网络。自定义隔离开发网可通过 `Vault::publish_local_chunks` 显式启用模式 1，写入 16 条链上分片及清单。分片键固定代号、完整摘要和从零开始的序号，读取要求每片序号为 1、实例一致且终局区块相同。
 3. **近场零上链同步（`PQ-CTAP-Sync`）与分片 `PQ-TKD` 兜底恢复**：当旧设备仍在身边时，新设备生成一次性 `ML-KEM-768`（`rta-pqsync://v1/...`）扫码/近场配对请求（`sdks/{rust,ts,swift}` 跨端互通），旧设备经 `HKDF-SHA512`（盐 `"RTA-PQAUTH-SYNC-SALT-V1|..."`，上下文 `"RTA-PQAUTH-SYNC-V1"`，AAD `"RTA-PQAUTH-SYNC-AAD-V1|..."`）+ `ChaCha20-Poly1305` 直接端到端加密传输 96 字节根载荷，**`0 Gas` 且 `0` 次 L2 门限交互**（随后可按需发起 `1 Gas` 的 `RotateOrAddPasskey` 绑定新设备公钥）。仅在所有已登录设备均不可用时，新设备才核验锚点并向对应身份分片签署 `DeriveTkdByKey`（`50 Gas`，跨分片请求会被 `TKD_SHARD_ROUTE_MISMATCH` 拒绝；集成方可用 `TkdShardAffinityPolicy` 选择同区域低 RTT 副本）。当旧分片主钥进入 `ExtractOnly` 过渡期时，任一已解锁终端调用 `Vault::reseal_if_extract_only` 在本地纯离线重封（`0` 次 L2 提取）并提交 `1 Gas` 的 `SetInlinePqAuthAnchor` 即可静默完成跨代轮换。旧 K0 密文须显式使用旧格式读取和迁移，禁止从摘要猜测主钥。
-4. **双桶区块隔离与分片无锁代付池**：每块的总 Gas 上限为 32,000。门限订单同时受准入数量限制，每个身份分片最多 16 笔（新旧代主钥共用），X.509 最多 64 笔，全块总计最多 256 笔。门户可用最多 256 个普通账户组成 `ShardedOnboardingPool`。收到部分终局回执后，SDK 继续为余下在途批次预留 Gas 和 QTN。估算集合存储成本时调用 `Vault { chain, owner, instance, generation }.quote(records, height, now, liquid, register, extractions)`（或 `quote_at_rate(..., bytes_per_gas)`）。单笔 `RegisterAccount` 为 1 Gas，成功普通提取每次 50 Gas。可燃烧 QTN 或接受他人明确转账。默认无欢迎赠送。
+4. **双桶区块隔离与分片无锁代付池**：每块的总 Gas 上限为 32,000。门限订单同时受准入数量限制，每个身份分片最多 16 笔（新旧代主钥共用），X.509 最多 64 笔，全块总计最多 256 笔。门户可用最多 256 个普通账户组成 `ShardedOnboardingPool`。收到部分终局回执后，SDK 继续为余下在途批次预留 Gas 和 RTA。估算集合存储成本时调用 `Vault { chain, owner, instance, generation }.quote(records, height, now, liquid, register, extractions)`（或 `quote_at_rate(..., bytes_per_gas)`）。单笔 `RegisterAccount` 为 1 Gas，成功普通提取每次 50 Gas。可燃烧 RTA 或接受他人明确转账。默认无欢迎赠送。
 
 跨端派生统一使用 UTF-8 文本、大端定宽整数、原始 16 字节账户 ID 和小写十六进制盲化标签。HKDF 参数依次为输入材料、盐、上下文和输出长度。以相应的 32 字节结果作为 ML-DSA-65 确定性密钥生成的输入。
 
 ```text
 P = origin || "|" || u32be(persona)
 S = P || "|" || u64be(site_epoch)
-blind = HMAC-SHA256(blind_salt, "QTN-PQAUTH-BLIND-V1|" || S)
-sub = base64url_no_pad(HMAC-SHA256(subject_secret, "QTN-PQAUTH-SUB-V2|" || P))
-salt1 = "QTN-PQAUTH-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
-seed1 = HKDF-SHA512(master_seed, salt1, "QTN-PQAUTH-SITE-L1-V1|" || S, 32)
-salt2 = "QTN-PQAUTH-L2-SALT-V1|" || chain
-seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQAUTH-SITE-L2-V1|" || origin, 32)
+blind = HMAC-SHA256(blind_salt, "RTA-PQAUTH-BLIND-V1|" || S)
+sub = base64url_no_pad(HMAC-SHA256(subject_secret, "RTA-PQAUTH-SUB-V2|" || P))
+salt1 = "RTA-PQAUTH-L1-SALT-V1|" || chain || "|" || account[16] || u64be(generation)
+seed1 = HKDF-SHA512(master_seed, salt1, "RTA-PQAUTH-SITE-L1-V1|" || S, 32)
+salt2 = "RTA-PQAUTH-L2-SALT-V1|" || chain
+seed2 = HKDF-SHA512(independent_site_seed, salt2, "RTA-PQAUTH-SITE-L2-V1|" || origin, 32)
 ```
 
 ### 验证门户和站点
@@ -210,36 +210,33 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQAUTH-SITE-L2-V1|" || or
 
 ## 分源质押
 
-应用记录、条件密钥派生、组织认证和设备登录都可以独立于分源质押运行。分源质押记录投票所需的历史余额。提案、代理投票和治理执行权限另行配置。无法查明本金来源或成熟历史的网络应保留原规则。
+分源质押记账、`Q64.64` 惰性分红指数、在任委员会 `SIGNER_POOL` 门控以及悬崖/线性归属锁仓自创世第 0 块原生启用，为质押加权治理准备成熟历史权重，同时保持应用记录、条件密钥派生、组织认证和设备登录为可选启用模块。
 
-### 核对与激活
+### 本金归属、冷却时间与归属期锁仓
 
-1. 固定 H−1 的终局区块头，清空待封存的系统操作后导出 `ChainLedgerSnapshot`，按可信网络状态验证快照。隔离测试网也可从新创世选择 H = 1。
-2. 生成规范 CBOR 编码的 `StakeMapping`（`rta_core::stake::migration`）。逐户明确旧自绑中属于 L1 和 L2 的金额，标明每笔在途解绑的来源，提供 L1 自绑和**每条**委托边的日期记录。空日期表明确断言该笔本金已全部成熟。拆分旧解绑时各份都须保留原解锁毫秒和高度。程序可核对余额和日期，单凭汇总余额无法证明历史来源。
-3. 以父高度 1000 为例，运行 `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`。核对各户和全网本金、角色、转入与转出委托、截止时间、新旧权重、待领额、余数和两池余额。例如双重身份的 20 QTN 旧自绑可能在两池各按 20 计权。经确认分为 12 和 8 后，两池分别按 12 和 8 计权，本金合计仍为 20 QTN。分别检查在任签名者最低自绑与验证者名录。
-4. 独立复核后，将认可的 32 字节摘要传给 `snapshot.schedule_g0(h, mapping, approved_digest)?`。所有副本须使用同一份可信迁移计划和静态锚点。链上交易不能安装计划。计划上限为 256 KiB，H−1 的状态根保持原值。在 H 的执行覆盖层内再次核对父状态和清单，原键替换旧委托值，并将计划摘要纳入状态根。为 H 预留全量账户和委托边的重写开销。旧快照、密钥和日志须成套保留。既有验证节点请按[批准后重启流程](user-guide.zh-CN.md#既有账本的-g0-迁移)操作。节点将独立签名的批准文件保存到 HeadMeta，保留原签名创世。
+[账户键 `12`（`stake`）](api-reference.md#g0-stake-accounting) 的 `AccountStakeState` 是唯一链上质押来源（当本金、转入/转出委托、冷却槽、在任委员会状态及已结整单位奖励均归零时自动折叠回 `None`）。受托额不重复计入总供应量。L1 验证资格取决于 `l1_self_bond_urta`，储备费率投票取决于 `l1_self_bond_urta + inbound_delegated_urta`，L2 签名资格取决于 `l2_signer_bond_urta`。质押 L2 本金不会自动注册为签名节点。
 
-系统和签名交易的新增本金均在执行块所属 UTC 日进入预热桶。网关日志待封存时，质押表保留父块的验证者权重和扣除罚没后尚存的新增本金。费用块和交易块先按父块持仓分配经过时隙的奖励，再换权。封存前重启也保留这些信息。
+可选[账户键 `13`（`vesting`）](api-reference.md#g0-stake-accounting) 保存 `VestingSchedule { initial_locked_urta, start_unix_ms, cliff_unix_ms, end_unix_ms }`。锁仓期内本金可自由参与质押、委托、转委托与解押，且 `ClaimStakingRewards` 领取的质押奖励位于 `unvested_floor(now_ms)` 之上、立即可自由支配。所有对外支出（`TransferRta`、`BurnRtaForGas`、开户注资、网关/EAB 代付烧币、治理 `AccountTreasurySpend`）统一校验 `post_tx_own_total >= unvested_floor(now_ms)`（违者返回 `VESTING_LOCKED`）。共识罚没自动将 `initial_locked_urta` 下调至剩余 `own_total_urta`，归属期结束（`now >= end_unix_ms`）后的首次对外支出自动清除 `vesting = None`。
 
-### 本金归属与时间
+系统和签名交易的新增本金均在执行块所属 UTC 日进入预热桶。网关日志待封存时，`pending_system` 暂存父块验证者权重和扣除罚没后尚存的新增本金，确保费用块和交易块先按块初持仓结算经过时隙的奖励再切换权重。
 
-[账户键 31](api-reference.md#g0-stake-accounting) 的 `StakeSheet` 是唯一质押来源。旧字段只投影自绑总额、转出委托、解绑总额及最晚截止时间。受托额不重复计入供应量。L1 资格看 L1 自绑，储备费率投票看 L1 自绑加受托，签名资格看 L2 自绑。增加签名质押不会自动登记签名者。
-
-| 签名操作 | 迁移后的效果 |
+| 签名操作 | 账本效果 |
 | --- | --- |
-| `BondStake` / `InitiateUnbond` | 增加 L1 自绑，或开始 14 天冷却。 |
-| `BondL2SignerStake` / `InitiateL2Unbond` | 增加签名者自绑，或开始 28 天冷却。双重身份也可分别操作。 |
-| `DelegateStake` / `UndelegateStake` | 增加委托，或按目标验证者开始 14 天冷却。 |
-| `RedelegateStake` | 转移可用份额并保留日期。14 天内记录原验证者责任，期间不得再转，提前解绑也保留原责任。 |
-| `ClaimUnbonded` | 领取已到期的份额，仍受信标结算和 L2 交割保证金约束。 |
+| `BondStake` / `InitiateUnbond` | 增加 L1 自绑，或启动 14 天物理冷却。 |
+| `BondL2SignerStake` / `InitiateL2Unbond` | 增加 L2 签名者自绑（禁闭期间禁止增绑），或启动独立于 L1 的 28 天物理冷却。 |
+| `DelegateStake` / `UndelegateStake` | 增加带日期委托份额，或按目标验证者启动 14 天物理冷却。 |
+| `RedelegateStake` | 转移可用份额并保留原入账日期。14 天内记录原验证者责任，期间不得再次转委托，提前解绑也保留原责任。 |
+| `ClaimUnbonded` | 领取已到期的冷却份额，仍受信标结算义务与 L2 交割保证金约束。 |
 
-三项新增操作各收 1 Gas。每户最多 8 个解绑槽，只有来源和前任责任相同的槽可合并，高度和毫秒各取较晚值。槽满后新增来源会整笔回滚。每条活跃边最多 8 份。解锁依据 BFT 毫秒，只有无时钟测试快照才依据高度。L1 罚没只动 L1 自绑和相应在途份额，门限签名罚没只动 L2 自绑和相应在途份额。账本记录委托责任来源。仅凭 Simplex 视图号无法确定发生违约时的委托边，因此不据此扣减第三方本金。
+每项质押操作收费 `1 Gas`。每户最多 8 个解绑槽（`MAX_UNBOND_TRANCHES = 8`），仅当来源与前任责任相同且处于同一 UTC 日分桶（无时钟测试夹具按单日块数分桶）时才归并并取较晚截止时间，确保后续小额解绑不会延长早期份额的 14 天 / 28 天解锁期；槽满后不同批次会整笔原子回滚（`UNBOND_SLOTS_FULL`）。每条活跃委托边最多 8 份。解锁严格依据 BFT 物理毫秒（仅无时钟测试快照依据高度）。L1 罚没只扣减 `l1_self_bond_urta` 与 `L1ValidatorSelf` 在途冷却槽，门限 L2 罚没只扣减 `l2_signer_bond_urta` 与 `L2SignerSelf` 在途冷却槽（优先扣减最晚解锁批次）。
 
-### 两池分红与对账
+### 两池分红与在任委员会 `SIGNER_POOL` 门控
 
-验证者池占 35%，按 L1 自绑加**转出**委托计权。签名者池占 40%，按标记为签名者的账户所持 L2 自绑计权。两池独立维护 Q64.64 指数。迁移时待领额和整单位余数原值结转。流入为 `r` 时，从余数释放 `min(carry, max(r, holders))`。总权重为零时，全部流入累加至余数，指数不变。有权重时，将 `((r + release) × 2^64 + 上次除法余数)` 除以总权重，商累加到指数，余数保留。例如 1 微 QTN 分给总权重 3，指数增加 6,148,914,691,236,517,205，留下 1 个缩放单位。
+`VALIDATOR_POOL`（35%）按 `l1_self_bond_urta + outbound_delegated_urta` 计权。`SIGNER_POOL`（40%）**仅对 `l2_reward_active == true` 的账户**按 `1x` `l2_signer_bond_urta` 计权——即该账户当前属于至少一个活跃 `CommitteeEpochState`（`Root`、`Ica` 或 `Tkd`）**且** `NS_SIGNER` 中 `active == true`（未被罚没禁闭）。兼任多委员会槽位仍按 `1x` 计权；未入任委员会的候选登记节点及被罚没禁闭节点在 `SIGNER_POOL` 权重为 `0`。
 
-调仓前先结算旧权重，经过的发行时隙按块初权重分配，变动账户随后从新指数起算。调仓和领取后各游标保留各自小数部分。只有 `ClaimStakingRewards` 可从池中转出整单位。每池余额等于未领旧账加指数应计储备加整单位余数。恢复时还会按缩放单位逐户核对应计额、小数和池内除法余数。独立向量（`rta_core::stake::tests`）逐块比较旧账舍入和新指数分配。由于小数可累积，每次可提取的整单位可能不同。
+两池各自独立维护 `Q64.64` 指数（`F1Pool`）。流入为 `r` 时，从整单位余数释放 `min(carry, max(r, holders))`。总权重为零时，全部流入累加至 `carry`，指数不变；有权重时，将 `((r + release) × 2^64 + division_remainder)` 除以总权重，商累加到 `index`，余数保留（例如 `1 uRTA` 分给总权重 `3`，指数增加 `6,148,914,691,236,517,205`，保留 `1` 个缩放单位）。
+
+调仓前先结算旧权重：经过的发行时隙按块初权重分配，变动账户随后从新指数起算，并跨调仓和提取保留各自亚微单位小数部分。仅 `ClaimStakingRewards` 可从池中转出整单位 `uRTA`。当账户本金、冷却槽、委托、在任委员会状态及已结整单位奖励全部归零时，亚微单位小数尘埃自动回收至 `F1Pool.division_remainder`（满整单位进位入 `carry_urta`），并将 `AccountState.stake` 折叠回 `None`。快照恢复按缩放单位逐户严格核对应计额、小数与池内余数。
 
 ### 历史权重
 
@@ -272,7 +269,7 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "QTN-PQAUTH-SITE-L2-V1|" || or
 | 1 | 记录带备忘摘要的表决结论。作用域字符串保持为空。 |
 | 2 | 对白名单业务集合写入、暂存、吊销或删除。仍检查序号、模式、延迟、尺寸和吊销保留期。 |
 | 4 | 修改白名单集合的守卫并递增策略序号（`MonotonicSeq` 与 `RevocableClaim` 支持非空更新，其余模式须为空）。派生读取守卫还需启用条件密钥派生。 |
-| 8 | 至少延迟 48 小时后，从团队流动 QTN 向非保留账户限额拨款。 |
+| 8 | 至少延迟 48 小时后，从团队流动 RTA 向非保留账户限额拨款。 |
 
 提交和执行时均核对动作、目标实例与最新策略。目标描述符须由同一命名空间的号主出资。固定模板、投票名册和模块表均不在授权范围内。策略变更会使待执行的旧业务动作失效。可在原授权边界内通过配置提案刷新引用。若新配置较大，可在提交前为配置托管池补资。若目标业务记录采用创建人出资模式，由执行人在自己的签名扣款上限内支付新增存储押金。
 
@@ -385,20 +382,20 @@ snapshot.schedule_records_q2(first, false)?;
 
 [发布摘要示例](../sdks/rust/examples/release_digest.rs)只需第一项调用。第二项启用策略、蓝图、过户和生命周期管理。第三项启用条件密钥派生。各项激活高度不得早于其前置功能，可以省略末尾不需要的调用。第三项的第二个参数为 `false` 时，应用订单只接受注册主钥。显式设置 `true` 且创世主钥的 `TkdPolicy` 已激活时才允许 K0 兼容订单。创世后不能修改激活计划。未开启协议治理时，Track A 签发、质押、分红和委员会选择仍独立于应用表。
 
-旧账本快照缺少扩展时，存储锁定量为零，原有 Gas 全部流通，应用表为空。零账户锁定量、缺省计划、空行列表和缺省辅助签名均省略编码。既有交易判别字与零锁定账户摘要不变。开发网关对外层文件严格检查存储版本，验证新格式时应使用全新的独立数据目录。保留原目录配套的密钥、WAL 与快照。旧授权缺少原否决守卫，旧容量历史仅覆盖 32 天。这些不兼容的原型状态须在隔离链上重新建立。经签名的质押迁移只适用于匹配的磁盘格式。批准摘要按顺序拼接 `QTN-G0-APPROVAL-V1|`、创世摘要和计划承诺后计算 SHA3-256，签名用途为 `G0Cutover`。三种摘要定义见[接口契约](api-reference.md#g0-stake-accounting)。
+未开启应用扩展的快照解码时，存储锁定量为零，原有 Gas 全部流通，应用表为空。零账户锁定量、缺省激活计划、空行列表、已折叠冷扩展（`stake`、`vesting`、`recovery`、`validator_consensus`）和缺省辅助签名均省略编码。开发网关对外层文件严格检查存储版本；验证新格式时请使用全新的独立数据目录，并成套保留旧目录配套的密钥、WAL 与快照。
 
 ## 互操作向量
 
-链 ID 为 `q0`，发送者为大端整数 `2^64` 对应的 16 字节，凭证 `k`，nonce 为 1。创建集合 `a`，使用 `MonotonicSeq` 和 `RecordCreatorPayer`，初始池、依赖和协签均为空，授权上限为 8 Gas。规范请求为 104 字节，交易 ID 为 `8e55a116789b68bd65885f08ddfe606545178f4bd3e56e057270b925827f38e7`。集合行占 159 字节，押金投影为 165 字节，执行费 5 Gas，押金 3 Gas。完整字节和旧交易对照见测试向量（`rta_core::tests::records`）。
+链 ID 为 `q0`，发送者为大端整数 `2^64` 对应的 16 字节，凭证 `k`，nonce 为 1。创建集合 `a`，使用 `MonotonicSeq` 和 `RecordCreatorPayer`，初始池、依赖和协签均为空，授权上限为 8 Gas。规范请求为 104 字节，交易 ID 为 `adcd497763b7453a9b7a446752564eeba7e56f539948347afdff1e6eed9e7425`。集合行占 159 字节，押金投影为 165 字节，执行费 5 Gas，押金 3 Gas。完整字节与 `TransferGas` 交易对照（`88b11f6c23e36253cfd4c7a681531c9c9cc0be592651b449221479796120b72c`）见测试向量（`rta_core::tests::records`）。
 
 再用同一发送者、凭证和 nonce，在链 `q2` 上分别请求 `AccountPrivate` 和 `chain:q2|app:self:AAAAAAAAAAEAAAAAAAAAAA:docs:2:1`。子身份为 `team/doc`。仅用于编码测试的传输公钥以 32 个 `cd` 字节为种子，后接 84,480 个零字节。具名主钥 ID 为 32 个 `55` 字节。应用订单唯一的依赖键为 32 个 `44` 字节，旧作用域不带依赖。可用下列交易 ID 检查两种签名编码。
 
 | 作用域 | 入口 | 交易 ID |
 |---|---|---|
-| `AccountPrivate` | K0 | `7a8e0db70d9e6be9d10a9ea554f748e254fe75f9d6b3e1a73abfd06b6a7c84a4` |
-| `AccountPrivate` | `ByKey` | `1629819ff9ee4dfc7618aa1ba5096279e10f60b53bfb7264bc416166f3c8a350` |
-| `AppStateGuarded` | K0 | `78d437bb1f26aa58e9466e658a4a20eb30821ed505d34a601f3c0d0292d6547b` |
-| `AppStateGuarded` | `ByKey` | `332edd77845e8c5c33ea6e4a89e0863a888e11402a0dd13e8d54e46ae9e6894d` |
+| `AccountPrivate` | K0 | `4c9ad99abed12ec6717a8f3d478c0a514fad47a80e9a4fbc47d683e18213f6a2` |
+| `AccountPrivate` | `ByKey` | `293889ce82ece52064ff079d46f2bb0e7a9cb3a76a9147c838f5a7697dca1d6d` |
+| `AppStateGuarded` | K0 | `ff6c0e872e1c9b9d7889829c5a9e047646f71bb1eea6551859a6c74b2ed1ea50` |
+| `AppStateGuarded` | `ByKey` | `e72b322eeddac4490ee5f0e6c66471a28f5f970051233ea5af425f384e138013` |
 
 上述向量的规范交易条目（不含分离见证）在 K0 下由 84,626 B 增至 84,685 B，在具名主钥下由 84,676 B 增至 84,735 B。这个例子中应用引用和一个依赖合计增加 59 B。内联传输公钥仍占主要空间，容量评估要同时考虑交易字节和各主钥可用的尝试次数。
 
@@ -431,7 +428,7 @@ snapshot.schedule_records_q2(first, false)?;
 
 ### PQ-Auth 样例
 
-[SDK 测试](../sdks/rust/tests/pq_auth.rs) 不预设补贴。模式 0 使用两条各一字节的提示、实例 2、代号 7 和链 `qtn-test`。APPC 与清单 APPR 各占 171 和 361 字节。计费投影分别为 177 和 359 字节，锁定 3 和 8 Gas，加上执行费 8 Gas，已有账户合计需要 **19 Gas**。
+[SDK 测试](../sdks/rust/tests/pq_auth.rs) 不预设补贴。模式 0 使用两条各一字节的提示、实例 2、代号 7 和链 `rta-test`。APPC 与清单 APPR 各占 171 和 361 字节。计费投影分别为 177 和 359 字节，锁定 3 和 8 Gas，加上执行费 8 Gas，已有账户合计需要 **19 Gas**。
 
 模式 1 使用两条各 128 字节的提示，执行需 88 Gas，锁定 687 Gas。开户并提取一次后合计 826 Gas。增加 100 个独立站点锚点，计入 101 次提取、不计开户时共需 7,525 Gas。最大带标签记录为 2,532 字节。以上仅为样例，每次发布前应重新报价。
 
@@ -449,10 +446,10 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-cli rec
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-node --lib -E 'test(records) | test(validator_rpc_serves_verifiable_state_and_mmb_proofs)'
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-records --test dmsg --success-output=immediate
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-records --features mobile --lib --test pq_auth --test-threads=1 -E 'test(records_q4)'
-QTN_Q3_CERT_DIR="$(mktemp -d)"
-export QTN_Q3_CERT_DIR
+RTA_Q3_CERT_DIR="$(mktemp -d)"
+export RTA_Q3_CERT_DIR
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-core --lib records_q3_signed_orders
-python3 -B scripts/verify_openssl.py --records-dir "$QTN_Q3_CERT_DIR"
+python3 -B scripts/verify_openssl.py --records-dir "$RTA_Q3_CERT_DIR"
 ```
 
 外部检查使用测试密钥为真实排队订单的 TBS 签名，检查证书链、DER 字符串类型、SAN、EKU、策略 OID、LEI 和有效期。它不启动生产签名委员会。

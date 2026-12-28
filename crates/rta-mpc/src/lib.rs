@@ -1,5 +1,5 @@
 //! Rootance (`rta-mpc`) — Hardware-Accelerated Accountable Active MPC & Single-Stack
-//! Threshold `ML-DSA-65` (`QTN-REFACTOR-TSS-V3` & `arXiv:2601.20917`).
+//! Threshold `ML-DSA-65` (`RTA-REFACTOR-TSS-V3` & `arXiv:2601.20917`).
 //!
 //! - [`gf2_128_hw`]: Hardware `vmull_p64` (`aarch64`) / `_mm_clmulepi64_si128` (`x86_64`) carryless
 //!   `GF(2^128)` SPDZ MAC arithmetic and 128-way bit-sliced 24-bit interval comparators.
@@ -91,9 +91,9 @@ mod tests {
     /// Wall-clock latency budgets are benchmarks, not correctness gates: under `cargo nextest`
     /// other tests share the CPUs (831 ms on a loaded 10-core M-series host, 3.7 s on a 2-vCPU CI
     /// runner, vs ~320 ms idle), so 9 actor threads time-slice. Budgets are always measured and
-    /// printed, and enforced only on an otherwise idle host with `QTN_STRICT_PERF_BUDGETS=1`.
+    /// printed, and enforced only on an otherwise idle host with `RTA_STRICT_PERF_BUDGETS=1`.
     fn enforce_wall_clock_budgets() -> bool {
-        std::env::var_os("QTN_STRICT_PERF_BUDGETS").is_some_and(|v| v != "0")
+        std::env::var_os("RTA_STRICT_PERF_BUDGETS").is_some_and(|v| v != "0")
     }
 
     /// Per-message receive timeout for the in-process online-signing actors. Honest rounds never
@@ -377,7 +377,7 @@ mod tests {
         //    (9 concurrent actors on 1 host: LAN ~320 ms <= 650 ms; 45-RTT 30ms WAN ~1.88 s <= 2.5 s):
         let t_lan_1 = Instant::now();
         let lan_outs = run_aead_presig_bundle_ceremony(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             501,
             &dkg.transcript,
@@ -404,7 +404,7 @@ mod tests {
         // distinct identities, nonces, salts, and public `w_1` commitments!
         let t_lan_2 = Instant::now();
         let lan_outs_repeat = run_aead_presig_bundle_ceremony(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             501,
             &dkg.transcript,
@@ -434,7 +434,7 @@ mod tests {
 
         let t_wan = Instant::now();
         let wan_outs = run_aead_presig_bundle_ceremony(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             502,
             &dkg.transcript,
@@ -456,8 +456,8 @@ mod tests {
             .into_iter()
             .map(|o| (o.node_id, o.local_share))
             .collect();
-        let msg = b"TBSCertificate|qtn-v3-aead-online-9of13";
-        let ctx = b"qtn-pki/x509-tbs-v3";
+        let msg = b"TBSCertificate|rta-v3-aead-online-9of13";
+        let ctx = b"rta-pki/x509-tbs-v3";
         {
             let lams = rta_core::shamir::lagrange_coefficients(&quorum_9);
             let mut y0 = [rta_core::ring::Poly::ZERO; rta_core::ring::L];
@@ -480,7 +480,7 @@ mod tests {
         for extra_b in 0..6u64 {
             if extra_b > 0 {
                 let extra_outs = run_aead_presig_bundle_ceremony(
-                    "qtn-devnet-v3",
+                    "rta-devnet-v3",
                     1,
                     510 + extra_b,
                     &dkg.transcript,
@@ -497,7 +497,7 @@ mod tests {
             let bid_used = pub_b1.bundle_id;
             let t_on = Instant::now();
             let (outcome_try, wal_try) = run_aead_online_sign_attempt(
-                "qtn-devnet-v3",
+                "rta-devnet-v3",
                 1,
                 0,
                 &dkg.transcript,
@@ -545,7 +545,7 @@ mod tests {
         let all_13: Vec<NodeId> = (1..=13).collect();
         let make_13_bundle = |bid: u64| {
             let outs = run_aead_presig_bundle_ceremony(
-                "qtn-devnet-v3",
+                "rta-devnet-v3",
                 1,
                 bid,
                 &dkg.transcript,
@@ -569,7 +569,7 @@ mod tests {
             ..Default::default()
         };
         let (iso_out, excluded) = run_aead_online_sign_with_fault_isolation(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             &dkg.transcript,
             &dkg.replicas,
@@ -597,7 +597,7 @@ mod tests {
         //        `DUPLICATE_BUNDLE_ID_REJECTED_BY_SIGNER_WAL`!
         let mut persistent_wal: BTreeMap<NodeId, BTreeSet<u64>> = BTreeMap::new();
         let (_, _) = run_aead_online_sign_with_fault_isolation_and_wal(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             &dkg.transcript,
             &dkg.replicas,
@@ -612,7 +612,7 @@ mod tests {
         )
         .expect("first consumption starting at bundle 601 succeeds");
         let dup_err = run_aead_online_sign_with_fault_isolation_and_wal(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             &dkg.transcript,
             &dkg.replicas,
@@ -639,7 +639,7 @@ mod tests {
             ..Default::default()
         };
         let mac_err = run_aead_online_sign_attempt(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             0,
             &dkg.transcript,
@@ -675,7 +675,7 @@ mod tests {
                 eq_idents.insert(id, ident);
             }
             let (eq_out_try, eq_wal_try) = run_aead_online_sign_attempt_with_identities(
-                "qtn-devnet-v3",
+                "rta-devnet-v3",
                 1,
                 0,
                 &dkg.transcript,
@@ -729,7 +729,7 @@ mod tests {
             ..Default::default()
         };
         let (poison_out, poison_wal) = run_aead_online_sign_attempt(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             0,
             &dkg.transcript,
@@ -781,7 +781,7 @@ mod tests {
             ..Default::default()
         };
         let gate_err = run_aead_online_sign_attempt(
-            "qtn-devnet-v3",
+            "rta-devnet-v3",
             1,
             0,
             &dkg.transcript,
@@ -808,7 +808,7 @@ mod tests {
         use rta_core::chain_kernel::{
             derive_account_id, sign_account_registration_pop, sign_passkey_tx, AccountId,
             CosePasskeyAlg, PasskeyCredential, Chain, SystemPrimitivePayload,
-            MICRO_QTN,
+            MICRO_RTA,
         };
         use rta_core::committee::{
             CommitteeEpochState, SigningFraudEvidence, ThresholdKeySlot,
@@ -848,7 +848,7 @@ mod tests {
             DistinguishedName {
                 country: "US".into(),
                 organization: "Rootance".into(),
-                common_name: "QTN Test ICA".into(),
+                common_name: "RTA Test ICA".into(),
             },
             [0x22u8; 20],
             vec![0x30, 0x00],
@@ -902,25 +902,35 @@ mod tests {
                         pq_lock: true,
                         pop_cose_sign1: pop.into(),
                     }),
-                    add_bond_uqtn: 500 * MICRO_QTN,
-                    add_liquid_uqtn: 100 * MICRO_QTN,
+                    add_bond_urta: 0,
+                    add_liquid_urta: 600 * MICRO_RTA,
                     add_gas: 2_000,
                 })
                 .unwrap();
-            let reg_tx = sign_passkey_tx(
+            let bond_tx = sign_passkey_tx(
                 acct,
                 &cred_id,
                 chain.accounts[&acct].tx_nonce + 1,
+                SystemPrimitivePayload::BondL2SignerStake {
+                    amount_urta: 500 * MICRO_RTA,
+                },
+                Some(&sk),
+                None,
+            );
+            let reg_tx = sign_passkey_tx(
+                acct,
+                &cred_id,
+                chain.accounts[&acct].tx_nonce + 2,
                 SystemPrimitivePayload::RegisterL2Signer {
                     auth_pk: ByteArray::new(pk_bytes),
                     kem_ek: ByteBuf::from(kem_ek_vec),
-                    endpoint_hint: format!("l2-{id}.qtn.internal:1940{id}"),
+                    endpoint_hint: format!("l2-{id}.rta.internal:1940{id}"),
                 },
                 Some(&sk),
                 None,
             );
             chain
-                .produce_and_finalize_block(proposer, vec![reg_tx])
+                .produce_and_finalize_block(proposer, vec![bond_tx, reg_tx])
                 .unwrap();
 
             accts.insert(id, acct);
@@ -968,7 +978,7 @@ mod tests {
         let pre = ProfileP2NoncePreprocessor::new(2);
         let bonds_before: BTreeMap<NodeId, u64> = ids_5
             .iter()
-            .map(|&id| (id, chain.accounts[&accts[&id]].locked_bond_uqtn))
+            .map(|&id| (id, chain.accounts[&accts[&id]].signer_bond()))
             .collect();
 
         // 1) Active MPC Broadcast Equivocation by Node #2 -> Slashed 50% on-chain!
@@ -1058,7 +1068,7 @@ mod tests {
             .produce_and_finalize_block(proposer, vec![tx_slash_eq])
             .expect("on-chain MpcBroadcastEquivocation slash must succeed");
         assert_eq!(
-            chain.accounts[&accts[&2]].locked_bond_uqtn,
+            chain.accounts[&accts[&2]].signer_bond(),
             bonds_before[&2] / 2,
             "equivocator #2 must be slashed by 50%"
         );
@@ -1162,13 +1172,13 @@ mod tests {
             .produce_and_finalize_block(proposer, vec![tx_slash_ps])
             .expect("on-chain ProvenInvalidSlotShare ZK slash must succeed");
         assert_eq!(
-            chain.accounts[&accts[&5]].locked_bond_uqtn,
+            chain.accounts[&accts[&5]].signer_bond(),
             bonds_before[&5] / 2,
             "share poisoner #5 must be slashed by 50%"
         );
         for innocent in [1u32, 3, 4] {
             assert_eq!(
-                chain.accounts[&accts[&innocent]].locked_bond_uqtn,
+                chain.accounts[&accts[&innocent]].signer_bond(),
                 bonds_before[&innocent],
                 "innocent signer #{innocent} bonded stake MUST remain 100% untouched"
             );

@@ -7,8 +7,8 @@
 //!
 //! ```text
 //! (ssk, c_kem) = ML-KEM-768.Encaps_internal(ek_j, m_{i,j})
-//! aead_key     = SHA3-256("QTN-RESHARE-AEAD-KEY-V1|" || ssk || c_kem)
-//! aad          = "QTN-RESHARE-SUBSHARE-AAD-V2|" || rotation_id || key_slot || target_epoch || dealer_id || receiver_id || D_{i,j}
+//! aead_key     = SHA3-256("RTA-RESHARE-AEAD-KEY-V1|" || ssk || c_kem)
+//! aad          = "RTA-RESHARE-SUBSHARE-AAD-V2|" || rotation_id || key_slot || target_epoch || dealer_id || receiver_id || D_{i,j}
 //! c_sym        = ChaCha20Poly1305(aead_key, nonce=0, aad, pack(g_i(j)) || rho_{i,j})
 //! ct_{i->j}    = c_kem (1,088 B) || c_sym
 //! ```
@@ -206,7 +206,7 @@ pub fn expected_ciphertext_len(profile: ShareProfile) -> usize {
 
 fn derive_aead_key(ssk: &[u8; 32], kem_ct: &[u8; ML_KEM_768_CT_BYTES]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-RESHARE-AEAD-KEY-V1|");
+    h.update(b"RTA-RESHARE-AEAD-KEY-V1|");
     h.update(ssk);
     h.update(kem_ct);
     h.finalize().into()
@@ -221,7 +221,7 @@ fn build_subshare_aad(
     subshare_commitment: &[u8; 32],
 ) -> Vec<u8> {
     let mut aad = Vec::with_capacity(28 + 1 + 8 + 4 + 4 + 32);
-    aad.extend_from_slice(b"QTN-RESHARE-SUBSHARE-AAD-V2|");
+    aad.extend_from_slice(b"RTA-RESHARE-SUBSHARE-AAD-V2|");
     aad.extend_from_slice(rotation_id);
     aad.push(key_slot_tag);
     aad.extend_from_slice(&target_epoch.to_be_bytes());

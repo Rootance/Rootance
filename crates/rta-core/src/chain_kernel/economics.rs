@@ -2,14 +2,14 @@
 
 use super::*;
 
-/// Fixed-point token precision: `1 QTN = 1_000_000 micro-QTN (uQTN)`.
-pub const MICRO_QTN: u64 = 1_000_000;
-/// Recommended minimum L1 validator/account PoS stake bond reference: `10.0 QTN`.
-pub const ACCOUNT_STAKE_BOND_UQTN: u64 = 10 * MICRO_QTN;
-/// Recommended minimum L2 threshold-HSM signer bond reference: `100.0 QTN` (higher liability tier).
-pub const MIN_L2_SIGNER_BOND_UQTN: u64 = 100 * MICRO_QTN;
-/// Mainnet genesis reference supply (`100,000,000 QTN`, fully vested/locked on-chain per spec).
-pub const MAINNET_GENESIS_SUPPLY_UQTN: u64 = 100_000_000 * MICRO_QTN;
+/// Fixed-point token precision: `1 RTA = 1_000_000 micro-RTA (uRTA)`.
+pub const MICRO_RTA: u64 = 1_000_000;
+/// Recommended minimum L1 validator/account PoS stake bond reference: `10.0 RTA`.
+pub const ACCOUNT_STAKE_BOND_URTA: u64 = 10 * MICRO_RTA;
+/// Recommended minimum L2 threshold-HSM signer bond reference: `100.0 RTA` (higher liability tier).
+pub const MIN_L2_SIGNER_BOND_URTA: u64 = 100 * MICRO_RTA;
+/// Mainnet genesis reference supply (`100,000,000 RTA`, fully vested/locked on-chain per spec).
+pub const MAINNET_GENESIS_SUPPLY_URTA: u64 = 100_000_000 * MICRO_RTA;
 /// Mainnet genesis allocation shares in basis points (sum == `10_000`).
 pub const GENESIS_ALLOC_ECOSYSTEM_BPS: u64 = 3_500; // 35% community, dev grants, mirror cold-start
 pub const GENESIS_ALLOC_FOUNDATION_BPS: u64 = 2_000; // 20% non-profit Rootance Authority (Track A)
@@ -38,7 +38,7 @@ pub(super) fn stake_slash_split(
     l2: bool,
 ) -> Result<(u64, u64, u64, u64, u64), String> {
     let (active, slashable) = acct.slashable(l2)?;
-    let slash = compute_slash_amount_uqtn(slashable, bps);
+    let slash = compute_slash_amount_urta(slashable, bps);
     let from_bond = active.min(slash);
     let burned = slash / 2;
     Ok((from_bond, slash - from_bond, slash, burned, slash - burned))
@@ -51,12 +51,12 @@ pub const OPERATOR_REWARD_CAP_BPS: u64 = 1_500;
 // E-RoT Smooth Exponential Emission + 30-Day EMA Burn Recycling + Five Pools
 // =============================================================================
 
-/// Initial base block emission at height 0: `1.50 QTN/block` (~21.35M QTN in Year 1 after smooth decay).
-pub const INITIAL_BLOCK_REWARD_UQTN: u64 = 1_500_000;
-/// Compatibility alias for [`INITIAL_BLOCK_REWARD_UQTN`].
-pub const BASE_BLOCK_REWARD_UQTN: u64 = INITIAL_BLOCK_REWARD_UQTN;
-/// Perpetual tail base block emission floor: `0.25 QTN/block` (`3.942M QTN/year`).
-pub const TAIL_BLOCK_REWARD_UQTN: u64 = 250_000;
+/// Initial base block emission at height 0: `1.50 RTA/block` (~21.35M RTA in Year 1 after smooth decay).
+pub const INITIAL_BLOCK_REWARD_URTA: u64 = 1_500_000;
+/// Compatibility alias for [`INITIAL_BLOCK_REWARD_URTA`].
+pub const BASE_BLOCK_REWARD_URTA: u64 = INITIAL_BLOCK_REWARD_URTA;
+/// Perpetual tail base block emission floor: `0.25 RTA/block` (`3.942M RTA/year`).
+pub const TAIL_BLOCK_REWARD_URTA: u64 = 250_000;
 /// Smooth decay step interval: `30 days` (`1,296,000` 2s blocks) — eliminates cliff halving shocks.
 pub const EMISSION_DECAY_STEP_BLOCKS: u64 = 30 * EPOCH_BLOCKS;
 /// Fixed-point scale (`10^9`) for integer-only exponential decay.
@@ -64,7 +64,7 @@ pub const EMISSION_DECAY_SCALE: u128 = 1_000_000_000;
 /// Exact 30-day decay multiplier `round(10^9 * 2^(-30 / 912.5))` for half-life `T_half = 2.5 years`.
 pub const EMISSION_DECAY_STEP_MUL: u128 = 977_469_294;
 
-/// Demand-elastic burn recycling ratio `α = 25%` (`2,500 bps`) of the 30-day EMA daily `QTN` burn.
+/// Demand-elastic burn recycling ratio `α = 25%` (`2,500 bps`) of the 30-day EMA daily `RTA` burn.
 /// The remaining `75%` is always permanently net-burned; strictly anti-self-dealing (EIP-1559).
 pub const BURN_RECYCLE_BPS: u64 = 2_500;
 /// Rolling EMA horizon (`30` daily epochs ≈ 30 days) smoothing recycled security budgets.
@@ -78,7 +78,7 @@ pub const POOL_SHARE_TREASURY_BPS: u64 = 700; // 7% compliance audit treasury (T
 pub const POOL_SHARE_INSURANCE_BPS: u64 = 300; // 3% PKI misissuance insurance reserve
 /// Hard protocol governance ceiling on the compliance audit treasury share (`10%`).
 pub const TREASURY_POOL_MAX_BPS: u64 = 1_000;
-/// Target reserve cap for `INSURANCE_POOL` (`5%` of total `QTN` supply); overflow is auto-burned!
+/// Target reserve cap for `INSURANCE_POOL` (`5%` of total `RTA` supply); overflow is auto-burned!
 pub const INSURANCE_POOL_CAP_BPS: u64 = 500;
 
 // =============================================================================
@@ -189,7 +189,7 @@ fn rfc005_threshold_admissions_share_one_limit_across_shard_generations() {
 /// (`RFC-005` §7.1: `T_per_shard = 100,000 Gas/h`).
 pub const TKD_SHARD_WINDOW_GAS_CAPACITY: u64 = 100_000;
 
-/// Dynamic `QTN -> Gas` rate-adjustment window (`1,800` 2s blocks ≈ `1 hour`).
+/// Dynamic `RTA -> Gas` rate-adjustment window (`1,800` 2s blocks ≈ `1 hour`).
 pub const GAS_RATE_WINDOW_BLOCKS: u64 = 1_800;
 /// Realistic genesis target signing capacity per 1-hour window (`10,000 Gas/h` ≈ `876k` X.509/yr
 /// at 100-Gas equiv, or `17.52M` 90d MTC/yr); scales via governance as L2 HSM committees expand.
@@ -201,15 +201,15 @@ pub const GAS_OVERHANG_BUFFER_WINDOWS: u64 = 24;
 /// Stock-Flow dual-pressure drain divisor (`K_drain = 8` windows): unspent `Gas` above the buffer
 /// adds `max(0, liquid_gas_supply - buffer) / 8` to effective demand, defeating exact-target hoarding.
 pub const GAS_OVERHANG_DRAIN_WINDOWS: u64 = 8;
-/// Maximum step per window for `mint_rate_uqtn` and per 24h epoch for `reserve_rate_uqtn` (`±12.5%`).
+/// Maximum step per window for `mint_rate_urta` and per 24h epoch for `reserve_rate_urta` (`±12.5%`).
 pub const GAS_RATE_MAX_CHANGE_DENOM: u64 = 8;
 
-/// Genesis `QTN -> Gas` burn rate & initial validator reserve floor (`0.01 QTN` per `1 Gas`).
-pub const INITIAL_GAS_MINT_RATE_UQTN: u64 = 10_000;
-/// Absolute protocol minimum `QTN -> Gas` burn rate floor (`0.0001 QTN` per `1 Gas`).
-pub const MIN_GAS_MINT_RATE_UQTN: u64 = 100;
-/// Absolute protocol maximum `QTN -> Gas` burn rate ceiling (`10.0 QTN` per `1 Gas`).
-pub const MAX_GAS_MINT_RATE_UQTN: u64 = 10 * MICRO_QTN;
+/// Genesis `RTA -> Gas` burn rate & initial validator reserve floor (`0.01 RTA` per `1 Gas`).
+pub const INITIAL_GAS_MINT_RATE_URTA: u64 = 10_000;
+/// Absolute protocol minimum `RTA -> Gas` burn rate floor (`0.0001 RTA` per `1 Gas`).
+pub const MIN_GAS_MINT_RATE_URTA: u64 = 100;
+/// Absolute protocol maximum `RTA -> Gas` burn rate ceiling (`10.0 RTA` per `1 Gas`).
+pub const MAX_GAS_MINT_RATE_URTA: u64 = 10 * MICRO_RTA;
 
 /// Computes the stake-weighted 50% lower median of validator `r_reserve` votes (`< 1/3` BFT safe
 /// from both upward and downward Byzantine manipulation, zero floating point).
@@ -217,7 +217,7 @@ pub fn compute_stake_weighted_median_rate(votes: &[(u64, u64)]) -> Option<u64> {
     let mut entries: Vec<(u64, u128)> = votes
         .iter()
         .filter(|(_, w)| *w > 0)
-        .map(|(r, w)| ((*r).clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN), *w as u128))
+        .map(|(r, w)| ((*r).clamp(MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA), *w as u128))
         .collect();
     if entries.is_empty() {
         return None;
@@ -240,26 +240,26 @@ pub struct EmissionEmaState {
     /// Active 24h epoch index (`height / EPOCH_BLOCKS`).
     #[cbor(key = 1)]
     pub ema_epoch: u64,
-    /// Cumulative `uQTN` burned by `Gas` minting during `ema_epoch` (fed into EMA on epoch close).
+    /// Cumulative `uRTA` burned by `Gas` minting during `ema_epoch` (fed into EMA on epoch close).
     #[cbor(key = 2)]
-    pub epoch_burned_uqtn: u64,
-    /// Smoothed 30-day EMA of daily burned `uQTN`.
+    pub epoch_burned_urta: u64,
+    /// Smoothed 30-day EMA of daily burned `uRTA`.
     #[cbor(key = 3)]
-    pub ema_daily_burned_uqtn: u64,
+    pub ema_daily_burned_urta: u64,
 }
 
 impl EmissionEmaState {
     pub fn genesis(start_height: u64) -> Self {
         Self {
             ema_epoch: start_height / EPOCH_BLOCKS,
-            epoch_burned_uqtn: 0,
-            ema_daily_burned_uqtn: 0,
+            epoch_burned_urta: 0,
+            ema_daily_burned_urta: 0,
         }
     }
 
-    /// Additional per-block security reward recycled from `ema_daily_burned_uqtn` (`α = 25%`).
-    pub fn per_block_recycle_uqtn(&self) -> u64 {
-        let num = (self.ema_daily_burned_uqtn as u128).saturating_mul(BURN_RECYCLE_BPS as u128);
+    /// Additional per-block security reward recycled from `ema_daily_burned_urta` (`α = 25%`).
+    pub fn per_block_recycle_urta(&self) -> u64 {
+        let num = (self.ema_daily_burned_urta as u128).saturating_mul(BURN_RECYCLE_BPS as u128);
         let den = 10_000u128 * (EPOCH_BLOCKS as u128);
         (num / den) as u64
     }
@@ -271,51 +271,51 @@ impl EmissionEmaState {
             return;
         }
         let n = BURN_EMA_WINDOW_EPOCHS as u128;
-        self.ema_daily_burned_uqtn = ((self.ema_daily_burned_uqtn as u128)
+        self.ema_daily_burned_urta = ((self.ema_daily_burned_urta as u128)
             .saturating_mul(n - 1)
-            .saturating_add(self.epoch_burned_uqtn as u128)
+            .saturating_add(self.epoch_burned_urta as u128)
             / n) as u64;
-        self.epoch_burned_uqtn = 0;
+        self.epoch_burned_urta = 0;
         let remaining_empty = new_epoch - self.ema_epoch - 1;
         self.ema_epoch = new_epoch;
         for _ in 0..remaining_empty {
-            if self.ema_daily_burned_uqtn == 0 {
+            if self.ema_daily_burned_urta == 0 {
                 break;
             }
-            self.ema_daily_burned_uqtn =
-                ((self.ema_daily_burned_uqtn as u128).saturating_mul(n - 1) / n) as u64;
+            self.ema_daily_burned_urta =
+                ((self.ema_daily_burned_urta as u128).saturating_mul(n - 1) / n) as u64;
         }
     }
 }
 
-/// Deterministic, dual-layer zero-oracle on-chain `QTN -> Gas` BME exchange-rate controller:
-/// 1. **Lower Floor (`reserve_rate_uqtn`)**: BFT stake-weighted 50% median validator reserve vote
+/// Deterministic, dual-layer zero-oracle on-chain `RTA -> Gas` BME exchange-rate controller:
+/// 1. **Lower Floor (`reserve_rate_urta`)**: BFT stake-weighted 50% median validator reserve vote
 ///    (updated every 24h epoch, clamped `±12.5%`). Prevents cold-start collapse without a fiat oracle.
-/// 2. **Stock-Flow Dual-Pressure (`mint_rate_uqtn`)**: Adjusts every 1h window (`1,800` blocks) from
+/// 2. **Stock-Flow Dual-Pressure (`mint_rate_urta`)**: Adjusts every 1h window (`1,800` blocks) from
 ///    `max(minted, consumed) + overhang_pressure`, eliminating silent exact-target hoarding attacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub struct GasRateState {
     /// Active 1h rate-adjustment window index (`height / GAS_RATE_WINDOW_BLOCKS`).
     #[cbor(key = 1)]
     pub window_index: u64,
-    /// Current burn price of `1 Gas` in `micro-QTN (uQTN)` (`100%` permanently burned on mint).
+    /// Current burn price of `1 Gas` in `micro-RTA (uRTA)` (`100%` permanently burned on mint).
     #[cbor(key = 2)]
-    pub mint_rate_uqtn: u64,
+    pub mint_rate_urta: u64,
     /// Target signing capacity (`Gas` per `GAS_RATE_WINDOW_BLOCKS` window).
     #[cbor(key = 3)]
     pub target_gas_per_window: u64,
-    /// Cumulative `Gas` minted by burning `QTN` in `window_index`.
+    /// Cumulative `Gas` minted by burning `RTA` in `window_index`.
     #[cbor(key = 4)]
     pub window_gas_minted: u64,
     /// Cumulative `Gas` consumed by state/signing operations in `window_index`.
     #[cbor(key = 5)]
     pub window_gas_consumed: u64,
-    /// Active 24h epoch index (`height / EPOCH_BLOCKS`) for `reserve_rate_uqtn`.
+    /// Active 24h epoch index (`height / EPOCH_BLOCKS`) for `reserve_rate_urta`.
     #[cbor(key = 6)]
     pub reserve_epoch: u64,
-    /// Dynamic BFT validator stake-weighted median reserve price floor (`uQTN` per `1 Gas`).
+    /// Dynamic BFT validator stake-weighted median reserve price floor (`uRTA` per `1 Gas`).
     #[cbor(key = 7)]
-    pub reserve_rate_uqtn: u64,
+    pub reserve_rate_urta: u64,
     /// Block height at which `window_index` opened (`0` at genesis); guarantees exact refund
     /// subtraction even when burst block heights decouple from 2-second wall-clock slots.
     #[cbor(key = 8)]
@@ -327,12 +327,12 @@ impl GasRateState {
     pub fn genesis(start_height: u64) -> Self {
         Self {
             window_index: start_height / GAS_RATE_WINDOW_BLOCKS,
-            mint_rate_uqtn: INITIAL_GAS_MINT_RATE_UQTN,
+            mint_rate_urta: INITIAL_GAS_MINT_RATE_URTA,
             target_gas_per_window: DEFAULT_TARGET_GAS_PER_WINDOW,
             window_gas_minted: 0,
             window_gas_consumed: 0,
             reserve_epoch: start_height / EPOCH_BLOCKS,
-            reserve_rate_uqtn: INITIAL_GAS_MINT_RATE_UQTN,
+            reserve_rate_urta: INITIAL_GAS_MINT_RATE_URTA,
             window_open_height: start_height,
         }
     }
@@ -388,33 +388,33 @@ impl GasRateState {
         }
     }
 
-    /// Active rate floor `max(MIN_GAS_MINT_RATE_UQTN, reserve_rate_uqtn)`.
-    pub fn effective_floor_uqtn(&self) -> u64 {
-        self.reserve_rate_uqtn
-            .clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN)
+    /// Active rate floor `max(MIN_GAS_MINT_RATE_URTA, reserve_rate_urta)`.
+    pub fn effective_floor_urta(&self) -> u64 {
+        self.reserve_rate_urta
+            .clamp(MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA)
     }
 
-    /// Exact `uQTN` required to burn-and-mint `gas_amount` at the active window's `mint_rate_uqtn`.
-    pub fn quote_burn_uqtn(&self, gas_amount: u64) -> Result<u64, String> {
+    /// Exact `uRTA` required to burn-and-mint `gas_amount` at the active window's `mint_rate_urta`.
+    pub fn quote_burn_urta(&self, gas_amount: u64) -> Result<u64, String> {
         gas_amount
-            .checked_mul(self.mint_rate_uqtn)
+            .checked_mul(self.mint_rate_urta)
             .ok_or_else(|| "gas burn quote overflow".to_string())
     }
 
     /// Single-epoch clamped step (`±12.5%`) moving `current` toward `target_median`.
     pub fn step_reserve_rate(current: u64, target_median: Option<u64>) -> u64 {
-        let cur = current.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+        let cur = current.clamp(MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA);
         let Some(raw_tgt) = target_median else {
             return cur;
         };
-        let tgt = raw_tgt.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+        let tgt = raw_tgt.clamp(MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA);
         let max_step = (cur / GAS_RATE_MAX_CHANGE_DENOM).max(1);
         if tgt > cur {
             cur.saturating_add((tgt - cur).min(max_step))
-                .min(MAX_GAS_MINT_RATE_UQTN)
+                .min(MAX_GAS_MINT_RATE_URTA)
         } else if tgt < cur {
             cur.saturating_sub((cur - tgt).min(max_step))
-                .max(MIN_GAS_MINT_RATE_UQTN)
+                .max(MIN_GAS_MINT_RATE_URTA)
         } else {
             cur
         }
@@ -428,9 +428,9 @@ impl GasRateState {
         window_consumed: u64,
         liquid_gas_supply: u64,
     ) -> u64 {
-        let floor = floor_rate.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+        let floor = floor_rate.clamp(MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA);
         if target == 0 {
-            return rate.clamp(floor, MAX_GAS_MINT_RATE_UQTN);
+            return rate.clamp(floor, MAX_GAS_MINT_RATE_URTA);
         }
         let denom = GAS_RATE_MAX_CHANGE_DENOM as u128;
         let max_step = ((rate / GAS_RATE_MAX_CHANGE_DENOM).max(1)) as u128;
@@ -453,11 +453,11 @@ impl GasRateState {
             let step = raw_delta.max(1).min(max_step);
             rate_u128
                 .saturating_add(step)
-                .clamp(floor as u128, MAX_GAS_MINT_RATE_UQTN as u128) as u64
+                .clamp(floor as u128, MAX_GAS_MINT_RATE_URTA as u128) as u64
         } else if effective < target {
             // Overhang brake: never decay downward while unspent Gas exceeds the 24h buffer.
             if liquid_gas_supply > buffer {
-                return rate.clamp(floor, MAX_GAS_MINT_RATE_UQTN);
+                return rate.clamp(floor, MAX_GAS_MINT_RATE_URTA);
             }
             let slack = (target - effective) as u128;
             let raw_delta = rate_u128
@@ -466,17 +466,17 @@ impl GasRateState {
             let step = raw_delta.max(1).min(max_step);
             rate_u128
                 .saturating_sub(step)
-                .clamp(floor as u128, MAX_GAS_MINT_RATE_UQTN as u128) as u64
+                .clamp(floor as u128, MAX_GAS_MINT_RATE_URTA as u128) as u64
         } else {
-            rate.clamp(floor, MAX_GAS_MINT_RATE_UQTN)
+            rate.clamp(floor, MAX_GAS_MINT_RATE_URTA)
         }
     }
 
-    /// Projected `mint_rate_uqtn` once the current 1h window closes under current counters.
+    /// Projected `mint_rate_urta` once the current 1h window closes under current counters.
     pub fn next_window_rate(&self, liquid_gas_supply: u64) -> u64 {
         Self::compute_step_rate(
-            self.mint_rate_uqtn,
-            self.reserve_rate_uqtn,
+            self.mint_rate_urta,
+            self.reserve_rate_urta,
             self.target_gas_per_window,
             self.window_gas_minted,
             self.window_gas_consumed,
@@ -484,12 +484,12 @@ impl GasRateState {
         )
     }
 
-    /// Projected `reserve_rate_uqtn` at the next 24h epoch rollover given validator vote median.
+    /// Projected `reserve_rate_urta` at the next 24h epoch rollover given validator vote median.
     pub fn next_epoch_reserve_rate(&self, median_vote: Option<u64>) -> u64 {
-        Self::step_reserve_rate(self.reserve_rate_uqtn, median_vote)
+        Self::step_reserve_rate(self.reserve_rate_urta, median_vote)
     }
 
-    /// Pure forecast of the active `mint_rate_uqtn` that will apply at `height`.
+    /// Pure forecast of the active `mint_rate_urta` that will apply at `height`.
     pub fn rate_at_height(
         &self,
         height: u64,
@@ -498,7 +498,7 @@ impl GasRateState {
     ) -> u64 {
         let mut copy = *self;
         copy.advance_to_height_with_reserve(height, liquid_gas_supply, median_vote);
-        copy.mint_rate_uqtn
+        copy.mint_rate_urta
     }
 
     /// Convenience wrapper advancing closed windows with no validator reserve-vote change.
@@ -506,7 +506,7 @@ impl GasRateState {
         self.advance_to_height_with_reserve(height, liquid_gas_supply, None);
     }
 
-    /// Deterministically advances 24h `reserve_rate_uqtn` epochs and 1h `mint_rate_uqtn` windows
+    /// Deterministically advances 24h `reserve_rate_urta` epochs and 1h `mint_rate_urta` windows
     /// up to `height`.
     pub fn advance_to_height_with_reserve(
         &mut self,
@@ -517,7 +517,7 @@ impl GasRateState {
         self.advance_to_slot_at_height_with_reserve(height, height, liquid_gas_supply, median_vote);
     }
 
-    /// Deterministically advances 24h `reserve_rate_uqtn` epochs and 1h `mint_rate_uqtn` windows
+    /// Deterministically advances 24h `reserve_rate_urta` epochs and 1h `mint_rate_urta` windows
     /// driven by 2-second wall-clock `slot_index`, recording `block_height` when a new window opens.
     pub fn advance_to_slot_at_height_with_reserve(
         &mut self,
@@ -551,26 +551,26 @@ impl GasRateState {
             let elapsed_epochs = new_epoch - self.reserve_epoch;
             self.reserve_epoch = new_epoch;
             if let Some(tgt) = median_vote {
-                let clamped_tgt = tgt.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+                let clamped_tgt = tgt.clamp(MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA);
                 for _ in 0..elapsed_epochs {
-                    let next = Self::step_reserve_rate(self.reserve_rate_uqtn, Some(clamped_tgt));
-                    self.reserve_rate_uqtn = next;
+                    let next = Self::step_reserve_rate(self.reserve_rate_urta, Some(clamped_tgt));
+                    self.reserve_rate_urta = next;
                     if next == clamped_tgt {
                         break;
                     }
                 }
             }
         }
-        let floor = self.effective_floor_uqtn();
+        let floor = self.effective_floor_urta();
         let new_window = slot_index / GAS_RATE_WINDOW_BLOCKS;
         if new_window <= self.window_index {
-            self.mint_rate_uqtn = self.mint_rate_uqtn.clamp(floor, MAX_GAS_MINT_RATE_UQTN);
+            self.mint_rate_urta = self.mint_rate_urta.clamp(floor, MAX_GAS_MINT_RATE_URTA);
             return;
         }
         let effective_target = self.effective_target_gas_per_window_for_shards(active_tkd_shards);
         // Close the active 1h window using its recorded mint/consumption counters + stock overhang.
-        self.mint_rate_uqtn = Self::compute_step_rate(
-            self.mint_rate_uqtn,
+        self.mint_rate_urta = Self::compute_step_rate(
+            self.mint_rate_urta,
             floor,
             effective_target,
             self.window_gas_minted,
@@ -586,17 +586,17 @@ impl GasRateState {
         // Close any intervening empty 1h windows (short-circuiting at equilibrium/bounds).
         for _ in 0..remaining_empty {
             let next = Self::compute_step_rate(
-                self.mint_rate_uqtn,
+                self.mint_rate_urta,
                 floor,
                 effective_target,
                 0,
                 0,
                 liquid_gas_supply,
             );
-            if next == self.mint_rate_uqtn {
+            if next == self.mint_rate_urta {
                 break;
             }
-            self.mint_rate_uqtn = next;
+            self.mint_rate_urta = next;
         }
     }
 }
@@ -617,30 +617,30 @@ fn fixed_pow_1e9(mut base: u128, mut exp: u64) -> u128 {
 
 /// Computes deterministic smooth 30-day exponential base block emission:
 /// `R_tail + (R_init - R_tail) * 2^(-t / 2.5yr)` using pure integer fixed-point math (`zero f64`).
-/// Decays smoothly from `1.50 QTN/block` (`~21.35M QTN` in Year 1) down to perpetual
-/// `0.25 QTN/block` (`3.942M QTN/year`) tail security floor without cliff halving shocks.
-pub fn block_base_emission_uqtn(height: u64) -> u64 {
+/// Decays smoothly from `1.50 RTA/block` (`~21.35M RTA` in Year 1) down to perpetual
+/// `0.25 RTA/block` (`3.942M RTA/year`) tail security floor without cliff halving shocks.
+pub fn block_base_emission_urta(height: u64) -> u64 {
     let steps = height / EMISSION_DECAY_STEP_BLOCKS;
     if steps >= 1_000 {
-        return TAIL_BLOCK_REWARD_UQTN;
+        return TAIL_BLOCK_REWARD_URTA;
     }
     let factor = fixed_pow_1e9(EMISSION_DECAY_STEP_MUL, steps);
-    let span = (INITIAL_BLOCK_REWARD_UQTN - TAIL_BLOCK_REWARD_UQTN) as u128;
-    TAIL_BLOCK_REWARD_UQTN + ((span * factor) / EMISSION_DECAY_SCALE) as u64
+    let span = (INITIAL_BLOCK_REWARD_URTA - TAIL_BLOCK_REWARD_URTA) as u128;
+    TAIL_BLOCK_REWARD_URTA + ((span * factor) / EMISSION_DECAY_SCALE) as u64
 }
 
 /// Result of the five-pool E-RoT emission settlement for one block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolSettlement {
     pub base_emission: u64,
-    pub burn_recycled_uqtn: u64,
-    pub validator_pool_uqtn: u64,
-    pub signer_pool_uqtn: u64,
-    pub archive_pool_uqtn: u64,
-    pub treasury_pool_uqtn: u64,
-    pub insurance_pool_uqtn: u64,
-    pub insurance_overflow_burned_uqtn: u64,
-    pub burned_uqtn: u64,
+    pub burn_recycled_urta: u64,
+    pub validator_pool_urta: u64,
+    pub signer_pool_urta: u64,
+    pub archive_pool_urta: u64,
+    pub treasury_pool_urta: u64,
+    pub insurance_pool_urta: u64,
+    pub insurance_overflow_burned_urta: u64,
+    pub burned_urta: u64,
     pub new_total_supply: u64,
     pub new_cum_burned: u64,
 }
@@ -666,50 +666,26 @@ impl Chain {
     }
 
     /// Computes live voting stake (`self_bonded + delegated_in`) for `validator`.
-    pub fn effective_validator_stake_uqtn(&self, validator: &AccountId) -> u64 {
-        Self::effective_validator_stake_on(&self.accounts, self.delegations.iter(), validator)
+    pub fn effective_validator_stake_urta(&self, validator: &AccountId) -> u64 {
+        Self::effective_validator_stake_on(&self.accounts, validator)
     }
 
     /// Computes live voting stake (`self_bonded + delegated_in`) for `validator` on an account map.
-    pub(super) fn effective_validator_stake_on<'d, A: MapRead<AccountId, PasskeyAccountState>>(
+    pub(super) fn effective_validator_stake_on<A: MapRead<AccountId, PasskeyAccountState>>(
         accounts: &A,
-        delegations: impl Iterator<Item = (&'d (AccountId, AccountId), &'d u64)>,
         validator: &AccountId,
     ) -> u64 {
-        if let Some(s) = accounts
-            .map_get(validator)
-            .and_then(|a| a.stake_sheet.as_ref())
-        {
-            return s
-                .l1_self_bond_uqtn
-                .checked_add(s.inbound_delegated_uqtn)
-                .expect("validated stake supply");
-        }
-        let self_bond = accounts
-            .map_get(validator)
-            .map(|a| a.locked_bond_uqtn)
-            .unwrap_or(0);
-        let del_in = delegations
-            .filter(|((_, v), _)| v == validator)
-            .fold(0u64, |acc, (_, &amt)| acc.saturating_add(amt));
-        self_bond.saturating_add(del_in)
+        accounts.map_get(validator).map_or(0, |a| {
+            a.validator_bond().saturating_add(a.inbound_delegated())
+        })
     }
 
     /// Current live stake-weighted 50% median `r_reserve` vote across all active validators.
-    pub fn current_reserve_vote_median_uqtn(&self) -> Option<u64> {
+    pub fn current_reserve_vote_median_urta(&self) -> Option<u64> {
         let weighted: Vec<(u64, u64)> = self
             .reserve_rate_votes
             .iter()
-            .map(|(acct, &rate)| {
-                (
-                    rate,
-                    Self::effective_validator_stake_on(
-                        &self.accounts,
-                        self.delegations.iter(),
-                        acct,
-                    ),
-                )
-            })
+            .map(|(acct, &rate)| (rate, Self::effective_validator_stake_on(&self.accounts, acct)))
             .filter(|(_, w)| *w > 0)
             .collect();
         compute_stake_weighted_median_rate(&weighted)
@@ -717,25 +693,19 @@ impl Chain {
 
     pub(super) fn reserve_vote_median_overlay(
         accounts: &OverlayMap<'_, AccountId, PasskeyAccountState>,
-        delegations: &OverlayMap<'_, (AccountId, AccountId), u64>,
         votes: &OverlayMap<'_, AccountId, u64>,
     ) -> Option<u64> {
         let weighted: Vec<(u64, u64)> = votes
             .iter()
-            .map(|(acct, &rate)| {
-                (
-                    rate,
-                    Self::effective_validator_stake_on(accounts, delegations.iter(), acct),
-                )
-            })
+            .map(|(acct, &rate)| (rate, Self::effective_validator_stake_on(accounts, acct)))
             .filter(|(_, w)| *w > 0)
             .collect();
         compute_stake_weighted_median_rate(&weighted)
     }
 
     /// Target insurance reserve cap (`5%` of current total supply).
-    pub fn insurance_pool_cap_uqtn(&self) -> u64 {
-        ((self.total_liquid_and_locked_supply_uqtn as u128 * INSURANCE_POOL_CAP_BPS as u128)
+    pub fn insurance_pool_cap_urta(&self) -> u64 {
+        ((self.total_liquid_and_locked_supply_urta as u128 * INSURANCE_POOL_CAP_BPS as u128)
             / 10_000u128) as u64
     }
 
@@ -749,10 +719,10 @@ impl Chain {
         }
     }
 
-    /// Forecast of the `QTN -> Gas` burn rate (`uQTN` per `1 Gas`) applicable at UNIX timestamp
+    /// Forecast of the `RTA -> Gas` burn rate (`uRTA` per `1 Gas`) applicable at UNIX timestamp
     /// `ts_ms` (wall-slot driven when `genesis_unix_ms > 0`, height-driven otherwise — `B19`).
     pub fn gas_mint_rate_at_timestamp_ms(&self, ts_ms: u64) -> u64 {
-        let med = self.current_reserve_vote_median_uqtn();
+        let med = self.current_reserve_vote_median_urta();
         let slot = if self.genesis_unix_ms > 0 {
             wall_slot(self.genesis_unix_ms, ts_ms.max(self.last_block_timestamp_ms))
         } else {
@@ -762,12 +732,12 @@ impl Chain {
             .rate_at_height(slot, self.liquid_gas_supply(), med)
     }
 
-    /// Forecast of the `QTN -> Gas` burn rate (`uQTN` per `1 Gas`) applicable to the next block.
-    pub fn next_block_gas_mint_rate_uqtn(&self) -> u64 {
+    /// Forecast of the `RTA -> Gas` burn rate (`uRTA` per `1 Gas`) applicable to the next block.
+    pub fn next_block_gas_mint_rate_urta(&self) -> u64 {
         if self.genesis_unix_ms > 0 {
             self.gas_mint_rate_at_timestamp_ms(unix_now_ms())
         } else {
-            let med = self.current_reserve_vote_median_uqtn();
+            let med = self.current_reserve_vote_median_urta();
             self.projected_gas_rate()
                 .rate_at_height(self.height.saturating_add(1), self.liquid_gas_supply(), med)
         }
@@ -783,18 +753,17 @@ impl Chain {
         &self,
         staged_accounts: &mut A,
         staged_ema: &mut EmissionEmaState,
-        staged_rewards: &mut RewardLedgerOverlay<'_>,
-        dirty_rewards: Option<&mut BTreeSet<AccountId>>,
+        staged_rewards: &mut RewardLedgerOverlay,
         effective_slot: u64,
         emission_slots: u64,
-        gas_mint_burned_uqtn: u64,
-        tx_slash_burned_uqtn: u64,
+        gas_mint_burned_urta: u64,
+        tx_slash_burned_urta: u64,
     ) -> Result<PoolSettlement, String> {
         // `B13`: Split elapsed `[first_paid_slot..=effective_slot]` across `EPOCH_BLOCKS` day
         // boundaries so cross-day catch-up applies each day's exact EMA burn-recycling rate
         // identically to per-block settlement (at most 2 segments since `emission_slots <= 1_800`).
         let mut base_emission = 0u64;
-        let mut burn_recycled_uqtn = 0u64;
+        let mut burn_recycled_urta = 0u64;
         if emission_slots > 0 {
             let first_paid_slot = effective_slot.saturating_sub(emission_slots - 1);
             let mut cur = first_paid_slot;
@@ -808,14 +777,14 @@ impl Chain {
                 let seg_len = day_end - cur + 1;
                 for s in cur..=day_end {
                     base_emission = base_emission
-                        .checked_add(block_base_emission_uqtn(s))
+                        .checked_add(block_base_emission_urta(s))
                         .ok_or("base emission overflow")?;
                 }
                 let seg_recycle = staged_ema
-                    .per_block_recycle_uqtn()
+                    .per_block_recycle_urta()
                     .checked_mul(seg_len)
                     .ok_or("burn recycle overflow")?;
-                burn_recycled_uqtn = burn_recycled_uqtn
+                burn_recycled_urta = burn_recycled_urta
                     .checked_add(seg_recycle)
                     .ok_or("burn recycle overflow")?;
                 if day_end == u64::MAX {
@@ -826,114 +795,107 @@ impl Chain {
         }
         staged_ema.advance_to_height(effective_slot);
         let gross_emission = base_emission
-            .checked_add(burn_recycled_uqtn)
+            .checked_add(burn_recycled_urta)
             .ok_or("gross emission overflow")?;
 
         // Accumulate this block's Gas-mint burn for the NEXT 24h epoch EMA close (zero self-dealing).
-        staged_ema.epoch_burned_uqtn = staged_ema
-            .epoch_burned_uqtn
-            .checked_add(gas_mint_burned_uqtn)
+        staged_ema.epoch_burned_urta = staged_ema
+            .epoch_burned_urta
+            .checked_add(gas_mint_burned_urta)
             .ok_or("epoch burn accumulator overflow")?;
 
-        let validator_pool_uqtn =
+        let validator_pool_urta =
             ((gross_emission as u128 * POOL_SHARE_VALIDATOR_BPS as u128) / 10_000u128) as u64;
-        let signer_pool_uqtn =
+        let signer_pool_urta =
             ((gross_emission as u128 * POOL_SHARE_SIGNER_BPS as u128) / 10_000u128) as u64;
-        let archive_pool_uqtn =
+        let archive_pool_urta =
             ((gross_emission as u128 * POOL_SHARE_ARCHIVE_BPS as u128) / 10_000u128) as u64;
-        let treasury_pool_uqtn =
+        let treasury_pool_urta =
             ((gross_emission as u128 * POOL_SHARE_TREASURY_BPS as u128) / 10_000u128) as u64;
-        let raw_insurance_uqtn = gross_emission
-            - validator_pool_uqtn
-            - signer_pool_uqtn
-            - archive_pool_uqtn
-            - treasury_pool_uqtn;
+        let raw_insurance_urta = gross_emission
+            - validator_pool_urta
+            - signer_pool_urta
+            - archive_pool_urta
+            - treasury_pool_urta;
 
         let pre_overflow_supply = self
-            .total_liquid_and_locked_supply_uqtn
+            .total_liquid_and_locked_supply_urta
             .checked_add(gross_emission)
-            .and_then(|s| s.checked_sub(gas_mint_burned_uqtn))
-            .and_then(|s| s.checked_sub(tx_slash_burned_uqtn))
+            .and_then(|s| s.checked_sub(gas_mint_burned_urta))
+            .and_then(|s| s.checked_sub(tx_slash_burned_urta))
             .ok_or("supply conservation error")?;
         let insurance_cap =
             ((pre_overflow_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
         let cur_ins = staged_accounts
             .map_get(&self.insurance_pool_account)
             .ok_or("insurance pool account missing")?
-            .liquid_uqtn;
+            .liquid_urta;
         let headroom = insurance_cap.saturating_sub(cur_ins);
-        let insurance_pool_uqtn = raw_insurance_uqtn.min(headroom);
-        let insurance_overflow_burned_uqtn = raw_insurance_uqtn - insurance_pool_uqtn;
+        let insurance_pool_urta = raw_insurance_urta.min(headroom);
+        let insurance_overflow_burned_urta = raw_insurance_urta - insurance_pool_urta;
 
         // 35% validator pool: reserved in VALIDATOR_POOL and distributed to stakers below (it used to
         // be credited to the system proposer account, where it was permanently locked).
         let validator_acct = staged_accounts
             .map_get_mut(&self.validator_pool_account)
             .ok_or("validator pool account missing")?;
-        validator_acct.liquid_uqtn = validator_acct
-            .liquid_uqtn
-            .checked_add(validator_pool_uqtn)
+        validator_acct.liquid_urta = validator_acct
+            .liquid_urta
+            .checked_add(validator_pool_urta)
             .ok_or("validator reward overflow")?;
         let signer_acct = staged_accounts
             .map_get_mut(&self.signer_pool_account)
             .ok_or("signer pool account missing")?;
-        signer_acct.liquid_uqtn = signer_acct
-            .liquid_uqtn
-            .checked_add(signer_pool_uqtn)
+        signer_acct.liquid_urta = signer_acct
+            .liquid_urta
+            .checked_add(signer_pool_urta)
             .ok_or("signer reward overflow")?;
         let archive_acct = staged_accounts
             .map_get_mut(&self.archive_pool_account)
             .ok_or("archive pool account missing")?;
-        archive_acct.liquid_uqtn = archive_acct
-            .liquid_uqtn
-            .checked_add(archive_pool_uqtn)
+        archive_acct.liquid_urta = archive_acct
+            .liquid_urta
+            .checked_add(archive_pool_urta)
             .ok_or("archive reward overflow")?;
         let treasury_acct = staged_accounts
             .map_get_mut(&self.treasury_pool_account)
             .ok_or("treasury pool account missing")?;
-        treasury_acct.liquid_uqtn = treasury_acct
-            .liquid_uqtn
-            .checked_add(treasury_pool_uqtn)
+        treasury_acct.liquid_urta = treasury_acct
+            .liquid_urta
+            .checked_add(treasury_pool_urta)
             .ok_or("treasury reward overflow")?;
         let ins_acct = staged_accounts
             .map_get_mut(&self.insurance_pool_account)
             .ok_or("insurance pool account missing")?;
-        ins_acct.liquid_uqtn = ins_acct
-            .liquid_uqtn
-            .checked_add(insurance_pool_uqtn)
+        ins_acct.liquid_urta = ins_acct
+            .liquid_urta
+            .checked_add(insurance_pool_urta)
             .ok_or("insurance reward overflow")?;
 
-        let total_block_burned_uqtn = gas_mint_burned_uqtn
-            .checked_add(insurance_overflow_burned_uqtn)
+        let total_block_burned_urta = gas_mint_burned_urta
+            .checked_add(insurance_overflow_burned_urta)
             .ok_or("block burn overflow")?;
         let new_total_supply = pre_overflow_supply
-            .checked_sub(insurance_overflow_burned_uqtn)
+            .checked_sub(insurance_overflow_burned_urta)
             .ok_or("supply conservation overflow burn error")?;
         let new_cum_burned = self
-            .cumulative_burned_uqtn
-            .checked_add(total_block_burned_uqtn)
-            .and_then(|c| c.checked_add(tx_slash_burned_uqtn))
+            .cumulative_burned_urta
+            .checked_add(total_block_burned_urta)
+            .and_then(|c| c.checked_add(tx_slash_burned_urta))
             .ok_or("cumulative burn overflow")?;
-        // Distribute using pre-block stake weights (`&self.accounts`) so same-block `BondStake`
-        // cannot snipe elapsed idle-slot emissions and same-block unbonders keep accrued share.
-        let touched = staged_rewards.distribute_block_tracking(
-            &self.accounts,
-            validator_pool_uqtn,
-            signer_pool_uqtn,
-        )?;
-        if let Some(dr) = dirty_rewards {
-            dr.extend(touched);
-        }
+        // Distribute using pre-block F1 stake weights so same-block `BondStake` cannot snipe
+        // elapsed idle-slot emissions and same-block unbonders keep their accrued share.
+        staged_rewards.distribute_block(validator_pool_urta, signer_pool_urta)?;
         Ok(PoolSettlement {
             base_emission,
-            burn_recycled_uqtn,
-            validator_pool_uqtn,
-            signer_pool_uqtn,
-            archive_pool_uqtn,
-            treasury_pool_uqtn,
-            insurance_pool_uqtn,
-            insurance_overflow_burned_uqtn,
-            burned_uqtn: total_block_burned_uqtn,
+            burn_recycled_urta,
+            validator_pool_urta,
+            signer_pool_urta,
+            archive_pool_urta,
+            treasury_pool_urta,
+            insurance_pool_urta,
+            insurance_overflow_burned_urta,
+            burned_urta: total_block_burned_urta,
             new_total_supply,
             new_cum_burned,
         })
@@ -941,18 +903,18 @@ impl Chain {
 
     /// Slashes a misbehaving validator/signer account (50% burned, 50% to the PKI Insurance Pool)
     /// and journals [`SystemOp::SlashValidator`] so the next block seals and replays it.
-    /// Draws from `locked_bond_uqtn` first and spills into `unbonding_uqtn` so pending unbonds
+    /// Draws from `l1_self_bond_urta` first and spills into L1 `unbond_slots` so pending unbonds
     /// cannot evade slashing.
     pub fn slash_validator(
         &mut self,
         validator_account: AccountId,
-        slash_uqtn: u64,
+        slash_urta: u64,
     ) -> Result<(u64, u64), String> {
-        let burned = slash_uqtn / 2;
-        let to_insurance = slash_uqtn - burned;
+        let burned = slash_urta / 2;
+        let to_insurance = slash_urta - burned;
         self.apply_system_op(SystemOp::SlashValidator {
             account: validator_account,
-            slash_uqtn,
+            slash_urta,
         })?;
         Ok((burned, to_insurance))
     }
@@ -960,7 +922,7 @@ impl Chain {
     pub(crate) fn slash_validator_inner(
         &mut self,
         validator_account: AccountId,
-        slash_uqtn: u64,
+        slash_urta: u64,
         dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(u64, u64), String> {
         if validator_account.is_system_reserved() {
@@ -971,69 +933,50 @@ impl Chain {
             .accounts
             .get(&validator_account)
             .ok_or("unknown validator account")?;
-        let (active, slashable) = acct.slashable(false)?;
-        if slash_uqtn > slashable {
+        let (_, slashable) = acct.slashable(false)?;
+        if slash_urta > slashable {
             return Err("slash amount exceeds validator bonded and unbonding stake".into());
         }
-        let from_bond = active.min(slash_uqtn);
-        let from_unbonding = slash_uqtn - from_bond;
-        let new_bond = acct.locked_bond_uqtn - from_bond;
-        let new_unbonding = acct.unbonding_uqtn - from_unbonding;
-        let burned = slash_uqtn / 2;
-        let to_insurance = slash_uqtn - burned;
+        let burned = slash_urta / 2;
+        let to_insurance = slash_urta - burned;
         let new_insurance = self
             .accounts
             .get(&self.insurance_pool_account)
             .ok_or("insurance pool account missing")?
-            .liquid_uqtn
+            .liquid_urta
             .checked_add(to_insurance)
             .ok_or("insurance pool overflow")?;
         let new_supply = self
-            .total_liquid_and_locked_supply_uqtn
+            .total_liquid_and_locked_supply_urta
             .checked_sub(burned)
             .ok_or("total supply underflow")?;
         let new_cum_burned = self
-            .cumulative_burned_uqtn
+            .cumulative_burned_urta
             .checked_add(burned)
             .ok_or("cumulative burn overflow")?;
         let new_cum_slashed = self
-            .cumulative_slashed_uqtn
-            .checked_add(slash_uqtn)
+            .cumulative_slashed_urta
+            .checked_add(slash_urta)
             .ok_or("cumulative slash overflow")?;
-        if self.staking_rewards.g0.is_some() {
-            self.system_stake_change(validator_account, 0, slash_uqtn, dirty)?;
-        } else if let Some(mut a) = self.accounts.get_mut(&validator_account) {
-            a.locked_bond_uqtn = new_bond;
-            a.unbonding_uqtn = new_unbonding;
+        self.system_stake_change(validator_account, 0, slash_urta, true, dirty)?;
+        if let Some(a) = self.accounts.get_mut(&self.insurance_pool_account) {
+            a.liquid_urta = new_insurance;
         }
-        if let Some(mut a) = self.accounts.get_mut(&self.insurance_pool_account) {
-            a.liquid_uqtn = new_insurance;
-        }
-        self.total_liquid_and_locked_supply_uqtn = new_supply;
-        self.cumulative_burned_uqtn = new_cum_burned;
-        self.cumulative_slashed_uqtn = new_cum_slashed;
+        self.total_liquid_and_locked_supply_urta = new_supply;
+        self.cumulative_burned_urta = new_cum_burned;
+        self.cumulative_slashed_urta = new_cum_slashed;
         Ok((burned, to_insurance))
     }
 
-    /// Total actively staked `QTN` (self-bonded + delegated) securing the PoS-BFT network.
-    pub fn total_active_stake_uqtn(&self) -> u64 {
-        if let Some(h) = &self.staking_rewards.g0 {
-            return h.global.principal;
-        }
-        self.accounts.stakers().fold(0u64, |acc, a| {
-            acc.saturating_add(a.locked_bond_uqtn)
-                .saturating_add(a.delegated_uqtn)
-        })
+    /// Total actively staked `RTA` (self-bonded + delegated) securing the PoS-BFT network.
+    pub fn total_active_stake_urta(&self) -> u64 {
+        self.staking_rewards.header.global.principal
     }
 
     /// Returns total stake delegated to `validator_account`.
-    pub fn validator_delegated_stake_uqtn(&self, validator_account: &AccountId) -> u64 {
-        if let Some(s) = self.accounts.get(validator_account).and_then(|a| a.stake_sheet.as_ref()) {
-            return s.inbound_delegated_uqtn;
-        }
-        self.delegations
-            .iter()
-            .filter(|((_, v), _)| v == validator_account)
-            .fold(0u64, |acc, (_, &amt)| acc.saturating_add(amt))
+    pub fn validator_delegated_stake_urta(&self, validator_account: &AccountId) -> u64 {
+        self.accounts
+            .get(validator_account)
+            .map_or(0, AccountState::inbound_delegated)
     }
 }

@@ -21,7 +21,7 @@ pub const G2_TABLES: [&str; 6] = ["config", "proposals", "ballots", MANDATES, UP
 pub const EXACT_TEAM_DEPOSIT: &str = "exact-team-deposit";
 pub const UPGRADE_BLOCKS: u64 = 302_400;
 pub const UPGRADE_REQUIRED: &str = "G2_UPGRADE_REQUIRED";
-pub const GOV_SYSTEM_SCHEMA: [u8; 32] = *b"QTN-GOV-SYSTEM-V1...............";
+pub const GOV_SYSTEM_SCHEMA: [u8; 32] = *b"RTA-GOV-SYSTEM-V1...............";
 pub type DacmeMap = BTreeMap<u32, [u8; PK_BYTES]>;
 pub type DacmeRoster = BTreeMap<u32, ByteArray<PK_BYTES>>;
 
@@ -131,7 +131,7 @@ pub enum SystemGovAction {
         #[cbor(key = 5)]
         recipient: AccountId,
         #[cbor(key = 6)]
-        amount_uqtn: u64,
+        amount_urta: u64,
         #[cbor(key = 7)]
         audit_or_claim_report_sha3: ByteArray<32>,
     },

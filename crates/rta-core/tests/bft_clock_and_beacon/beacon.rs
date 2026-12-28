@@ -4,7 +4,7 @@ use super::*;
 fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x57B0_0021);
     let (_addr, shared_st) =
-        rta_core::acme_server::start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19998, 0, false);
+        rta_core::acme_server::start_cached_test_rta_acme_cluster("127.0.0.1:0", 19998, 0, false);
     let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
     chain.clock = ChainClock::Manual;
     chain.genesis_unix_ms = 1_750_000_000_000;
@@ -21,8 +21,10 @@ fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() 
     let mut share_coms = BTreeMap::new();
     for i in 1..=13u32 {
         let (s_acct, s_pk, _) =
-            register_pq_account(&mut chain, &mut rng, &format!("l2-{i}"), 5_000 * MICRO_QTN, 0);
-        chain.accounts.get_mut(&s_acct).unwrap().is_l2_signer = true;
+            register_pq_account(&mut chain, &mut rng, &format!("l2-{i}"), 5_000 * MICRO_RTA, 0);
+        chain
+            .move_genesis_l1_bond_to_l2_signer(s_acct, 5_000 * MICRO_RTA)
+            .unwrap();
         let ek = rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([i as u8; 32], [i as u8; 32]).0;
         chain.l2_signers.insert(
             s_acct,
@@ -56,11 +58,11 @@ fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() 
         .unwrap();
 
     let (val1, _, _) =
-        register_pq_account(&mut chain, &mut rng, "honest-v1", 400 * MICRO_QTN, 5 * MICRO_QTN);
+        register_pq_account(&mut chain, &mut rng, "honest-v1", 400 * MICRO_RTA, 5 * MICRO_RTA);
     let (val2, _, _) =
-        register_pq_account(&mut chain, &mut rng, "honest-v2", 400 * MICRO_QTN, 5 * MICRO_QTN);
+        register_pq_account(&mut chain, &mut rng, "honest-v2", 400 * MICRO_RTA, 5 * MICRO_RTA);
     let (bad_val, _, _) =
-        register_pq_account(&mut chain, &mut rng, "garbage-v3", 400 * MICRO_QTN, 5 * MICRO_QTN);
+        register_pq_account(&mut chain, &mut rng, "garbage-v3", 400 * MICRO_RTA, 5 * MICRO_RTA);
     let mut l1_roster = std::collections::BTreeSet::from([val1, val2, bad_val]);
     // Lightweight local roster only. K = floor((67 - 1) / 3) + 1 = 23.
     let mut extra_accounts = Vec::new();
@@ -69,8 +71,8 @@ fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() 
             &mut chain,
             &mut rng,
             &format!("honest-v{extra}"),
-            400 * MICRO_QTN,
-            5 * MICRO_QTN,
+            400 * MICRO_RTA,
+            5 * MICRO_RTA,
         );
         l1_roster.insert(v);
         extra_accounts.push(v);
@@ -80,7 +82,7 @@ fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() 
     }
     chain.beacon_l1_validators = l1_roster;
     assert_eq!(chain.max_beacon_seed_contributors(), 23);
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
 
     let r1_scope =
         TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
@@ -219,7 +221,7 @@ fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() 
     assert_eq!(chain.beacon_buffer.len(), 23);
     assert_eq!(chain.pending_syscalls.len(), 1);
 
-    let bad_bond_before = chain.accounts[&bad_val].locked_bond_uqtn;
+    let bad_bond_before = chain.accounts[&bad_val].validator_bond();
     let frozen = chain.export_ledger_snapshot();
     let started = std::time::Instant::now();
     let blk4 = chain
@@ -243,12 +245,12 @@ fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() 
     assert_ne!(chain.latest_strong_beacon, [0u8; 32]);
     assert!(chain.beacon_buffer.is_empty());
     assert_eq!(
-        chain.accounts[&bad_val].locked_bond_uqtn,
+        chain.accounts[&bad_val].validator_bond(),
         bad_bond_before - bad_bond_before / 100,
         "garbage ciphertext contributor must be slashed 1% (100 bps)"
     );
-    assert_eq!(chain.accounts[&val1].locked_bond_uqtn, 400 * MICRO_QTN);
-    assert_eq!(chain.accounts[&val2].locked_bond_uqtn, 400 * MICRO_QTN);
+    assert_eq!(chain.accounts[&val1].validator_bond(), 400 * MICRO_RTA);
+    assert_eq!(chain.accounts[&val2].validator_bond(), 400 * MICRO_RTA);
 
     let deleted_buf_key = beacon_buf_state_key(1, &val1);
     let excl = chain.v8_state_proof(&deleted_buf_key).unwrap();
@@ -603,7 +605,7 @@ fn pq_tkd_public_tpk_subset_invariant_strong_beacon_slashing_timelock_and_tsa() 
 fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x57B0_0099);
     let (_addr, shared_st) =
-        rta_core::acme_server::start_cached_test_qtn_acme_cluster("127.0.0.1:0", 21050, 0, false);
+        rta_core::acme_server::start_cached_test_rta_acme_cluster("127.0.0.1:0", 21050, 0, false);
     let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
     chain.clock = ChainClock::Manual;
     chain.genesis_unix_ms = 1_750_000_000_000;
@@ -620,8 +622,10 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     let mut share_coms = BTreeMap::new();
     for i in 1..=13u32 {
         let (s_acct, s_pk, _) =
-            register_pq_account(&mut chain, &mut rng, &format!("l2w-{i}"), 5_000 * MICRO_QTN, 0);
-        chain.accounts.get_mut(&s_acct).unwrap().is_l2_signer = true;
+            register_pq_account(&mut chain, &mut rng, &format!("l2w-{i}"), 5_000 * MICRO_RTA, 0);
+        chain
+            .move_genesis_l1_bond_to_l2_signer(s_acct, 5_000 * MICRO_RTA)
+            .unwrap();
         let ek = rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([i as u8; 32], [i as u8; 32]).0;
         chain.l2_signers.insert(
             s_acct,
@@ -659,14 +663,14 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
     let mut l1_accounts = Vec::new();
     for i in 0..4u32 {
         let (acct, _, sk) =
-            register_pq_account(&mut chain, &mut rng, &format!("l1-{i}"), 500 * MICRO_QTN, 50 * MICRO_QTN);
+            register_pq_account(&mut chain, &mut rng, &format!("l1-{i}"), 500 * MICRO_RTA, 50 * MICRO_RTA);
         l1_roster.insert(acct);
         l1_accounts.push((acct, sk));
     }
-    // Non-L1 1-µQTN Sybil account (`R2-TB-02`, `B05`).
-    let (sybil, _, sybil_sk) = register_pq_account(&mut chain, &mut rng, "sybil", 1, 50 * MICRO_QTN);
+    // Non-L1 1-µRTA Sybil account (`R2-TB-02`, `B05`).
+    let (sybil, _, sybil_sk) = register_pq_account(&mut chain, &mut rng, "sybil", 1, 50 * MICRO_RTA);
     chain.beacon_l1_validators = l1_roster;
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
 
     let r1_scope =
         TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
@@ -711,15 +715,15 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
         &[0x34; 32],
         &mut rng,
     );
-    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = chain.next_block_gas_mint_rate_urta();
     let gas_tx = sign_passkey_tx(
         v0,
         "l1-0",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: v0,
             gas_amount: 10,
-            max_burn_uqtn: 20 * mint_rate,
+            max_burn_urta: 20 * mint_rate,
         },
         Some(v0_sk),
         None,
@@ -729,7 +733,7 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
         "l1-0",
         2,
         SystemPrimitivePayload::InitiateUnbond {
-            amount_uqtn: 100 * MICRO_QTN,
+            amount_urta: 100 * MICRO_RTA,
         },
         Some(v0_sk),
         None,
@@ -745,8 +749,18 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![gas_tx, unbond_tx])
         .unwrap();
     // Force unlock timestamp into the past to verify the `NS_BEACON_BUF` unbond guard triggers independently!
-    chain.accounts.get_mut(&v0).unwrap().unbond_unlock_unix_ms = 1;
-    chain.accounts.get_mut(&v0).unwrap().unbond_unlock_height = 0;
+    {
+        let t = &mut chain
+            .accounts
+            .get_mut(&v0)
+            .unwrap()
+            .stake
+            .as_mut()
+            .unwrap()
+            .unbonding[0];
+        t.unlock_unix_ms = 1;
+        t.unlock_height = 0;
+    }
     let claim_tx = sign_passkey_tx(
         v0,
         "l1-0",
@@ -852,7 +866,7 @@ fn r2_tb_strong_beacon_sybil_frozen_window_weak_round_and_unbond_lock() {
 fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
     use rta_core::mtc_plants::{
         encode_mtc_serial, leaf_or_mtc_cert_smt_key, CertLifecycleStatus, CtCertRecord, MtcCaTrack,
-        MtcLogEntry, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+        MtcLogEntry, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, RTA_DEFAULT_PEN,
     };
 
     let (mut full_chain, mut rng) = build_headless_test_chain(0x862D_BE21);
@@ -887,7 +901,7 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
         let spki_hash = [0x40 + idx as u8; 32];
         let cn = format!("undo-{idx}.example.com");
         let tbs_entry = (TbsCertLogEntryParams {
-            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
             track: track_a,
             not_before_unix: nb,
             not_after_unix: na,
@@ -906,7 +920,7 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
         .unwrap();
         let entry_tls = MtcLogEntry::new_tbs_cert(tbs_entry).encode().unwrap();
         let serial_be = encode_mtc_serial(1, idx).unwrap().to_be_bytes();
-        let smt_key = leaf_or_mtc_cert_smt_key(&full_chain.ica_ski, QTN_DEFAULT_PEN, &serial_be);
+        let smt_key = leaf_or_mtc_cert_smt_key(&full_chain.ica_ski, RTA_DEFAULT_PEN, &serial_be);
         let op = SystemOp::AppendMtcLogEntry {
             track: track_a,
             expected_log_number: 1,
@@ -995,8 +1009,10 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
     let mut share_coms = BTreeMap::new();
     for i in 1..=13u32 {
         let (s_acct, s_pk, _) =
-            register_pq_account(&mut bchain, &mut brng, &format!("bl2-{i}"), 5_000 * MICRO_QTN, 0);
-        bchain.accounts.get_mut(&s_acct).unwrap().is_l2_signer = true;
+            register_pq_account(&mut bchain, &mut brng, &format!("bl2-{i}"), 5_000 * MICRO_RTA, 0);
+        bchain
+            .move_genesis_l1_bond_to_l2_signer(s_acct, 5_000 * MICRO_RTA)
+            .unwrap();
         let ek = rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([i as u8; 32], [i as u8; 32]).0;
         bchain.l2_signers.insert(
             s_acct,
@@ -1029,7 +1045,7 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
         })
         .unwrap();
     let (val, _, vsk) =
-        register_pq_account(&mut bchain, &mut brng, "val-1", 20 * MICRO_QTN, 50 * MICRO_QTN);
+        register_pq_account(&mut bchain, &mut brng, "val-1", 20 * MICRO_RTA, 50 * MICRO_RTA);
     bchain.beacon_l1_validators = vec![val].into_iter().collect();
     let round1_scope = TkdIdentityScope::BeaconRound { round: 1 }
         .canonical_scope_for_chain(&bchain.chain_id);
@@ -1045,10 +1061,10 @@ fn test_frontier_only_mtc_ledger_undo_and_expired_strong_beacon_retirement() {
         val,
         "val-1",
         1,
-        SystemPrimitivePayload::BurnQtnForGas {
+        SystemPrimitivePayload::BurnRtaForGas {
             recipient: val,
             gas_amount: 60,
-            max_burn_uqtn: 5 * MICRO_QTN,
+            max_burn_urta: 5 * MICRO_RTA,
         },
         Some(&vsk),
         None,
@@ -1140,15 +1156,15 @@ fn pruned_beacon_seeds_replay_and_stalled_window_releases_bonds() {
     chain.last_block_timestamp_ms = genesis;
     chain.beacon_window_slots = 2;
     let (val, _, sk) =
-        register_pq_account(&mut chain, &mut rng, "val", 50 * MICRO_QTN, 10 * MICRO_QTN);
-    let (leader, _, _) = register_pq_account(&mut chain, &mut rng, "leader", 50 * MICRO_QTN, 0);
+        register_pq_account(&mut chain, &mut rng, "val", 50 * MICRO_RTA, 10 * MICRO_RTA);
+    let (leader, _, _) = register_pq_account(&mut chain, &mut rng, "leader", 50 * MICRO_RTA, 0);
     chain.set_beacon_l1_validators([
         val,
         leader,
         AccountId::from_u128(1 << 64),
         AccountId::from_u128(2 << 64),
     ]);
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
     let snapshot = chain.export_ledger_snapshot();
     let scope =
         TkdIdentityScope::BeaconRound { round: 1 }.canonical_scope_for_chain(&chain.chain_id);
@@ -1192,17 +1208,17 @@ fn pruned_beacon_seeds_replay_and_stalled_window_releases_bonds() {
     let txs = vec![
         sign(
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: val,
                 gas_amount: 60,
-                max_burn_uqtn: 5 * MICRO_QTN,
+                max_burn_urta: 5 * MICRO_RTA,
             },
         ),
         fallback,
         sign(
             3,
             SystemPrimitivePayload::InitiateUnbond {
-                amount_uqtn: MICRO_QTN,
+                amount_urta: MICRO_RTA,
             },
         ),
     ];
@@ -1222,7 +1238,7 @@ fn pruned_beacon_seeds_replay_and_stalled_window_releases_bonds() {
         .beacon_buffer
         .values()
         .all(|r| r.ciphertext.is_none()));
-    let bond = chain.accounts[&val].locked_bond_uqtn;
+    let bond = chain.accounts[&val].validator_bond();
     let ts = genesis + UNBOND_COOLDOWN_MS + 4_000;
     let claim = sign(4, SystemPrimitivePayload::ClaimUnbonded);
     assert!(chain
@@ -1233,7 +1249,7 @@ fn pruned_beacon_seeds_replay_and_stalled_window_releases_bonds() {
         .execute_simplex_block(leader, 2, ts, 2, [2; 32], vec![], vec![])
         .unwrap();
     assert!(chain.beacon_buffer.is_empty());
-    assert_eq!(chain.accounts[&val].locked_bond_uqtn, bond);
+    assert_eq!(chain.accounts[&val].validator_bond(), bond);
     let BeaconNamespaceEntry::StrongBeacon {
         strong_beacon: result,
     } = &chain.beacon_entries[&beacon_round_state_key(1)]
@@ -1255,5 +1271,5 @@ fn pruned_beacon_seeds_replay_and_stalled_window_releases_bonds() {
     chain
         .execute_simplex_block(leader, 3, ts + 1, 3, [3; 32], vec![], vec![claim])
         .unwrap();
-    assert_eq!(chain.accounts[&val].unbonding_uqtn, 0);
+    assert_eq!(chain.accounts[&val].unbonding_total(), 0);
 }

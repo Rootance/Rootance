@@ -1,6 +1,6 @@
 //! Dealerless Module-MP12 Lattice Trapdoor DKG, `12 x 12` Schur-Complement Factor `[L_R]` MPC,
 //! 1-Round Offline Perturbation Pool Generation, and Zero-Norm-Growth Cross-Epoch Resharing
-//! (`QTN-REFACTOR-TKD-V3` / Wave 3A `W3A.2`).
+//! (`RTA-REFACTOR-TKD-V3` / Wave 3A `W3A.2`).
 //!
 //! ## Cryptographic & Architectural Guarantees
 //! 1. **Zero Trusted Dealer & Zero Trapdoor Reconstruction**:
@@ -72,7 +72,7 @@ use channel::{
 pub use anchor_check::{verify_mp12_private_openings, VerifiedAnchorOpenings};
 
 const DOMAIN_TKD_DKG: u8 = 23;
-const RESHARE_HANDOVER_SIG_CTX: &[u8] = b"qtn-tkd-mp12-reshare-v3";
+const RESHARE_HANDOVER_SIG_CTX: &[u8] = b"rta-tkd-mp12-reshare-v3";
 /// Maximum `u32` elements per MPC packet (`32,768 * 4 = 128 KiB < 256 KiB` `LocalMpcParticipant` cap).
 const MAX_U32_PER_PACKET: usize = 32_768;
 
@@ -180,7 +180,7 @@ impl TrapdoorMpcChannel for ScopedAeadChannelEndpoint {
         let rows: Vec<Vec<u8>> = recv.into_iter().map(|z| z.to_vec()).collect();
 
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-MP12-ECHO-V3|");
+        h.update(b"RTA-TKD-MP12-ECHO-V3|");
         h.update(self.transcript_hash);
         h.update(self.round.to_be_bytes());
         h.update([phase]);
@@ -243,7 +243,7 @@ pub fn build_scoped_aead_endpoints<R: Rng>(
     }
 
     let mut h0 = Sha3_256::new();
-    h0.update(b"QTN-TKD-MP12-DKG-START-V3|");
+    h0.update(b"RTA-TKD-MP12-DKG-START-V3|");
     h0.update((chain_id.len() as u32).to_be_bytes());
     h0.update(chain_id.as_bytes());
     h0.update(exec_epoch.to_be_bytes());
@@ -2016,7 +2016,7 @@ impl EncryptedTrapdoorReshareEnvelope {
         dealer_root: &[u8; 32],
     ) -> Vec<u8> {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-RESHARE-AAD-V4|");
+        h.update(b"RTA-TKD-RESHARE-AAD-V4|");
         h.update(dealer_root);
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
@@ -2030,7 +2030,7 @@ impl EncryptedTrapdoorReshareEnvelope {
 
     fn signing_digest(aad: &[u8], ct_and_tag: &[u8]) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-RESHARE-SIG-V3|");
+        h.update(b"RTA-TKD-RESHARE-SIG-V3|");
         h.update(aad);
         h.update((ct_and_tag.len() as u64).to_be_bytes());
         h.update(ct_and_tag);
@@ -2040,13 +2040,13 @@ impl EncryptedTrapdoorReshareEnvelope {
 
 fn derive_reshare_aead_key_nonce(ss: &[u8; 32], aad: &[u8]) -> (Zeroizing<[u8; 32]>, [u8; 12]) {
     let mut hk = Sha3_256::new();
-    hk.update(b"QTN-TKD-RESHARE-KEY-V3|");
+    hk.update(b"RTA-TKD-RESHARE-KEY-V3|");
     hk.update(ss);
     hk.update(aad);
     let key: [u8; 32] = hk.finalize().into();
 
     let mut hn = Sha3_256::new();
-    hn.update(b"QTN-TKD-RESHARE-IV-V3|");
+    hn.update(b"RTA-TKD-RESHARE-IV-V3|");
     hn.update(ss);
     hn.update(aad);
     let full_n: [u8; 32] = hn.finalize().into();
@@ -2414,7 +2414,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
             image_len,
         )?];
         let mut transcript = Sha3_256::new();
-        transcript.update(b"QTN-TKD-RESHARE-DEALER-V1|");
+        transcript.update(b"RTA-TKD-RESHARE-DEALER-V1|");
         transcript.update(session_id);
         transcript.update(old_id.to_be_bytes());
         transcript.update((new_threshold as u32).to_be_bytes());

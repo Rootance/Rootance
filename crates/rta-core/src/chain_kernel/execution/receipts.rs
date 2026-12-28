@@ -263,7 +263,7 @@ impl Chain {
                             };
                             if invalid {
                                 Self::slash_validator_stake_on_staged(
-                                    staged.maps.rewards.g0.as_deref_mut(),
+                                    &mut staged.maps.rewards.header,
                                     &mut staged.maps.stake,
                                     stake_time,
                                     false,
@@ -271,8 +271,8 @@ impl Chain {
                                     self.insurance_pool_account,
                                     rec.contributor,
                                     SLASH_BPS_BEACON_GARBAGE,
-                                    &mut staged.amounts.slashed_uqtn,
-                                    &mut staged.amounts.slash_burned_uqtn,
+                                    &mut staged.amounts.slashed_urta,
+                                    &mut staged.amounts.slash_burned_urta,
                                 )?;
                                 tx_dirty.accounts.insert(rec.contributor);
                                 tx_dirty.accounts.insert(self.insurance_pool_account);
@@ -296,7 +296,7 @@ impl Chain {
                         } else {
                             use sha3::Digest;
                             let mut bh = Sha3_256::new();
-                            bh.update(b"QTN-STRONG-BEACON-V1|");
+                            bh.update(b"RTA-STRONG-BEACON-V1|");
                             bh.update((self.chain_id.len() as u32).to_be_bytes());
                             bh.update(self.chain_id.as_bytes());
                             bh.update(round.to_be_bytes());

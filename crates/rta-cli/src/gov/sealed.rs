@@ -432,7 +432,7 @@ mod tests {
         let served = StateProofEnvelope::Simplex(proof.clone());
         for fmt in [WireFormat::Cbor, WireFormat::Json] {
             let path = env::temp_dir().join(format!(
-                "qtn-g3-archive-{}.{}",
+                "rta-g3-archive-{}.{}",
                 std::process::id(),
                 fmt.file_extension()
             ));
@@ -445,7 +445,7 @@ mod tests {
     #[test]
     fn records_g3_cli_never_overwrites_a_stored_copy() {
         let path = env::temp_dir().join(format!(
-            "qtn-g3-mirror-{}-{}",
+            "rta-g3-mirror-{}-{}",
             std::process::id(),
             os_seeded_rng().random::<u64>()
         ));

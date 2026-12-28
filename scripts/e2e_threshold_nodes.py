@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 _TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
-_PROFILE = os.environ.get("QTN_PROFILE")
+_PROFILE = os.environ.get("RTA_PROFILE")
 if not _PROFILE:
     _PROFILE = (
         "ci"
@@ -74,7 +74,7 @@ def run(directory):
     env = dict(os.environ, RAYON_NUM_THREADS="1", TOKIO_WORKER_THREADS="2")
     peers = addresses(10)
     rpc, p2p, edge, signer = peers[:4], peers[4:8], peers[8], peers[9]
-    seeds = [dict(env, QTN_VALIDATOR_SEED=secrets.token_hex(32)) for _ in rpc]
+    seeds = [dict(env, RTA_VALIDATOR_SEED=secrets.token_hex(32)) for _ in rpc]
     validator = BIN / "rta-validator"
     keys = []
     for seed in seeds:
@@ -85,7 +85,7 @@ def run(directory):
         raise RuntimeError("Build the fixture with cargo build --release -p rta-node --example threshold_dev_order")
     fixture = json.loads(subprocess.check_output(
         [example, str(sorted(keys).index(keys[0]))],
-        env=dict(env, QTN_E2E_EPHEMERAL_SEED=seeds[0]["QTN_VALIDATOR_SEED"]),
+        env=dict(env, RTA_E2E_EPHEMERAL_SEED=seeds[0]["RTA_VALIDATOR_SEED"]),
     ))
     account = "/rpc/account/" + fixture["account"]
     roster = ",".join(k + "@" + endpoint for k, endpoint in zip(keys, p2p))
@@ -98,7 +98,7 @@ def run(directory):
             processes[name] = subprocess.Popen(args, env=config, stdout=out, stderr=out)
 
     def launch(i):
-        spawn(str(i), [validator, "--dev", "--chain-id", "qtn-e2e-21", "--p2p-bind", p2p[i], "--rpc-bind", rpc[i],
+        spawn(str(i), [validator, "--dev", "--chain-id", "rta-e2e-21", "--p2p-bind", p2p[i], "--rpc-bind", rpc[i],
                        "--peers", roster, "--data-dir", directory / str(i),
                        "--threads", "1", "--page-cache-mb", "8"], seeds[i])
 
@@ -209,7 +209,7 @@ def run(directory):
         client = [BIN / "rta-cli", "threshold"]
         gateway = ["--url", "http://" + edge]
         status = json.loads(subprocess.check_output([BIN / "rta-cli", "status", "--cbor", *gateway], env=env))
-        assert status["chain"]["chain_id"] == "qtn-e2e-21"
+        assert status["chain"]["chain_id"] == "rta-e2e-21"
         order_response = subprocess.check_output(client + ["order", "--cbor-file", order_file] + gateway)
         admitted = json.loads(order_response)
         assert admitted["response"]["accepted"] and not admitted["verified"] and admitted["format"] == "cbor"
@@ -221,7 +221,7 @@ def run(directory):
         pins.write_text(json.dumps(keys))
         verified = json.loads(subprocess.check_output(client + [
             "status", "--call-id", "1", "--validator-keys", pins, "--dev",
-            "--chain-id", "qtn-e2e-21",
+            "--chain-id", "rta-e2e-21",
         ] + gateway))
         assert verified["verified"] and verified["call_id"] == 1 and verified["type"] == "pending"
         pending = query["response"]

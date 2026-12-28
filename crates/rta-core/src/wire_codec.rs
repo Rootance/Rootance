@@ -498,7 +498,7 @@ pub struct ValidatorStatusResponse {
     #[cbor(key = 20)]
     pub proposal_lag_warnings_total: u64,
     #[cbor(key = 21)]
-    pub total_supply_uqtn: u64,
+    pub total_supply_urta: u64,
     #[cbor(key = 22)]
     pub total_gas_supply: u64,
     #[cbor(key = 23)]
@@ -562,29 +562,29 @@ pub struct ChainAccountView {
     #[cbor(key = 4)]
     pub pq_lock: bool,
     #[cbor(key = 5)]
-    pub is_l2_signer: bool,
+    pub l2_reward_active: bool,
     #[cbor(key = 6)]
     pub key_epoch: u64,
     #[cbor(key = 7)]
     pub tx_nonce: u64,
     #[cbor(key = 8)]
-    pub liquid_uqtn: u64,
+    pub liquid_urta: u64,
     #[cbor(key = 9)]
-    pub locked_bond_uqtn: u64,
+    pub l1_self_bond_urta: u64,
     #[cbor(key = 10)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stake_sheet: Option<Box<crate::stake::StakeSheet>>,
+    pub l2_signer_bond_urta: u64,
     #[cbor(key = 11)]
-    pub unbond_unlock_unix_ms: u64,
-    #[cbor(key = 12)]
-    pub delegated_uqtn: u64,
-    #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_in_as_validator_uqtn: Option<u64>,
+    pub stake: Option<Box<crate::stake::AccountStakeState>>,
+    #[cbor(key = 12)]
+    pub outbound_delegated_urta: u64,
+    #[cbor(key = 13)]
+    pub inbound_delegated_urta: u64,
     #[cbor(key = 14)]
-    pub unbonding_uqtn: u64,
+    pub unbonding_total_urta: u64,
     #[cbor(key = 15)]
-    pub unbond_unlock_height: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vesting: Option<Box<crate::stake::VestingSchedule>>,
     #[cbor(key = 16)]
     pub minted_gas: u64,
     #[cbor(key = 17)]
@@ -608,13 +608,13 @@ pub struct ChainAccountView {
     pub recovery_frozen_until_unix_ms: u64,
     #[cbor(key = 25)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reserve_rate_vote_uqtn: Option<u64>,
+    pub reserve_rate_vote_urta: Option<u64>,
     #[cbor(key = 26)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_validator_rewards_uqtn: Option<u64>,
+    pub pending_validator_rewards_urta: Option<u64>,
     #[cbor(key = 27)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_signer_rewards_uqtn: Option<u64>,
+    pub pending_signer_rewards_urta: Option<u64>,
     #[cbor(key = 28)]
     pub credential_count: usize,
     #[cbor(key = 29)]

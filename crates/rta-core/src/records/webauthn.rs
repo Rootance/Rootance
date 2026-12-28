@@ -6,9 +6,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-pub const PRIMARY_CONTEXT: &[u8] = b"QTN-WEBAUTHN-TX-V1";
-pub const REGISTER_CONTEXT: &[u8] = b"QTN-WEBAUTHN-REGISTER-V1";
-pub const POP_CONTEXT: &[u8] = b"QTN-CREDENTIAL-POP-V1";
+pub const PRIMARY_CONTEXT: &[u8] = b"RTA-WEBAUTHN-TX-V1";
+pub const REGISTER_CONTEXT: &[u8] = b"RTA-WEBAUTHN-REGISTER-V1";
+pub const POP_CONTEXT: &[u8] = b"RTA-CREDENTIAL-POP-V1";
 
 /// Classified WebAuthn / native mobile Passkey assertion origin (`RFC-005` §8.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

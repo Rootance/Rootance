@@ -51,7 +51,7 @@ fn rotation_defers_assigned_workers_and_isolates_missing_master() {
     let roster = BTreeSet::from([1u32]);
     let mut order = serde_json::json!({"active_signers": [1], "key_id": hex::encode([8; 32])});
     assert!(rotation.order_waits(&order, 1, Some(&roster)));
-    let path = std::env::temp_dir().join(format!("qtn-wait-{}.cbor", std::process::id()));
+    let path = std::env::temp_dir().join(format!("rta-wait-{}.cbor", std::process::id()));
     let mut health = TkdHealth::default();
     assert!(pending_command(
         &mut workers,
@@ -306,7 +306,7 @@ fn orders_harvest_preparation_once_and_cancel_unfinished_or_changed_groups() {
     assert_eq!(health.latest_prepared(), Some(digest));
 
     let mut pool = PoolScheduler::default();
-    let dir = std::env::temp_dir().join(format!("qtn-refill-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rta-refill-test-{}", std::process::id()));
     // Fewer than `threshold` live holders (`4 < 5`) cannot start a refill and preserve warm slots.
     pool.poll(
         &mut workers,
@@ -517,7 +517,7 @@ fn missing_pool_slot_isolates_master_without_global_health_exclusion() {
 #[test]
 fn outbox_replays_exact_bytes_without_new_worker_calls() {
     let dir = std::env::temp_dir().join(format!(
-        "qtn-driver-{}-{}",
+        "rta-driver-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));

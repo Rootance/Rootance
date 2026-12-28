@@ -1,4 +1,4 @@
-//! V3 Dealerless Offline 16-Slot Pre-Signature MPC (`QTN-REFACTOR-TSS-V3` §4.1 & §5).
+//! V3 Dealerless Offline 16-Slot Pre-Signature MPC (`RTA-REFACTOR-TSS-V3` §4.1 & §5).
 //!
 //! Eliminates trusted nonce dealers, ring-Pedersen blinders, HVZK-leaking offline `w_0` filters,
 //! deterministic actor RNG seeds, and cleartext `w` openings:
@@ -49,7 +49,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use zeroize::{Zeroize, Zeroizing};
 
-const MANIFEST_ATTEST_CTX: &[u8] = b"qtn-presig-manifest-v3";
+const MANIFEST_ATTEST_CTX: &[u8] = b"rta-presig-manifest-v3";
 
 /// Complete output of dealerless V3 offline bundle preprocessing, including canonical CBOR
 /// [`PreSigBundleManifestV3`], per-slot `Poseidon2KoalaBear` commitments `Y_i^{(b,s)}`, and salts.
@@ -74,7 +74,7 @@ pub fn compute_node_bundle_commit_root(
     slot_commitments: &[[u8; 32]],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-PRESIG-NODE-ROOT-V3|");
+    h.update(b"RTA-PRESIG-NODE-ROOT-V3|");
     h.update([key_slot]);
     h.update(exec_epoch.to_be_bytes());
     h.update(bundle_id.to_be_bytes());
@@ -89,7 +89,7 @@ pub fn compute_node_bundle_commit_root(
 /// Canonical digest signed by each offline ceremony participant to freeze [`PreSigBundleManifestV3`].
 pub fn presig_manifest_v3_signing_digest(m: &PreSigBundleManifestV3) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-PRESIG-MANIFEST-FREEZE-V3|");
+    h.update(b"RTA-PRESIG-MANIFEST-FREEZE-V3|");
     h.update([m.key_slot]);
     h.update(m.exec_epoch.to_be_bytes());
     h.update(m.bundle_id.to_be_bytes());
@@ -613,7 +613,7 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
     let mut session_id = [0u8; 32];
     {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-AEAD-OFFLINE-SESSION-V3|");
+        h.update(b"RTA-AEAD-OFFLINE-SESSION-V3|");
         h.update(chain_id.as_bytes());
         h.update(exec_epoch.to_be_bytes());
         h.update(bundle_id.to_be_bytes());

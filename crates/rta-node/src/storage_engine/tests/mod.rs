@@ -5,7 +5,7 @@ use fips204::traits::{KeyGen, SerDes};
 use rta_core::{
     chain_kernel::{
         derive_account_id, sign_passkey_tx, CosePasskeyAlg, PasskeyCredential,
-        SystemPrimitivePayload, MICRO_QTN,
+        SystemPrimitivePayload, MICRO_RTA,
     },
     dkg::run_distributed_keygen,
     fast_plane::FastConsensusPlane,
@@ -63,7 +63,7 @@ fn make_small_chain(seed: u64) -> Chain {
         rta_core::x509::DistinguishedName {
             country: "US".into(),
             organization: "Rootance Test".into(),
-            common_name: "QTN Test ICA".into(),
+            common_name: "RTA Test ICA".into(),
         },
         [0x11; 20],
         Vec::new(),

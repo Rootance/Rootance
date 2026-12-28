@@ -26,7 +26,7 @@ fn test_dacme_attestor_quorum_is_independent_of_the_ica_signing_committee() {
     let proposer = AccountId::GATEWAY_PROPOSER;
     let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
     chain
-        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
+        .faucet_credit_devnet(alice, None, 0, 500 * MICRO_RTA, 2_000)
         .unwrap();
     let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
     let sub_pk_b = sub_pk.into_bytes();
@@ -155,7 +155,7 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     }
 
     let (gw_addr, shared_st) =
-        start_cached_test_qtn_acme_cluster("127.0.0.1:0", http01_port, 0, false);
+        start_cached_test_rta_acme_cluster("127.0.0.1:0", http01_port, 0, false);
     let base_url = format!("http://{}", gw_addr);
     // Disable CAA lookups in this unit test so no external DNS is touched.
     shared_st.lock().unwrap().config.dns_resolver = None;
@@ -275,7 +275,7 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     let (c, _, b) = http_req("POST", &chall_sub, &sign_jws(&chall_sub, Some(&kid), Some("{}")));
     assert_eq!(c, 200, "7-attestor challenge should succeed: {b}");
     let cv: serde_json::Value = serde_json::from_str(&b).unwrap();
-    assert_eq!(cv["qtnDacmeVerifiedNodes"].as_u64(), Some(7), "ex-attestors 8..=13 must not count: {b}");
+    assert_eq!(cv["rtaDacmeVerifiedNodes"].as_u64(), Some(7), "ex-attestors 8..=13 must not count: {b}");
 
     // 3. Rotate `dacme_attestor_pks` to 8..=13 (quorum = 5): finalize must reject stored 1..=7 attestations!
     shared_st.lock().unwrap().chain.dacme_attestor_pks =
@@ -362,7 +362,7 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     {
         let mut st = shared_st.lock().unwrap();
         let aid = *st.accounts.keys().next().unwrap();
-        st.chain.faucet_credit_devnet(aid, None, 0, 500 * MICRO_QTN, 2_000).unwrap();
+        st.chain.faucet_credit_devnet(aid, None, 0, 500 * MICRO_RTA, 2_000).unwrap();
     }
     let mpk = shared_st.lock().unwrap().chain.tkd_mpk.clone();
     let aid = *shared_st.lock().unwrap().accounts.keys().next().unwrap();
@@ -525,7 +525,7 @@ fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
     let failed_idem_req_id = {
         use sha3::Digest;
         let mut h = sha3::Sha3_256::new();
-        h.update(b"QTN-TKD-HTTP-IDEMKEY-V1|");
+        h.update(b"RTA-TKD-HTTP-IDEMKEY-V1|");
         h.update(aid.as_bytes());
         h.update((failed_idem_key.len() as u64).to_le_bytes());
         h.update(failed_idem_key.as_bytes());

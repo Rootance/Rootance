@@ -95,7 +95,7 @@ pub(super) fn member_share_hash(
     pad_bytes: &[u8],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-MEMBER-SHARE-V3|");
+    h.update(b"RTA-BEACON-MEMBER-SHARE-V3|");
     h.update(batch_id.to_be_bytes());
     h.update(recipient_id.to_be_bytes());
     h.update((real_share_bytes.len() as u64).to_be_bytes());
@@ -117,7 +117,7 @@ fn derive_dealer_stage1_alphas(
 ) -> Result<([u8; 32], Vec<[u32; BEACON_DEALER_MASK_COUNT]>), String> {
     let params_raw = cbor2::to_canonical_vec(params).map_err(|e| e.to_string())?;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-DEALER-FS-STAGE1-V2|");
+    h.update(b"RTA-BEACON-DEALER-FS-STAGE1-V2|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update((params_raw.len() as u32).to_be_bytes());
@@ -144,7 +144,7 @@ fn derive_dealer_stage1_alphas(
     let stage1_seed: [u8; 32] = h.finalize().into();
 
     let mut xof_h = Shake256::default();
-    shake::Update::update(&mut xof_h, b"QTN-BEACON-DEALER-ALPHAS-V2|");
+    shake::Update::update(&mut xof_h, b"RTA-BEACON-DEALER-ALPHAS-V2|");
     shake::Update::update(&mut xof_h, &stage1_seed);
     let mut xof = xof_h.finalize_xof();
     let count = params.count as usize;
@@ -166,7 +166,7 @@ fn derive_dealer_stage2_rlc_betas(
     chunk_masked_consts: &[ByteBuf],
 ) -> [u32; rta_zk::BEACON_AIR_NUM_RLC] {
     let mut h = Shake256::default();
-    shake::Update::update(&mut h, b"QTN-BEACON-DEALER-RLC-V2|");
+    shake::Update::update(&mut h, b"RTA-BEACON-DEALER-RLC-V2|");
     shake::Update::update(&mut h, stage1_seed);
     shake::Update::update(&mut h, &chunk_idx.to_be_bytes());
     for raw in chunk_masked_consts {
@@ -203,7 +203,7 @@ pub fn compute_beacon_dealer_transcript_root(
     }
     let params_raw = cbor2::to_canonical_vec(params).map_err(|e| e.to_string())?;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-DEALER-TRANSCRIPT-V2|");
+    h.update(b"RTA-BEACON-DEALER-TRANSCRIPT-V2|");
     h.update((chain_id.len() as u32).to_be_bytes());
     h.update(chain_id.as_bytes());
     h.update((params_raw.len() as u32).to_be_bytes());
@@ -522,7 +522,7 @@ pub(super) fn beacon_deal_batch_inner<R: rand::Rng>(
         let mut dealer_seed = [0u8; 32];
         rng.fill(&mut dealer_seed);
         let mut h = Shake256::default();
-        shake::Update::update(&mut h, b"QTN-BEACON-DEALER-CBD4-V1|");
+        shake::Update::update(&mut h, b"RTA-BEACON-DEALER-CBD4-V1|");
         shake::Update::update(&mut h, &dealer_seed);
         dealer_seed.zeroize();
         let mut xof = h.finalize_xof();

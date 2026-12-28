@@ -689,7 +689,7 @@ impl Chain {
                             .maps
                             .accounts
                             .get(a)
-                            .is_none_or(|x| x.signer_bond() < MIN_L2_SIGNER_BOND_UQTN)
+                            .is_none_or(|x| x.signer_bond() < MIN_L2_SIGNER_BOND_URTA)
                     }) {
                         return Err("ineligible self-test committee".into());
                     }

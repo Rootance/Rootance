@@ -186,12 +186,12 @@ impl Execution<'_, '_> {
                 };
                 if validator != opening.voter
                     || slot.choice != Some(VoteChoice::Abstain)
-                    || add(slot.raw_unoverridden_uqtn, slot.overridden_delegated_uqtn)? != raw
+                    || add(slot.raw_unoverridden_urta, slot.overridden_delegated_urta)? != raw
                 {
                     return Err("inconsistent G3 proxy".into());
                 }
                 p.tally
-                    .credit(opening.choice, slot.effective_counted_uqtn)?;
+                    .credit(opening.choice, slot.effective_counted_urta)?;
             }
             VoteRole::L2Seat => {
                 let c = p.control.as_mut().ok_or("no L2 chamber")?;

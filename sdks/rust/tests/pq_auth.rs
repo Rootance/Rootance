@@ -7,7 +7,7 @@ use rta_records::pq_auth::*;
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
 
-const CHAIN: &str = "qtn-test";
+const CHAIN: &str = "rta-test";
 const ORIGIN: &str = "https://app.example.test";
 
 fn owner() -> AccountId {
@@ -74,7 +74,7 @@ fn records_q4_vectors_delegation_rotation_and_lost_device_review() {
     use sha2::{Digest, Sha256};
     assert_eq!(
         hex::encode(Sha256::digest(cbor2::to_canonical_vec(&msg).unwrap())),
-        "175ac735d02a779ff9fdf099d6e66042f72e39a36e93ce360cc60ea7d29215dd"
+        "77918c59c69f25410c84ab6d24a19720d091f6e353f540f72e5ed35ba73bdf28"
     );
     let rp: [u8; 32] = Sha256::digest(b"id.example.test").into();
     let mut components =
@@ -90,7 +90,7 @@ fn records_q4_vectors_delegation_rotation_and_lost_device_review() {
     rta_core::chain_kernel::validate_passkey_credential(&hybrid).unwrap();
     assert_eq!(
         hex::encode(hybrid.challenge(PRIMARY_CONTEXT, &[0; 32], 0).unwrap()),
-        "37231b5c87d9b55e40c3d16e9c2cd29b4a60b6e9a176a5b818cf57e69088d17a"
+        "48f5e12df0c15535e975fe43648c3470dea6f42bd5521144827d59f18c33130d"
     );
     let next = fresh_root(Some(&root));
     let ctx2 = SiteContext {
@@ -544,7 +544,7 @@ fn rfc005_wave_s2_pq_ctap_sync_and_256_shard_onboarding_pool() {
     assert_eq!(vec_json["nonce"], "c3c30da3c23f48f923adc1e0");
     assert_eq!(
         vec_json["aead"],
-        "31c528c02b93d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce88251a3c92a539681f6f4b6ee38c49c20ec54"
+        "31c52bc02493d2c43acc793b97766237e6cf00eb216bb4785e9a9ed554e92a2a9833cd4ae9a3ce18462889ad4ee1994d0a9e816b2337e50fa0b570fd31afcb6e5096ac5f60be8afc5edc5ef66648e273854d3aab10b185aa998721b4f1c743a6854711f8cdb6839ea624fdccc4d98f4321ebfbf6016abb45a49e9e8ffeccfb0f79d4fa9e85d3e45bbbc838e4111f975f2a7b56d9b7080bdde650d7ad018c0437cc7eb8ed990d61a9a65fa5e8e720f46aef11b1c128d3e7ae7f74ffaf732ddc769ce8825145efa1c4a9ed5c06006e6b9a2c7020b8"
     );
 
     // 2. End-to-end `PQ-CTAP-Sync` `ML-KEM-768` + `256-bit` QR secret near-field transfer:
@@ -642,8 +642,8 @@ fn rfc005_wave_s2_pq_ctap_sync_and_256_shard_onboarding_pool() {
             },
             derivation_nonce: nonce_cursor - 1,
             pq_lock: true,
-            initial_bond_uqtn: 0,
-            initial_liquid_uqtn: 0,
+            initial_bond_urta: 0,
+            initial_liquid_urta: 0,
             initial_received_gas: 2,
             inline_pq_auth_anchor: Some(
                 InlinePqAuthAnchor::new(

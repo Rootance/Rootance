@@ -8,7 +8,7 @@
 
 1. 提交 Passkey 交易，或提交携带签名请求的 `GatewayOrder`。代付账户另签消费上限、请求摘要和截止高度。ICA 叶证书 90 天收费 120 Gas，7 天收费 80 Gas。派生收费 50 Gas，撤销免费。
 2. 区块分配调用编号并设定 150 个区块的有效期。X.509 序列号绑定链、签发密钥、提议者随机熵和调用编号。DNS 服务器证书的每个 SAN 都须取得独立 dACME 注册表中的法定人数见证。签名创世网络的见证须绑定观察时间。CAA 检查在 8 小时后失效。`QTPR` 仅证明该订单已在所附的中间 SMT 根下预登记。验证当前效力还要核验成功回执和最新状态。
-3. Simplex 先执行普通交易，再按调用编号处理门限命令。每个旧订单每块至多执行一条命令。撤销优先于交付，截止槽可接受仍有效的成功回执。跳过截止槽时在下一块过期。失败或过期后，实际扣款账户一次性收回可退部分的 `received_gas`，不赎回 QTN。每个调用者最多有一笔在途 TKD 订单。每次终局授权从预付额中消耗 10 Gas，启用额度策略后新入队的订单未授权退 45 Gas，旧订单仍退 50 Gas。授权一次后失败退 40 Gas，五次用尽不退。派生成功的总价仍为 50 Gas。
+3. Simplex 先执行普通交易，再按调用编号处理门限命令。每个旧订单每块至多执行一条命令。撤销优先于交付，截止槽可接受仍有效的成功回执。跳过截止槽时在下一块过期。失败或过期后，实际扣款账户一次性收回可退部分的 `received_gas`，不赎回 RTA。每个调用者最多有一笔在途 TKD 订单。每次终局授权从预付额中消耗 10 Gas，启用额度策略后新入队的订单未授权退 45 Gas，旧订单仍退 50 Gas。授权一次后失败退 40 Gas，五次用尽不退。派生成功的总价仍为 50 Gas。
 4. 持份者向固定的 64 个验证者取得至少 43 份互异的新鲜签名报告，核验终局完整载荷、祖先链和同根状态证明。开放胜出槽需要重新授权。截止槽停止新的秘密操作，交付时账本再次核验。
 5. 签名创世网络的 CRL 订单固定签发者、排序后的撤销列表、时间和编号。签名清单以入队高度为截止点。新撤销立即生效，当前清单完成后在同块安排下一份。未签发订单关闭时保留序列号和取消原因，不写入公开撤销列表。ICA 与根分开用钥。发布须有当前有效的锁和签名。
 
@@ -216,7 +216,7 @@ rta-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 python3 -B scripts/accept_threshold_light.py
 ```
 
-[启动脚本](../scripts/accept_threshold_light.py) 只构建轻量示例 `crates/rta-node/examples/threshold_light.rs` 及其依赖。它使用单个 Cargo 任务、低调度优先级和独立临时目录，清除子进程继承的 `QTN_*` 环境变量。同一工作区只允许一个实例。编译限时 20 分钟，TKD 与账本用例限时 15 分钟，其余各项限时 4 分钟。
+[启动脚本](../scripts/accept_threshold_light.py) 只构建轻量示例 `crates/rta-node/examples/threshold_light.rs` 及其依赖。它使用单个 Cargo 任务、低调度优先级和独立临时目录，清除子进程继承的 `RTA_*` 环境变量。同一工作区只允许一个实例。编译限时 20 分钟，TKD 与账本用例限时 15 分钟，其余各项限时 4 分钟。
 
 macOS 默认使用 `--profile test` 复用 Rust 增量回归测试产物，并让子进程使用节省内存的分配策略。Linux 默认使用 `--profile dev`，仅对部分依赖启用优化。TKD 用例按需准备两个扰动槽，分别用独立会话验证争议与后续派生。两种配置均由 Cargo 确认实际可执行文件，执行相同的六项检查，使用相同的资源限制。报告记录构建配置。有缓存时的峰值不能代表冷构建。
 
@@ -277,7 +277,7 @@ cargo test --release -j 1 -p rta-node --test threshold_workers -- --ignored --te
 
 `rta-core --serve --dev-single-host-direct-sign --dev` 运行独立的 ACME 模拟器。`rta-validator` 通过 `--genesis <file>` 加载规范编码并经联署的 `PublicGenesis`。`--dev` 仅允许环回地址，单独使用为确定性网络，配合 `--genesis` 可运行 4–63 个验证者的联署测试网。此时创世和新鲜度都使用 `bft_quorum(N)`。共享网络禁止使用模拟器密钥。
 
-本地使用 `--profile ci` 构建（`QTN_PROFILE=ci`）时的 CLI 调用示例：
+本地使用 `--profile ci` 构建（`RTA_PROFILE=ci`）时的 CLI 调用示例：
 
 ```sh
 ./target/ci/rta-cli threshold order --file order.cbor --url http://127.0.0.1:8443
@@ -299,7 +299,7 @@ HTTP 状态端在未配置份额的密钥库上报告 `signing_ready: false`，�
 
 `GLOBAL` 中只新增可选的激活配置及在途、维护计数。独立的 `TKD` 额度投影可按 K 验证，恢复时须与全局状态和订单队列相符。有界链上多主密钥目录管理（最多 16 把共享创世 `rho_a` 的在役主密钥）已在 `NS_TKD_KEY`（`id = [0]` `TkdDirectorySummary`、`id = [1, K]` `MasterBudget`、`id = [2, K]` `TkdMasterRecord`）中实现，提供委员会门限签名的 `SystemOp::RegisterTkdMaster`、`SystemOp::TransitionTkdMasterStatus`（`Active -> ExtractOnly { sunset_height } -> Retired { retired_height }`）与跨届原子批量交接 `SystemOp::CompleteTkdBatchHandover`（对应签名端 `rotate_scoped_masters_batch`，在轮换 `kem_dk` 时完整保留 `retention_key` 封装的旧届 `BINDING` 争议凭证）。长周期 UTC 主密钥（`Purpose::UtcLong`，最长 30 年分层脉冲 + 共享重试预留池）按 `"TL2|"` 隔离归档于 `NS_BEACON`，而周期性 `StrongBeacon` 轮次可切至批量一次性门限 RLWE-PKE（`SystemOp::RegisterBeaconPkBatch` / `SubmitEphemeralBeaconSeed` / 1 轮 `SettleEphemeralBeaconRound`），消耗 `0` 次 MP12 陷门主密钥额度。默认仍完整兼容旧版 K₀；全多机自动跨届批量仪式与独立第三方密码学审计仍为主网上线前置门禁。离线研究与基线数据见[验收范围](research/pq-tkd/README.md)。
 
-交接摘要使用 `QTN-TKD-BATCH-HANDOVER-V3|`，签名同时覆盖锚点、配对根及各主密钥的新纪元容量。若在途订单释放预留后可满足本次申请，提议过滤会暂缓交易。
+交接摘要使用 `RTA-TKD-BATCH-HANDOVER-V3|`，签名同时覆盖锚点、配对根及各主密钥的新纪元容量。若在途订单释放预留后可满足本次申请，提议过滤会暂缓交易。
 
 ## 已注册主钥的提取订单
 

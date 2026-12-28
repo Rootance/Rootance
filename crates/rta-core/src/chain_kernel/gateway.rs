@@ -33,12 +33,12 @@ pub struct GatewayFeeReceipt {
     /// `Gas` atomically minted on demand by an EAB sponsor (`0` when paid from prepaid `Gas`).
     #[cbor(key = 5)]
     pub gas_minted: u64,
-    /// Active `QTN -> Gas` burn rate (`uQTN` per `1 Gas`) at `block_height`.
+    /// Active `RTA -> Gas` burn rate (`uRTA` per `1 Gas`) at `block_height`.
     #[cbor(key = 6)]
-    pub gas_mint_rate_uqtn: u64,
-    /// `uQTN` permanently burned during this settlement (`gas_minted * gas_mint_rate_uqtn`).
+    pub gas_mint_rate_urta: u64,
+    /// `uRTA` permanently burned during this settlement (`gas_minted * gas_mint_rate_urta`).
     #[cbor(key = 7)]
-    pub total_burned_uqtn: u64,
+    pub total_burned_urta: u64,
     #[cbor(key = 8)]
     pub block_height: u64,
 }
@@ -77,7 +77,6 @@ pub const MAX_GATEWAY_FEES_PER_BLOCK: usize = 128;
 pub(super) struct FeeBlockUndo {
     global: GlobalEconomicsState,
     accounts: account::AccountDelta,
-    delegations: crate::mtc_plants::OverlayMapDelta<(AccountId, AccountId), u64>,
     stake: crate::mtc_plants::OverlayMapDelta<StakeKey, StakeRow>,
     beacon: crate::mtc_plants::OverlayMapDelta<Hash256, BeaconNamespaceEntry>,
     rewards: crate::mtc_plants::RewardLedgerUndo,
@@ -87,7 +86,6 @@ pub(super) struct FeeBlockUndo {
 impl FeeBlockUndo {
     pub(super) fn rollback(self, chain: &mut Chain) {
         chain.accounts.apply(self.accounts);
-        self.delegations.apply(&mut chain.delegations);
         self.stake.apply(&mut chain.stake_rows);
         self.beacon.apply(&mut chain.beacon_entries);
         self.rewards.rollback(&mut chain.staking_rewards);
@@ -101,8 +99,8 @@ impl FeeBlockUndo {
         chain.total_gas_supply = g.total_gas_supply;
         chain.cumulative_gas_minted = g.cumulative_gas_minted;
         chain.cumulative_gas_consumed = g.cumulative_gas_consumed;
-        chain.total_liquid_and_locked_supply_uqtn = g.total_liquid_and_locked_supply_uqtn;
-        chain.cumulative_burned_uqtn = g.cumulative_burned_uqtn;
+        chain.total_liquid_and_locked_supply_urta = g.total_liquid_and_locked_supply_urta;
+        chain.cumulative_burned_urta = g.cumulative_burned_urta;
         chain.fast_beacon = *g.fast_beacon;
         chain.active_beacon_round_start_height = g.active_beacon_round_start_height;
         chain.active_beacon_round_start_slot = g.active_beacon_round_start_slot;
@@ -110,22 +108,22 @@ impl FeeBlockUndo {
 }
 
 impl Chain {
-    /// Direct kernel helper performing a strict 100%-burn pure-BME `QTN -> Gas` conversion
-    /// (`payer` permanently burns `gas_amount * mint_rate_uqtn` `uQTN` to credit `recipient.minted_gas`).
+    /// Direct kernel helper performing a strict 100%-burn pure-BME `RTA -> Gas` conversion
+    /// (`payer` permanently burns `gas_amount * mint_rate_urta` `uRTA` to credit `recipient.minted_gas`).
     /// Enforces non-reserved recipient, per-window mint cap, slippage limit, and supply conservation.
-    pub(crate) fn mint_gas_by_burning_qtn(
+    pub(crate) fn mint_gas_by_burning_rta(
         &mut self,
         payer: AccountId,
         recipient: AccountId,
         gas_amount: u64,
-        max_burn_uqtn: u64,
+        max_burn_urta: u64,
     ) -> Result<u64, String> {
         if gas_amount == 0 {
             return Err("INVALID_GAS_AMOUNT: gas_amount must be > 0".into());
         }
         if payer.is_system_reserved() {
             return Err(
-                "ACCOUNT_ID_SYSTEM_RESERVED: cannot burn QTN from a system reserved pool account"
+                "ACCOUNT_ID_SYSTEM_RESERVED: cannot burn RTA from a system reserved pool account"
                     .into(),
             );
         }
@@ -148,7 +146,7 @@ impl Chain {
             effective_slot,
             self.height,
             self.liquid_gas_supply(),
-            self.current_reserve_vote_median_uqtn(),
+            self.current_reserve_vote_median_urta(),
             shards,
         );
         let new_window_minted = next_rate
@@ -162,24 +160,21 @@ impl Chain {
                 next_rate.remaining_mint_capacity_for_shards(shards)
             ));
         }
-        let burn_uqtn = next_rate.quote_burn_uqtn(gas_amount)?;
-        if burn_uqtn > max_burn_uqtn {
+        let burn_urta = next_rate.quote_burn_urta(gas_amount)?;
+        if burn_urta > max_burn_urta {
             return Err(format!(
-                "GAS_SLIPPAGE_EXCEEDED: required {} uQTN > max_burn_uqtn {} uQTN",
-                burn_uqtn, max_burn_uqtn
+                "GAS_SLIPPAGE_EXCEEDED: required {} uRTA > max_burn_urta {} uRTA",
+                burn_urta, max_burn_urta
             ));
         }
-        let payer_liquid = self
-            .accounts
-            .get(&payer)
-            .ok_or("unknown payer account")?
-            .liquid_uqtn;
-        if payer_liquid < burn_uqtn {
+        let payer_acct = self.accounts.get(&payer).ok_or("unknown payer account")?;
+        if payer_acct.liquid_urta < burn_urta {
             return Err(format!(
-                "INSUFFICIENT_LIQUID_QTN: need {} uQTN to mint {} Gas (rate {} uQTN/Gas), have {}",
-                burn_uqtn, gas_amount, next_rate.mint_rate_uqtn, payer_liquid
+                "INSUFFICIENT_LIQUID_RTA: need {} uRTA to mint {} Gas (rate {} uRTA/Gas), have {}",
+                burn_urta, gas_amount, next_rate.mint_rate_urta, payer_acct.liquid_urta
             ));
         }
+        payer_acct.ensure_unlocked_liquid(burn_urta, self.last_block_timestamp_ms)?;
         let new_recipient_minted = self.accounts[&recipient]
             .minted_gas
             .checked_add(gas_amount)
@@ -202,35 +197,38 @@ impl Chain {
             .checked_add(gas_amount)
             .ok_or("cumulative gas minted overflow")?;
         let new_total_supply = self
-            .total_liquid_and_locked_supply_uqtn
-            .checked_sub(burn_uqtn)
+            .total_liquid_and_locked_supply_urta
+            .checked_sub(burn_urta)
             .ok_or("supply conservation error")?;
         let new_cum_burned = self
-            .cumulative_burned_uqtn
-            .checked_add(burn_uqtn)
+            .cumulative_burned_urta
+            .checked_add(burn_urta)
             .ok_or("cumulative burn overflow")?;
 
         let mut next_ema = self.emission_ema.clone();
         next_ema.advance_to_height(effective_slot);
-        next_ema.epoch_burned_uqtn = next_ema
-            .epoch_burned_uqtn
-            .checked_add(burn_uqtn)
+        next_ema.epoch_burned_urta = next_ema
+            .epoch_burned_urta
+            .checked_add(burn_urta)
             .ok_or("epoch burn accumulator overflow")?;
 
-        self.accounts.get_mut(&payer).unwrap().liquid_uqtn -= burn_uqtn;
+        self.accounts
+            .get_mut(&payer)
+            .unwrap()
+            .debit_unlocked_liquid(burn_urta, self.last_block_timestamp_ms)?;
         self.accounts.get_mut(&recipient).unwrap().minted_gas = new_recipient_minted;
         next_rate.window_gas_minted = new_window_minted;
         self.gas_rate = next_rate;
         self.emission_ema = next_ema;
         self.total_gas_supply = new_total_gas;
         self.cumulative_gas_minted = new_cum_minted;
-        self.total_liquid_and_locked_supply_uqtn = new_total_supply;
-        self.cumulative_burned_uqtn = new_cum_burned;
-        Ok(burn_uqtn)
+        self.total_liquid_and_locked_supply_urta = new_total_supply;
+        self.cumulative_burned_urta = new_cum_burned;
+        Ok(burn_urta)
     }
 
     /// **Devnet Faucet helper** (unauthenticated HTTP route, disabled by default):
-    /// - An EXISTING account is only ever topped up (`liquid_uqtn`, `locked_bond_uqtn`, optional
+    /// - An EXISTING account is only ever topped up (`liquid_urta`, `l1_self_bond_urta`, optional
     ///   devnet `minted_gas`). Its credentials, `pq_lock`, guardian and nonce are NEVER touched —
     ///   the faucet can not be used to inject keys into (i.e. take over) somebody else's account.
     /// - A NEW account requires `opening`: a canonical credential whose `derive_account_id(...)`
@@ -238,21 +236,43 @@ impl Chain {
     ///   (identical to `RegisterAccount::initial_pop`).
     ///
     /// Reserved `0..=u32::MAX` IDs are rejected and strict supply accounting is maintained.
-    /// (Mainnet `Gas` is minted exclusively via permanent `QTN` burns.)
+    /// (Mainnet `Gas` is minted exclusively via permanent `RTA` burns.)
     ///
     /// Gateway code must not call this directly: use [`SystemOp::FaucetCredit`] (journaled and
     /// sealed into a block); direct calls are crate-internal (unit tests).
+    #[cfg(test)]
     pub(crate) fn faucet_credit_devnet(
         &mut self,
         account_id: AccountId,
         opening: Option<FaucetAccountOpening>,
-        add_bond_uqtn: u64,
-        add_liquid_uqtn: u64,
+        add_bond_urta: u64,
+        add_liquid_urta: u64,
         add_gas: u64,
     ) -> Result<&AccountState, String> {
+        self.faucet_credit_devnet_inner(
+            account_id,
+            opening,
+            add_bond_urta,
+            add_liquid_urta,
+            add_gas,
+            false,
+            None,
+        )
+    }
+
+    pub(crate) fn faucet_credit_devnet_inner(
+        &mut self,
+        account_id: AccountId,
+        opening: Option<FaucetAccountOpening>,
+        add_bond_urta: u64,
+        add_liquid_urta: u64,
+        add_gas: u64,
+        journaled: bool,
+        dirty: Option<&mut DirtyStateTracker>,
+    ) -> Result<&AccountState, String> {
         account_id.ensure_registrable().map_err(|e| e.to_string())?;
-        let added = add_bond_uqtn
-            .checked_add(add_liquid_uqtn)
+        let added = add_bond_urta
+            .checked_add(add_liquid_urta)
             .ok_or("faucet supply overflow")?;
         let new_total_gas = self
             .total_gas_supply
@@ -269,33 +289,34 @@ impl Chain {
             .checked_add(add_gas)
             .ok_or("faucet cumulative gas overflow")?;
         if self.accounts.contains_key(&account_id) {
-            let mut acct = self.accounts.get_mut(&account_id).unwrap();
-            let new_bond = acct
-                .locked_bond_uqtn
-                .checked_add(add_bond_uqtn)
-                .ok_or("bond overflow")?;
-            let new_liquid = acct
-                .liquid_uqtn
-                .checked_add(add_liquid_uqtn)
-                .ok_or("liquid overflow")?;
-            let new_minted_gas = acct
-                .minted_gas
-                .checked_add(add_gas)
-                .ok_or("minted_gas overflow")?;
-            new_minted_gas
-                .checked_add(acct.received_gas)
-                .ok_or("total gas overflow")?;
-            let new_supply = self
-                .total_liquid_and_locked_supply_uqtn
-                .checked_add(added)
-                .ok_or("total supply overflow")?;
+            let (new_liquid, new_minted_gas, new_supply) = {
+                let acct = &self.accounts[&account_id];
+                acct.validator_bond()
+                    .checked_add(add_bond_urta)
+                    .ok_or("bond overflow")?;
+                let new_liquid = acct
+                    .liquid_urta
+                    .checked_add(add_liquid_urta)
+                    .ok_or("liquid overflow")?;
+                let new_minted_gas = acct
+                    .minted_gas
+                    .checked_add(add_gas)
+                    .ok_or("minted_gas overflow")?;
+                new_minted_gas
+                    .checked_add(acct.received_gas)
+                    .ok_or("total gas overflow")?;
+                let new_supply = self
+                    .total_liquid_and_locked_supply_urta
+                    .checked_add(added)
+                    .ok_or("total supply overflow")?;
+                (new_liquid, new_minted_gas, new_supply)
+            };
             // NOTE: `opening` (if any) is deliberately ignored for existing accounts.
-            if acct.stake_sheet.is_none() {
-                acct.locked_bond_uqtn = new_bond;
-            }
-            acct.liquid_uqtn = new_liquid;
+            self.system_stake_change(account_id, add_bond_urta, 0, journaled, dirty)?;
+            let acct = self.accounts.get_mut(&account_id).unwrap();
+            acct.liquid_urta = new_liquid;
             acct.minted_gas = new_minted_gas;
-            self.total_liquid_and_locked_supply_uqtn = new_supply;
+            self.total_liquid_and_locked_supply_urta = new_supply;
             self.total_gas_supply = new_total_gas;
             self.cumulative_gas_minted = new_cum_gas_minted;
         } else {
@@ -318,13 +339,15 @@ impl Chain {
                 opening.pq_lock,
                 &opening.pop_cose_sign1,
             )?;
-            self.register_derived_account(
+            self.register_derived_account_inner(
                 account_id,
                 opening.credential,
                 opening.derivation_nonce,
                 opening.pq_lock,
-                add_bond_uqtn,
-                add_liquid_uqtn,
+                add_bond_urta,
+                add_liquid_urta,
+                journaled,
+                dirty,
             )?;
             if add_gas > 0 {
                 self.accounts.get_mut(&account_id).unwrap().minted_gas = add_gas;
@@ -336,7 +359,7 @@ impl Chain {
     }
 
     /// Read-only affordability check for a gateway operation (`payer` prepaid `Gas`, or an EAB
-    /// sponsor's `Gas` + on-demand `QTN -> Gas` burn capacity). Run it BEFORE asking replicas to do
+    /// sponsor's `Gas` + on-demand `RTA -> Gas` burn capacity). Run it BEFORE asking replicas to do
     /// expensive work so unfunded callers can not consume threshold resources for free.
     pub fn preflight_gateway_fee(
         &self,
@@ -362,16 +385,17 @@ impl Chain {
                 if shortfall == 0 {
                     return Ok(());
                 }
-                let rate = self.next_block_gas_mint_rate_uqtn();
+                let rate = self.next_block_gas_mint_rate_urta();
                 let need = shortfall
                     .checked_mul(rate)
                     .ok_or("sponsor burn quote overflow")?;
-                if sa.liquid_uqtn < need {
+                if sa.liquid_urta < need {
                     return Err(format!(
-                        "INSUFFICIENT_SPONSOR_QTN: sponsor '{}' needs {} uQTN to mint {} Gas, has {}",
-                        sid, need, shortfall, sa.liquid_uqtn
+                        "INSUFFICIENT_SPONSOR_RTA: sponsor '{}' needs {} uRTA to mint {} Gas, has {}",
+                        sid, need, shortfall, sa.liquid_urta
                     ));
                 }
+                sa.ensure_unlocked_liquid(need, self.last_block_timestamp_ms)?;
                 Ok(())
             }
             None => {
@@ -423,7 +447,7 @@ impl Chain {
     ///
     /// - When `sponsor` is `Some((sponsor_id_acct, label))`, deducts `gas_cost` from the sponsor's
     ///   prepaid `Gas` (`received_gas` first, then `minted_gas`), atomically burning
-    ///   `shortfall * mint_rate_uqtn` `uQTN` on demand if needed (100% permanently burned).
+    ///   `shortfall * mint_rate_urta` `uRTA` on demand if needed (100% permanently burned).
     /// - When `sponsor` is `None`, strictly requires `payer_account.total_gas() >= gas_cost`
     ///   (except `gas_cost == 0` for protocol-subsidized emergency WebPKI revocation).
     ///
@@ -613,34 +637,30 @@ impl Chain {
             Some(pf) => OverlayMap::with_prefetched(&pf.stake),
             None => OverlayMap::new(&self.stake_rows),
         };
-        let mut legacy = OverlayMap::new(&self.delegations);
         let mut fee_records = self.records;
         crate::records::advance_protocol(&mut fee_records, new_height, timestamp_unix_ms)?;
         let mut activation = DirtyStateTracker::default();
-        self.activate_g0(
-            new_height,
+        self.stage_system_stake(
+            &mut staged_rewards.header,
             &mut staged_accounts,
-            &mut legacy,
-            &mut staged_stake,
-            &mut staged_rewards,
-            &mut activation,
+            &mut activation.accounts,
+            timestamp_unix_ms,
         )?;
-        if let Some(h) = staged_rewards.g0.as_mut() {
-            self.stage_system_stake(
-                h,
-                &mut staged_accounts,
-                &mut activation.accounts,
+        if let Some(pf) = prefetch {
+            staged_rewards.header.cleanup_prefetched(
+                &pf.expired_checkpoints,
+                &mut staged_stake,
                 timestamp_unix_ms,
             )?;
-            if let Some(pf) = prefetch {
-                h.cleanup_prefetched(&pf.expired_checkpoints, &mut staged_stake, timestamp_unix_ms)?;
-            } else {
-                h.cleanup(&self.stake_rows, &mut staged_stake, timestamp_unix_ms)?;
-            }
+        } else {
+            staged_rewards.header.cleanup(
+                &self.stake_rows,
+                &mut staged_stake,
+                timestamp_unix_ms,
+            )?;
         }
         let vote_median = Self::reserve_vote_median_overlay(
             &staged_accounts,
-            &legacy,
             &OverlayMap::new(&self.reserve_rate_votes),
         );
         let shards = self.active_tkd_shard_count();
@@ -651,11 +671,11 @@ impl Chain {
             vote_median,
             shards,
         );
-        let active_rate = staged_gas_rate.mint_rate_uqtn;
-        let active_reserve = staged_gas_rate.reserve_rate_uqtn;
+        let active_rate = staged_gas_rate.mint_rate_urta;
+        let active_reserve = staged_gas_rate.reserve_rate_urta;
 
         let mut gas_minted = 0u64;
-        let mut gas_mint_burned_uqtn = 0u64;
+        let mut gas_mint_burned_urta = 0u64;
         let mut receipts = Vec::with_capacity(fees.len());
         for fee in &fees {
             let payer_account = fee.payer_account;
@@ -671,7 +691,7 @@ impl Chain {
                     .get_mut(&sponsor_acct_id)
                     .ok_or("unknown EAB sponsor account")?;
                 let shortfall = gas_cost.saturating_sub(sa.total_gas());
-                let burn_uqtn = if shortfall > 0 {
+                let burn_urta = if shortfall > 0 {
                     let new_win_minted = staged_gas_rate
                         .window_gas_minted
                         .checked_add(shortfall)
@@ -684,14 +704,14 @@ impl Chain {
                             staged_gas_rate.remaining_mint_capacity_for_shards(shards)
                         ));
                     }
-                    let q = staged_gas_rate.quote_burn_uqtn(shortfall)?;
-                    if sa.liquid_uqtn < q {
+                    let q = staged_gas_rate.quote_burn_urta(shortfall)?;
+                    if sa.liquid_urta < q {
                         return Err(format!(
-                            "INSUFFICIENT_SPONSOR_QTN: sponsor '{}' needs {} uQTN to mint {} Gas (rate {} uQTN/Gas), has {}",
-                            sid, q, shortfall, active_rate, sa.liquid_uqtn
+                            "INSUFFICIENT_SPONSOR_RTA: sponsor '{}' needs {} uRTA to mint {} Gas (rate {} uRTA/Gas), has {}",
+                            sid, q, shortfall, active_rate, sa.liquid_urta
                         ));
                     }
-                    sa.liquid_uqtn -= q;
+                    sa.debit_unlocked_liquid(q, timestamp_unix_ms)?;
                     let new_minted = sa
                         .minted_gas
                         .checked_add(shortfall)
@@ -718,7 +738,7 @@ impl Chain {
                         .checked_add(gas_cost)
                         .ok_or("window gas consumed overflow")?;
                 }
-                (shortfall, burn_uqtn, true, Some(sid), sponsor_acct_id)
+                (shortfall, burn_urta, true, Some(sid), sponsor_acct_id)
             } else {
                 if payer_account.is_system_reserved() && gas_cost > 0 {
                     return Err(
@@ -727,11 +747,11 @@ impl Chain {
                 }
                 let pa = staged_accounts
                     .get_mut(&payer_account)
-                    .ok_or("unknown payer account (fund via faucet, burn QTN for Gas, or attach EAB sponsor)")?;
+                    .ok_or("unknown payer account (fund via faucet, burn RTA for Gas, or attach EAB sponsor)")?;
                 if gas_cost > 0 {
                     if pa.total_gas() < gas_cost {
                         return Err(format!(
-                            "INSUFFICIENT_GAS: need {} Gas, have {} Gas (burn QTN via BurnQtnForGas first; current rate {} uQTN/Gas)",
+                            "INSUFFICIENT_GAS: need {} Gas, have {} Gas (burn RTA via BurnRtaForGas first; current rate {} uRTA/Gas)",
                             gas_cost, pa.total_gas(), active_rate
                         ));
                     }
@@ -749,7 +769,7 @@ impl Chain {
             gas_minted = gas_minted
                 .checked_add(minted)
                 .ok_or("block gas minted overflow")?;
-            gas_mint_burned_uqtn = gas_mint_burned_uqtn
+            gas_mint_burned_urta = gas_mint_burned_urta
                 .checked_add(burned)
                 .ok_or("block gas burn overflow")?;
             receipts.push(GatewayFeeReceipt {
@@ -758,8 +778,8 @@ impl Chain {
                 sponsor_id,
                 gas_consumed: gas_cost,
                 gas_minted: minted,
-                gas_mint_rate_uqtn: active_rate,
-                total_burned_uqtn: burned,
+                gas_mint_rate_urta: active_rate,
+                total_burned_urta: burned,
                 block_height: new_height,
             });
         }
@@ -776,15 +796,24 @@ impl Chain {
             &mut staged_accounts,
             &mut staged_ema,
             &mut staged_rewards,
-            dirty.as_deref_mut().map(|d| &mut d.staking_rewards),
             effective_slot,
             emission_slots,
-            gas_mint_burned_uqtn,
+            gas_mint_burned_urta,
             0,
         )?;
-        if let Some(h) = staged_rewards.g0.as_mut() {
-            h.finish_block(self, &mut staged_accounts, &activation.accounts)?;
-        }
+        let RewardLedgerOverlay {
+            ref mut header,
+            ref mut validator_carry_urta,
+            ref mut signer_carry_urta,
+            ..
+        } = staged_rewards;
+        header.finish_block(
+            self,
+            &mut staged_accounts,
+            &activation.accounts,
+            validator_carry_urta,
+            signer_carry_urta,
+        )?;
         let new_cum_gas_minted = self
             .cumulative_gas_minted
             .checked_add(gas_minted)
@@ -840,12 +869,10 @@ impl Chain {
             self.latest_strong_beacon,
         );
         let stake_delta = staged_stake.detach();
-        let legacy_delta = legacy.detach();
         let accounts_delta = staged_accounts.detach();
         let rewards_delta = staged_rewards.detach();
         let beacon_entries_delta = staged_beacon_entries.detach();
         if let Some(d) = dirty.as_deref_mut() {
-            d.delegations.extend(activation.delegations);
             d.stake_rows
                 .extend(stake_delta.changes().map(|(key, _)| *key));
             d.accounts
@@ -861,7 +888,6 @@ impl Chain {
                 global: self.export_global_economics_state(),
                 accounts: self.accounts.apply_reversible(accounts_delta),
                 stake: stake_delta.apply_reversible(&mut self.stake_rows),
-                delegations: legacy_delta.apply_reversible(&mut self.delegations),
                 beacon: beacon_entries_delta.apply_reversible(&mut self.beacon_entries),
                 rewards: rewards_delta.apply_reversible(&mut self.staking_rewards),
                 expired_dacme: self
@@ -872,7 +898,6 @@ impl Chain {
             }));
         } else {
             stake_delta.apply(&mut self.stake_rows);
-            legacy_delta.apply(&mut self.delegations);
             self.accounts.apply(accounts_delta);
             beacon_entries_delta.apply(&mut self.beacon_entries);
             rewards_delta.apply(&mut self.staking_rewards);
@@ -885,8 +910,8 @@ impl Chain {
         self.total_gas_supply = staged_total_gas_supply;
         self.cumulative_gas_minted = new_cum_gas_minted;
         self.cumulative_gas_consumed = new_cum_gas_consumed;
-        self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
-        self.cumulative_burned_uqtn = settlement.new_cum_burned;
+        self.total_liquid_and_locked_supply_urta = settlement.new_total_supply;
+        self.cumulative_burned_urta = settlement.new_cum_burned;
         self.fast_beacon = next_fast_beacon;
         self.used_dacme_attestations.retain(|key, exp| {
             if *exp >= new_height {
@@ -917,9 +942,9 @@ impl Chain {
             gas_minted,
             gas_consumed: total_gas,
             gas_refunded: 0,
-            gas_mint_burned_uqtn,
-            gas_mint_rate_uqtn: active_rate,
-            reserve_rate_uqtn: active_reserve,
+            gas_mint_burned_urta,
+            gas_mint_rate_urta: active_rate,
+            reserve_rate_urta: active_reserve,
             emission_slots,
             settlement,
             randao_reveal,

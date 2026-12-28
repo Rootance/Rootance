@@ -673,7 +673,7 @@ fn high_bits_words<T: MpcTransport>(
     let p_cell = RefCell::new(p);
 
     let mut transcript_hasher = Sha3_256::new();
-    transcript_hasher.update(b"QTN-ACTIVE-HIGHBITS-V4|");
+    transcript_hasher.update(b"RTA-ACTIVE-HIGHBITS-V4|");
     transcript_hasher.update(session);
 
     let mut engine =
@@ -890,7 +890,7 @@ pub fn check_batch<T: MpcTransport>(
         let p_cell = RefCell::new(p);
 
         let mut transcript_hasher = Sha3_256::new();
-        transcript_hasher.update(b"QTN-ACTIVE-SIGN-CHECK-V4|");
+        transcript_hasher.update(b"RTA-ACTIVE-SIGN-CHECK-V4|");
         transcript_hasher.update(session);
 
         let mut engine =

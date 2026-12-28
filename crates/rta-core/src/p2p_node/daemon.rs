@@ -414,7 +414,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                             let msg =
                                 dacme_statement_bytes(node_id, &order_id, &domain, &actual_body);
                             let sig = sk
-                                .try_sign(&msg, b"qtn-dacme-v3")
+                                .try_sign(&msg, b"rta-dacme-v3")
                                 .expect("ML-DSA-65 node attestation sign");
                             P2pRpcResponse::Http01Verified(SignedNodeAcmeAttestation {
                                 node_id,
@@ -452,7 +452,7 @@ fn try_spawn_replica_tcp_daemon_inner(
                                         &expected_txt_digest,
                                     );
                                     let sig = sk
-                                        .try_sign(&msg, b"qtn-dacme-v3")
+                                        .try_sign(&msg, b"rta-dacme-v3")
                                         .expect("ML-DSA-65 node DNS-01 attestation sign");
                                     P2pRpcResponse::Http01Verified(SignedNodeAcmeAttestation {
                                         node_id,

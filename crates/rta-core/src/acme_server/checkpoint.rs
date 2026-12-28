@@ -151,7 +151,7 @@ impl AcmeGatewayState {
         // mirrors never cosign the shorter tree the gateway restarts with.
         self.ensure_ledger_durable()?;
         let now_unix = now_unix.max(1);
-        let ca_id = track.ca_id(QTN_DEFAULT_PEN);
+        let ca_id = track.ca_id(RTA_DEFAULT_PEN);
         let (ca_pk_bytes, ca_sk) = match track {
             MtcCaTrack::TrackAPublicWebPki => {
                 (self.mtc_track_a_ca_pk, self.mtc_track_a_ca_sk.clone())
@@ -808,7 +808,7 @@ impl Drop for SingleflightResetGuard {
 
 #[test]
 fn mtc_checkpoint_can_use_mirrors_busy_on_the_other_track() {
-    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (_, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let mut st = shared.lock().unwrap();
     let track = MtcCaTrack::TrackBSovereignAgent;
     st.chain
@@ -841,7 +841,7 @@ fn mtc_checkpoint_can_use_mirrors_busy_on_the_other_track() {
 
 #[test]
 fn checkpoint_waiters_share_a_failed_round() {
-    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (_, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let track = MtcCaTrack::TrackAPublicWebPki;
     let idx = mtc_track_idx(track);
     let sf = {
@@ -895,7 +895,7 @@ fn checkpoint_waiters_share_a_failed_round() {
 #[test]
 fn log_rotation_waits_for_landmarks_and_follows_age_or_size() {
     use crate::mtc_plants::tiled_log::MtcLandmarkRecord;
-    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (_, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let mut st = shared.lock().unwrap();
     let track = MtcCaTrack::TrackAPublicWebPki;
     let (t0, month) = (1_780_000_000, DEFAULT_MTC_MAX_GENERATION_AGE_SECS);
@@ -926,7 +926,7 @@ fn log_rotation_waits_for_landmarks_and_follows_age_or_size() {
 #[test]
 fn checkpoint_is_never_signed_before_the_ledger_is_durable() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("qtn-mtc-durable-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rta-mtc-durable-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     super::bootstrap::seed_cached_test_data_dir(&dir).unwrap();
     let (_, shared, handle) = start_gateway_with_config(GatewayConfig {
@@ -991,7 +991,7 @@ fn checkpoint_is_never_signed_before_the_ledger_is_durable() {
 
 #[test]
 fn completed_round_waiter_ignores_later_round_failure_and_install_error_is_shared() {
-    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (_, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let track = MtcCaTrack::TrackAPublicWebPki;
     let idx = mtc_track_idx(track);
     let now = unix_now_secs();
@@ -1082,11 +1082,11 @@ fn completed_round_waiter_ignores_later_round_failure_and_install_error_is_share
 fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_checkpoint() {
     use crate::mtc_plants::{
         encode_mtc_serial, leaf_or_mtc_cert_smt_key, DER_ALG_ID_ML_DSA_65, TbsCertLogEntryParams,
-        QTN_DEFAULT_PEN,
+        RTA_DEFAULT_PEN,
     };
 
     let dir = std::env::temp_dir().join(format!(
-        "qtn-mtc-salvage-{}-{}",
+        "rta-mtc-salvage-{}-{}",
         std::process::id(),
         unix_now_ms()
     ));
@@ -1110,7 +1110,7 @@ fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_che
         let na = nb + 3_599; // inclusive validity = 3,600 s => 1,800 blocks
         let spki_sha256 = [idx as u8 + 0x21; 32];
         let tbs = (TbsCertLogEntryParams {
-            issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: track.ca_id(RTA_DEFAULT_PEN),
             track,
             not_before_unix: nb,
             not_after_unix: na,
@@ -1129,7 +1129,7 @@ fn unsealed_mtc_append_fails_closed_and_crash_salvages_landmark_and_same_sec_che
         .unwrap();
         let entry_tls = MtcLogEntry::new_tbs_cert(tbs).encode().unwrap();
         let serial_be = encode_mtc_serial(1, idx).unwrap().to_be_bytes().to_vec();
-        let smt_key = leaf_or_mtc_cert_smt_key(ica_ski, QTN_DEFAULT_PEN, &serial_be);
+        let smt_key = leaf_or_mtc_cert_smt_key(ica_ski, RTA_DEFAULT_PEN, &serial_be);
         SystemOp::AppendMtcLogEntry {
             track,
             expected_log_number: 1,

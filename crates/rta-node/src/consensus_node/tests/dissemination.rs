@@ -199,8 +199,8 @@ fn requested_batch_is_kept_but_forged_transactions_are_not_indexed() {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account,
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: MICRO_QTN,
+                add_bond_urta: 0,
+                add_liquid_urta: MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "user".into(),
@@ -502,8 +502,8 @@ fn followers_keep_leader_leftovers_under_full_mempool_and_repackaged_primary_txs
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account,
-                add_bond_uqtn: 50 * MICRO_QTN,
-                add_liquid_uqtn: 50 * MICRO_QTN,
+                add_bond_urta: 50 * MICRO_RTA,
+                add_liquid_urta: 50 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "user".into(),
@@ -514,7 +514,7 @@ fn followers_keep_leader_leftovers_under_full_mempool_and_repackaged_primary_txs
                 pq_lock: true,
             })
             .unwrap();
-        let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+        let mint_rate = chain.next_block_gas_mint_rate_urta();
         template.set_genesis_state_from_chain(&mut chain);
 
         let signer =
@@ -525,10 +525,10 @@ fn followers_keep_leader_leftovers_under_full_mempool_and_repackaged_primary_txs
                     account,
                     "user",
                     nonce,
-                    SystemPrimitivePayload::BurnQtnForGas {
+                    SystemPrimitivePayload::BurnRtaForGas {
                         recipient: account,
                         gas_amount: 1,
-                        max_burn_uqtn: 2 * mint_rate,
+                        max_burn_urta: 2 * mint_rate,
                     },
                     Some(&signer),
                     None,
@@ -647,8 +647,8 @@ fn displaced_transaction_reaches_every_validator_when_submitted_again() {
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account,
-                add_bond_uqtn: 50 * MICRO_QTN,
-                add_liquid_uqtn: 50 * MICRO_QTN,
+                add_bond_urta: 50 * MICRO_RTA,
+                add_liquid_urta: 50 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "user".into(),

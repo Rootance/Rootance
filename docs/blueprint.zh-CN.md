@@ -27,7 +27,7 @@ Rootance 定位为一条**去中心化、经济自持续的后量子 PKI 主权�
 针对 Chrome 仅接受默克尔树证书的 [Chrome 抗量子根计划政策（`CQRP`）](https://googlechrome.github.io/chromerootprogram/cqrp/policy/)（`2026-12-04`）、Chrome 根计划政策于 **`2027-03-15`** 生效的自动化与纯 `serverAuth` 要求，以及 CA/Browser Forum 证书最长有效期缩减路线（`200 天 → 2027 年 3 月 100 天 → 2029 年 3 月 47 天`），`rta-core` 强制执行：
 - **严格 EKU 隔离**：将 `CertProfile::EndEntityTlsServer`（纯 `id-kp-serverAuth`）与 `CertProfile::EndEntitySmime`（纯 `id-kp-emailProtection`）彻底分离，禁止混装叶证书 EKU。
 - **不可伪造的 `<= 100 天` 有效期红线**：X.509 叶证书默认 **90 天**（`3,888,000` 个 2 秒块；CQRP 短期配置为 7 天），IETF PLANTS MTC 配置覆盖短期 `mtc` / `mtcShortlived` / `mtc-track-a`（7 天）、`mtcServer`（45 天，`<= 47d`）以及主权 Track B `mtcClient` / `mtc-track-b`（90 天），全部承诺于 `MTCLogEntry` 内并由带时钟锚定的 12 步 PLANTS 验证器（`verify_mtc_certificate`）严格核验。
-- **CA/B BR §7.1 序列号熵值**：16 字节正整数序列号，含 **126 bit** CSPRNG 输出（下限 64 bit）。网关签发的证书直接使用网关 CSPRNG；链上交易申请的证书由出块者 CSPRNG 种子派生序列号（`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`），出块前不可预测，重放区块时可复现。
+- **CA/B BR §7.1 序列号熵值**：16 字节正整数序列号，含 **126 bit** CSPRNG 输出（下限 64 bit）。网关签发的证书直接使用网关 CSPRNG；链上交易申请的证书由出块者 CSPRNG 种子派生序列号（`SHA3-256("RTA-TX-SERIAL-V7|" || block_entropy || tx_index)`），出块前不可预测，重放区块时可复现。
 - **含首尾的有效期计算**：`notAfter = notBefore + 天数 × 86,400 − 1 秒`（RFC 5280 / BR §1.6.1 同时计入首尾两端），因此 7 天 profile 恰为 604,800 秒（符合 BR 短期证书定义），90 天叶证书也严格低于 100 天上限。
 - 签发 CA 签署叶证书吊销列表（`/pki/crl.pem`），根 CA 签署 CA 证书吊销列表（`/pki/root-crl.pem`）。订户吊销原因码限定为 `{0, 1, 3, 4, 5, 9}`。原因码为 `0` 时省略 `reasonCode` 扩展。
 - **CAA（RFC 8659）**：在挑战验证前通过配置的解析器检查（处理 CNAME/别名链、`issue` / `issuewild`、critical 标志），签发时要求检查结果不超过 8 小时（BR §3.2.2.8）。当前原型阶段为单一视点。
@@ -50,7 +50,7 @@ Rootance 定位为一条**去中心化、经济自持续的后量子 PKI 主权�
 Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与物理共识时间戳 `timestamp_unix_ms` 严格解耦：
 
 - **严格单调与时钟偏斜边界**：每个终局区块强制满足 `timestamp_unix_ms > parent.timestamp_unix_ms`。在线 BFT 投票阶段拒绝超前本机墙钟超过 `MAX_FUTURE_CLOCK_SKEW_MS = 5_000`（5 秒）的提案；历史区块重放与冷启动追赶则仅校验父子单调约束，绝不读取本机 `SystemTime::now()`，确保 100% 确定性重放。
-- **2 秒物理墙钟槽**：协议时间窗口、委员会退出冷却期限（L1 验证者 `14 天` / L2 门限签名节点 `28 天`，绑定 `unbond_unlock_unix_ms`）以及 `StrongBeacon` 强随机信标收集窗口（`W = 30` 个墙钟槽）均严格按 2 秒物理墙钟槽推进。同一 2 秒窗口内的突发快块绝不会缩短安全冷却期或信标收集窗口。
+- **2 秒物理墙钟槽**：协议时间窗口、委员会退出冷却期限（L1 验证者 `14 天` / L2 门限签名节点 `28 天`，绑定各批次 `unlock_unix_ms`）以及 `StrongBeacon` 强随机信标收集窗口（`W = 30` 个墙钟槽）均严格按 2 秒物理墙钟槽推进。同一 2 秒窗口内的突发快块绝不会缩短安全冷却期或信标收集窗口。
 
 ### 2.2 独立优先吊销通道与限流豁免
 
@@ -88,15 +88,15 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 
 ## 4. 传输编码与认证格式：`cbor2` + `cose2`
 
-- **P2P 副本 TCP RPC（`crates/rta-core/src/p2p_node.rs`）**：采用紧凑 **RFC 8949 二进制 CBOR** 帧（`cbor2::to_vec`），并封装为 **RFC 9052 / RFC 9964 `COSE_Sign1`**（`alg = -49` `ML-DSA-65`，`external_aad = "QTN-P2P-COSE-V3|" || rpc_nonce`），拒绝未鉴权与重放请求。
+- **P2P 副本 TCP RPC（`crates/rta-core/src/p2p_node.rs`）**：采用紧凑 **RFC 8949 二进制 CBOR** 帧（`cbor2::to_vec`），并封装为 **RFC 9052 / RFC 9964 `COSE_Sign1`**（`alg = -49` `ML-DSA-65`，`external_aad = "RTA-P2P-COSE-V3|" || rpc_nonce`），拒绝未鉴权与重放请求。
 - **Passkey 凭证与交易（`crates/rta-core/src/chain_kernel.rs`）**：凭证支持标准 **`COSE_Key`** 规范 CBOR 导入导出（`-7` 为 `kty = 2 / EC2 / P-256`；`-49` 为 `kty = 7 / AKP`，RFC 9964）。每笔交易签名均为经校验的 **`COSE_Sign1`**，覆盖完整带长度前缀的交易摘要及 `external_aad = (chain_id, sender, nonce)`。
 - **IETF PLANTS MTC 检查点与静态瓦片（`crates/rta-core/src/mtc_plants/` 与 `crates/rta-node/src/mtc_tiled_store.rs`）**：支持确定性 RFC 8949 规范 CBOR `MtcCheckpoint`、`C2SP mtc-tlog` `checkpoint`/`landmarks` 与 `8,192 B` 不可变高度-8 瓦片。
 
 ### 4.1 区块、轻客户端与确定性重放（`RFC-002`）
 
-- **状态根**（`QTN-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 22 个 `QTN-STATE-V8|<NS>|` 命名空间的 `StateDb::root()`）、`block_mmb_root`（映射自 `L1HeaderTiledLog` 的 `parent_header_log_root`）、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、物理墙钟槽增量（`wall_slot_emission_slots`，`0..=1,800`）、系统操作根、出块随机熵 `block_entropy`（`FastBeacon`）与单块账务根（`QTN-BLOCK-ACCOUNTING-V8|`，同时承诺 `pos_seal.randao_reveal` 与 `next_randao_commit`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots <= 1,800`（1 小时上限，同槽突发快块为 `0`），以及交易 / 系统操作根与区块体一致。
-- **统一状态树与 `StateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 22 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`REWARD`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`TKD`、`APPC`、`APPR`、`STKCP`、`TPK`，键格式 `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
-- **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`、`GET /rpc/randomness/*`）返回账户/证书/随机信标状态、包含或不存在证明、最新区块头字段及其终局证明（`Simplex` 支持按 `--known-landmark`、`--wots-root` 与 `--trusted-pk` 选择 `Landmark` / `Stark` / `Mldsa65` 三层证明）；`rta-cli verify account-proof --consensus-pk-digest <hex>`（以及 `rta-cli beacon verify` / `verify timestamp-token`）依次校验叶子 → `state_root` → `QTN-BLOCK-STATE-ROOT-V8|` → 签名。
+- **状态根**（`RTA-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 21 个 `RTA-STATE-V8|<NS>|` 命名空间的 `StateDb::root()`）、`block_mmb_root`（映射自 `L1HeaderTiledLog` 的 `parent_header_log_root`）、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、物理墙钟槽增量（`wall_slot_emission_slots`，`0..=1,800`）、系统操作根、出块随机熵 `block_entropy`（`FastBeacon`）与单块账务根（`RTA-BLOCK-ACCOUNTING-V8|`，同时承诺 `pos_seal.randao_reveal` 与 `next_randao_commit`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots <= 1,800`（1 小时上限，同槽突发快块为 `0`），以及交易 / 系统操作根与区块体一致。
+- **统一状态树与 `StateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 21 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`TKD`、`APPC`、`APPR`、`STKCP`、`TPK`，键格式 `Sha256("RTA-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
+- **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`、`GET /rpc/randomness/*`）返回账户/证书/随机信标状态、包含或不存在证明、最新区块头字段及其终局证明（`Simplex` 支持按 `--known-landmark`、`--wots-root` 与 `--trusted-pk` 选择 `Landmark` / `Stark` / `Mldsa65` 三层证明）；`rta-cli verify account-proof --consensus-pk-digest <hex>`（以及 `rta-cli beacon verify` / `verify timestamp-token`）依次校验叶子 → `state_root` → `RTA-BLOCK-STATE-ROOT-V8|` → 签名。
 - **不再有块外状态变更**：非直接用户签名的网关与 Simplex 门限动作——全部 **29 类强类型 `SystemOp` 变体**（水龙头/开户/赞助/Gas 铸造、证书与 MTC 日志追加/轮换/清理/吊销/归属、身份绑定与取代、凭证轮换、验证者罚没、`StrongBeacon` 及临时信标批次注册/种子/结算、多主钥 `PQ-TKD` 生命周期/交接/补池/争议操作、后量子 TSA 时间戳锚定、UTC 时间锁归档、`Threshold` 与 `EnqueueGatewayOrder`）——先记入日志再封装入区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
 - 已认证 L1 验证者可通过出块提议系统操作或签名 `SubmitBeaconSeed` 回退交易补交随机信标种子。任意账户对同一摘要重复提交经认证的 TSA 请求均可幂等获取原始锚点。
 - **重放**：区块携带完整交易、系统操作、网关手续费与出块熵；`Chain::replay_block` 以记录的高度、时间戳、熵与系统调用回执从父状态重新执行区块，并要求结果与记录完全一致。多机 `rta-validator` 将规范区块持久化至 `ColdCanonicalArchive`，将最近 24 小时见证与证书保存于 `PrunableAuthArchive`，并将永久锚点写入 `LandmarkAnchorStore`（`rta-core` 内存仅保留最近 128 个完整区块与 65,536 个摘要）。限制：重放方需要相同的创世配置（CA 身份、证明者公钥），系统操作仍由运营方授权而非用户签名。

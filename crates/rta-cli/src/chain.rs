@@ -87,8 +87,8 @@ pub(super) fn faucet(args: &[String], base_url: &str) -> Result<(), String> {
     let key_path = get_opt(args, "--key").ok_or("faucet requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&key_path)?;
     let fmt = cli_wire_format(args)?;
-    let liquid = parse_qtn_to_uqtn(&get_opt(args, "--liquid").unwrap_or_else(|| "100".into()))?;
-    let bond = parse_qtn_to_uqtn(&get_opt(args, "--bond").unwrap_or_else(|| "20".into()))?;
+    let liquid = parse_rta_to_urta(&get_opt(args, "--liquid").unwrap_or_else(|| "100".into()))?;
+    let bond = parse_rta_to_urta(&get_opt(args, "--bond").unwrap_or_else(|| "20".into()))?;
     let add_gas: u64 = get_opt(args, "--gas")
         .unwrap_or_else(|| "0".into())
         .parse()
@@ -106,8 +106,8 @@ pub(super) fn faucet(args: &[String], base_url: &str) -> Result<(), String> {
         public_key: Some(kf.public_key.clone()),
         pq_lock,
         pop: Some(ByteBuf::from(pop)),
-        add_bond_uqtn: bond,
-        add_liquid_uqtn: liquid,
+        add_bond_urta: bond,
+        add_liquid_urta: liquid,
         add_gas,
     };
     let body = fmt.encode(&req_obj)?;
@@ -250,8 +250,8 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                 Some(r) => parse_account_id(&r)?,
                 None => kf.account_id()?,
             };
-            let max_burn_uqtn = if let Some(m) = get_opt(args, "--max-qtn") {
-                parse_qtn_to_uqtn(&m)?
+            let max_burn_urta = if let Some(m) = get_opt(args, "--max-rta") {
+                parse_rta_to_urta(&m)?
             } else {
                 let slippage_bps: u64 = get_opt(args, "--slippage-bps")
                     .unwrap_or_else(|| "1250".into())
@@ -259,10 +259,10 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                     .map_err(|_| "invalid --slippage-bps integer")?;
                 let st_raw = get_view(base_url, "/chain/status", fmt)?;
                 let st_v = status_value(fmt, &st_raw)?;
-                let rate = st_v["gas"]["nextBlockMintRateUqtn"]
+                let rate = st_v["gas"]["nextBlockMintRateUrta"]
                     .as_u64()
-                    .or_else(|| st_v["gas"]["mintRateUqtn"].as_u64())
-                    .ok_or("missing gas.nextBlockMintRateUqtn in /chain/status")?;
+                    .or_else(|| st_v["gas"]["mintRateUrta"].as_u64())
+                    .ok_or("missing gas.nextBlockMintRateUrta in /chain/status")?;
                 let ac_raw = get_view(base_url, &format!("/chain/account/{}", kf.account_id), fmt)?;
                 let ac_v: ChainAccountView = fmt.decode(&ac_raw)?;
                 let cur_gas = ac_v.total_gas;
@@ -277,12 +277,12 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                 let with_slip = base
                     .saturating_mul(10_000u128 + slippage_bps as u128)
                     .div_ceil(10_000u128);
-                u64::try_from(with_slip).map_err(|_| "max_burn_uqtn overflow")?
+                u64::try_from(with_slip).map_err(|_| "max_burn_urta overflow")?
             };
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient,
                 gas_amount,
-                max_burn_uqtn,
+                max_burn_urta,
             }
         }
         "transfer-gas" => SystemPrimitivePayload::TransferGas {
@@ -293,24 +293,24 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                 .map_err(|_| "invalid --gas integer")?,
         },
         "set-reserve-rate" => SystemPrimitivePayload::SetReserveGasRateVote {
-            reserve_rate_uqtn: parse_qtn_to_uqtn(
-                &get_opt(args, "--rate").ok_or("set-reserve-rate requires --rate <QTN>")?,
+            reserve_rate_urta: parse_rta_to_urta(
+                &get_opt(args, "--rate").ok_or("set-reserve-rate requires --rate <RTA>")?,
             )?,
         },
-        "transfer" => SystemPrimitivePayload::TransferQtn {
+        "transfer" => SystemPrimitivePayload::TransferRta {
             to: parse_account_id(&get_opt(args, "--to").ok_or("transfer requires --to")?)?,
-            amount_uqtn: parse_qtn_to_uqtn(
+            amount_urta: parse_rta_to_urta(
                 &get_opt(args, "--amount").ok_or("transfer requires --amount")?,
             )?,
         },
-        "bond-l2" | "unbond-l2" | "redelegate" => stake::action(sub, args)?,
+        "bond-l2" | "unbond-l2" | "redelegate" => parse_l2_or_redelegate_action(sub, args)?,
         "bond" => SystemPrimitivePayload::BondStake {
-            amount_uqtn: parse_qtn_to_uqtn(
+            amount_urta: parse_rta_to_urta(
                 &get_opt(args, "--amount").ok_or("bond requires --amount")?,
             )?,
         },
         "unbond" => SystemPrimitivePayload::InitiateUnbond {
-            amount_uqtn: parse_qtn_to_uqtn(
+            amount_urta: parse_rta_to_urta(
                 &get_opt(args, "--amount").ok_or("unbond requires --amount")?,
             )?,
         },
@@ -320,7 +320,7 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
             validator_account: parse_account_id(
                 &get_opt(args, "--validator").ok_or("delegate requires --validator")?,
             )?,
-            amount_uqtn: parse_qtn_to_uqtn(
+            amount_urta: parse_rta_to_urta(
                 &get_opt(args, "--amount").ok_or("delegate requires --amount")?,
             )?,
         },
@@ -328,7 +328,7 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
             validator_account: parse_account_id(
                 &get_opt(args, "--validator").ok_or("undelegate requires --validator")?,
             )?,
-            amount_uqtn: parse_qtn_to_uqtn(
+            amount_urta: parse_rta_to_urta(
                 &get_opt(args, "--amount").ok_or("undelegate requires --amount")?,
             )?,
         },
@@ -359,8 +359,8 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
             let nk = KeyFile::load(
                 &get_opt(args, "--new-key").ok_or("register-account requires --new-key")?,
             )?;
-            let bond = parse_qtn_to_uqtn(&get_opt(args, "--bond").unwrap_or_else(|| "0".into()))?;
-            let liq = parse_qtn_to_uqtn(&get_opt(args, "--liquid").unwrap_or_else(|| "0".into()))?;
+            let bond = parse_rta_to_urta(&get_opt(args, "--bond").unwrap_or_else(|| "0".into()))?;
+            let liq = parse_rta_to_urta(&get_opt(args, "--liquid").unwrap_or_else(|| "0".into()))?;
             let pq_lock = has_flag(args, "--pq-lock");
             let initial_pop = nk.sign_registration_pop(&chain_id, pq_lock)?;
             SystemPrimitivePayload::RegisterAccount {
@@ -369,12 +369,80 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                 derivation_nonce: nk.derivation_nonce()?,
                 initial_pop: initial_pop.into(),
                 pq_lock,
-                initial_bond_uqtn: bond,
-                initial_liquid_uqtn: liq,
+                initial_bond_urta: bond,
+                initial_liquid_urta: liq,
             }
         }
         other => return Err(format!("unknown tx subcommand '{}'", other)),
     };
     submit_signed_tx_with_format(base_url, &chain_id, nonce, &kf, payload, fmt)?;
     Ok(())
+}
+
+fn parse_l2_or_redelegate_action(
+    name: &str,
+    args: &[String],
+) -> Result<SystemPrimitivePayload, String> {
+    let req_opt = |flag: &str| -> Result<String, String> {
+        get_opt_checked(args, flag)?.ok_or_else(|| format!("missing {flag}"))
+    };
+    let amount_urta = parse_rta_to_urta(&req_opt("--amount")?)?;
+    if amount_urta == 0 {
+        return Err("amount must be positive".into());
+    }
+    match name {
+        "bond-l2" => Ok(SystemPrimitivePayload::BondL2SignerStake { amount_urta }),
+        "unbond-l2" => Ok(SystemPrimitivePayload::InitiateL2Unbond { amount_urta }),
+        "redelegate" => {
+            let validator_account = parse_account_id(&req_opt("--validator")?)?;
+            let new_validator_account = parse_account_id(&req_opt("--to-validator")?)?;
+            if validator_account == new_validator_account
+                || validator_account.is_system_reserved()
+                || new_validator_account.is_system_reserved()
+            {
+                return Err("expected two distinct non-reserved validators".into());
+            }
+            Ok(SystemPrimitivePayload::RedelegateStake {
+                validator_account,
+                new_validator_account,
+                amount_urta,
+            })
+        }
+        _ => Err("unknown stake action".into()),
+    }
+}
+
+#[test]
+fn cli_stake_exact_amounts_and_explicit_targets() {
+    let from = AccountId::from_u128(1 << 70);
+    let to = AccountId::from_u128(2 << 70);
+    let mut args = vec![
+        "tx".into(),
+        "redelegate".into(),
+        "--amount".into(),
+        "1.000001".into(),
+        "--validator".into(),
+        from.to_string(),
+        "--to-validator".into(),
+        to.to_string(),
+    ];
+    assert_eq!(
+        parse_l2_or_redelegate_action("redelegate", &args).unwrap(),
+        SystemPrimitivePayload::RedelegateStake {
+            validator_account: from,
+            new_validator_account: to,
+            amount_urta: MICRO_RTA + 1
+        }
+    );
+    args[7] = from.to_string();
+    assert!(parse_l2_or_redelegate_action("redelegate", &args).is_err());
+    args[3] = "0".into();
+    assert!(parse_l2_or_redelegate_action("bond-l2", &args).is_err());
+    args[3] = "2".into();
+    assert_eq!(
+        parse_l2_or_redelegate_action("unbond-l2", &args).unwrap(),
+        SystemPrimitivePayload::InitiateL2Unbond {
+            amount_urta: 2 * MICRO_RTA
+        }
+    );
 }

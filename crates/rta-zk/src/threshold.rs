@@ -31,7 +31,7 @@ pub fn hash_prefix(domain: &str) -> Result<Sha3_256, String> {
         return Err("invalid threshold domain".into());
     }
     let mut h = Sha3_256::new();
-    h.update(b"QTN-THRESHOLD-21|");
+    h.update(b"RTA-THRESHOLD-21|");
     h.update((domain.len() as u16).to_be_bytes());
     h.update(domain.as_bytes());
     Ok(h)

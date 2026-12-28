@@ -393,7 +393,7 @@ impl TkdRatchetSession {
         session_context: &[u8],
     ) -> Self {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-RATCHET-INIT-V4|");
+        h.update(b"RTA-TKD-RATCHET-INIT-V4|");
         h.update(&sk_id.mpk_digest);
         h.update(&sk_id.scope_digest);
         h.update(&sk_id.fo_reject_seed);
@@ -412,7 +412,7 @@ impl TkdRatchetSession {
     fn peek_next_key(&self) -> (u64, Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
         let cur_step = self.step;
         let mut h = Shake256::default();
-        h.update(b"QTN-TKD-RATCHET-STEP-V4|");
+        h.update(b"RTA-TKD-RATCHET-STEP-V4|");
         h.update(&self.chain_key);
         h.update(&cur_step.to_be_bytes());
         let mut xof = h.finalize_xof();

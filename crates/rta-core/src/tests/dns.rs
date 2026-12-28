@@ -26,7 +26,7 @@ fn test_p2p_ssrf_ip_guard_and_rfc1035_dns01_txt_query() {
     // Minimal local UDP DNS server replying with a compressed TXT RR
     let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
     let srv_addr = srv.local_addr().unwrap();
-    let expected_txt = "qtn-dns01-digest-token-abc123XYZ";
+    let expected_txt = "rta-dns01-digest-token-abc123XYZ";
     let handle = std::thread::spawn(move || {
         let mut buf = [0u8; 512];
         let (n, peer) = srv.recv_from(&mut buf).unwrap();

@@ -47,14 +47,12 @@ impl Chain {
                     .accounts
                     .get(culprit_account)
                     .ok_or("culprit account missing")?;
-                if staged.maps.rewards.g0.is_some() {
-                    let proof: crate::committee::SigningFraudEvidence =
-                        cbor2::from_slice(evidence).map_err(|_| "invalid fraud evidence")?;
-                    is_l1_equivocation = matches!(
-                        proof,
-                        crate::committee::SigningFraudEvidence::L1ConsensusEquivocation { .. }
-                    );
-                }
+                let proof: crate::committee::SigningFraudEvidence =
+                    cbor2::from_slice(evidence).map_err(|_| "invalid fraud evidence")?;
+                is_l1_equivocation = matches!(
+                    proof,
+                    crate::committee::SigningFraudEvidence::L1ConsensusEquivocation { .. }
+                );
                 let (_, slashable) = acct.slashable(!is_l1_equivocation)?;
                 if slashable == 0 {
                     return Err(
@@ -426,7 +424,7 @@ impl Chain {
                 }
                 let l2 = !is_l1_equivocation;
                 Self::slash_account_on_staged(
-                    staged.maps.rewards.g0.as_deref_mut(),
+                    &mut staged.maps.rewards.header,
                     &mut staged.maps.stake,
                     stake_time,
                     l2,
@@ -435,8 +433,8 @@ impl Chain {
                     self.insurance_pool_account,
                     culprit_account,
                     SLASH_BPS_SIGNING_FRAUD,
-                    &mut staged.amounts.slashed_uqtn,
-                    &mut staged.amounts.slash_burned_uqtn,
+                    &mut staged.amounts.slashed_urta,
+                    &mut staged.amounts.slash_burned_urta,
                 )?;
                 tx_dirty.accounts.insert(culprit_account);
                 tx_dirty.accounts.insert(self.insurance_pool_account);

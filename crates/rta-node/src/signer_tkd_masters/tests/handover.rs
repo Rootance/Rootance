@@ -310,7 +310,7 @@ fn run_batch_handover(case: HandoverCase) {
         if let Some(genesis) = worker_genesis {
             use crate::worker_rpc::{read_frame, write_frame, Job, Reply};
             let dir = std::env::temp_dir().join(format!(
-                "qtn-worker-maintenance-{}-{}",
+                "rta-worker-maintenance-{}-{}",
                 std::process::id(),
                 case as u8
             ));

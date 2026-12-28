@@ -50,7 +50,7 @@ python3 -B scripts/accept_threshold_light.py
 ./target/ci/rta-core
 pip install "cryptography>=50.0"
 python3 -B scripts/verify_openssl.py
-QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
+RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 ```
 
 The build produces five standalone executables:
@@ -98,7 +98,7 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 
 Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-rta-devnet`**: the Root CA, registered accounts, `pq_lock` state, wall-clock slot clock, issued certificates, CRLs, MTC window id, pending system-op journal, and per-replica WAL anti-replay tombstones are all restored.
 
-For G0 stake accounting, existing-ledger cutovers, G1/G2/G3 governance ceremonies, organization (`OV`/`EV`) test certificates, and multi-host `PQ-TKD` order workflows, jump to [§8 Advanced Governance, Organization & Multi-Host Workflows](#8-advanced-governance-organization--multi-host-workflows).
+For per-source stake accounting, G1/G2/G3 governance ceremonies, organization (`OV`/`EV`) test certificates, and multi-host `PQ-TKD` order workflows, jump to [§8 Advanced Governance, Organization & Multi-Host Workflows](#8-advanced-governance-organization--multi-host-workflows).
 
 ---
 
@@ -130,7 +130,7 @@ For G0 stake accounting, existing-ledger cutovers, G1/G2/G3 governance ceremonie
 
 ### 2.4 Blocks, System Ops & Replayability
 
-- Each live block carries reconstructible user transactions plus **29 typed consensus system operations** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, height-8 tiled MTC log appends/rotation/pruning, certificate registry records and ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, ephemeral beacon batch registration/seed submission/settlement, multi-master `PQ-TKD` lifecycle/handover/dispute operations, PQ TSA anchors, public UTC timelock archival, plus Simplex threshold commands and gateway orders). All are committed under the block state root (`QTN-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
+- Each live block carries reconstructible user transactions plus **29 typed consensus system operations** (faucet, ACME account opening and welcome burn, EAB sponsor seeding, height-8 tiled MTC log appends/rotation/pruning, certificate registry records and ownership, identity bindings and superseding, revocations, `keyChange`, validator slashing, ephemeral beacon batch registration/seed submission/settlement, multi-master `PQ-TKD` lifecycle/handover/dispute operations, PQ TSA anchors, public UTC timelock archival, plus Simplex threshold commands and gateway orders). All are committed under the block state root (`RTA-BLOCK-STATE-ROOT-V8|`); the gateway never mutates the ledger outside of blocks.
 - A certified validator pays `50 Gas` for a signed `SubmitBeaconSeed` fallback. Proposer system operations are free. Any authenticated account can repeat a TSA POST to retrieve the first anchor at no extra cost.
 - `GET /chain/blocks` lists each block's system-op kinds in `system_op_kinds`; `GET /chain/block/{h}` returns the full block body while the block is still retained in memory (the latest 128 blocks).
 - `Chain::replay_block` re-executes blocks from the parent state and requires identical results. System ops are still authorized by the operator (they are not user-signed), and the replaying party needs the same genesis configuration.
@@ -158,18 +158,18 @@ The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blo
 | `--mtc-landmark-interval-secs <SECS>` | `3600`              | Interval for background landmark publication, rotation and pruning. Set to `0` to disable the scheduler. ACME finalize still checks the entry threshold. |
 | `--mtc-max-log-age-days <DAYS>` | `30`                    | The scheduler rotates a fully landmarked log this many days after its first landmark (`0` disables age-based rotation). Old logs qualify for pruning once their last certificate has been expired for over 7 days. |
 | `--mtc-max-log-entries <N>`  | `0` (disabled)               | Entry threshold for rotation. Concurrent orders can take the log past this threshold. With the scheduler off, finalize waits for landmark coverage of all entries before rotating. |
-| `--dev`                      | off                          | **Local development only**: enables `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`, plus the well-known operator token `qtn-devnet-operator-token-v3` |
+| `--dev`                      | off                          | **Local development only**: enables `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`, plus the well-known operator token `rta-devnet-operator-token-v3` |
 | `--loopback-http01`          | off                          | Validates HTTP-01 for **any domain** against `127.0.0.1:<http01-port>` (local testing only)                 |
 | `--http01-port <PORT>`       | `18881`                      | Loopback HTTP-01 test port                                                                                  |
 | `--enable-faucet`            | off                          | Enables the unauthenticated `POST /chain/faucet`                                                            |
-| `--auto-fund`                | off                          | Welcome grant for new non-EAB ACME accounts (50 QTN + 1,000 Gas)                                            |
-| `--devnet-sponsor`           | off                          | Registers the publicly known `devnet-sponsor-1` EAB key (`qtn-devnet-sponsor-hmac-secret-v4`, prefunded with `10,000 QTN` at genesis) |
+| `--auto-fund`                | off                          | Welcome grant for new non-EAB ACME accounts (50 RTA + 1,000 Gas)                                            |
+| `--devnet-sponsor`           | off                          | Registers the publicly known `devnet-sponsor-1` EAB key (`rta-devnet-sponsor-hmac-secret-v4`, prefunded with `10,000 RTA` at genesis) |
 
 > `--public-http01`, `--strict-billing` and `--no-faucet` are still accepted for old scripts but are now the default behavior (no-ops). At startup the node prints a prominent warning listing every insecure development option that is enabled.
 
 ### 3.2 HTTPS Reverse Proxy (Caddy Example)
 
-> **Security warning**: Never expose `--dev` (which turns on the unauthenticated faucet, loopback HTTP-01, publicly known `devnet-sponsor-1` EAB secret, and well-known `qtn-devnet-operator-token-v3` token) to a public network. Always pass a strong random `--operator-token` and restrict ingress at the reverse proxy.
+> **Security warning**: Never expose `--dev` (which turns on the unauthenticated faucet, loopback HTTP-01, publicly known `devnet-sponsor-1` EAB secret, and well-known `rta-devnet-operator-token-v3` token) to a public network. Always pass a strong random `--operator-token` and restrict ingress at the reverse proxy.
 
 ```bash
 ./target/ci/rta-core --serve --dev-single-host-direct-sign --dev \
@@ -203,7 +203,7 @@ acme.example.org {
 | **CSR key algorithm**   | **`ML-DSA-44`** (RFC 9881 OID `2.16.840.1.101.3.4.3.17`, parameters absent) for **MTC** profiles; **`ML-DSA-65`** (OID `2.16.840.1.101.3.4.3.18`, parameters absent) for classic X.509 profiles | Generate `ML-DSA-44` / `ML-DSA-65` PKCS#10 CSRs with OpenSSL 3.5+ / 4.1+ or `cryptography>=50.0` |
 | **Challenge types**     | `http-01`, `dns-01` (incl. wildcard `*.example.com`)                                                                                             | Wildcards are `dns-01` only; `http-01` is validated by the replicas in parallel and needs an **overlapping quorum ≥ 9/13 across all SANs**   |
 | **CAA (RFC 8659)**      | `issue` / `issuewild`, CNAME chains, the critical flag                                                                                           | The issuer domain is `rootance.org`; checked before the challenge, and finalize requires a result no older than 8 hours (BR §3.2.2.8) |
-| **External account binding (EAB)** | `HS256` (RFC 8555 §7.3.4)                                                                                                             | Once bound, the sponsor account pays and burns `QTN` automatically                                                                           |
+| **External account binding (EAB)** | `HS256` (RFC 8555 §7.3.4)                                                                                                             | Once bound, the sponsor account pays and burns `RTA` automatically                                                                           |
 | **X.509 & MTC extensions** | 126-bit random X.509 serials (or deterministic `(log_number << 48) \| index` MTC serials), strict EKU isolation, **CDP** (X.509 leaf → `/pki/crl.pem`, ICA → root-signed `/pki/root-crl.pem`; MTC revocations → CA-signed `/pki/mtc/{track}/cosigners.json`), **AIA `caIssuers`** (`/pki/ica.pem`), MTC CA log-prefix discovery (`1.3.6.1.4.1.64829.2.2`) | DV certificates strip unvalidated `O`/`C` fields and reject unvalidated email SANs; validity periods count both endpoints |
 
 ### 4.2 Certificate Profiles (`profile` field on `/acme/new-order`)
@@ -231,8 +231,8 @@ The host of a `uri` SAN must be a DNS name validated in the same order (e.g. `sp
 3. **`POST /acme/new-account`** opens an account with an `ML-DSA-65` or `ES256` JWK (optionally with `externalAccountBinding`). The on-chain account is written to a block as a `RegisterAccount` system op.
 4. **`POST /acme/new-order`** submits `identifiers` (`dns` and Track B `uri`) and the `profile`.
 5. **`POST /acme/authz/{id}`** → deploy the `http-01` file (`/.well-known/acme-challenge/{token}` containing `{token}.{thumbprint}`) or the `dns-01` TXT record (`_acme-challenge.{base_domain}` containing `base64url(SHA256(keyAuth))`) → **`POST /acme/chall/{id}`**: CAA is checked first (`urn:ietf:params:acme:error:caa` if issuance is forbidden), then the 13 dACME replicas validate in parallel (no global lock is held during network I/O; only `pending` authorizations can be triggered).
-6. **`POST /acme/finalize/{id}`** submits an `ML-DSA-44` DER CSR for MTC profiles (`mtc*`) or an `ML-DSA-65` DER CSR for classic X.509 profiles. The node checks that the CAA result is at most 8 hours old → runs a read-only check of the `Gas` balance or EAB sponsor (`2 Gas` for short-lived `mtc`/`mtc-track-b`, `80 Gas` for X.509 `shortlived`, `120 Gas` for 90-day X.509) → either appends `AppendMtcLogEntry` + gathers external Mirror Cosigner `CosignedSubtree` signatures (`mtc` / `mtc-track-b`, failing closed on Track A if mirror quorum `< 2`) or signs `9-of-13` threshold X.509 → settles the certificate record, ownership, identity bindings and fee atomically in **one block**. A failed signature or mirror quorum shortage charges nothing and leaves no "ghost" record. The response includes `certificate`, `qtnSerialHex`, `qtnAriCertId` (RFC 9773 DER `AKI` + minimal-DER serial) and `qtnFeeReceipt`.
-7. **`GET /acme/renewal-info/{qtnAriCertId}`** (RFC 9773 ARI): an active certificate gets a suggested window at 2/3 of its lifetime (with `Retry-After: 21600`); **once revoked, the window immediately becomes `[now, now + 1h]`**.
+6. **`POST /acme/finalize/{id}`** submits an `ML-DSA-44` DER CSR for MTC profiles (`mtc*`) or an `ML-DSA-65` DER CSR for classic X.509 profiles. The node checks that the CAA result is at most 8 hours old → runs a read-only check of the `Gas` balance or EAB sponsor (`2 Gas` for short-lived `mtc`/`mtc-track-b`, `80 Gas` for X.509 `shortlived`, `120 Gas` for 90-day X.509) → either appends `AppendMtcLogEntry` + gathers external Mirror Cosigner `CosignedSubtree` signatures (`mtc` / `mtc-track-b`, failing closed on Track A if mirror quorum `< 2`) or signs `9-of-13` threshold X.509 → settles the certificate record, ownership, identity bindings and fee atomically in **one block**. A failed signature or mirror quorum shortage charges nothing and leaves no "ghost" record. The response includes `certificate`, `rtaSerialHex`, `rtaAriCertId` (RFC 9773 DER `AKI` + minimal-DER serial) and `rtaFeeReceipt`.
+7. **`GET /acme/renewal-info/{rtaAriCertId}`** (RFC 9773 ARI): an active certificate gets a suggested window at 2/3 of its lifetime (with `Retry-After: 21600`); **once revoked, the window immediately becomes `[now, now + 1h]`**.
 8. **`POST /acme/revoke-cert`** accepts reason codes `0, 1, 3, 4, 5, 9` and returns `badRevocationReason` for other values. The gateway journals the revocation before updating ARI. It re-signs the issuing CA’s CRL for traditional X.509 leaves and updates the track’s signed revocation status for MTCs.
 9. **`POST /acme/key-change`** (RFC 8555 §7.3.5): a nested inner JWS upgrades an `ES256` account to `ML-DSA-65` without losing state (add `"pqLock": true` to the inner payload to enable the irreversible quantum ratchet at the same time).
 
@@ -429,8 +429,7 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 | `audit-smt`           | Export every certificate registry record and revocation date | `[--url <url>]`                                                                            |
 | `reserve-votes`       | Inspect validator reserve-rate votes               | `[--url <url>]`                                                                                      |
 | `genesis`             | Generate/inspect multi-host signed genesis specs   | See [Threshold Protocol 21](threshold-protocol-21.md)                                                |
-| `stake-audit`         | Reconcile G0 per-source stake snapshot & cutover votes | `--snapshot <f> --mapping <f> --height <H> [--genesis-digest <hex>] [--votes <list>] [--out <f>]` |
-| `tx`                  | Passkey txs: `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond-l2`, `unbond-l2`, `redelegate`, `claim`, `claim-rewards`, `replenish-tkd`, `submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]` (`replenish-tkd` / `submit-tkd-dispute` take `--file <f.json\|cbor>`) |
+| `tx`                  | Passkey txs: `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond`, `unbond`, `bond-l2`, `unbond-l2`, `delegate`, `undelegate`, `redelegate`, `claim`, `claim-rewards`, `replenish-tkd`, `submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]` (`replenish-tkd` / `submit-tkd-dispute` take `--file <f.json\|cbor>`) |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | See [§5.1](#51-ai-agent-pq-iccsa-credential-lifecycle)                                               |
 | `mtc`                 | `tree-head` (`--cbor`) / `ca` / `cosigners` / `checkpoint` / `landmarks` | Only `tree-head` supports `--cbor` / `--format cbor`; the others return PEM, JSON, or C2SP `text/plain` |
 | `mtc-verify`          | Clock-anchored 12-step IETF PLANTS verifier        | `--cert <pem> --ca <pem> --cosigners <json>` (or explicit `--allow-unpinned`)                         |
@@ -441,7 +440,7 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 | `pq-auth`               | `pq-auth vectors` public interoperability vector check | Never pass a private seed; see [§8](#8-advanced-governance-organization--multi-host-workflows)      |
 | `verify`              | Offline cryptographic checks: `cert` / `mtc` / `account-proof` / `timestamp-token` | `--cert`/`--issuer`, `--cert --ca --cosigners`, `--id`/`--proof`, or `--token <f> [--file <f>] [--trusted-pk <f>]` |
 
-> **Browser WebAuthn / platform Passkeys note**: `POST /chain/tx` verifies a standard RFC 9052 `COSE_Sign1` that directly wraps `SignedPasskeyTx::signing_digest()` (`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`). Native browser/platform WebAuthn assertions (`authenticatorData || SHA256(clientDataJSON)`) are supported through the PQ-Auth SDK layer (`@rootance/pq-auth`); direct chain-kernel WebAuthn assertion wrapping remains on the mainnet roadmap.
+> **Browser WebAuthn / platform Passkeys note**: `POST /chain/tx` verifies a standard RFC 9052 `COSE_Sign1` that directly wraps `SignedPasskeyTx::signing_digest()` (`external_aad = "RTA-COSE-TX-V5|" || chain_id || sender || nonce`). Native browser/platform WebAuthn assertions (`authenticatorData || SHA256(clientDataJSON)`) are supported through the PQ-Auth SDK layer (`@rootance/pq-auth`); direct chain-kernel WebAuthn assertion wrapping remains on the mainnet roadmap.
 
 ---
 
@@ -471,20 +470,20 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 
 | Metric                                                                           | Type            | Meaning                                            |
 | :------------------------------------------------------------------------------- | :-------------- | :------------------------------------------------- |
-| `qtn_block_height`                                                               | gauge           | Current finalized PoS-BFT block height (decoupled from 2 s wall-clock slots) |
-| `qtn_mtc_window_id`                                                              | gauge           | Current rolling dual-track MTC checkpoint window id |
-| `qtn_active_certificates` / `qtn_revoked_certificates`                           | gauge           | Active / revoked certificate registry records (`O(1)`) |
-| `qtn_presig_bundles_available`                                                   | gauge           | Available `9-of-13` presignature bundles (refilled below 2) |
-| `qtn_presig_refills_total`                                                       | counter         | Presignature bundles refilled so far               |
-| `qtn_total_supply_uqtn` / `qtn_active_stake_uqtn`                                | gauge           | Total supply / active bonded + delegated stake (`uQTN`) |
-| `qtn_cumulative_burned_uqtn`                                                     | counter         | Cumulative permanent burns (`uQTN`)                |
-| `qtn_gas_mint_rate_uqtn` / `qtn_gas_reserve_rate_uqtn`                           | gauge           | Current `QTN→Gas` rate / BFT validator reserve floor `r_reserve` |
-| `qtn_base_block_reward_uqtn` / `qtn_burn_recycled_per_block_uqtn`                | gauge           | Current smooth base block reward / 30d-EMA burn recycling per block |
-| `qtn_ema_daily_burned_uqtn` / `qtn_gas_supply_total`                             | gauge           | 30-day EMA of daily burns (`uQTN`) / unconsumed network `Gas` |
-| `qtn_gas_minted_total` / `qtn_gas_consumed_total`                                | counter         | Cumulative minted / consumed `Gas`                 |
-| `qtn_accounts_total` / `qtn_http_requests_total`                                 | gauge / counter | On-chain accounts / HTTP requests                  |
-| `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_tkd_derived_total` | counter         | Issuance / revocation / `TKD` derivation counts  |
-| `qtn_tkd_perturbation_slots_available`                                         | gauge           | Minimum available `PQ-TKD` perturbation slots across active replicas |
+| `rta_block_height`                                                               | gauge           | Current finalized PoS-BFT block height (decoupled from 2 s wall-clock slots) |
+| `rta_mtc_window_id`                                                              | gauge           | Current rolling dual-track MTC checkpoint window id |
+| `rta_active_certificates` / `rta_revoked_certificates`                           | gauge           | Active / revoked certificate registry records (`O(1)`) |
+| `rta_presig_bundles_available`                                                   | gauge           | Available `9-of-13` presignature bundles (refilled below 2) |
+| `rta_presig_refills_total`                                                       | counter         | Presignature bundles refilled so far               |
+| `rta_total_supply_urta` / `rta_active_stake_urta`                                | gauge           | Total supply / active bonded + delegated stake (`uRTA`) |
+| `rta_cumulative_burned_urta`                                                     | counter         | Cumulative permanent burns (`uRTA`)                |
+| `rta_gas_mint_rate_urta` / `rta_gas_reserve_rate_urta`                           | gauge           | Current `RTA→Gas` rate / BFT validator reserve floor `r_reserve` |
+| `rta_base_block_reward_urta` / `rta_burn_recycled_per_block_urta`                | gauge           | Current smooth base block reward / 30d-EMA burn recycling per block |
+| `rta_ema_daily_burned_urta` / `rta_gas_supply_total`                             | gauge           | 30-day EMA of daily burns (`uRTA`) / unconsumed network `Gas` |
+| `rta_gas_minted_total` / `rta_gas_consumed_total`                                | counter         | Cumulative minted / consumed `Gas`                 |
+| `rta_accounts_total` / `rta_http_requests_total`                                 | gauge / counter | On-chain accounts / HTTP requests                  |
+| `rta_certs_issued_total` / `rta_certs_revoked_total` / `rta_tkd_derived_total` | counter         | Issuance / revocation / `TKD` derivation counts  |
+| `rta_tkd_perturbation_slots_available`                                         | gauge           | Minimum available `PQ-TKD` perturbation slots across active replicas |
 
 ### 7.3 Three-Tier Maturity Status & Mainnet Roadmap
 
@@ -500,9 +499,9 @@ The current codebase cleanly distinguishes **three deployment & security tiers**
 
 ## 8. Advanced Governance, Organization & Multi-Host Workflows
 
-### Separate stake on a G0 test chain
+### Per-source staking, redelegation & vesting
 
-Confirm [stake accounting activation](verifiable-records-reference.md#stake-accounting) with the operator. Each new transaction costs 1 Gas. Amounts use decimal QTN. `bond` and `unbond` address L1, and a signer uses the explicit L2 commands. Redelegation preserves deposit dates and prevents moving the same lot for another 14 days.
+[Per-source stake accounting](verifiable-records-reference.md#stake-accounting) is active natively from genesis block 0. Each staking transaction costs `1 Gas` and takes decimal `RTA` amounts. `bond` and `unbond` manage L1 validator self-bond (`14-day` physical cooldown), `bond-l2` and `unbond-l2` manage L2 threshold signer self-bond (`28-day` physical cooldown), and `redelegate` moves delegated lots while preserving original deposit dates and recording a 14-day former-validator lock.
 
 ```bash
 rta-cli tx bond-l2 --key key.json --amount 100
@@ -510,21 +509,7 @@ rta-cli tx unbond-l2 --key key.json --amount 1
 rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
 ```
 
-Inspect `stake_sheet` for individual deadlines. `tx claim` releases eligible tranches and `tx claim-rewards` pays accrued whole units. For an offline review of a height-1000 parent, `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001` prints a reconciliation without applying the plan.
-
-### Existing ledger G0 cutover
-
-Stop participating at the agreed finalized parent. Keep a consistent backup of the database and journals. Use the existing validator directory with the exact matching schema and signed genesis. This path handles a change of accounting on a compatible ledger. It does not convert older prototype disk formats. Keep a nonzero L1 self-bond for every validator and the required L2 minimum for each active signer. Set `GENESIS` to the pinned genesis digest. Each validator independently checks the same clean H−1 snapshot and source map and compares the resulting `approvalDigest` with its peers. Set `APPROVAL` to that value. The Bash array `validator_flags` holds that validator’s normal startup options, including its complete peer set. Use each validator’s existing local signing setup.
-
-```bash
-audit=(stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001 --genesis-digest "$GENESIS")
-rta-cli "${audit[@]}" --out unsigned.cbor
-rta-validator "${validator_flags[@]}" --sign-g0 "$APPROVAL" vote.cose
-rta-cli "${audit[@]}" --votes "$VOTES" --out approved.cbor
-rta-validator "${validator_flags[@]}" --g0-cutover approved.cbor
-```
-
-The signing step runs once per voter and exits. It signs the supplied reviewed digest. Collect detached files by the printed one-based voter number, for example `VOTES=1=one.cose,2=two.cose,3=three.cose` for three votes in a four-node test. Use a new output file on each run. Distribute the same approved file to every validator. Import verifies a BFT quorum, exact genesis, parent header, height and accounting before syncing approval metadata. The signed genesis and H−1 root remain intact. Restart without the import flag to recheck the stored approval. Before H only, a coordinated restart with `--withdraw-g0 "$APPROVAL"` removes the approval. After H, preserve the committed state and use the normal consensus recovery process. Never roll back an individual validator across a finalized block.
+Inspect `stake` (and optional `vesting` / `spendable_liquid_urta`) on `rta-cli account` (`GET /chain/account/{id}`) for individual tranche deadlines and `l2_reward_active` status. `tx claim` releases matured tranches and `tx claim-rewards` withdraws accrued whole `uRTA` rewards (which remain spendable immediately even while principal is under a `VestingSchedule`).
 
 ### G1 team voting
 
@@ -615,7 +600,7 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 
 Submit a signed order with `rta-cli threshold order --file order.json --url URL` (or `--cbor-file order.cbor` with `--format cbor`). The CLI checks all arguments before contacting the gateway. It accepts one order file and one optional URL. Use `--aggregate-out`, `--delivery-out` and verification options with `threshold status`.
 
-Run `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON or CBOR validator roster. Zero-dependency `rta-cli` verifies finality (`Landmark`, `Stark`, or `Mldsa65`) and QMDB state proofs directly in-process without needing an external `rta-validator` binary. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `QTN_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
+Run `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator-keys keys.json` with a trusted JSON or CBOR validator roster. Zero-dependency `rta-cli` verifies finality (`Landmark`, `Stark`, or `Mldsa65`) and QMDB state proofs directly in-process without needing an external `rta-validator` binary. Without pinned keys the CLI marks results unverified. The proof establishes inclusion at the returned height, with no guarantee of freshness. Use `RTA_VALIDATOR_SEED` for a deployed validator. The `--key-seed` option requires `--dev`.
 
 ### Organization test certificates
 

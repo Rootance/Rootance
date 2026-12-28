@@ -1,5 +1,5 @@
 //! Unified Honest-Majority Malicious-Secure 128-Way Bit-Sliced MPC & Zero-`z`-Leakage Dispute
-//! Attribution Engine (`QTN-REFACTOR-TSS-V4`, `TS-01`, `TS-02`, `TS-03`, `TS-05`, `TS-06`,
+//! Attribution Engine (`RTA-REFACTOR-TSS-V4`, `TS-01`, `TS-02`, `TS-03`, `TS-05`, `TS-06`,
 //! `TS-08`, `X-01`).
 //!
 //! Single production engine shared across:
@@ -61,7 +61,7 @@ pub fn rotate_mpc_roster_for_session(roster: &[NodeId], session_id: &[u8; 32]) -
         return out;
     }
     let mut h = Sha3_256::new();
-    h.update(b"QTN-MPC-CORE-ROTATION-V1|");
+    h.update(b"RTA-MPC-CORE-ROTATION-V1|");
     h.update(session_id);
     h.update((out.len() as u32).to_be_bytes());
     for &id in &out {
@@ -126,9 +126,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
-const PEER_KEM_HANDSHAKE_SIG_CTX: &[u8] = b"qtn-p2p-peer-kem-hs-v3";
-const PEER_SLOT_PERMIT_SIG_CTX: &[u8] = b"qtn-p2p-slot-permit-v4";
-const ZK_DISPUTE_ATTEST_SIG_CTX: &[u8] = b"qtn-zk-dispute-attest-v4";
+const PEER_KEM_HANDSHAKE_SIG_CTX: &[u8] = b"rta-p2p-peer-kem-hs-v3";
+const PEER_SLOT_PERMIT_SIG_CTX: &[u8] = b"rta-p2p-slot-permit-v4";
+const ZK_DISPUTE_ATTEST_SIG_CTX: &[u8] = b"rta-zk-dispute-attest-v4";
 pub const SLOT_ACCEPT_PERMIT_VERSION_V4: u8 = 4;
 const MAX_PEER_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const SHAMIR_SUBFIELD_PLANES: usize = 4;
@@ -188,7 +188,7 @@ impl WireSlotAcceptPermit {
         echo_digest: &[u8; 32],
     ) -> [u8; 105] {
         let mut buf = [0u8; 105];
-        buf[..24].copy_from_slice(b"QTN-P2P-SLOT-PERMIT-V4||");
+        buf[..24].copy_from_slice(b"RTA-P2P-SLOT-PERMIT-V4||");
         buf[24] = version;
         buf[25..57].copy_from_slice(session_id);
         buf[57..61].copy_from_slice(&signer_id.to_be_bytes());
@@ -298,7 +298,7 @@ pub struct WireZeroKnowledgeDisputeAttestation {
 impl WireZeroKnowledgeDisputeAttestation {
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-ZK-DISPUTE-ATTEST-V4|");
+        h.update(b"RTA-ZK-DISPUTE-ATTEST-V4|");
         h.update(self.signer_id.to_be_bytes());
         h.update([self.key_slot_tag]);
         h.update(self.epoch.to_be_bytes());

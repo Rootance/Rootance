@@ -5,8 +5,8 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
     use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
     use crate::committee::{
         compute_mldsa_share_commitment, encode_commonware_varint_u64, mldsa_share_to_u64,
-        qtn_mldsa65_namespaced_payload, CommitteeEpochState, SigningFraudEvidence,
-        ThresholdKeySlot, QTN_COMMONWARE_MLDSA65_CTX, QTN_SIMPLEX_BASE_NAMESPACE,
+        rta_mldsa65_namespaced_payload, CommitteeEpochState, SigningFraudEvidence,
+        ThresholdKeySlot, RTA_COMMONWARE_MLDSA65_CTX, RTA_SIMPLEX_BASE_NAMESPACE,
         SIGNING_DISPUTE_WINDOW_BLOCKS,
     };
     use crate::p2p_node::{WirePairwiseMaskOpening, WireSigShareBundle};
@@ -30,8 +30,10 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
     let mut signers = Vec::new();
     for idx in 1..=3u32 {
         let cred_id = format!("m3-signer-{idx}");
-        let (acct, sk) = open_test_staker(&mut chain, &mut rng, &cred_id, 500 * MICRO_QTN);
-        chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
+        let (acct, sk) = open_test_staker(&mut chain, &mut rng, &cred_id, 0);
+        chain
+            .faucet_credit_devnet(acct, None, 0, 500 * MICRO_RTA, 500)
+            .unwrap();
         let pk_bytes: [u8; 1952] = chain.accounts[&acct].credentials[&cred_id]
             .public_key_bytes
             .as_ref()
@@ -39,25 +41,35 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
             .unwrap();
         let (ek, _dk) =
             ml_kem_768_keygen_from_seed([0x80 + idx as u8; 32], [0x90 + idx as u8; 32]);
-        let reg_tx = sign_passkey_tx(
+        let bond_tx = sign_passkey_tx(
             acct,
             &cred_id,
             1,
+            SystemPrimitivePayload::BondL2SignerStake {
+                amount_urta: 500 * MICRO_RTA,
+            },
+            Some(&sk),
+            None,
+        );
+        let reg_tx = sign_passkey_tx(
+            acct,
+            &cred_id,
+            2,
             SystemPrimitivePayload::RegisterL2Signer {
                 auth_pk: ByteArray::new(pk_bytes),
                 kem_ek: ByteBuf::from(ek.to_vec()),
-                endpoint_hint: format!("signer-{idx}.qtn.test:1930{idx}"),
+                endpoint_hint: format!("signer-{idx}.rta.test:1930{idx}"),
             },
             Some(&sk),
             None,
         );
         chain
-            .produce_and_finalize_block(val_acct, vec![reg_tx])
+            .produce_and_finalize_block(val_acct, vec![bond_tx, reg_tx])
             .unwrap();
-        signers.push((acct, cred_id, pk_bytes, sk, 2u64));
+        signers.push((acct, cred_id, pk_bytes, sk, 3u64));
     }
     let (l1_val_acct, l1_sk) =
-        open_test_staker(&mut chain, &mut rng, "l1-only-val", 600 * MICRO_QTN);
+        open_test_staker(&mut chain, &mut rng, "l1-only-val", 600 * MICRO_RTA);
 
     let (tr, reps) = run_distributed_keygen("online-dispute-m3", 2, 3, &mut rng);
     let share_salts: BTreeMap<NodeId, [u8; 32]> =
@@ -452,8 +464,8 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
 
     // (4) Malicious replica #2 cannot produce SignDisputeAir; jump wall clock past deadline ->
     //     FinalizeSigningDispute cannot distinguish silence from a partition.
-    let bond1_before = chain.accounts[&signers[0].0].locked_bond_uqtn;
-    let bond2_before = chain.accounts[&signers[1].0].locked_bond_uqtn;
+    let bond1_before = chain.accounts[&signers[0].0].signer_bond();
+    let bond2_before = chain.accounts[&signers[1].0].signer_bond();
     let fin_height = chain.height + SIGNING_DISPUTE_WINDOW_BLOCKS + 1;
     chain.clock = ChainClock::WallClock {
         genesis_unix_ms: unix_now_ms() - (fin_height + 5) * SLOT_MS,
@@ -478,9 +490,9 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
             .produce_and_finalize_block(val_acct, vec![fin_tx])
             .unwrap(),
     );
-    assert_eq!(chain.accounts[&signers[0].0].locked_bond_uqtn, bond1_before);
+    assert_eq!(chain.accounts[&signers[0].0].signer_bond(), bond1_before);
     assert_eq!(
-        chain.accounts[&signers[1].0].locked_bond_uqtn, bond2_before,
+        chain.accounts[&signers[1].0].signer_bond(), bond2_before,
         "a timeout is insufficient evidence"
     );
     assert!(chain.l2_signers[&signers[1].0].active);
@@ -510,7 +522,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
         culprit_opening: forged_open3,
         pair_seed: ByteArray::new(seed_1_3),
     };
-    let bond3_before = chain.accounts[&signers[2].0].locked_bond_uqtn;
+    let bond3_before = chain.accounts[&signers[2].0].signer_bond();
     let slash3_tx = sign_passkey_tx(
         signers[0].0,
         &signers[0].1,
@@ -532,7 +544,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
             .unwrap(),
     );
     assert_eq!(
-        chain.accounts[&signers[2].0].locked_bond_uqtn,
+        chain.accounts[&signers[2].0].signer_bond(),
         bond3_before / 2,
         "PairwiseMaskForgery must slash signer #3 by 50%"
     );
@@ -547,12 +559,12 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
     encode_commonware_varint_u64(1, &mut msg_b);
     encode_commonware_varint_u64(7, &mut msg_b);
     msg_b.extend_from_slice(&[0xBB; 32]);
-    let ns = [QTN_SIMPLEX_BASE_NAMESPACE, b"_NOTARIZE"].concat();
+    let ns = [RTA_SIMPLEX_BASE_NAMESPACE, b"_NOTARIZE"].concat();
     let sig_a = l1_sk
-        .try_sign_with_seed(&[0u8; 32], &qtn_mldsa65_namespaced_payload(&ns, &msg_a), QTN_COMMONWARE_MLDSA65_CTX)
+        .try_sign_with_seed(&[0u8; 32], &rta_mldsa65_namespaced_payload(&ns, &msg_a), RTA_COMMONWARE_MLDSA65_CTX)
         .unwrap();
     let sig_b = l1_sk
-        .try_sign_with_seed(&[0u8; 32], &qtn_mldsa65_namespaced_payload(&ns, &msg_b), QTN_COMMONWARE_MLDSA65_CTX)
+        .try_sign_with_seed(&[0u8; 32], &rta_mldsa65_namespaced_payload(&ns, &msg_b), RTA_COMMONWARE_MLDSA65_CTX)
         .unwrap();
     let l1_ev = SigningFraudEvidence::L1ConsensusEquivocation {
         epoch: 1,
@@ -563,7 +575,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
         msg_b: ByteBuf::from(msg_b),
         sig_b: ByteArray::new(sig_b),
     };
-    let l1_bond_before = chain.accounts[&l1_val_acct].locked_bond_uqtn;
+    let l1_bond_before = chain.accounts[&l1_val_acct].validator_bond();
     let l1_slash_tx = sign_passkey_tx(
         signers[0].0,
         &signers[0].1,
@@ -584,7 +596,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
             .unwrap(),
     );
     assert_eq!(
-        chain.accounts[&l1_val_acct].locked_bond_uqtn,
+        chain.accounts[&l1_val_acct].validator_bond(),
         l1_bond_before / 2,
         "L1ConsensusEquivocation must slash L1 validator by 50%"
     );
@@ -610,7 +622,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
         .unwrap_err();
     assert!(err.contains("DUPLICATE_FRAUD_PROOF"), "{err}");
     assert_eq!(
-        chain.accounts[&l1_val_acct].locked_bond_uqtn,
+        chain.accounts[&l1_val_acct].validator_bond(),
         l1_bond_before / 2
     );
 
@@ -631,15 +643,15 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
         chain.last_block_header_hash
     );
     assert_eq!(
-        follower.accounts[&signers[1].0].locked_bond_uqtn,
-        chain.accounts[&signers[1].0].locked_bond_uqtn
+        follower.accounts[&signers[1].0].signer_bond(),
+        chain.accounts[&signers[1].0].signer_bond()
     );
     assert_eq!(
-        follower.accounts[&signers[2].0].locked_bond_uqtn,
-        chain.accounts[&signers[2].0].locked_bond_uqtn
+        follower.accounts[&signers[2].0].signer_bond(),
+        chain.accounts[&signers[2].0].signer_bond()
     );
     assert_eq!(
-        follower.accounts[&l1_val_acct].locked_bond_uqtn,
-        chain.accounts[&l1_val_acct].locked_bond_uqtn
+        follower.accounts[&l1_val_acct].validator_bond(),
+        chain.accounts[&l1_val_acct].validator_bond()
     );
 }

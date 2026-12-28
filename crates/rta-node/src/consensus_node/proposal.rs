@@ -176,7 +176,7 @@ impl ConsensusState {
                         &local_randao_seed,
                         &chain.chain_id,
                         proposer_account,
-                        acct.randao_nonce,
+                        acct.randao_nonce(),
                     )
                 });
                 let mut beacon_seed_ops =
@@ -806,7 +806,7 @@ impl ConsensusState {
                 let mut plan = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
                     proposer_account,
                     timestamp_unix_ms,
-                    chain.staking_rewards.g0.as_deref(),
+                    Some(&chain.staking_rewards.header),
                     Some(&pc_ref.checkpoint_keys),
                     None,
                     candidate_txs,

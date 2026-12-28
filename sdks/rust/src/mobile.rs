@@ -127,7 +127,7 @@ fn records_q4_uniffi_mobile_site() {
     let vectors: serde_json::Value = serde_json::from_str(&pq_auth_public_vectors()).unwrap();
     let input = || MobileSite {
         account: (0..16).collect(),
-        chain: "qtn-test".into(),
+        chain: "rta-test".into(),
         generation: 7,
         origin: "https://app.example.test".into(),
         persona: 0x01020304,

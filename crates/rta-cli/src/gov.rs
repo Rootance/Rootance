@@ -55,7 +55,7 @@ fn sample(owner: AccountId) -> GovernanceModuleConfig {
         },
         permissions_mask: GOV_SIGNAL,
         allowed_target_collections: vec![],
-        max_spend_per_proposal_uqtn: 0,
+        max_spend_per_proposal_urta: 0,
         proposer_guard: VerifyGuard::owner(owner),
         security_veto_guard: Some(VerifyGuard::owner(owner)),
         quorum_bps: 5000,

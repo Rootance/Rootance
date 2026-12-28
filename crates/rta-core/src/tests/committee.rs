@@ -23,7 +23,7 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
     let (mut chain, _) = boot_headless_test_chain();
     let proposer = AccountId::GATEWAY_PROPOSER;
 
-    // Open 5 accounts with 150 QTN locked bond (>= 100 QTN L2 minimum) + 1 under-bonded account.
+    // Open 5 accounts with 150 RTA locked bond (>= 100 RTA L2 minimum) + 1 under-bonded account.
     struct TestL2Signer {
         acct: AccountId,
         cid: String,
@@ -36,7 +36,7 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
     let mut signers = Vec::new();
     for idx in 1..=5u8 {
         let cid = format!("s{idx}");
-        let (acct, passkey_sk) = open_test_staker(&mut chain, &mut rng, &cid, 150 * MICRO_QTN);
+        let (acct, passkey_sk) = open_test_l2_staker(&mut chain, &mut rng, &cid, 150 * MICRO_RTA);
         chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
         let (auth_pk, _auth_sk) = keygen_ml_dsa_65(&mut rng);
         let (ek, dk) = ml_kem_768_keygen_from_seed([idx; 32], [idx.wrapping_add(0x40); 32]);
@@ -50,7 +50,7 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
             nonce: 1,
         });
     }
-    let (low_bond, low_sk) = open_test_staker(&mut chain, &mut rng, "low", 50 * MICRO_QTN);
+    let (low_bond, low_sk) = open_test_l2_staker(&mut chain, &mut rng, "low", 50 * MICRO_RTA);
     chain.faucet_credit_devnet(low_bond, None, 0, 0, 500).unwrap();
 
     // Reject under-bonded L2 signer registration and malformed ML-KEM-768 EK (coeff >= 3329).
@@ -111,7 +111,9 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
     let b_reg = chain.produce_and_finalize_block(proposer, reg_txs).unwrap();
     verify_finalized_block(&b_reg, None, &chain.fast_consensus.pk).unwrap();
     assert_eq!(chain.l2_signers.len(), 5);
-    assert!(signers.iter().all(|s| chain.accounts[&s.acct].is_l2_signer));
+    assert!(signers
+        .iter()
+        .all(|s| chain.accounts[&s.acct].signer_bond() == 150 * MICRO_RTA));
 
     // Bootstrap epoch 1 (2-of-3 on {s1, s2, s3}) backed by a real ML-DSA-65 threshold key and
     // real Goldilocks Poseidon2 commitments C_i^(1).

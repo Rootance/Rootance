@@ -31,12 +31,12 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
             },
             0,
             true,
-            10 * MICRO_QTN,
-            100 * MICRO_QTN + 50 * INITIAL_GAS_MINT_RATE_UQTN,
+            10 * MICRO_RTA,
+            100 * MICRO_RTA + 50 * INITIAL_GAS_MINT_RATE_URTA,
         )
         .unwrap();
     chain
-        .mint_gas_by_burning_qtn(alice, alice, 50, 50 * INITIAL_GAS_MINT_RATE_UQTN)
+        .mint_gas_by_burning_rta(alice, alice, 50, 50 * INITIAL_GAS_MINT_RATE_URTA)
         .unwrap();
     chain
         .register_derived_account(
@@ -49,7 +49,7 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
             },
             0,
             true,
-            50 * MICRO_QTN,
+            50 * MICRO_RTA,
             0,
         )
         .unwrap();
@@ -153,7 +153,7 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
         "pq-2",
         4,
         SystemPrimitivePayload::BondStake {
-            amount_uqtn: 15 * MICRO_QTN,
+            amount_urta: 15 * MICRO_RTA,
         },
         Some(&a_sk2),
         None,
@@ -164,7 +164,7 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
         5,
         SystemPrimitivePayload::DelegateStake {
             validator_account: val,
-            amount_uqtn: 20 * MICRO_QTN,
+            amount_urta: 20 * MICRO_RTA,
         },
         Some(&a_sk2),
         None,
@@ -175,7 +175,7 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
         6,
         SystemPrimitivePayload::UndelegateStake {
             validator_account: val,
-            amount_uqtn: 5 * MICRO_QTN,
+            amount_urta: 5 * MICRO_RTA,
         },
         Some(&a_sk2),
         None,
@@ -204,8 +204,8 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
             derivation_nonce: bob_nonce,
             initial_pop: bob_pop.into(),
             pq_lock: true,
-            initial_bond_uqtn: 10 * MICRO_QTN,
-            initial_liquid_uqtn: 5 * MICRO_QTN,
+            initial_bond_urta: 10 * MICRO_RTA,
+            initial_liquid_urta: 5 * MICRO_RTA,
         },
         Some(&a_sk2),
         None,
@@ -235,14 +235,14 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
 
     let blk = chain.produce_and_finalize_block(val, batch_txs).unwrap();
     assert_eq!(blk.tx_count, 8);
-    assert_eq!(chain.accounts[&alice].locked_bond_uqtn, 25 * MICRO_QTN);
-    assert_eq!(chain.accounts[&alice].delegated_uqtn, 15 * MICRO_QTN);
-    assert_eq!(chain.accounts[&alice].unbonding_uqtn, 5 * MICRO_QTN);
-    assert_eq!(chain.accounts[&alice].guardian_account, Some(bob));
+    assert_eq!(chain.accounts[&alice].validator_bond(), 25 * MICRO_RTA);
+    assert_eq!(chain.accounts[&alice].outbound_delegated(), 15 * MICRO_RTA);
+    assert_eq!(chain.accounts[&alice].unbonding_total(), 5 * MICRO_RTA);
+    assert_eq!(chain.accounts[&alice].guardian_account(), Some(bob));
     assert!(!chain.accounts[&alice].credentials.contains_key("pq-1"));
-    assert_eq!(chain.validator_delegated_stake_uqtn(&val), 15 * MICRO_QTN);
-    assert_eq!(chain.accounts[&bob].locked_bond_uqtn, 10 * MICRO_QTN);
-    assert_eq!(chain.accounts[&bob].liquid_uqtn, 5 * MICRO_QTN);
+    assert_eq!(chain.validator_delegated_stake_urta(&val), 15 * MICRO_RTA);
+    assert_eq!(chain.accounts[&bob].validator_bond(), 10 * MICRO_RTA);
+    assert_eq!(chain.accounts[&bob].liquid_urta, 5 * MICRO_RTA);
     assert_eq!(chain.accounts[&bob].minted_gas, 0);
     assert_eq!(chain.accounts[&bob].received_gas, 12);
 
@@ -250,9 +250,9 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
     let sum_all: u64 = chain
         .accounts
         .values()
-        .map(|a| a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn)
+        .map(|a| a.own_total_urta().unwrap())
         .sum();
-    assert_eq!(sum_all, chain.total_liquid_and_locked_supply_uqtn);
+    assert_eq!(sum_all, chain.total_liquid_and_locked_supply_urta);
     let sum_gas: u64 = chain.accounts.values().map(|a| a.total_gas()).sum();
     assert_eq!(sum_gas, chain.total_gas_supply);
 
@@ -261,9 +261,9 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
         alice,
         "pq-2",
         10,
-        SystemPrimitivePayload::TransferQtn {
+        SystemPrimitivePayload::TransferRta {
             to: bob,
-            amount_uqtn: MICRO_QTN,
+            amount_urta: MICRO_RTA,
         },
         Some(&a_sk2),
         None,
@@ -296,7 +296,7 @@ fn test_credential_guardrails_block_overwrite_ratchet_bypass_and_lockout() {
             0,
             true,
             0,
-            MICRO_QTN,
+            MICRO_RTA,
         )
         .unwrap();
     chain.accounts.get_mut(&user).unwrap().minted_gas = 20;

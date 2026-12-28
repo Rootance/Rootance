@@ -1,7 +1,7 @@
 //! RFC-002 Clean-Slate `V8` Unified State Keyspace, `StateDelta` Contract, and Standalone Proofs.
 //!
 //! All active Rootance ledger state converges into a single 32-byte hashed keyspace:
-//! `key = Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`.
+//! `key = Sha256("RTA-STATE-V8|<NS>|" || canonical_id)`.
 //!
 //! In multi-host `rta-node` deployments, `StateDelta::to_kv_writes()` feeds Commonware's grafted
 //! `StateDb` (`qmdb::current::ordered::variable::partitioned::p64k::Db<mmb::Family, ...>`) and
@@ -19,8 +19,7 @@ use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySl
 use crate::identity::IdentityRegistration;
 use crate::mtc_plants::{CtCertRecord, Hash256, MtcCaTrack, MtcLogEntry};
 use crate::pq_tkd::{PqTkdCiphertext, PqTkdMasterPublicKey};
-use crate::rewards::StakingRewardBalance;
-use crate::stake::{G0Header, StakeKey, StakeRow, TAG_STAKE_CHECKPOINT, TAG_STAKE_EDGE};
+use crate::stake::{StakeHeader, StakeKey, StakeRow, TAG_STAKE_CHECKPOINT, TAG_STAKE_EDGE};
 pub use crate::stake::NS_STAKE_CHECKPOINT;
 use crate::stable_codec::{
     compact_serialized_size, from_compact_slice, to_canonical_compact_vec,
@@ -33,8 +32,8 @@ use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Domain prefix for all `StateDb` V8 keys (`Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`).
-pub const STATE_KEY_DOMAIN_PREFIX: &[u8] = b"QTN-STATE-V8|";
+/// Domain prefix for all `StateDb` V8 keys (`Sha256("RTA-STATE-V8|<NS>|" || canonical_id)`).
+pub const STATE_KEY_DOMAIN_PREFIX: &[u8] = b"RTA-STATE-V8|";
 
 pub const NS_GLOBAL: &str = "GLOBAL";
 pub const NS_ACCT: &str = "ACCT";
@@ -46,7 +45,6 @@ pub const NS_DACME: &str = "DACME";
 pub const NS_SIGNER: &str = "SIGNER";
 pub const NS_COMM: &str = "COMM";
 pub const NS_SLASH: &str = "SLASH";
-pub const NS_REWARD: &str = "REWARD";
 pub const NS_SYSCALL: &str = "SYSCALL";
 pub const NS_RECEIPT: &str = "RECEIPT";
 pub const NS_THRESHOLD_HISTORY: &str = "THIST";
@@ -91,7 +89,6 @@ pub const MAX_TKD_DIRECTORY_MASTERS: usize = 2_048;
 // preimage-keyed records from hashed 32-byte keys and verify key preimage integrity on cold boot.
 const TAG_GLOBAL: u8 = 0x01;
 const TAG_ACCT: u8 = 0x02;
-const TAG_DELEG: u8 = 0x03;
 const TAG_RVOTE: u8 = 0x04;
 const TAG_CERT: u8 = 0x05;
 const TAG_IDENT: u8 = 0x06;
@@ -99,7 +96,6 @@ const TAG_DACME: u8 = 0x07;
 const TAG_SIGNER: u8 = 0x08;
 const TAG_COMM: u8 = 0x09;
 const TAG_SLASH: u8 = 0x0A;
-const TAG_REWARD: u8 = 0x0B;
 const TAG_SYSCALL: u8 = 0x0C;
 const TAG_RECEIPT: u8 = 0x0D;
 const TAG_THRESHOLD_HISTORY: u8 = 0x0F;
@@ -113,7 +109,7 @@ pub const TAG_APP_COLLECTION: u8 = 0x15;
 pub const TAG_APP_RECORD: u8 = 0x16;
 pub const TAG_DACME_ROSTER: u8 = 0x19;
 
-/// Computes the canonical 32-byte `StateDb` key `Sha256("QTN-STATE-V8|<ns>|" || canonical_id)`.
+/// Computes the canonical 32-byte `StateDb` key `Sha256("RTA-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
     let mut h = Sha256::new();
     h.update(STATE_KEY_DOMAIN_PREFIX);
@@ -196,11 +192,6 @@ pub fn slash_state_key(
     id[9..13].copy_from_slice(&slot_idx.to_be_bytes());
     id[13..29].copy_from_slice(culprit.as_bytes());
     state_db_key(NS_SLASH, &id)
-}
-
-#[inline]
-pub fn reward_state_key(account: &AccountId) -> Hash256 {
-    state_db_key(NS_REWARD, account.as_bytes())
 }
 
 #[inline]
@@ -379,9 +370,6 @@ pub struct GenesisStaticAnchor {
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ica_transcript_pk_sha256: Option<ByteArray<32>>,
-    #[cbor(key = 15)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub g0_cutover: Option<Box<crate::stake::StakeCutover>>,
 }
 
 impl GenesisStaticAnchor {
@@ -416,15 +404,15 @@ pub struct PersistedCertState {
 ///
 /// All variable-cardinality tables (`staking_rewards.pending`, `pending_syscalls`,
 /// `completed_receipts`, and `pending_system_ops`) live in dedicated per-item namespaces
-/// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `QTN_STATE_MAX_VALUE_BYTES`.
+/// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `RTA_STATE_MAX_VALUE_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalEconomicsState {
-    pub g0: Option<Box<G0Header>>,
+    pub stake_header: StakeHeader,
     pub height: u64,
     pub last_block_timestamp_ms: u64,
-    pub total_liquid_and_locked_supply_uqtn: u64,
-    pub cumulative_burned_uqtn: u64,
-    pub cumulative_slashed_uqtn: u64,
+    pub total_liquid_and_locked_supply_urta: u64,
+    pub cumulative_burned_urta: u64,
+    pub cumulative_slashed_urta: u64,
     pub total_gas_supply: u64,
     pub records: Option<crate::records::RecordsEconomics>,
     pub cumulative_gas_minted: u64,
@@ -432,8 +420,8 @@ pub struct GlobalEconomicsState {
     pub cumulative_gas_refunded: u64,
     pub gas_rate: GasRateState,
     pub emission_ema: EmissionEmaState,
-    pub validator_reward_carry_uqtn: u64,
-    pub signer_reward_carry_uqtn: u64,
+    pub validator_reward_carry_urta: u64,
+    pub signer_reward_carry_urta: u64,
     pub next_call_id: u64,
     pub threshold_accounting: crate::threshold::Accounting,
     pub next_bundle_id: u64,
@@ -924,11 +912,11 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 2)]
     last_block_timestamp_ms: u64,
     #[cbor(key = 3)]
-    total_liquid_and_locked_supply_uqtn: u64,
+    total_liquid_and_locked_supply_urta: u64,
     #[cbor(key = 4)]
-    cumulative_burned_uqtn: u64,
+    cumulative_burned_urta: u64,
     #[cbor(key = 5)]
-    cumulative_slashed_uqtn: u64,
+    cumulative_slashed_urta: u64,
     #[cbor(key = 6)]
     total_gas_supply: u64,
     #[cbor(key = 7)]
@@ -942,7 +930,7 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 11)]
     emission_ema_cbor: ByteBuf,
     #[cbor(key = 12)]
-    validator_reward_carry_uqtn: u64,
+    validator_reward_carry_urta: u64,
     #[cbor(key = 13)]
     next_call_id: u64,
     #[cbor(key = 17)]
@@ -952,7 +940,7 @@ struct GlobalEconomicsStateWire {
     #[cbor(key = 15)]
     clock_genesis_unix_ms: u64,
     #[cbor(key = 16)]
-    signer_reward_carry_uqtn: u64,
+    signer_reward_carry_urta: u64,
     #[cbor(key = 28)]
     #[serde(default)]
     genesis_unix_ms: u64,
@@ -993,8 +981,8 @@ struct GlobalEconomicsStateWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     records: Option<crate::records::RecordsEconomics>,
     #[cbor(key = 41)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    g0: Option<Box<G0Header>>,
+    #[serde(default)]
+    stake_header: StakeHeader,
 }
 
 impl GlobalEconomicsState {
@@ -1029,9 +1017,8 @@ impl GlobalEconomicsState {
         if let Some(q) = self.records {
             q.validate(self.height, self.total_gas_supply)?;
         }
-        if let Some(h) = &self.g0 {
-            h.validate(self.height, self.last_block_timestamp_ms)?;
-        }
+        self.stake_header
+            .validate(self.height, self.last_block_timestamp_ms)?;
         cbor2::to_canonical_vec_into(&self.wire()?, out)
             .map_err(|e| format!("encode GlobalEconomicsState: {e}"))
     }
@@ -1046,25 +1033,25 @@ impl GlobalEconomicsState {
 
     fn wire(&self) -> Result<GlobalEconomicsStateWire, String> {
         Ok(GlobalEconomicsStateWire {
-            g0: self.g0.clone(),
+            stake_header: self.stake_header.clone(),
             records: self.records,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
-            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: self.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
+            cumulative_slashed_urta: self.cumulative_slashed_urta,
             total_gas_supply: self.total_gas_supply,
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             gas_rate_cbor: ByteBuf::from(to_canonical_compact_vec(&self.gas_rate)?),
             emission_ema_cbor: ByteBuf::from(to_canonical_compact_vec(&self.emission_ema)?),
-            validator_reward_carry_uqtn: self.validator_reward_carry_uqtn,
+            validator_reward_carry_urta: self.validator_reward_carry_urta,
             next_call_id: self.next_call_id,
             threshold_accounting: self.threshold_accounting.clone(),
             next_bundle_id: self.next_bundle_id,
             clock_genesis_unix_ms: self.clock_genesis_unix_ms,
-            signer_reward_carry_uqtn: self.signer_reward_carry_uqtn,
+            signer_reward_carry_urta: self.signer_reward_carry_urta,
             genesis_unix_ms: self.genesis_unix_ms,
             fast_beacon: self.fast_beacon,
             latest_strong_beacon: self.latest_strong_beacon,
@@ -1083,28 +1070,27 @@ impl GlobalEconomicsState {
     pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, String> {
         let wire: GlobalEconomicsStateWire =
             cbor2::from_slice(bytes).map_err(|e| format!("decode GlobalEconomicsState: {e}"))?;
-        if let Some(h) = &wire.g0 {
-            h.validate(wire.height, wire.last_block_timestamp_ms)?;
-        }
+        wire.stake_header
+            .validate(wire.height, wire.last_block_timestamp_ms)?;
         if let Some(q) = wire.records {
             q.validate(wire.height, wire.total_gas_supply)?;
         }
         Ok(Self {
-            g0: wire.g0,
+            stake_header: wire.stake_header,
             records: wire.records,
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
-            total_liquid_and_locked_supply_uqtn: wire.total_liquid_and_locked_supply_uqtn,
-            cumulative_burned_uqtn: wire.cumulative_burned_uqtn,
-            cumulative_slashed_uqtn: wire.cumulative_slashed_uqtn,
+            total_liquid_and_locked_supply_urta: wire.total_liquid_and_locked_supply_urta,
+            cumulative_burned_urta: wire.cumulative_burned_urta,
+            cumulative_slashed_urta: wire.cumulative_slashed_urta,
             total_gas_supply: wire.total_gas_supply,
             cumulative_gas_minted: wire.cumulative_gas_minted,
             cumulative_gas_consumed: wire.cumulative_gas_consumed,
             cumulative_gas_refunded: wire.cumulative_gas_refunded,
             gas_rate: from_compact_slice(&wire.gas_rate_cbor)?,
             emission_ema: from_compact_slice(&wire.emission_ema_cbor)?,
-            validator_reward_carry_uqtn: wire.validator_reward_carry_uqtn,
-            signer_reward_carry_uqtn: wire.signer_reward_carry_uqtn,
+            validator_reward_carry_urta: wire.validator_reward_carry_urta,
+            signer_reward_carry_urta: wire.signer_reward_carry_urta,
             next_call_id: wire.next_call_id,
             threshold_accounting: wire.threshold_accounting,
             next_bundle_id: wire.next_bundle_id,
@@ -1185,20 +1171,11 @@ pub fn decode_acct_value(expected_id: &AccountId, raw: &[u8]) -> Result<PasskeyA
     Ok(acct)
 }
 
-pub fn encode_deleg_value(delegator: &AccountId, validator: &AccountId, uqtn: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(41);
-    out.push(TAG_DELEG);
-    out.extend_from_slice(delegator.as_bytes());
-    out.extend_from_slice(validator.as_bytes());
-    out.extend_from_slice(&uqtn.to_be_bytes());
-    out
-}
-
-pub fn encode_rvote_value(validator: &AccountId, rate_uqtn: u64) -> Vec<u8> {
+pub fn encode_rvote_value(validator: &AccountId, rate_urta: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(25);
     out.push(TAG_RVOTE);
     out.extend_from_slice(validator.as_bytes());
-    out.extend_from_slice(&rate_uqtn.to_be_bytes());
+    out.extend_from_slice(&rate_urta.to_be_bytes());
     out
 }
 
@@ -1295,15 +1272,6 @@ pub fn encode_slash_value(
     out
 }
 
-pub fn encode_reward_value(account: &AccountId, bal: StakingRewardBalance) -> Vec<u8> {
-    let mut out = Vec::with_capacity(33);
-    out.push(TAG_REWARD);
-    out.extend_from_slice(account.as_bytes());
-    out.extend_from_slice(&bal.validator_uqtn.to_be_bytes());
-    out.extend_from_slice(&bal.signer_uqtn.to_be_bytes());
-    out
-}
-
 pub fn encode_syscall_value(call: &QueuedThresholdSyscall) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_SYSCALL];
     to_canonical_compact_vec_into(call, &mut out)?;
@@ -1396,14 +1364,9 @@ pub enum DecodedStateEntry {
     TkdMaster(TkdMasterRecord),
     TkdDirectory(TkdDirectorySummary),
     Account(PasskeyAccountState),
-    Delegation {
-        delegator: AccountId,
-        validator: AccountId,
-        amount_uqtn: u64,
-    },
     ReserveVote {
         validator: AccountId,
-        rate_uqtn: u64,
+        rate_urta: u64,
     },
     Certificate {
         smt_key: Hash256,
@@ -1425,10 +1388,6 @@ pub enum DecodedStateEntry {
         bundle_id: u64,
         slot_idx: u32,
         culprit: AccountId,
-    },
-    StakingReward {
-        account: AccountId,
-        balance: StakingRewardBalance,
     },
     PendingSyscall(QueuedThresholdSyscall),
     CompletedReceipt(ThresholdSyscallReceipt),
@@ -1542,37 +1501,18 @@ pub fn decode_state_db_entry(
             }
             Ok(DecodedStateEntry::Account(acct))
         }
-        TAG_DELEG => {
-            if body.len() != 40 {
-                return Err("corrupt StateDb DELEG value length".into());
-            }
-            let delegator = AccountId::from_bytes(body[..16].try_into().unwrap());
-            let validator = AccountId::from_bytes(body[16..32].try_into().unwrap());
-            let amount_uqtn = u64::from_be_bytes(body[32..40].try_into().unwrap());
-            if amount_uqtn == 0 {
-                return Err("corrupt StateDb DELEG zero balance should have been deleted".into());
-            }
-            if &deleg_state_key(&delegator, &validator) != expected_key {
-                return Err("corrupt StateDb DELEG key mismatch".into());
-            }
-            Ok(DecodedStateEntry::Delegation {
-                delegator,
-                validator,
-                amount_uqtn,
-            })
-        }
         TAG_RVOTE => {
             if body.len() != 24 {
                 return Err("corrupt StateDb RVOTE value length".into());
             }
             let validator = AccountId::from_bytes(body[..16].try_into().unwrap());
-            let rate_uqtn = u64::from_be_bytes(body[16..24].try_into().unwrap());
+            let rate_urta = u64::from_be_bytes(body[16..24].try_into().unwrap());
             if &rvote_state_key(&validator) != expected_key {
                 return Err("corrupt StateDb RVOTE key mismatch".into());
             }
             Ok(DecodedStateEntry::ReserveVote {
                 validator,
-                rate_uqtn,
+                rate_urta,
             })
         }
         TAG_CERT => {
@@ -1658,27 +1598,6 @@ pub fn decode_state_db_entry(
                 bundle_id,
                 slot_idx,
                 culprit,
-            })
-        }
-        TAG_REWARD => {
-            if body.len() != 32 {
-                return Err("corrupt StateDb REWARD value length".into());
-            }
-            let account = AccountId::from_bytes(body[..16].try_into().unwrap());
-            let validator_uqtn = u64::from_be_bytes(body[16..24].try_into().unwrap());
-            let signer_uqtn = u64::from_be_bytes(body[24..32].try_into().unwrap());
-            if validator_uqtn == 0 && signer_uqtn == 0 {
-                return Err("corrupt StateDb REWARD zero balance should have been deleted".into());
-            }
-            if &reward_state_key(&account) != expected_key {
-                return Err("corrupt StateDb REWARD key mismatch".into());
-            }
-            Ok(DecodedStateEntry::StakingReward {
-                account,
-                balance: StakingRewardBalance {
-                    validator_uqtn,
-                    signer_uqtn,
-                },
             })
         }
         TAG_SYSCALL => {
@@ -1768,7 +1687,6 @@ pub struct StateDelta {
     pub global_economics: GlobalEconomicsState,
     pub accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     pub newly_created_accounts: BTreeSet<AccountId>,
-    pub delegations: BTreeMap<(AccountId, AccountId), Option<u64>>,
     pub reserve_rate_votes: BTreeMap<AccountId, Option<u64>>,
     pub cert_states: BTreeMap<Hash256, PersistedCertState>,
     pub identities: BTreeMap<String, Option<IdentityRegistration>>,
@@ -1777,7 +1695,6 @@ pub struct StateDelta {
     pub committee_epochs: BTreeMap<ThresholdKeySlot, CommitteeEpochState>,
     pub threshold_history: BTreeMap<ByteArray<32>, Option<crate::threshold_history::Record>>,
     pub new_fraud_slashes: BTreeSet<(ThresholdKeySlot, u64, u32, AccountId)>,
-    pub staking_rewards: BTreeMap<AccountId, Option<StakingRewardBalance>>,
     pub pending_syscalls: BTreeMap<u64, Option<QueuedThresholdSyscall>>,
     pub completed_receipts: BTreeMap<u64, Option<ThresholdSyscallReceipt>>,
     pub pending_system_ops: BTreeMap<u64, Option<SystemOp>>,
@@ -1806,7 +1723,6 @@ impl StateDelta {
             app_rows: BTreeMap::new(),
             accounts: BTreeMap::new(),
             newly_created_accounts: BTreeSet::new(),
-            delegations: BTreeMap::new(),
             reserve_rate_votes: BTreeMap::new(),
             cert_states: BTreeMap::new(),
             identities: BTreeMap::new(),
@@ -1815,7 +1731,6 @@ impl StateDelta {
             committee_epochs: BTreeMap::new(),
             threshold_history: BTreeMap::new(),
             new_fraud_slashes: BTreeSet::new(),
-            staking_rewards: BTreeMap::new(),
             pending_syscalls: BTreeMap::new(),
             completed_receipts: BTreeMap::new(),
             pending_system_ops: BTreeMap::new(),
@@ -1836,11 +1751,6 @@ impl StateDelta {
             crate::records::check_roster(g.records, roster_opt.as_ref())?;
         }
         let g1 = g.records.is_some_and(|q| q.g1_active(g.height));
-        if (g.g0.is_none() && self.stake_rows.values().any(Option::is_some))
-            || (g.g0.is_some() && self.delegations.values().any(Option::is_some))
-        {
-            return Err("stake delta layout mismatch".into());
-        }
         for (key, row) in &self.stake_rows {
             if let Some(r) = row {
                 if r.key() != *key {
@@ -1851,14 +1761,14 @@ impl StateDelta {
         }
         for (id, a) in &self.accounts {
             if let Some(a) = a {
-                a.check_projection()?;
                 if a.locked_governance_gas != 0 && (!g1 || id.is_system_reserved()) {
                     return Err("invalid governance escrow delta".into());
                 }
                 if *id != a.account_id
-                    || (!id.is_system_reserved() && a.stake_sheet.is_some() != g.g0.is_some())
+                    || (id.is_system_reserved() && a.stake.is_some())
+                    || a.stake.as_ref().is_some_and(|s| s.is_collapsible())
                 {
-                    return Err("stake delta projection mismatch".into());
+                    return Err("stake delta account invariant mismatch".into());
                 }
             }
         }
@@ -1930,14 +1840,6 @@ impl StateDelta {
             };
             writes.insert(acct_state_key(id), val);
         }
-        for ((d, v), opt) in &self.delegations {
-            let val = match opt {
-                Some(amt) if *amt > 0 => Some(encode_deleg_value(d, v, *amt)),
-                _ => None,
-            };
-            writes.insert(deleg_state_key(d, v), val);
-        }
-        // At H the new typed edge replaces its legacy value at the same key.
         for (key, opt) in &self.stake_rows {
             writes.insert(
                 key.state_key(),
@@ -1990,15 +1892,6 @@ impl StateDelta {
                 slash_state_key(slot, bundle_id, slot_idx, &culprit),
                 Some(encode_slash_value(slot, bundle_id, slot_idx, &culprit)),
             );
-        }
-        for (acct, opt) in &self.staking_rewards {
-            let val = match opt {
-                Some(bal) if bal.validator_uqtn > 0 || bal.signer_uqtn > 0 => {
-                    Some(encode_reward_value(acct, *bal))
-                }
-                _ => None,
-            };
-            writes.insert(reward_state_key(acct), val);
         }
         for (&call_id, opt) in &self.pending_syscalls {
             let val = match opt {
@@ -2111,7 +2004,6 @@ fn records_state_registry_has_unique_namespaces_and_tags() {
         NS_SIGNER,
         NS_COMM,
         NS_SLASH,
-        NS_REWARD,
         NS_SYSCALL,
         NS_RECEIPT,
         NS_THRESHOLD_HISTORY,
@@ -2126,7 +2018,6 @@ fn records_state_registry_has_unique_namespaces_and_tags() {
     let tags = [
         TAG_GLOBAL,
         TAG_ACCT,
-        TAG_DELEG,
         TAG_RVOTE,
         TAG_CERT,
         TAG_IDENT,
@@ -2134,7 +2025,6 @@ fn records_state_registry_has_unique_namespaces_and_tags() {
         TAG_SIGNER,
         TAG_COMM,
         TAG_SLASH,
-        TAG_REWARD,
         TAG_SYSCALL,
         TAG_RECEIPT,
         TAG_THRESHOLD_HISTORY,
@@ -2150,9 +2040,6 @@ fn records_state_registry_has_unique_namespaces_and_tags() {
         TAG_STAKE_CHECKPOINT,
         TAG_DACME_ROSTER,
     ];
-    assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 21);
-    assert_eq!(
-        std::collections::BTreeSet::from(tags),
-        (1..=0x19).collect()
-    );
+    assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 20);
+    assert_eq!(std::collections::BTreeSet::from(tags).len(), tags.len());
 }

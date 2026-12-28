@@ -53,7 +53,7 @@ import type {
 	ParsedC2spSignature
 } from './types'
 
-export const QTN_DEFAULT_PEN = 56_555
+export const RTA_DEFAULT_PEN = 56_555
 export const MTC_MIN_SERIAL = 1n << 48n
 export const TRACK_A_MAX_LOG_NUMBER = 0x8000
 export const TRACK_B_MIN_LOG_NUMBER = 0x8001
@@ -61,7 +61,7 @@ export const MTC_TILE_WIDTH = 256
 export const TRACK_A_MAX_LIFETIME_SECS = 47 * 86_400
 export const TRACK_B_MAX_LIFETIME_SECS = 90 * 86_400
 export const COSIGNED_SUBTREE_LABEL_V1 = utf8Encode('subtree/v1\n\0')
-export const MTC_REVOCATION_STATUS_SIG_LABEL = utf8Encode('QTN-MTC-REVOCATION-STATUS-V3\n\0')
+export const MTC_REVOCATION_STATUS_SIG_LABEL = utf8Encode('RTA-MTC-REVOCATION-STATUS-V3\n\0')
 export const MTC_PEN_ORIGIN_PREFIX = 'oid/1.3.6.1.4.1.'
 export const C2SP_NOTE_TYPE_ML_DSA_44 = 0x06
 export const C2SP_NOTE_TYPE_ML_DSA_65 = 0x65

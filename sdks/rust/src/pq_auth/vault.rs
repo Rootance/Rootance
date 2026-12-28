@@ -277,7 +277,7 @@ impl Vault<'_> {
         if on_chain
             && !matches!(
                 self.chain,
-                "qtn-test" | rta_core::chain_kernel::DEFAULT_CHAIN_ID
+                "rta-test" | rta_core::chain_kernel::DEFAULT_CHAIN_ID
             )
         {
             return Err(
@@ -327,7 +327,7 @@ impl Vault<'_> {
                 chunks.push(RecordInput {
                     record_key: chunk_key(g, digest, i),
                     expected_seq_no: 0,
-                    schema_id: hash(b"QTN-PQAUTH-CHUNK-V1"),
+                    schema_id: hash(b"RTA-PQAUTH-CHUNK-V1"),
                     expires_at_unix_ms: 0,
                     attrs: vec![
                         ScalarAttr::Uint64 { val: g },
@@ -339,7 +339,7 @@ impl Vault<'_> {
         }
         let (schema_id, body) = match obj {
             Object::Root => (
-                hash(b"QTN-PQAUTH-MANIFEST-V1"),
+                hash(b"RTA-PQAUTH-MANIFEST-V1"),
                 encode(&PqAuthVaultManifest {
                     active_gen: g,
                     master_ibe_ct_sha3: digest,
@@ -350,7 +350,7 @@ impl Vault<'_> {
                 })?,
             ),
             Object::Site(_) => (
-                hash(b"QTN-PQAUTH-SITE-V1"),
+                hash(b"RTA-PQAUTH-SITE-V1"),
                 encode(&PqAuthSiteVaultAnchor {
                     active_gen: g,
                     site_ibe_ct_sha3: digest,
@@ -560,7 +560,7 @@ impl Vault<'_> {
                 if m.active_gen != g
                     || !matches!((m.storage_mode, m.chunk_count), (0, 0) | (1, 16))
                     || encode(&m)? != r.body.as_ref()
-                    || r.schema_id != hash(b"QTN-PQAUTH-MANIFEST-V1")
+                    || r.schema_id != hash(b"RTA-PQAUTH-MANIFEST-V1")
                 {
                     return Err("invalid manifest".into());
                 }
@@ -576,7 +576,7 @@ impl Vault<'_> {
                     cbor2::from_slice(&r.body).map_err(|_| "bad PQ-Auth site anchor")?;
                 if a.active_gen != g
                     || encode(&a)? != r.body.as_ref()
-                    || r.schema_id != hash(b"QTN-PQAUTH-SITE-V1")
+                    || r.schema_id != hash(b"RTA-PQAUTH-SITE-V1")
                 {
                     return Err("invalid site anchor".into());
                 }
@@ -630,7 +630,7 @@ impl Vault<'_> {
             }
             let c = self.row(v)?;
             if c.seq_no != 1
-                || c.schema_id != hash(b"QTN-PQAUTH-CHUNK-V1")
+                || c.schema_id != hash(b"RTA-PQAUTH-CHUNK-V1")
                 || c.body.len() != CHUNK_SIZE
                 || c.attrs
                     != [

@@ -69,7 +69,7 @@ pub(super) fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8])
 
     let commit_of = |peer: NodeId, s: &[u8]| -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-MP12-COIN-COM-V4|");
+        h.update(b"RTA-TKD-MP12-COIN-COM-V4|");
         h.update(pre_transcript);
         h.update(pre_round.to_be_bytes());
         h.update((ids.len() as u32).to_be_bytes());
@@ -92,7 +92,7 @@ pub(super) fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8])
 
     let (post_transcript, post_round) = ch.transcript_binding();
     let mut h_out = Sha3_256::new();
-    h_out.update(b"QTN-TKD-MP12-COIN-OUT-V4|");
+    h_out.update(b"RTA-TKD-MP12-COIN-OUT-V4|");
     h_out.update(pre_transcript);
     h_out.update(pre_round.to_be_bytes());
     h_out.update(post_transcript);

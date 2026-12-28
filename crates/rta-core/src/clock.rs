@@ -145,7 +145,7 @@ pub fn monotonic_unix_now_ms() -> u64 {
             guard.next_warning_ms = steady_ms.saturating_add(CLOCK_WARNING_INTERVAL_MS);
             drop(guard);
             eprintln!(
-                "[qtn-clock] WARNING: host UTC clock jump detected (sys_ms={sys_ms}, steady_ms={steady_ms}, returned={out}, jumps={jumps})"
+                "[rta-clock] WARNING: host UTC clock jump detected (sys_ms={sys_ms}, steady_ms={steady_ms}, returned={out}, jumps={jumps})"
             );
         }
     }

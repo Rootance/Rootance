@@ -16,8 +16,8 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
             chain
                 .apply_system_op(SystemOp::RegisterAccount {
                     account,
-                    add_bond_uqtn: 100 * MICRO_QTN,
-                    add_liquid_uqtn: 100 * MICRO_QTN,
+                    add_bond_urta: 100 * MICRO_RTA,
+                    add_liquid_urta: 100 * MICRO_RTA,
                     credential: PasskeyCredential {
                         webauthn_rp_id_sha256: None,
                         cred_id: "pq".into(),
@@ -32,8 +32,8 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
                 .apply_system_op(SystemOp::FaucetCredit {
                     account,
                     opening: None,
-                    add_bond_uqtn: 0,
-                    add_liquid_uqtn: 0,
+                    add_bond_urta: 0,
+                    add_liquid_urta: 0,
                     add_gas: 500,
                 })
                 .unwrap();
@@ -42,11 +42,11 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
         let ra = users[0].0;
         let corp = users[1].0;
         let slot = ThresholdKeySlot::Ica;
-        chain.pending_system_ops.clear();
+        chain.clear_genesis_system_ops();
         let reveal =
             rta_core::chain_kernel::derive_randao_step(&[11; 32], &chain.chain_id, ra, 0).0;
         let commit = rta_core::chain_kernel::compute_randao_commit(&chain.chain_id, ra, 0, &reveal);
-        chain.accounts.get_mut(&ra).unwrap().randao_commit = commit.into();
+        chain.accounts.get_mut(&ra).unwrap().set_randao_commit(commit);
         chain.committee_epochs.insert(
             slot,
             CommitteeEpochState {

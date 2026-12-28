@@ -3,8 +3,8 @@
 //! ## Core Unified Devnet Loop Capabilities (`v0.5.0`)
 //! 1. **Single Source of Truth (`pub chain: Chain`)**: ACME issuance, revocation,
 //!    `PQ-ICCSA` lifecycle, and `PQ-TKD` derivations directly settle pure-BME capacity-anchored
-//!    **`Gas`** (minted solely via 100% permanent `QTN` burns) or **Web2 EAB Sponsor on-demand
-//!    `QTN -> Gas` burns** on the live PoS-BFT chain ledger — producing real `43-of-64` PQ-finalized blocks!
+//!    **`Gas`** (minted solely via 100% permanent `RTA` burns) or **Web2 EAB Sponsor on-demand
+//!    `RTA -> Gas` burns** on the live PoS-BFT chain ledger — producing real `43-of-64` PQ-finalized blocks!
 //! 2. **Dynamic Real UTC Clock (`time_util`)**: Eliminates all hardcoded certificate, CRL, and ARI
 //!    timestamps; computes dynamic **RFC 9773 ARI** renewal windows (with immediate renewal upon
 //!    revocation and `Retry-After: 21600`).
@@ -34,18 +34,18 @@
 use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
 use crate::chain_kernel::{
-    acct_state_key, block_base_emission_uqtn, derive_account_id,
+    acct_state_key, block_base_emission_urta, derive_account_id,
     validate_tkd_identity_suffix, validate_tkd_request, AccountId,
     ChainLedgerSnapshot, CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt,
     GatewayOperation, PasskeyCredential, PresigCoordinator, Chain, SignedPasskeyTx,
     SystemPrimitivePayload, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
     GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_TKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
-    GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN,
-    INSURANCE_POOL_CAP_BPS, MAX_BLOCK_GAS, MAX_BLOCK_SUMMARIES, RETENTION_PRUNE_BATCH, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
-    MIN_GAS_MINT_RATE_UQTN, POOL_SHARE_ARCHIVE_BPS, POOL_SHARE_INSURANCE_BPS,
+    GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_URTA,
+    INSURANCE_POOL_CAP_BPS, MAX_BLOCK_GAS, MAX_BLOCK_SUMMARIES, RETENTION_PRUNE_BATCH, MAX_GAS_MINT_RATE_URTA, MICRO_RTA,
+    MIN_GAS_MINT_RATE_URTA, POOL_SHARE_ARCHIVE_BPS, POOL_SHARE_INSURANCE_BPS,
     POOL_SHARE_SIGNER_BPS, POOL_SHARE_TREASURY_BPS, POOL_SHARE_VALIDATOR_BPS,
-    TAIL_BLOCK_REWARD_UQTN, TREASURY_POOL_MAX_BPS,
+    TAIL_BLOCK_REWARD_URTA, TREASURY_POOL_MAX_BPS,
 };
 use crate::committee::{
     compute_mldsa_share_commitment, mldsa_share_from_u64, mldsa_share_to_u64,
@@ -85,7 +85,7 @@ use crate::mtc_plants::{
     RevokedSerialRange, TbsCertLogEntryParams, TbsCertificateLogEntry, TrustAnchorId,
     TrustedCosignerKey, CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
     ML_DSA_44_PK_BYTES, ML_DSA_44_SIG_BYTES, ML_DSA_44_SK_BYTES,
-    MTC_MAX_LOOKAHEAD_GENERATIONS, MTC_MIN_SERIAL, MTC_REVOCATION_STATUS_TTL_SECS, QTN_DEFAULT_PEN,
+    MTC_MAX_LOOKAHEAD_GENERATIONS, MTC_MIN_SERIAL, MTC_REVOCATION_STATUS_TTL_SECS, RTA_DEFAULT_PEN,
 };
 use crate::p2p_node::{
     check_caa_issuance, is_safe_acme_dns_identifier, load_wal_tombstones, system_dns_resolver,
@@ -168,8 +168,8 @@ const GATEWAY_WAL_FRAME_MAGIC: [u8; 4] = *b"GWL1";
 const GATEWAY_WAL_DELTA_FRAME_MAGIC: [u8; 4] = *b"GWL2";
 
 pub const DEFAULT_DEVNET_SPONSOR_KID: &str = "devnet-sponsor-1";
-pub const DEFAULT_DEVNET_SPONSOR_SECRET: &str = "qtn-devnet-sponsor-hmac-secret-v4";
-pub const DEFAULT_DEVNET_OPERATOR_TOKEN: &str = "qtn-devnet-operator-token-v3";
+pub const DEFAULT_DEVNET_SPONSOR_SECRET: &str = "rta-devnet-sponsor-hmac-secret-v4";
+pub const DEFAULT_DEVNET_OPERATOR_TOKEN: &str = "rta-devnet-operator-token-v3";
 pub const GATEWAY_PROPOSER_ACCOUNT: AccountId = AccountId::GATEWAY_PROPOSER;
 
 /// Configuration for launching a Rootance `v0.5.0` Unified ACME v2 & Chain RPC Node.
@@ -196,8 +196,8 @@ pub struct GatewayConfig {
     /// Enables the UNAUTHENTICATED `POST /chain/faucet` (local devnets only; default `false`).
     pub devnet_faucet_enabled: bool,
     /// When `true`, newly created non-EAB ACME accounts receive a welcome onboarding grant
-    /// (`50 QTN` liquid + `1,000 Gas` minted by burning `QTN` at the active rate) so Certbot/E2E
-    /// exercise real pure-BME `Gas` consumption & `QTN` burns. Default `false`.
+    /// (`50 RTA` liquid + `1,000 Gas` minted by burning `RTA` at the active rate) so Certbot/E2E
+    /// exercise real pure-BME `Gas` consumption & `RTA` burns. Default `false`.
     pub auto_fund_devnet_acme: bool,
     /// Registered Web2 Sponsor EAB HMAC-SHA256 keys (`kid -> raw secret bytes`). Default: none.
     pub sponsor_eab_keys: BTreeMap<String, Vec<u8>>,
@@ -304,7 +304,7 @@ impl GatewayConfig {
             out.push("unauthenticated POST /chain/faucet");
         }
         if self.auto_fund_devnet_acme {
-            out.push("ACME welcome grant (free QTN + Gas per new account)");
+            out.push("ACME welcome grant (free RTA + Gas per new account)");
         }
         if self
             .sponsor_eab_keys
@@ -410,7 +410,7 @@ impl DecodedAcmeKey {
         cred.check_rp(None)?;
         match cred.alg {
             CosePasskeyAlg::HybridBiometricPq => {
-                Err("QTN private credential is unavailable to ACME".into())
+                Err("RTA private credential is unavailable to ACME".into())
             }
             CosePasskeyAlg::MlDsa65PostQuantum => {
                 let arr: [u8; PK_BYTES] = cred
@@ -755,7 +755,7 @@ impl AcmeAccountStatus {
 /// Authoritative public key credentials (`credentials`) and the quantum ratchet (`pq_lock`) live
 /// exclusively on-chain in `Chain.accounts[&account_id]` (single source of truth,
 /// zero split-brain!). PII (`contacts`) stays off-chain and `deactivated` only halts ACME access
-/// without freezing on-chain `QTN` balances or stake.
+/// without freezing on-chain `RTA` balances or stake.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeAccountMeta {
     #[cbor(key = 1)]
@@ -1061,10 +1061,10 @@ pub struct FaucetHttpRequest {
     pub pop: Option<ByteBuf>,
     #[cbor(key = 8)]
     #[serde(default)]
-    pub add_bond_uqtn: u64,
+    pub add_bond_urta: u64,
     #[cbor(key = 9)]
     #[serde(default)]
-    pub add_liquid_uqtn: u64,
+    pub add_liquid_urta: u64,
     #[cbor(key = 10)]
     #[serde(default)]
     pub add_gas: u64,
@@ -1800,7 +1800,7 @@ impl AcmeGatewayState {
         );
         let a_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
             &MtcCaCertificateParams {
-                ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN),
+                ca_id: MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN),
                 cosigner_alg: MtcCosignerSigAlg::MlDsa44,
                 cosigner_public_key: self.mtc_track_a_ca_pk.to_vec(),
                 serial_number: 1,
@@ -1813,7 +1813,7 @@ impl AcmeGatewayState {
         )?;
         let b_der = build_unsigned_mtc_ca_certificate_der_with_log_prefix(
             &MtcCaCertificateParams {
-                ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(QTN_DEFAULT_PEN),
+                ca_id: MtcCaTrack::TrackBSovereignAgent.ca_id(RTA_DEFAULT_PEN),
                 cosigner_alg: MtcCosignerSigAlg::MlDsa44,
                 cosigner_public_key: self.mtc_track_b_ca_pk.to_vec(),
                 serial_number: 2,
@@ -2220,15 +2220,15 @@ fn format_order_json(base_url: &str, order: &AcmeOrder) -> Value {
     if let Some(ref cid) = order.cert_id {
         obj["certificate"] = json!(format!("{}/acme/cert/{}", base_url, cid));
         if is_mtc_profile_name(&order.profile_name) {
-            obj["qtnMtcLandmarkCertificate"] =
+            obj["rtaMtcLandmarkCertificate"] =
                 json!(format!("{}/acme/cert/{}/landmark", base_url, cid));
         }
     }
     if let Some(ref serial) = order.cert_serial_hex {
-        obj["qtnSerialHex"] = json!(serial);
+        obj["rtaSerialHex"] = json!(serial);
     }
     if let Some(ref ari) = order.ari_cert_id {
-        obj["qtnAriCertId"] = json!(ari);
+        obj["rtaAriCertId"] = json!(ari);
     }
     obj
 }
@@ -2239,7 +2239,7 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &Chain) ->
         .and_then(|a| a.credentials.get(&acct.active_cred_id))
         .map(|c| match c.alg {
             CosePasskeyAlg::MlDsa65PostQuantum => "ML-DSA-65",
-            CosePasskeyAlg::HybridBiometricPq => "QTN-HYBRID",
+            CosePasskeyAlg::HybridBiometricPq => "RTA-HYBRID",
             CosePasskeyAlg::Es256Classical => "ES256",
         })
         .unwrap_or("revoked");
@@ -2253,8 +2253,9 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &Chain) ->
         "jwkAlg": active_alg,
         "pqLock": ledger.map(|a| a.pq_lock).unwrap_or(false),
         "sponsorId": acct.sponsor_id,
-        "chainLiquidUqtn": ledger.map(|a| a.liquid_uqtn).unwrap_or(0),
-        "chainLockedBondUqtn": ledger.map(|a| a.locked_bond_uqtn).unwrap_or(0),
+        "chainLiquidUrta": ledger.map(|a| a.liquid_urta).unwrap_or(0),
+        "chainL1SelfBondUrta": ledger.map(|a| a.validator_bond()).unwrap_or(0),
+        "chainL2SignerBondUrta": ledger.map(|a| a.signer_bond()).unwrap_or(0),
         "chainMintedGas": ledger.map(|a| a.minted_gas).unwrap_or(0),
         "chainReceivedGas": ledger.map(|a| a.received_gas).unwrap_or(0),
         "chainTotalGas": ledger.map(|a| a.total_gas()).unwrap_or(0),
@@ -2438,29 +2439,29 @@ fn build_chain_account_view(
         is_system_reserved: a.account_id.is_system_reserved(),
         system_id: a.account_id.as_system_u32(),
         pq_lock: a.pq_lock,
-        is_l2_signer: a.is_l2_signer,
+        l2_reward_active: a.l2_reward_active(),
         key_epoch: a.key_epoch,
         tx_nonce: a.tx_nonce,
-        liquid_uqtn: a.liquid_uqtn,
-        locked_bond_uqtn: a.locked_bond_uqtn,
-        stake_sheet: a.stake_sheet.clone(),
-        unbond_unlock_unix_ms: a.unbond_unlock_unix_ms,
-        delegated_uqtn: a.delegated_uqtn,
-        delegated_in_as_validator_uqtn: Some(chain.validator_delegated_stake_uqtn(acct_id)),
-        unbonding_uqtn: a.unbonding_uqtn,
-        unbond_unlock_height: a.unbond_unlock_height,
+        liquid_urta: a.liquid_urta,
+        l1_self_bond_urta: a.validator_bond(),
+        l2_signer_bond_urta: a.signer_bond(),
+        stake: a.stake.clone(),
+        outbound_delegated_urta: a.outbound_delegated(),
+        inbound_delegated_urta: a.inbound_delegated(),
+        unbonding_total_urta: a.unbonding_total(),
+        vesting: a.vesting.clone(),
         minted_gas: a.minted_gas,
         received_gas: a.received_gas,
         locked_governance_gas: a.locked_governance_gas,
         locked_storage_gas: a.locked_storage_gas,
         total_gas: a.total_gas(),
-        guardian_account: a.guardian_account,
-        guardian_policy_ref: a.guardian_policy_ref.clone(),
-        pending_recovery: a.pending_recovery.clone(),
-        recovery_frozen_until_unix_ms: a.recovery_frozen_until_unix_ms,
-        reserve_rate_vote_uqtn: chain.reserve_rate_votes.get(acct_id).copied(),
-        pending_validator_rewards_uqtn: Some(rewards.validator_uqtn),
-        pending_signer_rewards_uqtn: Some(rewards.signer_uqtn),
+        guardian_account: a.guardian_account(),
+        guardian_policy_ref: a.guardian_policy_ref(),
+        pending_recovery: a.pending_recovery().map(|p| Box::new(p.clone())),
+        recovery_frozen_until_unix_ms: a.recovery_frozen_until_unix_ms(),
+        reserve_rate_vote_urta: chain.reserve_rate_votes.get(acct_id).copied(),
+        pending_validator_rewards_urta: Some(rewards.validator_urta),
+        pending_signer_rewards_urta: Some(rewards.signer_urta),
         credential_count: creds.len(),
         credentials: creds,
         delegations: dels,
@@ -2549,7 +2550,7 @@ fn profile_spec(name: &str) -> Result<(CertProfile, i64, u64, bool, Option<MtcCa
 }
 
 fn extract_operator_bearer_token(req: &HttpRequest) -> Option<&str> {
-    if let Some(tok) = req.headers.get("x-qtn-operator-token") {
+    if let Some(tok) = req.headers.get("x-rta-operator-token") {
         let trimmed = tok.trim();
         if !trimmed.is_empty() {
             return Some(trimmed);
@@ -2822,7 +2823,7 @@ fn dispatch_single_http_request(
         return chain::state_proof(&mut stream, &req, &shared_state);
     }
 
-    // Public PQ-drand randomness beacon endpoints (`QTN-BFT-CLOCK-BEACON-V1` §4.1; `B02`, `B03`, `B17`, `R2-TB-03`).
+    // Public PQ-drand randomness beacon endpoints (`RTA-BFT-CLOCK-BEACON-V1` §4.1; `B02`, `B03`, `B17`, `R2-TB-03`).
     if req.method == "GET" && req.path == "/chain/randomness/latest" {
         return randomness::latest(&mut stream, &req, &shared_state);
     }
@@ -2835,7 +2836,7 @@ fn dispatch_single_http_request(
         return randomness::by_height(&mut stream, &req, &shared_state);
     }
 
-    // Public PQ UTC Timelock release endpoint (`QTN-BFT-CLOCK-BEACON-V1` §4.2; `B08`, `B17`, `B18`).
+    // Public PQ UTC Timelock release endpoint (`RTA-BFT-CLOCK-BEACON-V1` §4.2; `B08`, `B17`, `B18`).
     if req.method == "GET"
         && (req.path.starts_with("/chain/timelock/utc/") || req.path.starts_with("/chain/timelock/"))
     {
@@ -2903,7 +2904,7 @@ fn dispatch_single_http_request(
         return tsa::lookup(&mut stream, &req, &shared_state);
     }
 
-    // Post-Quantum Trusted Timestamp Authority (`QTN-BFT-CLOCK-BEACON-V1` §4.3; `B09`, `B21`, `R2-TB-06`).
+    // Post-Quantum Trusted Timestamp Authority (`RTA-BFT-CLOCK-BEACON-V1` §4.3; `B09`, `B21`, `R2-TB-06`).
     if req.method == "POST" && req.path == "/pki/tsa/timestamp" {
         return tsa::timestamp(&mut stream, &req, &shared_state);
     }

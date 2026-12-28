@@ -128,7 +128,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 write_buffer: write_buf,
                 replay_buffer: replay_buf,
                 compression: None,
-                codec_config: ((), ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ())),
+                codec_config: ((), ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ())),
                 page_cache: page_cache.clone(),
             },
             grafted_metadata_partition: format!("{partition_prefix}-state-grafted-meta"),
@@ -278,7 +278,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 write_buffer: write_buf,
                 replay_buffer: replay_buf,
                 compression: None,
-                codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
+                codec_config: ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ()),
                 page_cache: page_cache.clone(),
             },
             target_journal_ordinals,
@@ -374,7 +374,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     None,
                 )
             } else {
-                let mut disk_store = MtcTiledLogStore::open_or_init(tile_dir, QTN_DEFAULT_PEN)?;
+                let mut disk_store = MtcTiledLogStore::open_or_init(tile_dir, RTA_DEFAULT_PEN)?;
                 let disk_entries = disk_store.inner().total_active_entries();
                 let disk_root = disk_store.ct_mmb_root();
                 let aligned_already = disk_entries == target_ct_leaves
@@ -393,7 +393,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     // subdirectories/files (preserving `tile_dir/l1_headers`, `R1`) and
                     // stream-replay the exact committed prefix from `mtc_journal`.
                     reset_mtc_only_tile_entries(tile_dir)?;
-                    disk_store = MtcTiledLogStore::open_or_init(tile_dir, QTN_DEFAULT_PEN)?;
+                    disk_store = MtcTiledLogStore::open_or_init(tile_dir, RTA_DEFAULT_PEN)?;
                     0
                 };
                 (
@@ -419,7 +419,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 // without buffering in RAM, skipping retired generations, and apply metadata at
                 // `aux.journal_ordinals` (`M08`).
                 (
-                    MtcTiledLogStore::new_in_memory(QTN_DEFAULT_PEN),
+                    MtcTiledLogStore::new_in_memory(RTA_DEFAULT_PEN),
                     0,
                     exp_leaves,
                     Some(exp_root),
@@ -447,7 +447,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         } else {
             (
-                MtcTiledLogStore::new_in_memory(QTN_DEFAULT_PEN),
+                MtcTiledLogStore::new_in_memory(RTA_DEFAULT_PEN),
                 0,
                 target_ct_leaves,
                 wal_meta.as_ref().map(|wm| *wm.ct_mmb_root),
@@ -961,118 +961,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         &self,
         chain: &mut Chain,
     ) -> Result<Option<CommitAnchor>, String> {
-        if self
-            .try_head_meta_ref()?
-            .get(&U64::new(META_PREFIX_G0, 0))
-            .is_some()
-        {
-            return Err("validator keys required to restore a G0 approval".into());
-        }
-        self.restore_with_plan(chain, None).await
-    }
-
-    /// Keep the signed genesis immutable. A separate, atomically synced
-    /// authorization is rechecked against the pinned voters on every boot.
-    pub async fn restore_validator_state(
-        &mut self,
-        chain: &mut Chain,
-        genesis: [u8; 32],
-        validators: &[[u8; rta_core::ring::PK_BYTES]],
-        import: Option<&[u8]>,
-        withdraw: Option<[u8; 32]>,
-    ) -> Result<Option<CommitAnchor>, String> {
-        use rta_core::stake::G0Approval;
-        let key = U64::new(META_PREFIX_G0, 0);
-        let saved = self.try_head_meta_ref()?.get(&key).cloned();
-        if import.is_some() && withdraw.is_some() {
-            return Err("choose one G0 operation".into());
-        }
-        let Some(bytes) = saved.as_deref().or(import) else {
-            if withdraw.is_some() {
-                return Err("no G0 approval to withdraw".into());
-            }
-            return self.restore_chain_state(chain).await;
-        };
-        if self
-            .try_head_meta_ref()?
-            .get(&meta_genesis_digest_key())
-            .map(Vec::as_slice)
-            != Some(genesis.as_slice())
-        {
-            return Err("G0 genesis differs from durable genesis".into());
-        }
-        let approval = G0Approval::verify(bytes, genesis, validators)?;
-        let digest = approval.digest()?;
-        if let Some(other) = import.filter(|_| saved.is_some()) {
-            if G0Approval::verify(other, genesis, validators)?.digest()? != digest {
-                return Err("conflicting G0 approval".into());
-            }
-        }
-        let head = self
-            .commit_anchor
-            .as_ref()
-            .ok_or("G0 import requires durable H-1")?;
-        let at_parent = head.height.checked_add(1) == Some(approval.plan.height)
-            && head.header_hash == approval.plan.parent;
-        if (saved.is_none() && !at_parent)
-            || (withdraw.is_some() && (!at_parent || withdraw != Some(digest)))
-        {
-            return Err("G0 import or withdrawal requires the exact approved H-1 parent".into());
-        }
-        if at_parent && withdraw.is_none() {
-            use rta_core::chain_kernel::{derive_account_id, CosePasskeyAlg};
-            for key in validators {
-                let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, key, 0);
-                if approval
-                    .plan
-                    .mapping
-                    .accounts
-                    .get(&id)
-                    .is_none_or(|s| s.l1_self == 0)
-                {
-                    return Err("G0 plan missing validator L1 bond".into());
-                }
-            }
-        }
-        let plan = if withdraw.is_some() {
-            None
-        } else {
-            Some(&approval.plan)
-        };
-        // Restore validates the mapping on H-1 and the committed plan digest
-        // from H onward. Never publish metadata on a failed reconciliation.
-        let restored = self.restore_with_plan(chain, plan).await?;
-        if at_parent && withdraw.is_none() {
-            let mapping = &approval.plan.mapping;
-            for (&id, reg) in &chain.l2_signers {
-                if reg.active
-                    && mapping
-                        .accounts
-                        .get(&id)
-                        .is_none_or(|s| s.l2_self < rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN)
-                {
-                    return Err("G0 plan missing active signer L2 bond".into());
-                }
-            }
-        }
-        if saved.is_none() || withdraw.is_some() {
-            let meta = self.head_meta.as_mut().ok_or("missing G0 metadata")?;
-            if withdraw.is_some() {
-                meta.remove(&key);
-            } else {
-                meta.put(key, bytes.to_vec());
-            }
-            self.head_dirty = true;
-            self.flush_head().await?;
-        }
-        Ok(restored)
-    }
-
-    async fn restore_with_plan(
-        &self,
-        chain: &mut Chain,
-        plan: Option<&rta_core::stake::StakeCutover>,
-    ) -> Result<Option<CommitAnchor>, String> {
         let db = self.try_db_ref()?;
         let Some(anchor) = self.commit_anchor.clone() else {
             return Ok(None);
@@ -1080,15 +968,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if anchor.height == 0 && db.is_empty() {
             return Ok(None);
         }
-        let mut static_anchor = self
+        let static_anchor = self
             .genesis_static_anchor()?
             .ok_or("corrupt store: CommitAnchor exists without GenesisStaticAnchor in HeadMeta")?;
-        if let Some(plan) = plan {
-            if static_anchor.g0_cutover.is_some() {
-                return Err("G0 already pinned in genesis".into());
-            }
-            static_anchor.g0_cutover = Some(Box::new(plan.clone()));
-        }
 
         let mut entries: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         {
@@ -1358,153 +1240,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         idx.state_root = d.state_root;
     }
 
-    fn build_paged_core_index_from_full_chain(
-        chain: &Chain,
-        height: u64,
-        state_root: ByteArray<32>,
-    ) -> Result<PersistedPagedCoreIndex, String> {
-        use rta_core::records::{AppValue, GovernanceProposal, ModuleRole};
-        use rta_core::stake::StakeKey;
-        let mut built_idx = PersistedPagedCoreIndex {
-            height,
-            state_root,
-            ..Default::default()
-        };
-        for (key_arr, v) in chain.build_standalone_v8_kv_map()? {
-            match decode_state_db_entry(&key_arr, &v)? {
-                DecodedStateEntry::App(val) => {
-                    let ak = val.key()?;
-                    built_idx.total_app_rows += 1;
-                    if matches!(&val, AppValue::Record(r)
-                        if r.record.module_role == Some(ModuleRole::Proposals)
-                            && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()))
-                    {
-                        built_idx.active_sealed_proposal_keys.insert(ByteArray::new(ak));
-                    }
-                }
-                DecodedStateEntry::Stake(row) => {
-                    let sk = row.key();
-                    built_idx.total_stake_rows += 1;
-                    if let StakeKey::Checkpoint(w, obj) = sk {
-                        built_idx.checkpoint_keys.insert((w.instance, w.proposal, obj));
-                    }
-                }
-                DecodedStateEntry::Account(acct)
-                    if !rta_core::chain_kernel::is_resident_core_account(&acct) =>
-                {
-                    built_idx.total_paged_accounts += 1;
-                }
-                _ => {
-                    built_idx.core_keys.insert(ByteArray::new(key_arr));
-                }
-            }
-        }
-        Ok(built_idx)
-    }
-
-    /// Restores validator state in QMDB-backed paged mode (`cache_budget_bytes > 0`) while
-    /// preserving the exact G0 quorum approval verification rules of [`Self::restore_validator_state`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn restore_validator_state_paged(
-        &mut self,
-        chain: &mut Chain,
-        genesis: [u8; 32],
-        validators: &[[u8; rta_core::ring::PK_BYTES]],
-        import: Option<&[u8]>,
-        withdraw: Option<[u8; 32]>,
-        cache_budget_bytes: usize,
-        strict_audit: bool,
-        panic_on_miss: bool,
-    ) -> Result<(Option<CommitAnchor>, bool), String> {
-        use rta_core::stake::G0Approval;
-        let key = U64::new(META_PREFIX_G0, 0);
-        let saved = self.try_head_meta_ref()?.get(&key).cloned();
-        if import.is_some() && withdraw.is_some() {
-            return Err("choose one G0 operation".into());
-        }
-        let Some(bytes) = saved.as_deref().or(import) else {
-            if withdraw.is_some() {
-                return Err("no G0 approval to withdraw".into());
-            }
-            return self
-                .restore_with_plan_paged(chain, None, cache_budget_bytes, strict_audit, panic_on_miss)
-                .await;
-        };
-        if self
-            .try_head_meta_ref()?
-            .get(&meta_genesis_digest_key())
-            .map(Vec::as_slice)
-            != Some(genesis.as_slice())
-        {
-            return Err("G0 genesis differs from durable genesis".into());
-        }
-        let approval = G0Approval::verify(bytes, genesis, validators)?;
-        let digest = approval.digest()?;
-        if let Some(other) = import.filter(|_| saved.is_some()) {
-            if G0Approval::verify(other, genesis, validators)?.digest()? != digest {
-                return Err("conflicting G0 approval".into());
-            }
-        }
-        let head = self
-            .commit_anchor
-            .as_ref()
-            .ok_or("G0 import requires durable H-1")?;
-        let at_parent = head.height.checked_add(1) == Some(approval.plan.height)
-            && head.header_hash == approval.plan.parent;
-        if (saved.is_none() && !at_parent)
-            || (withdraw.is_some() && (!at_parent || withdraw != Some(digest)))
-        {
-            return Err("G0 import or withdrawal requires the exact approved H-1 parent".into());
-        }
-        if at_parent && withdraw.is_none() {
-            use rta_core::chain_kernel::{derive_account_id, CosePasskeyAlg};
-            for vk in validators {
-                let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, vk, 0);
-                if approval
-                    .plan
-                    .mapping
-                    .accounts
-                    .get(&id)
-                    .is_none_or(|s| s.l1_self == 0)
-                {
-                    return Err("G0 plan missing validator L1 bond".into());
-                }
-            }
-        }
-        let plan = if withdraw.is_some() {
-            None
-        } else {
-            Some(&approval.plan)
-        };
-        let (restored, fast) = self
-            .restore_with_plan_paged(chain, plan, cache_budget_bytes, strict_audit, panic_on_miss)
-            .await?;
-        if at_parent && withdraw.is_none() {
-            let mapping = &approval.plan.mapping;
-            for (&id, reg) in &chain.l2_signers {
-                if reg.active
-                    && mapping
-                        .accounts
-                        .get(&id)
-                        .is_none_or(|s| s.l2_self < rta_core::chain_kernel::MIN_L2_SIGNER_BOND_UQTN)
-                {
-                    return Err("G0 plan missing active signer L2 bond".into());
-                }
-            }
-        }
-        if saved.is_none() || withdraw.is_some() {
-            let meta = self.head_meta.as_mut().ok_or("missing G0 metadata")?;
-            if withdraw.is_some() {
-                meta.remove(&key);
-            } else {
-                meta.put(key, bytes.to_vec());
-            }
-            self.head_dirty = true;
-            self.flush_head().await?;
-        }
-        Ok((restored, fast))
-    }
-
     /// Restores `Chain` in QMDB-backed paged mode (`Task 5.2`) with resident `app_rows` and
     /// `stake_rows` kept at `0` rows and hot memory bounded by `cache_budget_bytes`.
     ///
@@ -1514,25 +1249,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     pub async fn restore_chain_paged(
         &mut self,
         chain: &mut Chain,
-        cache_budget_bytes: usize,
-        strict_audit: bool,
-        panic_on_miss: bool,
-    ) -> Result<(Option<CommitAnchor>, bool), String> {
-        if self
-            .try_head_meta_ref()?
-            .get(&U64::new(META_PREFIX_G0, 0))
-            .is_some()
-        {
-            return Err("validator keys required to restore a G0 approval".into());
-        }
-        self.restore_with_plan_paged(chain, None, cache_budget_bytes, strict_audit, panic_on_miss)
-            .await
-    }
-
-    async fn restore_with_plan_paged(
-        &mut self,
-        chain: &mut Chain,
-        plan: Option<&rta_core::stake::StakeCutover>,
         cache_budget_bytes: usize,
         strict_audit: bool,
         panic_on_miss: bool,
@@ -1547,52 +1263,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if anchor.height == 0 && self.try_db_ref()?.is_empty() {
             return Ok((None, false));
         }
-        let mut static_anchor = self
+        let static_anchor = self
             .genesis_static_anchor()?
             .ok_or("corrupt store: CommitAnchor exists without GenesisStaticAnchor in HeadMeta")?;
-        if let Some(plan) = plan {
-            if static_anchor.g0_cutover.is_some() {
-                return Err("G0 already pinned in genesis".into());
-            }
-            static_anchor.g0_cutover = Some(Box::new(plan.clone()));
-        }
-
-        if static_anchor
-            .g0_cutover
-            .as_ref()
-            .is_some_and(|cutover| anchor.height < cutover.height)
-        {
-            let restored = self.restore_with_plan(chain, plan).await?;
-            let built_idx = Self::build_paged_core_index_from_full_chain(
-                chain,
-                anchor.height,
-                anchor.state_root,
-            )?;
-            let frame = PagedIndexJournalFrame::Snapshot {
-                snapshot: built_idx.clone(),
-            };
-            let frame_bytes = cbor2::to_canonical_vec(&frame)
-                .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
-            let journal = self.take_paged_index_journal()?;
-            let (journal, snap_pos) = journal.append(&frame_bytes).await.map_err(|e| {
-                self.poisoned = true;
-                format!("PagedIndex pre-G0 snapshot append failed: {e}")
-            })?;
-            let (journal, _) = journal.prune(snap_pos).await.map_err(|e| {
-                self.poisoned = true;
-                format!("PagedIndex pre-G0 snapshot prune failed: {e}")
-            })?;
-            self.paged_index_journal = Some(journal);
-            self.paged_index_dirty = true;
-            let mut meta = self.take_head_meta()?;
-            meta.put(meta_paged_index_key(), snap_pos.to_be_bytes().to_vec());
-            self.head_meta = Some(meta);
-            self.head_dirty = true;
-            self.flush_head().await?;
-            self.paged_core_index = Some(built_idx);
-            chain.enable_paged_row_cache(cache_budget_bytes, strict_audit, panic_on_miss);
-            return Ok((restored, false));
-        }
 
         let start_hint = self
             .try_head_meta_ref()?

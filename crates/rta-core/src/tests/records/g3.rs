@@ -449,7 +449,7 @@ fn records_g3_capacity_rejects_overbooking_and_times_out_late_archive() {
 fn records_g3_sealed_proxy_freezes_unopened_edges_in_both_orders() {
     let (mut c, u) = g2::boot_profile(false, true);
     let (v, d) = (&u[1], &u[2]);
-    let del = g0::tx(&c, d, nonce(&c, d), g0::delegate(v.0, 10 * MICRO_QTN));
+    let del = g0::tx(&c, d, nonce(&c, d), g0::delegate(v.0, 10 * MICRO_RTA));
     step(&mut c, vec![del]).unwrap();
     let mature = c.last_block_timestamp_ms + 9 * DAY_MS;
     at(&mut c, mature, vec![]).unwrap();
@@ -470,7 +470,7 @@ fn records_g3_sealed_proxy_freezes_unopened_edges_in_both_orders() {
         let vshow = tx(&restarted, &u[3], &t, reveal(&p, val), &[]);
         step(&mut restarted, vec![vshow]).unwrap();
         let count = pending(&cold(&restarted), &t, 1).tally;
-        assert_eq!(count.yes, 20 * MICRO_QTN);
+        assert_eq!(count.yes, 20 * MICRO_RTA);
         assert_eq!(count.no, 0);
         assert_eq!(count.turnout().unwrap(), count.yes);
         assert_eq!(count.quorum_denominator, p.tally.quorum_denominator);
@@ -590,7 +590,7 @@ fn records_g3_system_upgrade_freezes_both_chambers_and_rejects_class_one() {
         step(&mut c, vec![sign]).unwrap();
     }
     let opened = pending(&cold(&c), &t, 1);
-    assert_eq!(opened.tally.yes, 120 * MICRO_QTN);
+    assert_eq!(opened.tally.yes, 120 * MICRO_RTA);
     assert_eq!(opened.control.unwrap().yes, 2);
     service(&mut c, p.deadline_ms);
     let end = tx(&c, &u[0], &t, execute(&p), &[]);
@@ -1252,7 +1252,7 @@ fn records_phase1_security_and_governance_invariants() {
         let mut zc = cold(&c);
         let broke = &u[7];
         let drained = {
-            let mut acct = zc.accounts.get_mut(&broke.0).unwrap();
+            let acct = zc.accounts.get_mut(&broke.0).unwrap();
             let d = acct.minted_gas + acct.received_gas;
             acct.minted_gas = 0;
             acct.received_gas = 0;
@@ -1491,7 +1491,7 @@ fn records_phase5_strict_prefetch_covers_all_tx_families_with_zero_misses() {
         c.accounts[&u[5].0].tx_nonce + 1,
         SystemPrimitivePayload::DelegateStake {
             validator_account: u[0].0,
-            amount_uqtn: 5_000_000,
+            amount_urta: 5_000_000,
         },
     );
     step_strict_prefetch(&mut c, t2 + 2_000, vec![set_m1, submit_prop, deleg]);

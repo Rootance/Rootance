@@ -1,4 +1,4 @@
-//! Single-Slot Threshold `ML-DSA-65` Response Shares & FIPS 204 Release Gate (`QTN-REFACTOR-TSS-V3`).
+//! Single-Slot Threshold `ML-DSA-65` Response Shares & FIPS 204 Release Gate (`RTA-REFACTOR-TSS-V3`).
 //!
 //! In-process multi-slot plaintext aggregators, ring-Pedersen blinders, and heuristic `90%`
 //! `HighBits` agreement thresholds have been physically removed.

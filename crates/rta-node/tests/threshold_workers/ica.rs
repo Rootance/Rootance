@@ -98,7 +98,12 @@ pub(super) fn install(
         );
         let k = Key::from_seed_bytes(*data.auth_sk_seed);
         let a = account(chain, &k);
-        chain.accounts.get_mut(&a).unwrap().is_l2_signer = true;
+        chain
+            .move_genesis_l1_bond_to_l2_signer(
+                a,
+                rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA,
+            )
+            .unwrap();
         let peer = Peer {
             auth: Pk::new(*k.raw_pk_bytes()),
             transport: data.kem_ek.clone(),

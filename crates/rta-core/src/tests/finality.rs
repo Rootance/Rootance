@@ -21,10 +21,10 @@ fn test_fast_plane_43_of_64_128bit_pq_ntt_and_tamper_resistance() {
         let serial = vec![0x40, 0, 0, 0, 0, 0, 0, height as u8];
         let smt_key = crate::mtc_plants::leaf_or_mtc_cert_smt_key(
             &issuer_ski,
-            crate::mtc_plants::QTN_DEFAULT_PEN,
+            crate::mtc_plants::RTA_DEFAULT_PEN,
             &serial,
         );
-        let uri = format!("did:qtn:agent-{}", height);
+        let uri = format!("did:rta:agent-{}", height);
         let spki_hash = [height as u8; 32];
         let expires = height + DEFAULT_LEAF_VALIDITY_BLOCKS;
         let rec = CtCertRecord {

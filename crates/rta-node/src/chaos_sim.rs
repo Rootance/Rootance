@@ -2,7 +2,7 @@
 //!
 //! Runs inside `commonware_runtime::deterministic::Runner::seeded(seed)` to guarantee single-seed
 //! reproducibility (`Auditor::state()` byte-identical across runs) while injecting realistic
-//! multi-host Byzantine & network faults across QTN's full target validator and signer topologies:
+//! multi-host Byzantine & network faults across RTA's full target validator and signer topologies:
 //! - **64 L1 Validators** (`MlDsa65SimplexScheme`, `N3f1` quorum `43-of-64`, `f = 21`):
 //!   - Wave 1 (**1/3 Crash + Real Simplex Equivocation**): `20` validators crashed offline + `1`
 //!     active Byzantine validator (`idx 0`) broadcasting conflicting double-signed `ML-DSA-65`
@@ -65,7 +65,7 @@ use rta_core::{
     account_id::AccountId,
     chain_kernel::{
         derive_account_id, sign_passkey_tx, sign_passkey_tx_deterministic, CosePasskeyAlg,
-        PasskeyCredential, SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_QTN,
+        PasskeyCredential, SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_RTA,
     },
     committee::{
         mldsa_share_to_u64, CommitteeEpochState, L2SignerRegistration, SigningFraudEvidence,
@@ -105,8 +105,8 @@ pub struct ChaosSimulationReport {
     pub final_height: u64,
     pub final_block_header_hash: [u8; 32],
     pub final_v7_state_root: [u8; 32],
-    pub equivocator_slashed_uqtn: u64,
-    pub pairwise_forger_slashed_uqtn: u64,
+    pub equivocator_slashed_urta: u64,
+    pub pairwise_forger_slashed_urta: u64,
     pub dispute_exonerated_count: usize,
     pub cold_restarted_validator_height: u64,
     pub cold_restarted_mmr_proof_verified: bool,
@@ -188,11 +188,11 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
     const N_L1: usize = 64;
     const N_L2: usize = 13;
     const THRESHOLD_L2: usize = 9;
-    const INITIAL_BOND: u64 = 1_000 * MICRO_QTN;
+    const INITIAL_BOND: u64 = 1_000 * MICRO_RTA;
 
     let l1_sks: Vec<MlDsa65PrivateKey> = (0..N_L1)
         .map(|i| {
-            MlDsa65PrivateKey::from_seed_bytes(seed_bytes(b"QTN-CHAOS-L1|", seed, i as u64))
+            MlDsa65PrivateKey::from_seed_bytes(seed_bytes(b"RTA-CHAOS-L1|", seed, i as u64))
         })
         .collect();
     let l1_pks: Vec<MlDsa65PublicKey> = l1_sks.iter().map(|s| s.public_key()).collect();
@@ -209,7 +209,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
 
     let mut l2_rng = ChaCha20Rng::seed_from_u64(seed ^ 0x4C32_0013);
     let (ica_tr, ica_reps) =
-        run_distributed_keygen("qtn-chaos-ica-9of13", THRESHOLD_L2, N_L2, &mut l2_rng);
+        run_distributed_keygen("rta-chaos-ica-9of13", THRESHOLD_L2, N_L2, &mut l2_rng);
     let ica_tr = Box::new(ica_tr);
 
     let mut l2_sks: Vec<MlDsa65PrivateKey> = Vec::with_capacity(N_L2);
@@ -220,15 +220,15 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
     let mut l2_nonces: Vec<u64> = vec![1; N_L2];
     for i in 0..N_L2 {
         let sk = MlDsa65PrivateKey::from_seed_bytes(seed_bytes(
-            b"QTN-CHAOS-L2|",
+            b"RTA-CHAOS-L2|",
             seed,
             (i + 1) as u64,
         ));
         let fips_sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk.raw_sk_bytes()).unwrap();
         let pk = sk.public_key();
         let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
-        let kem_d = seed_bytes(b"QTN-CHAOS-KEM-D|", seed, (i + 1) as u64);
-        let kem_z = seed_bytes(b"QTN-CHAOS-KEM-Z|", seed, (i + 1) as u64);
+        let kem_d = seed_bytes(b"RTA-CHAOS-KEM-D|", seed, (i + 1) as u64);
+        let kem_z = seed_bytes(b"RTA-CHAOS-KEM-Z|", seed, (i + 1) as u64);
         let (ek, _dk) = ml_kem_768::KG::keygen_from_seed(kem_d, kem_z);
         l2_sks.push(sk);
         l2_fips_sks.push(fips_sk);
@@ -251,8 +251,8 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
         genesis_chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: INITIAL_BOND,
-                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_bond_urta: INITIAL_BOND,
+                add_liquid_urta: 100 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: format!("val-{i}"),
@@ -276,8 +276,8 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
         genesis_chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: INITIAL_BOND,
-                add_liquid_uqtn: 100 * MICRO_QTN,
+                add_bond_urta: INITIAL_BOND,
+                add_liquid_urta: 100 * MICRO_RTA,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: format!("l2-{node_id}"),
@@ -289,7 +289,9 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
             })
             .unwrap();
         genesis_chain.accounts.get_mut(&acct).unwrap().minted_gas = 200;
-        genesis_chain.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        genesis_chain
+            .move_genesis_l1_bond_to_l2_signer(acct, INITIAL_BOND)
+            .unwrap();
         genesis_chain.total_gas_supply += 200;
         genesis_chain.l2_signers.insert(
             acct,
@@ -303,7 +305,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
                 key_lock_until_height: 0,
             },
         );
-        let salt = seed_bytes(b"QTN-CHAOS-SALT|", seed, node_id as u64);
+        let salt = seed_bytes(b"RTA-CHAOS-SALT|", seed, node_id as u64);
         let coeffs = mldsa_share_to_u64(&ica_reps[&node_id].s1_share);
         let comm = compute_share_commitment(
             ThresholdKeySlot::Ica.tag_byte(),
@@ -404,7 +406,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
 
     let disp_bundle_id = 42u64;
     let qset_9: Vec<NodeId> = (1..=9).collect();
-    let tbs = b"qtn-chaos-64l1-13l2-tbs-cert";
+    let tbs = b"rta-chaos-64l1-13l2-tbs-cert";
     let (pub_b, nonces_map) =
         rta_mpc::ProfileP2NoncePreprocessor::new(ThresholdKeySlot::Ica.tag_byte()).generate_bundle(
             disp_bundle_id,
@@ -416,7 +418,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
     let mut nonce_salts: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
     let mut nonce_comms: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
     for &id in &qset_9 {
-        let ns = seed_bytes(b"QTN-CHAOS-NSALT|", seed, id as u64);
+        let ns = seed_bytes(b"RTA-CHAOS-NSALT|", seed, id as u64);
         let y_u64 = mldsa_share_to_u64(&nonces_map[&id].y_shares[0]);
         let nc = compute_nonce_commitment(
             ThresholdKeySlot::Ica.tag_byte(),
@@ -561,7 +563,7 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
             share_salt: &share_salts[&1],
             nonce_coeffs: &y1_u64,
             nonce_salt: &nonce_salts[&1],
-            quot_salt: &seed_bytes(b"QTN-CHAOS-QSALT|", seed, 1),
+            quot_salt: &seed_bytes(b"RTA-CHAOS-QSALT|", seed, 1),
         },
     )
     .unwrap();
@@ -614,7 +616,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
     const QUORUM_L1: usize = 43;
     const N_L2: usize = 13;
     const THRESHOLD_L2: usize = 9;
-    const INITIAL_BOND: u64 = 1_000 * MICRO_QTN;
+    const INITIAL_BOND: u64 = 1_000 * MICRO_RTA;
 
     let fixtures = Box::new(fixtures.clone());
     let runner = deterministic::Runner::seeded(seed);
@@ -747,7 +749,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             let bf_h = spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
             let eng_h = start_simplex_engine(
                 vctx.child("engine"),
-                format!("qtn-chaos-val-{i}"),
+                format!("rta-chaos-val-{i}"),
                 scheme,
                 oracle.control(l1_pks[i].clone()),
                 automaton.clone(),
@@ -846,7 +848,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
             start_simplex_engine(
                 vctx.child("engine"),
-                format!("qtn-chaos-val-{r}"),
+                format!("rta-chaos-val-{r}"),
                 scheme,
                 oracle.control(l1_pks[r].clone()),
                 automaton.clone(),
@@ -892,12 +894,12 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
                 .accounts
                 .iter()
                 .find(|a| a.account_id == l1_acct_vec[0])
-                .is_some_and(|a| a.locked_bond_uqtn == INITIAL_BOND / 2);
+                .is_some_and(|a| a.validator_bond() == INITIAL_BOND / 2);
             let l2_12_slashed = snap
                 .accounts
                 .iter()
                 .find(|a| a.account_id == l2_accts[11])
-                .is_some_and(|a| a.locked_bond_uqtn == INITIAL_BOND / 2);
+                .is_some_and(|a| a.signer_bond() == INITIAL_BOND / 2);
             let disp_exonerated = snap
                 .committee_epochs
                 .iter()
@@ -1012,7 +1014,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
                 .accounts
                 .iter()
                 .find(|a| a.account_id == acct)
-                .map(|a| a.locked_bond_uqtn)
+                .map(|a| a.validator_bond() + a.signer_bond())
                 .unwrap_or(0)
         };
 
@@ -1072,7 +1074,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
         assert!(anchor.height >= heal_target as u64);
         assert_eq!(restored_chain.height, anchor.height);
         assert_eq!(
-            restored_chain.accounts[&l1_acct_vec[0]].locked_bond_uqtn,
+            restored_chain.accounts[&l1_acct_vec[0]].validator_bond(),
             INITIAL_BOND / 2
         );
 
@@ -1109,8 +1111,8 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             final_height: final_entry.height,
             final_block_header_hash: final_entry.ledger_block.header_hash(),
             final_v7_state_root: final_entry.ledger_block.block_state_root,
-            equivocator_slashed_uqtn: INITIAL_BOND - val0_bond,
-            pairwise_forger_slashed_uqtn: INITIAL_BOND - l2_12_bond,
+            equivocator_slashed_urta: INITIAL_BOND - val0_bond,
+            pairwise_forger_slashed_urta: INITIAL_BOND - l2_12_bond,
             dispute_exonerated_count,
             cold_restarted_validator_height: anchor.height,
             cold_restarted_mmr_proof_verified: mmb_ok,

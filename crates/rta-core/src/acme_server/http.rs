@@ -437,7 +437,7 @@ pub(super) fn write_http_response(
 
 #[test]
 fn client_that_never_reads_cannot_stall_other_requests() {
-    let (addr, _shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (addr, _shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let mut idle = TcpStream::connect(addr).unwrap();
     let request = "GET /pki/mtc/tree-head HTTP/1.1\r\nHost: x\r\n\r\n";
     idle.write_all(request.repeat(MAX_HTTP_KEEP_ALIVE_REQS).as_bytes())

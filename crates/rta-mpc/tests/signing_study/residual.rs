@@ -73,7 +73,7 @@ enum Gate {
 
 fn cipher(a: Label, b: Label) -> ChaCha20Poly1305 {
     let mut h = Sha3_256::new();
-    h.update(b"QTN signing test only / row");
+    h.update(b"RTA signing test only / row");
     h.update(a.to_be_bytes());
     h.update(b.to_be_bytes());
     let key = Zeroizing::new(<[u8; 32]>::from(h.finalize()));

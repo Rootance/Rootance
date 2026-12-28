@@ -119,12 +119,12 @@ fn test_passkey_quantum_ratchet_blocks_all_classical_ops_and_tx_tampering() {
             },
             0,
             false,
-            ACCOUNT_STAKE_BOND_UQTN,
-            5 * MICRO_QTN + 10 * INITIAL_GAS_MINT_RATE_UQTN,
+            ACCOUNT_STAKE_BOND_URTA,
+            5 * MICRO_RTA + 10 * INITIAL_GAS_MINT_RATE_URTA,
         )
         .unwrap();
     chain
-        .mint_gas_by_burning_qtn(alice_acct, alice_acct, 10, 10 * INITIAL_GAS_MINT_RATE_UQTN)
+        .mint_gas_by_burning_rta(alice_acct, alice_acct, 10, 10 * INITIAL_GAS_MINT_RATE_URTA)
         .unwrap();
     chain
         .register_derived_account(
@@ -137,7 +137,7 @@ fn test_passkey_quantum_ratchet_blocks_all_classical_ops_and_tx_tampering() {
             },
             0,
             true,
-            ACCOUNT_STAKE_BOND_UQTN,
+            ACCOUNT_STAKE_BOND_URTA,
             0,
         )
         .unwrap();
@@ -197,14 +197,14 @@ fn test_passkey_quantum_ratchet_blocks_all_classical_ops_and_tx_tampering() {
     assert_eq!(chain.accounts[&alice_acct].received_gas, 0);
     assert!(chain.accounts[&alice_acct].pq_lock);
 
-    // 3. Regression: once `pq_lock = true`, classical ES256 MUST ALSO be blocked from TransferQtn!
+    // 3. Regression: once `pq_lock = true`, classical ES256 MUST ALSO be blocked from TransferRta!
     let tx_steal = sign_passkey_tx(
         alice_acct,
         "iphone-es256",
         2,
-        SystemPrimitivePayload::TransferQtn {
+        SystemPrimitivePayload::TransferRta {
             to: bob_acct,
-            amount_uqtn: 5 * MICRO_QTN,
+            amount_urta: 5 * MICRO_RTA,
         },
         None,
         Some(&alice_p256_sk),
@@ -213,20 +213,20 @@ fn test_passkey_quantum_ratchet_blocks_all_classical_ops_and_tx_tampering() {
         .produce_and_finalize_block(val_acct, vec![tx_steal])
         .unwrap_err();
     assert!(err.contains("QUANTUM_RATCHET_REJECTED"));
-    assert_eq!(chain.accounts[&alice_acct].liquid_uqtn, 5 * MICRO_QTN);
+    assert_eq!(chain.accounts[&alice_acct].liquid_urta, 5 * MICRO_RTA);
 
     // 4. Legitimate COSE -49 ML-DSA-65 transfer succeeds
     let tx_ok = sign_passkey_tx(
         alice_acct,
         "yubikey-cose49",
         2,
-        SystemPrimitivePayload::TransferQtn {
+        SystemPrimitivePayload::TransferRta {
             to: bob_acct,
-            amount_uqtn: 1 * MICRO_QTN,
+            amount_urta: 1 * MICRO_RTA,
         },
         Some(&pq_sk),
         None,
     );
     assert!(chain.produce_and_finalize_block(val_acct, vec![tx_ok]).is_ok());
-    assert_eq!(chain.accounts[&bob_acct].liquid_uqtn, 1 * MICRO_QTN);
+    assert_eq!(chain.accounts[&bob_acct].liquid_urta, 1 * MICRO_RTA);
 }

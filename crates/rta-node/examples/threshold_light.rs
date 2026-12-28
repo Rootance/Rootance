@@ -51,7 +51,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const CHAIN: &str = "qtn-acceptance-only-21";
+const CHAIN: &str = "rta-acceptance-only-21";
 type Check<T = ()> = Result<T, String>;
 
 // The small Profile P2 reference group still produces full ML-DSA-65 keys
@@ -174,7 +174,7 @@ fn derive_key() -> Check {
     let wallet = MlDsa65PrivateKey::from_seed_bytes(os_seeded_rng().random());
     let scope = &rta_core::chain_kernel::compute_kernel_tkd_scope("dmsg-vault");
     let identity = &format!("{}:light", ledger::account(&wallet));
-    let message = b"qtn-light-21";
+    let message = b"rta-light-21";
     let ct = pq_tkd_encrypt(&old, scope, identity, message, &mut rng);
     ct.validate_structure(scope, identity)?;
     assert!(ct.validate_structure(scope, "unrelated").is_err());
@@ -272,7 +272,7 @@ impl Drop for Scratch {
 }
 fn recovery() -> Check {
     let path = std::env::temp_dir().join(format!(
-        "qtn-light-{:032x}",
+        "rta-light-{:032x}",
         os_seeded_rng().random::<u128>()
     ));
     let mut builder = std::fs::DirBuilder::new();
@@ -618,6 +618,6 @@ fn main() -> Check {
         }
         _ => return Err("unknown acceptance case".into()),
     }?;
-    println!("QTN-LIGHT-PASS {case}");
+    println!("RTA-LIGHT-PASS {case}");
     Ok(())
 }

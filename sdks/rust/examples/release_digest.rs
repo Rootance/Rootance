@@ -5,10 +5,10 @@ use fips204::{
     traits::{KeyGen, SerDes},
 };
 use rta_core::{
-    acme_server::start_cached_test_qtn_acme_cluster,
+    acme_server::start_cached_test_rta_acme_cluster,
     chain_kernel::{
         derive_account_id, sign_account_registration_pop, sign_passkey_tx_for_chain, AccountId,
-        CosePasskeyAlg, FaucetAccountOpening, PasskeyCredential, SystemPrimitivePayload, MICRO_QTN,
+        CosePasskeyAlg, FaucetAccountOpening, PasskeyCredential, SystemPrimitivePayload, MICRO_RTA,
     },
     clock::ChainClock,
     light_client::SimplexVerifierTrust,
@@ -114,7 +114,7 @@ fn main() -> Result<(), String> {
     let (pk, sk) = ml_dsa_65::KG::try_keygen()?;
     let pk = pk.into_bytes();
     let owner = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk, 0);
-    let (addr, state) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (addr, state) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (chain_id, pin, start) = {
         let mut state = state.lock().unwrap();
         // Only the disposable simulator uses this bootstrap path.
@@ -145,8 +145,8 @@ fn main() -> Result<(), String> {
                 pq_lock: true,
                 pop_cose_sign1: pop.into(),
             }),
-            add_bond_uqtn: 20 * MICRO_QTN,
-            add_liquid_uqtn: 0,
+            add_bond_urta: 20 * MICRO_RTA,
+            add_liquid_urta: 0,
             add_gas: 100,
         })?;
         chain.produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])?;

@@ -84,7 +84,7 @@ fn settle_mtc_block(
         let serial_u64 = encode_mtc_serial(log_no, index)?;
         let serial_be = serial_u64.to_be_bytes().to_vec();
         let smt_key = cert_smt_key(
-            &mtc_issuer_ski_20(&item.mtc_track.ca_id(QTN_DEFAULT_PEN)),
+            &mtc_issuer_ski_20(&item.mtc_track.ca_id(RTA_DEFAULT_PEN)),
             &serial_be,
         );
         for uri in &item.final_uri_sans {
@@ -210,7 +210,7 @@ fn settle_mtc_items(
 
 #[test]
 fn unfunded_order_fails_alone_in_a_shared_block() {
-    let (_, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (_, shared) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let mut st = shared.lock().unwrap();
     let now = unix_now_secs();
     let track = MtcCaTrack::TrackAPublicWebPki;
@@ -243,7 +243,7 @@ fn unfunded_order_fails_alone_in_a_shared_block() {
             let nb_unix = now - 60;
             let na_unix = nb_unix + 7 * 86_400 - 1;
             let tbs = TbsCertLogEntryParams {
-                issuer_ca_id: track.ca_id(QTN_DEFAULT_PEN),
+                issuer_ca_id: track.ca_id(RTA_DEFAULT_PEN),
                 track,
                 not_before_unix: nb_unix,
                 not_after_unix: na_unix,
@@ -503,8 +503,8 @@ pub(in crate::acme_server) fn finalize(
         match done {
             Ok((ord_clone, fee_json)) => {
                 let mut resp = format_order_json(&st.base_url, &ord_clone);
-                resp["qtnFeeReceipt"] = fee_json;
-                resp["qtnMtcWindowId"] = json!(st.mtc_window_id);
+                resp["rtaFeeReceipt"] = fee_json;
+                resp["rtaMtcWindowId"] = json!(st.mtc_window_id);
                 let nonce = st.issue_nonce();
                 let loc = format!("{}/acme/order/{}", st.base_url, order_id);
                 write_http_response(
@@ -930,7 +930,7 @@ pub(in crate::acme_server) fn finalize(
         drop(st);
         let encoded_entry_res = (|| -> Result<(Vec<u8>, Vec<u8>), (u16, String)> {
             let tbs_entry = (TbsCertLogEntryParams {
-                issuer_ca_id: mtc_track.ca_id(QTN_DEFAULT_PEN),
+                issuer_ca_id: mtc_track.ca_id(RTA_DEFAULT_PEN),
                 track: mtc_track,
                 not_before_unix: nb_unix,
                 not_after_unix: na_unix,
@@ -1040,8 +1040,8 @@ pub(in crate::acme_server) fn finalize(
         match done {
             Ok((ord_clone, fee_json)) => {
                 let mut resp = format_order_json(&st.base_url, &ord_clone);
-                resp["qtnFeeReceipt"] = fee_json;
-                resp["qtnMtcWindowId"] = json!(st.mtc_window_id);
+                resp["rtaFeeReceipt"] = fee_json;
+                resp["rtaMtcWindowId"] = json!(st.mtc_window_id);
                 let nonce = st.issue_nonce();
                 let loc = format!("{}/acme/order/{}", st.base_url, order_id);
                 write_http_response(
@@ -1283,8 +1283,8 @@ pub(in crate::acme_server) fn finalize(
     st.persist_snapshot();
 
     let mut resp = format_order_json(&st.base_url, &ord_clone);
-    resp["qtnFeeReceipt"] = serde_json::to_value(&fee_rcpt).unwrap();
-    resp["qtnMtcWindowId"] = json!(st.mtc_window_id);
+    resp["rtaFeeReceipt"] = serde_json::to_value(&fee_rcpt).unwrap();
+    resp["rtaMtcWindowId"] = json!(st.mtc_window_id);
     let nonce = st.issue_nonce();
     let loc = format!("{}/acme/order/{}", st.base_url, order_id);
     write_http_response(

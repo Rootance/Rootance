@@ -1,5 +1,5 @@
 //! Signed execution, sequential overlays, escrow, cold restore and pruned replay.
-use super::g0::{at, cold, delegate, enable, mapped, setup, switch, tx, withdraw};
+use super::g0::{at, cold, delegate, setup, switch, tx, withdraw};
 use super::*;
 use crate::stake::{StakeObject, DAY_MS};
 use std::collections::BTreeMap;
@@ -25,7 +25,7 @@ pub(super) fn config(owner: &User) -> GovernanceModuleConfig {
         },
         permissions_mask: GOV_SIGNAL,
         allowed_target_collections: vec![],
-        max_spend_per_proposal_uqtn: 0,
+        max_spend_per_proposal_urta: 0,
         proposer_guard: VerifyGuard::owner(owner.0),
         security_veto_guard: Some(VerifyGuard::owner(owner.0)),
         quorum_bps: 4000,
@@ -428,24 +428,23 @@ fn records_g1_native_proxy_order_cap_redelegate_and_historical_penalty() {
     let (v, d, w) = (&u[0], &u[1], &u[2]);
     let mut cfg = config(v);
     cfg.weight_source = VoteWeightSource::NativeL1MatureStake;
-    invalid(&mut c, v, 0, install(cfg.clone()));
-    let old = tx(&c, d, 1, delegate(v.0, 100 * MICRO_QTN));
+    let old = tx(&c, d, 1, delegate(v.0, 100 * MICRO_RTA));
     step(&mut c, vec![old]).unwrap();
-    let mapping = mapped(&c);
-    enable(&mut c, mapping);
+    let mature_ts = c.last_block_timestamp_ms + 8 * DAY_MS;
+    at(&mut c, mature_ts, vec![]).unwrap();
     let mut peer = cold(&c);
     let start = vec![
         gov(&c, v, v, 1, 0, install(cfg)),
         gov(&c, v, v, 2, 1, propose(1, signal())),
-        tx(&c, d, 2, withdraw(v.0, 30 * MICRO_QTN)),
+        tx(&c, d, 2, withdraw(v.0, 30 * MICRO_RTA)),
         gov(&c, v, v, 3, 1, propose(2, signal())),
     ];
     replay(&mut c, &mut peer, start);
     let p = proposal(&c, v, 1);
     let p2 = proposal(&c, v, 2);
-    assert_eq!(p.tally.quorum_denominator, 260 * MICRO_QTN);
-    assert_eq!(p.tally.proxy_cap(), 39 * MICRO_QTN);
-    assert_eq!(p2.tally.quorum_denominator, 230 * MICRO_QTN);
+    assert_eq!(p.tally.quorum_denominator, 260 * MICRO_RTA);
+    assert_eq!(p.tally.proxy_cap(), 39 * MICRO_RTA);
+    assert_eq!(p2.tally.quorum_denominator, 230 * MICRO_RTA);
     let edge = StakeObject::Edge {
         owner: d.0,
         validator: v.0,
@@ -454,15 +453,15 @@ fn records_g1_native_proxy_order_cap_redelegate_and_historical_penalty() {
         c.stake_at(p.observation().unwrap().id, edge)
             .unwrap()
             .mature,
-        100 * MICRO_QTN
+        100 * MICRO_RTA
     );
     assert_eq!(
         c.stake_at(p2.observation().unwrap().id, edge)
             .unwrap()
             .mature,
-        70 * MICRO_QTN
+        70 * MICRO_RTA
     );
-    let shift = tx(&c, d, 3, switch(v.0, w.0, 70 * MICRO_QTN));
+    let shift = tx(&c, d, 3, switch(v.0, w.0, 70 * MICRO_RTA));
     replay(&mut c, &mut peer, vec![shift]);
     check(&c);
     let before = proposal(&c, v, 1);
@@ -499,13 +498,13 @@ fn records_g1_native_proxy_order_cap_redelegate_and_historical_penalty() {
         cast(VoteRole::Delegator { validator: v.0 }, Yes),
     );
     replay(&mut c, &mut peer, vec![proxy.clone()]);
-    assert_eq!(proposal(&c, v, 1).tally.yes, 39 * MICRO_QTN);
+    assert_eq!(proposal(&c, v, 1).tally.yes, 39 * MICRO_RTA);
     replay(&mut c, &mut peer, vec![delegated.clone()]);
     step(&mut reverse, vec![delegated, proxy]).unwrap();
     assert!(step(&mut c, vec![duplicate]).is_err());
     let tally = proposal(&c, v, 1).tally;
     assert_eq!(tally, proposal(&reverse, v, 1).tally);
-    assert_eq!((tally.yes, tally.no), (20 * MICRO_QTN, 100 * MICRO_QTN));
+    assert_eq!((tally.yes, tally.no), (20 * MICRO_RTA, 100 * MICRO_RTA));
     check(&c);
     check(&reverse);
     // Only the module's proxy accumulator may advance past sequence 1.
@@ -533,11 +532,11 @@ fn records_g1_native_proxy_order_cap_redelegate_and_historical_penalty() {
         .unwrap();
     c.apply_system_op(SystemOp::SlashValidator {
         account: v.0,
-        slash_uqtn: 3 * MICRO_QTN,
+        slash_urta: 3 * MICRO_RTA,
     })
     .unwrap();
-    assert_eq!(c.accounts[&v.0].validator_bond(), 17 * MICRO_QTN);
-    assert_eq!(old.mature, 20 * MICRO_QTN);
+    assert_eq!(c.accounts[&v.0].validator_bond(), 17 * MICRO_RTA);
+    assert_eq!(old.mature, 20 * MICRO_RTA);
     assert_eq!(
         old,
         c.stake_at(
@@ -668,7 +667,7 @@ fn records_g1_immutable_scope_timelock_and_treasury_replay() {
     let (a, b) = (&u[0], &u[1]);
     let mut cfg = config(a);
     cfg.permissions_mask |= GOV_SPEND;
-    cfg.max_spend_per_proposal_uqtn = 50;
+    cfg.max_spend_per_proposal_urta = 50;
     cfg.timelock_delay_ms = 2 * DAY_MS - 1;
     invalid(&mut c, a, 0, install(cfg.clone()));
     cfg.timelock_delay_ms += 1;
@@ -680,7 +679,7 @@ fn records_g1_immutable_scope_timelock_and_treasury_replay() {
         let mut changed = cfg.clone();
         match i {
             0 => changed.permissions_mask |= GOV_RECORDS,
-            1 => changed.max_spend_per_proposal_uqtn += 1,
+            1 => changed.max_spend_per_proposal_urta += 1,
             2 => changed.timelock_delay_ms -= 1,
             _ => changed
                 .allowed_target_collections
@@ -688,9 +687,9 @@ fn records_g1_immutable_scope_timelock_and_treasury_replay() {
         }
         invalid(&mut c, a, 1, propose(1, amend(changed)));
     }
-    let spend = |amount_uqtn| Act::AccountTreasurySpend {
+    let spend = |amount_urta| Act::AccountTreasurySpend {
         recipient: b.0,
-        amount_uqtn,
+        amount_urta,
         memo_digest: [7; 32].into(),
     };
     invalid(&mut c, a, 1, propose(1, spend(51)));
@@ -698,7 +697,7 @@ fn records_g1_immutable_scope_timelock_and_treasury_replay() {
     send(&mut c, a, 1, propose(1, spend(50))).unwrap();
     invalid(&mut c, a, 1, propose(2, amend(cfg.clone())));
     send(&mut c, a, 1, vote(p, Yes)).unwrap();
-    let before = c.accounts[&b.0].liquid_uqtn;
+    let before = c.accounts[&b.0].liquid_urta;
     let item = proposal(&c, a, 1);
     let close1 = gov(&c, a, b, 1, 1, close(p));
     at(&mut c, item.deadline_ms, vec![close1]).unwrap();
@@ -723,7 +722,7 @@ fn records_g1_immutable_scope_timelock_and_treasury_replay() {
     )
     .unwrap();
     assert_eq!(peer.v8_state_root(), c.v8_state_root());
-    assert_eq!(c.accounts[&b.0].liquid_uqtn, before + 50);
+    assert_eq!(c.accounts[&b.0].liquid_urta, before + 50);
     invalid(&mut c, a, 1, close(p));
     cfg.permissions_mask = GOV_SIGNAL;
     let amend = amend(cfg);
@@ -747,8 +746,6 @@ fn records_g1_immutable_scope_timelock_and_treasury_replay() {
 fn records_g1_filtered_ordinal_and_speculative_undo() {
     let (mut c, u) = boot(1);
     let a = &u[0];
-    let m = mapped(&c);
-    enable(&mut c, m);
     let mut cfg = config(a);
     cfg.weight_source = VoteWeightSource::NativeL1MatureStake;
     let mut limited = a.request("dao-config", 1, action(propose(1, signal())));
@@ -782,7 +779,7 @@ fn records_g1_filtered_ordinal_and_speculative_undo() {
         .apply_state_delta_reversible(out.prepared.state_delta(), [0x59; 32], None)
         .unwrap();
     assert_eq!(proposal(&c, a, 1).created_tx_idx, 1);
-    assert_eq!(c.staking_rewards.g0.as_ref().unwrap().windows.len(), 1);
+    assert_eq!(c.staking_rewards.header.windows.len(), 1);
     let expected = c.v8_state_root();
     undo.rollback(&mut c).unwrap();
     assert_eq!(root, c.v8_state_root());

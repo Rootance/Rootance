@@ -608,7 +608,7 @@ impl<T: MpcTransport> LocalMpcParticipant<T> {
             true,
         )
     }
-    /// 1-RTT pipelined AEAD broadcast with incremental Echo-Broadcast Transcript Hashing (`QTN-REFACTOR-TSS-V3` §4.3).
+    /// 1-RTT pipelined AEAD broadcast with incremental Echo-Broadcast Transcript Hashing (`RTA-REFACTOR-TSS-V3` §4.3).
     /// Unanimous transcript agreement is cryptographically enforced by Pre-Open MAC Sacrifice checks
     /// and the signed `OpenWinner` / `BindFreeze` / `CommitteeOutput` quorum vote over `self.root`.
     fn broadcast(&mut self, domain: u8, payload: &[u8]) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {

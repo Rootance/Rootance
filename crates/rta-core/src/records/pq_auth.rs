@@ -57,12 +57,12 @@ impl SiteContext<'_> {
     }
     pub fn blind_tag(&self, root: &[u8; 96]) -> Result<Hash256, String> {
         self.check()?;
-        Ok(mac(&root[32..64], &self.site_info(b"QTN-PQAUTH-BLIND-V1|")))
+        Ok(mac(&root[32..64], &self.site_info(b"RTA-PQAUTH-BLIND-V1|")))
     }
     pub fn subject(&self, root: &[u8; 96]) -> Result<String, String> {
         self.check()?;
         let msg = [
-            b"QTN-PQAUTH-SUB-V2|".as_slice(),
+            b"RTA-PQAUTH-SUB-V2|".as_slice(),
             self.origin.as_bytes(),
             b"|",
             &self.persona.to_be_bytes(),
@@ -76,19 +76,19 @@ impl SiteContext<'_> {
             SiteMaterial::Level1(root) => (
                 &root[..32],
                 [
-                    b"QTN-PQAUTH-L1-SALT-V1|".as_slice(),
+                    b"RTA-PQAUTH-L1-SALT-V1|".as_slice(),
                     self.chain.as_bytes(),
                     b"|",
                     self.account.as_bytes(),
                     &self.generation.to_be_bytes(),
                 ]
                 .concat(),
-                self.site_info(b"QTN-PQAUTH-SITE-L1-V1|"),
+                self.site_info(b"RTA-PQAUTH-SITE-L1-V1|"),
             ),
             SiteMaterial::Level2(site) => (
                 site.as_slice(),
-                [b"QTN-PQAUTH-L2-SALT-V1|".as_slice(), self.chain.as_bytes()].concat(),
-                [b"QTN-PQAUTH-SITE-L2-V1|".as_slice(), self.origin.as_bytes()].concat(),
+                [b"RTA-PQAUTH-L2-SALT-V1|".as_slice(), self.chain.as_bytes()].concat(),
+                [b"RTA-PQAUTH-SITE-L2-V1|".as_slice(), self.origin.as_bytes()].concat(),
             ),
         };
         let mut out = Zeroizing::new([0; 32]);
@@ -214,7 +214,7 @@ impl InlinePqAuthAnchor {
 /// Public interoperability fixture only. The CLI never reads private inputs.
 pub fn pq_auth_vectors() -> Result<serde_json::Value, String> {
     let site = SiteContext {
-        chain: "qtn-test",
+        chain: "rta-test",
         account: AccountId::from_bytes(std::array::from_fn(|i| i as u8)),
         generation: 7,
         origin: "https://app.example.test",
@@ -677,7 +677,7 @@ pub fn pq_ctap_sync_vectors() -> Result<serde_json::Value, String> {
         qr_secret: Zeroizing::new(qr_secret),
     };
     let bundle = PqCtapSyncBundle {
-        chain_id: "qtn-test".into(),
+        chain_id: "rta-test".into(),
         account_id: AccountId::from_bytes(std::array::from_fn(|i| 1 + i as u8)),
         active_gen: 7,
         root_secret: Zeroizing::new(std::array::from_fn(|i| i as u8)),

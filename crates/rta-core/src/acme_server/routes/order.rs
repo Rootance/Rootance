@@ -28,7 +28,7 @@ pub(in crate::acme_server) fn create(
             stream,
             &mut st,
             409,
-            "urn:qtn:error:simplexOrderRequired",
+            "urn:rta:error:simplexOrderRequired",
             "Organization profiles require a signed Q3 Simplex order",
         );
         return;
@@ -270,7 +270,7 @@ pub(in crate::acme_server) fn authorization(
         "status": authz.status,
         "identifier": { "type": "dns", "value": ident_val },
         "challenges": challenges,
-        "qtnDacmeValidations": authz.attestations.len(),
+        "rtaDacmeValidations": authz.attestations.len(),
     });
     if authz.wildcard {
         resp["wildcard"] = json!(true);
@@ -682,7 +682,7 @@ pub(in crate::acme_server) fn challenge(
         "url": format!("{}/acme/chall/{}", st.base_url, chall_id),
         "status": "valid",
         "token": token,
-        "qtnDacmeVerifiedNodes": verified_count,
+        "rtaDacmeVerifiedNodes": verified_count,
     }))
     .unwrap();
     write_http_response(

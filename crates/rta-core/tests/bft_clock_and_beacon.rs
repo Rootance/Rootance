@@ -1,6 +1,6 @@
-//! Integration tests for `QTN-BFT-CLOCK-BEACON-V1`:
+//! Integration tests for `RTA-BFT-CLOCK-BEACON-V1`:
 //! 1. Simplex BFT bounded monotonic wall-clock (`wall_slot_emission_slots`, `0`-emission burst blocks)
-//!    & physical wall-clock unbonding cooldown (`unbond_unlock_unix_ms`).
+//!    & physical wall-clock unbonding cooldown (`unlock_unix_ms`).
 //! 2. Stateless-seed `RANDAO` (`FastBeacon`, `INVALID_RANDAO_REVEAL`, `replay_simplex_block`).
 //! 3. `PQ-TKD` public transport keypair (`tpk_pub`), compact 20-bit `PackedTkdIdentityKeyV3`,
 //!    subset-invariant `StrongBeacon` resolution, garbage-ciphertext slashing (`100 bps`),
@@ -15,7 +15,7 @@ use rta_core::chain_kernel::{
     derive_strong_beacon_round_randomness, derive_validator_randao_master_seed,
     select_dacme_attestor_subset, sign_passkey_tx, CosePasskeyAlg, PasskeyCredential,
     Chain, SystemPrimitivePayload, DEFAULT_STRONG_BEACON_WINDOW_SLOTS, EPOCH_BLOCKS,
-    MICRO_QTN, UNBOND_COOLDOWN_MS,
+    MICRO_RTA, UNBOND_COOLDOWN_MS,
 };
 use rta_core::clock::{ChainClock, MonotonicWallClock};
 use rta_core::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
@@ -75,7 +75,7 @@ fn headless_chain_with_slots(
 ) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
-    let (ica_tr, _) = run_distributed_keygen("qtn-test-ica", 2, 3, &mut rng);
+    let (ica_tr, _) = run_distributed_keygen("rta-test-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(4, &mut rng);
     let (tkd_mpk, shares) =
         run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3, 4], pool_slots, &prf, &mut rng).unwrap();
@@ -108,8 +108,8 @@ fn register_pq_account(
     chain: &mut Chain,
     rng: &mut ChaCha20Rng,
     cred_id: &str,
-    bond_uqtn: u64,
-    liquid_uqtn: u64,
+    bond_urta: u64,
+    liquid_urta: u64,
 ) -> (AccountId, [u8; ml_dsa_65::PK_LEN], ml_dsa_65::PrivateKey) {
     let mut xi = [0u8; 32];
     rng.fill(&mut xi);
@@ -119,8 +119,8 @@ fn register_pq_account(
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: acct,
-            add_bond_uqtn: bond_uqtn,
-            add_liquid_uqtn: liquid_uqtn,
+            add_bond_urta: bond_urta,
+            add_liquid_urta: liquid_urta,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: cred_id.into(),
@@ -217,8 +217,8 @@ fn setup_2_of_4_l2_committee(
         chain
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: 5_000 * MICRO_QTN,
-                add_liquid_uqtn: 0,
+                add_bond_urta: 5_000 * MICRO_RTA,
+                add_liquid_urta: 0,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: format!("l2-p4-{i}"),
@@ -229,7 +229,9 @@ fn setup_2_of_4_l2_committee(
                 pq_lock: true,
             })
             .unwrap();
-        chain.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        chain
+            .move_genesis_l1_bond_to_l2_signer(acct, 5_000 * MICRO_RTA)
+            .unwrap();
         let ek = rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([i as u8; 32], [i as u8; 32]).0;
         chain.l2_signers.insert(
             acct,
@@ -263,7 +265,7 @@ fn setup_2_of_4_l2_committee(
             active_signing_disputes: BTreeMap::new(),
         })
         .unwrap();
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
     (seeds, auth_pks)
 }
 

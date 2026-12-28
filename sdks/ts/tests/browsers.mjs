@@ -156,7 +156,7 @@ async function checkWorker(page) {
       });
     const { result } = await call({ action: "vectors" });
     const ctx = {
-      chain: "qtn-test",
+      chain: "rta-test",
       account: Uint8Array.from({ length: 16 }, (_, i) => i),
       generation: 7n,
       origin: "https://app.example.test",
@@ -174,7 +174,7 @@ async function checkWorker(page) {
       ...device,
       action: "device-sign",
       wrapped: enrolled.wrapped,
-      role: "QTN-WEBAUTHN-TX-V1",
+      role: "RTA-WEBAUTHN-TX-V1",
       digest: new Uint8Array(32),
     };
     const { result: auth } = await call(signed);

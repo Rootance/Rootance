@@ -5,7 +5,7 @@
 //! input rows and records the resulting writes alongside the certified post-state commitment.
 //! The local compact journal stores transition records without maintaining a StateDb key index.
 
-use crate::storage_engine::{StorageEngine, VerifiableStateProof, QTN_STATE_MAX_VALUE_BYTES};
+use crate::storage_engine::{StorageEngine, VerifiableStateProof, RTA_STATE_MAX_VALUE_BYTES};
 use cbor2::Cbor;
 use commonware_cryptography::{sha256::Digest as Sha256Digest, Sha256};
 use commonware_parallel::{Sequential, Strategy};
@@ -130,7 +130,7 @@ pub struct StatelessTransitionRecord {
 fn hash_state_delta_kv_writes(delta: &StateDelta) -> Result<[u8; 32], String> {
     let writes = delta.to_kv_writes()?;
     let mut h = sha2::Sha256::new();
-    h.update(b"QTN-STATELESS-DELTA-KV-V1|");
+    h.update(b"RTA-STATELESS-DELTA-KV-V1|");
     h.update((writes.len() as u32).to_be_bytes());
     for (k, opt_v) in &writes {
         h.update(k);
@@ -182,7 +182,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let mut plan = collect_block_prefetch_round1(
             recorded.pos_seal.proposer_account,
             recorded.timestamp_unix_ms,
-            parent_chain.staking_rewards.g0.as_deref(),
+            Some(&parent_chain.staking_rewards.header),
             checkpoint_keys,
             parent_chain.unpaged_stake_rows_ref(),
             &recorded.txs,
@@ -414,7 +414,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                 write_buffer: NZUsize!(64 * 1024),
                 replay_buffer: NZUsize!(64 * 1024),
                 compression: None,
-                codec_config: ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ()),
+                codec_config: ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ()),
                 page_cache: CacheRef::new(NZU16!(4_096), NZUsize!(64)),
             },
         };
@@ -594,7 +594,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         let mut required = collect_block_prefetch_round1(
             recorded.pos_seal.proposer_account,
             recorded.timestamp_unix_ms,
-            self.chain.staking_rewards.g0.as_deref(),
+            Some(&self.chain.staking_rewards.header),
             self.chain.paged_cache_ref().map(|pc| &pc.checkpoint_keys),
             None,
             &recorded.txs,
@@ -782,7 +782,7 @@ mod tests {
     use rta_core::chain_kernel::{
         derive_account_id, sign_account_registration_item_pop, sign_passkey_tx_for_chain,
         AccountRegistrationItem, CosePasskeyAlg, PasskeyCredential, SystemPrimitivePayload,
-        MAX_BATCH_REGISTER_ACCOUNTS, MICRO_QTN,
+        MAX_BATCH_REGISTER_ACCOUNTS, MICRO_RTA,
     };
     use rta_core::pq_tkd::{ENVELOPE_FORMAT, EXACT_SUITE};
     use rta_core::records::InlinePqAuthAnchor;
@@ -815,11 +815,11 @@ mod tests {
                             },
                             derivation_nonce: 0,
                             pq_lock: true,
-                            add_bond_uqtn: 100 * MICRO_QTN,
-                            add_liquid_uqtn: 500_000 * MICRO_QTN,
+                            add_bond_urta: 100 * MICRO_RTA,
+                            add_liquid_urta: 500_000 * MICRO_RTA,
                         })
                         .unwrap();
-                    prover_chain.pending_system_ops.clear();
+                    prover_chain.clear_genesis_system_ops();
                     prover_chain.beacon_window_blocks = 0;
                     prover_chain.beacon_window_slots = 0;
                     prover_chain.genesis_unix_ms = 1_000;
@@ -871,10 +871,10 @@ mod tests {
                         op_acct,
                         "op",
                         1,
-                        SystemPrimitivePayload::BurnQtnForGas {
+                        SystemPrimitivePayload::BurnRtaForGas {
                             recipient: op_acct,
                             gas_amount: 2_000,
-                            max_burn_uqtn: 100_000 * MICRO_QTN,
+                            max_burn_urta: 100_000 * MICRO_RTA,
                         },
                         Some(&op_sk),
                         None,
@@ -903,8 +903,8 @@ mod tests {
                                 },
                                 derivation_nonce: idx as u128,
                                 pq_lock: true,
-                                initial_bond_uqtn: 0,
-                                initial_liquid_uqtn: 0,
+                                initial_bond_urta: 0,
+                                initial_liquid_urta: 0,
                                 initial_received_gas: 3,
                                 inline_pq_auth_anchor: Some(
                                     InlinePqAuthAnchor::new(
@@ -989,8 +989,8 @@ mod tests {
                             vec![SystemOp::FaucetCredit {
                                 account: created_users[15].0,
                                 opening: None,
-                                add_bond_uqtn: 0,
-                                add_liquid_uqtn: 0,
+                                add_bond_urta: 0,
+                                add_liquid_urta: 0,
                                 add_gas: 1,
                             }]
                         } else { vec![] },

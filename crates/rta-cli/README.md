@@ -9,8 +9,7 @@ Built strictly on top of `rta-core`'s public Rust APIs with **zero `commonware-*
 - **Keys & Vanity `AccountId` Mining**: `keygen` (`mldsa65` / `es256`, optional `--prefix` / `--suffix`), `vanity` (parallel zero-private-key miner, 1 `Keccak-f[1600]` per attempt).
 - **Chain & Operator Inspection**: `status`, `reserve-votes`, `faucet` (devnet only: the node must run with `--enable-faucet` or `--dev`), `account` (incl. pending staking rewards), `blocks` (incl. system-op kinds), `audit-smt`.
 - **Signed `COSE_Sign1` Transactions (`tx <subcmd> [--cbor]`)**:
-  - Transfers & staking: `transfer`, `bond`, `unbond` (`14d` L1 / `28d` L2 signer cooldown), `claim` (unbonded stake), `claim-rewards` (validator / L2 signer staking rewards), `delegate`, `undelegate`.
-  - After [stake accounting activation](../../docs/verifiable-records-reference.md#stake-accounting), `bond` and `unbond` select L1. Use `bond-l2` and `unbond-l2` for signer principal, or `redelegate --validator <from> --to-validator <to> --amount <QTN>` to move a delegation.
+  - Transfers & per-source staking: `transfer`, `bond` / `unbond` (`14d` L1 validator cooldown), `bond-l2` / `unbond-l2` (`28d` L2 signer cooldown), `delegate` / `undelegate`, `redelegate --validator <from> --to-validator <to> --amount <RTA>`, `claim` (unbonded stake), `claim-rewards` (validator / active-committee L2 signer staking rewards).
   - Passkey lifecycle & onboarding: `add-key` (with optional `--enable-pq-lock`), `revoke-key`, `set-guardian`, `register-account` (automatically attaches mandatory `COSE_Sign1` PoP).
 - **IETF PLANTS MTC, PQ Randomness Beacon, PQ TSA & Offline Module-MP12 `PQ-TKD`**:
   - `mtc` (`tree-head`, `ca`, `cosigners`, `checkpoint`, `landmarks` across `--track track-a|track-b`).
@@ -21,10 +20,6 @@ Built strictly on top of `rta-core`'s public Rust APIs with **zero `commonware-*
 ## Transparent team voting
 
 Use [`rta-cli gov`](../../docs/user-guide.md#g1-team-voting) on an explicitly enabled G1 chain. The CLI can create a sample configuration, install a module, manage its roster and vault, submit an action and inspect, vote, veto, close or prune a proposal. Supply independently pinned, same-root proofs for the config and proposal. The action digest shown by `gov inspect` is required for voting and closure. Use `--projection` and `--read-collections` with matching canonical CBOR files for membership-dependent proposals and vetoes. The [G2 and G3 guide](../../docs/user-guide.md#g2-protocol-operations) covers system commands and sealed votes.
-
-## Offline stake review
-
-For a verified parent at height 1000, run `rta-cli stake-audit --snapshot ledger.cbor --mapping sources.cbor --height 1001`. Use a compact ledger snapshot and a canonical [source mapping](../../docs/api-reference.md#g0-stake-accounting). Compare the principal, weights, deadlines and both pool reconciliations before approving the digest. With `--genesis-digest`, `--out` and optional detached `--votes`, it also packages an approval for a validator restart. The command reads no signing key and cannot activate a network.
 
 ## Organization test orders
 
@@ -77,7 +72,7 @@ cargo build --release --workspace --bins
 ./target/release/rta-cli --help
 
 # Generate a post-quantum ML-DSA-65 key (with optional vanity prefix)
-./target/release/rta-cli keygen --alg mldsa65 --prefix QT --out ./alice.json
+./target/release/rta-cli keygen --alg mldsa65 --prefix RT --out ./alice.json
 
 # In another terminal, start a local-only devnet node (faucet + loopback HTTP-01 + devnet EAB key)
 ./target/release/rta-core --serve --dev-single-host-direct-sign --dev --data-dir ./my-rta-devnet

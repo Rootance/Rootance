@@ -95,7 +95,7 @@ impl BeaconRoundPublicKey {
 
 fn round_pk_digest(batch_id: u64, round: u64, pk_packed: &[u8]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-PKE-PK-V1|");
+    h.update(b"RTA-BEACON-PKE-PK-V1|");
     h.update(batch_id.to_be_bytes());
     h.update(round.to_be_bytes());
     h.update((pk_packed.len() as u32).to_be_bytes());
@@ -179,7 +179,7 @@ impl BeaconPkBatchManifest {
     pub fn signing_digest(&self, chain_id: &str) -> Result<[u8; 32], String> {
         let raw = cbor2::to_canonical_vec(self).map_err(|e| format!("BEACON_MANIFEST_CBOR: {e}"))?;
         let mut h = Sha3_256::new();
-        h.update(b"QTN-BEACON-PK-BATCH-MANIFEST-V1|");
+        h.update(b"RTA-BEACON-PK-BATCH-MANIFEST-V1|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(&raw);
@@ -278,7 +278,7 @@ impl BeaconPkeCiphertext {
 
     pub fn beacon_digest(&self) -> ByteArray<32> {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-BEACON-PKE-CT-DIGEST-V1|");
+        h.update(b"RTA-BEACON-PKE-CT-DIGEST-V1|");
         h.update([self.version]);
         h.update(self.batch_id.to_be_bytes());
         h.update(self.round.to_be_bytes());
@@ -316,7 +316,7 @@ pub struct BeaconRevealShare {
 impl BeaconRevealShare {
     pub fn signing_digest(&self, chain_id: &str) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-BEACON-PKE-REVEAL-V1|");
+        h.update(b"RTA-BEACON-PKE-REVEAL-V1|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(self.batch_id.to_be_bytes());
@@ -369,7 +369,7 @@ impl BeaconRoundSecretKey {
 
     pub fn sk_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-BEACON-PKE-SK-DIGEST-V1|");
+        h.update(b"RTA-BEACON-PKE-SK-DIGEST-V1|");
         h.update(self.batch_id.to_be_bytes());
         h.update(self.round.to_be_bytes());
         for p in &self.s_signed {
@@ -481,7 +481,7 @@ pub fn verify_and_sign_packed_round_reveal(
     let digest = share.signing_digest(chain_id);
     let (_, sk) = ml_dsa_65::KG::keygen_from_seed(auth_sk_seed);
     let sig = sk
-        .try_sign(&digest, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+        .try_sign(&digest, b"RTA-BEACON-PKE-REVEAL-SIG-V1")
         .map_err(|_| "BEACON_REVEAL_SIGN_FAILED".to_string())?;
     share.auth_sig = ByteBuf::from(sig.to_vec());
     Ok(share)
@@ -752,7 +752,7 @@ pub fn expand_beacon_a_ntt(
         for row in 0..BEACON_PKE_K {
             for col in 0..BEACON_PKE_K {
                 let mut h = Shake128::default();
-                shake::Update::update(&mut h, b"QTN-BEACON-PKE-A-V1|");
+                shake::Update::update(&mut h, b"RTA-BEACON-PKE-A-V1|");
                 shake::Update::update(&mut h, &(chain_id.len() as u32).to_be_bytes());
                 shake::Update::update(&mut h, chain_id.as_bytes());
                 shake::Update::update(&mut h, &batch_id.to_be_bytes());
@@ -891,8 +891,8 @@ fn verify_merkle_proof(
     ct_eq_bytes(&cur, root)
 }
 
-const PK_TREE_DOMAIN: &[u8] = b"QTN-BEACON-PK-TREE-V1|";
-const SHARE_TREE_DOMAIN: &[u8] = b"QTN-BEACON-SHARE-TREE-V2|";
+const PK_TREE_DOMAIN: &[u8] = b"RTA-BEACON-PK-TREE-V1|";
+const SHARE_TREE_DOMAIN: &[u8] = b"RTA-BEACON-SHARE-TREE-V2|";
 
 /// Binding commitment to one member's packed Shamir share for `round`. Both packed vectors are
 /// canonical fixed-length (`4,416 B`) encodings and the share is uniform mod `Q`, so the hash
@@ -905,7 +905,7 @@ fn share_commitment(
     e_packed: &[u8],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-SHARE-COMMIT-V2|");
+    h.update(b"RTA-BEACON-SHARE-COMMIT-V2|");
     h.update(batch_id.to_be_bytes());
     h.update(round.to_be_bytes());
     h.update(node_id.to_be_bytes());
@@ -954,7 +954,7 @@ mod tests {
     #[test]
     fn beacon_pke_batch_keygen_encrypt_1round_reveal_and_attribution() {
         let mut rng = ChaCha20Rng::seed_from_u64(0xBEA0_2026);
-        let chain_id = "qtn-beacon-pke-test";
+        let chain_id = "rta-beacon-pke-test";
         let member_ids = vec![1, 2, 7, 15, 29];
         let mut auth_seeds = BTreeMap::new();
         let mut auth_pks = BTreeMap::new();
@@ -1010,7 +1010,7 @@ mod tests {
         let (_, bad_sk) = ml_dsa_65::KG::keygen_from_seed(&auth_seeds[&29]);
         bad_share.auth_sig = ByteBuf::from(
             bad_sk
-                .try_sign(&bad_digest, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+                .try_sign(&bad_digest, b"RTA-BEACON-PKE-REVEAL-SIG-V1")
                 .unwrap()
                 .to_vec(),
         );
@@ -1030,7 +1030,7 @@ mod tests {
         short.auth_sig = bad_sk
             .try_sign(
                 &short.signing_digest(chain_id),
-                b"QTN-BEACON-PKE-REVEAL-SIG-V1",
+                b"RTA-BEACON-PKE-REVEAL-SIG-V1",
             )
             .unwrap()
             .to_vec()
@@ -1088,7 +1088,7 @@ mod tests {
         forged.e_share_packed = ByteBuf::from(pack_vec_23(&e_forged));
         let (_, sk_1) = ml_dsa_65::KG::keygen_from_seed(&auth_seeds[&1]);
         forged.auth_sig = ByteBuf::from(
-            sk_1.try_sign(&forged.signing_digest(chain_id), b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+            sk_1.try_sign(&forged.signing_digest(chain_id), b"RTA-BEACON-PKE-REVEAL-SIG-V1")
                 .unwrap()
                 .to_vec(),
         );
@@ -1171,7 +1171,7 @@ mod tests {
 
     #[test]
     fn beacon_distributed_keygen_vault_persistence_round_pks_and_bw_attribution() {
-        let chain_id = "qtn-beacon-dkg-test";
+        let chain_id = "rta-beacon-dkg-test";
         let mut rng = ChaCha20Rng::seed_from_u64(0xD15C_0BEA);
         let params = BeaconBatchParams {
             batch_id: 3,
@@ -1284,7 +1284,7 @@ mod tests {
     #[test]
     fn leave_one_out_recovers_and_attributes_single_corrupt_share_at_t_plus_1() {
         let mut rng = ChaCha20Rng::seed_from_u64(0xE10E_0001);
-        let chain_id = "qtn-beacon-loo-test";
+        let chain_id = "rta-beacon-loo-test";
         let params = BeaconBatchParams {
             batch_id: 2,
             epoch: 1,
@@ -1395,7 +1395,7 @@ mod tests {
                     vault.auth_sig = key
                         .try_sign(
                             &vault.signing_digest("images"),
-                            b"QTN-BEACON-PKE-REVEAL-SIG-V1",
+                            b"RTA-BEACON-PKE-REVEAL-SIG-V1",
                         )
                         .unwrap()
                         .to_vec()
@@ -1421,7 +1421,7 @@ mod tests {
     #[test]
     fn non_canonical_committed_share_is_attributed_on_reveal() {
         let mut rng = ChaCha20Rng::seed_from_u64(0xE10E_0002);
-        let chain_id = "qtn-beacon-noncanon-test";
+        let chain_id = "rta-beacon-noncanon-test";
         let (mut manifest, pks, vaults) =
             run_beacon_batch_keygen(chain_id, 3, 1, 1, 2, 2, &[1, 2, 3], &mut rng).unwrap();
         let mut auth_seeds = BTreeMap::new();
@@ -1467,7 +1467,7 @@ mod tests {
         let digest = bad_reveal.signing_digest(chain_id);
         let (_, sk3) = ml_dsa_65::KG::keygen_from_seed(&auth_seeds[&3]);
         bad_reveal.auth_sig = ByteBuf::from(
-            sk3.try_sign(&digest, b"QTN-BEACON-PKE-REVEAL-SIG-V1")
+            sk3.try_sign(&digest, b"RTA-BEACON-PKE-REVEAL-SIG-V1")
                 .unwrap()
                 .to_vec(),
         );
@@ -1497,7 +1497,7 @@ mod tests {
     #[test]
     fn feldman_dealer_proof_rejects_poisoned_share_tampered_pk_kernel_degree_and_high_norm() {
         let mut rng = ChaCha20Rng::seed_from_u64(0xFE1D_0001);
-        let chain_id = "qtn-beacon-feldman-test";
+        let chain_id = "rta-beacon-feldman-test";
         let params = BeaconBatchParams {
             batch_id: 7,
             epoch: 1,
@@ -1655,7 +1655,7 @@ mod tests {
     #[test]
     fn nine_of_thirteen_recovers_four_poisoners_without_outside_radius_false_attribution() {
         let mut rng = ChaCha20Rng::seed_from_u64(0x9130_0004);
-        let chain_id = "qtn-beacon-9of13-byz4";
+        let chain_id = "rta-beacon-9of13-byz4";
         let members: Vec<NodeId> = (1..=13).collect();
         let params = BeaconBatchParams {
             batch_id: 9,

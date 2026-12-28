@@ -43,8 +43,8 @@ pub(in crate::acme_server) fn renewal_info(
         } else {
             "https://rootance.org/docs/ari#scheduled-renewal"
         },
-        "qtnRevoked": meta.revoked,
-        "qtnProfile": meta.profile_name,
+        "rtaRevoked": meta.revoked,
+        "rtaProfile": meta.profile_name,
     }))
     .unwrap();
     write_http_response(
@@ -256,7 +256,7 @@ pub(in crate::acme_server) fn fetch(
             .get("accept")
             .is_some_and(|a| a.contains("application/pem-certificate-chain-with-properties"));
         let (ctype, out_body) = if wants_props {
-            let ca_id = meta.track.ca_id(QTN_DEFAULT_PEN);
+            let ca_id = meta.track.ca_id(RTA_DEFAULT_PEN);
             match format_mtc_pem_with_properties(&raw_pem, &ca_id, meta.log_number, Some(lm_no)) {
                 Ok(with_props) => (
                     "application/pem-certificate-chain-with-properties",
@@ -316,7 +316,7 @@ pub(in crate::acme_server) fn fetch(
             .get("accept")
             .is_some_and(|a| a.contains("application/pem-certificate-chain-with-properties"));
         let (ctype, out_body) = if wants_props {
-            let ca_id = meta.track.ca_id(QTN_DEFAULT_PEN);
+            let ca_id = meta.track.ca_id(RTA_DEFAULT_PEN);
             match format_mtc_pem_with_properties(&pem, &ca_id, meta.log_number, None) {
                 Ok(with_props) => (
                     "application/pem-certificate-chain-with-properties",
@@ -543,7 +543,7 @@ pub(in crate::acme_server) fn revoke(
         }
     };
 
-    let smt_key = leaf_or_mtc_cert_smt_key(&st.chain.ica_ski, QTN_DEFAULT_PEN, &serial_be);
+    let smt_key = leaf_or_mtc_cert_smt_key(&st.chain.ica_ski, RTA_DEFAULT_PEN, &serial_be);
     let is_traditional_ica_cert = smt_key == cert_smt_key(&st.chain.ica_ski, &serial_be);
     let rev_utc = x509_now_utc();
     // If a previous revocation attempt succeeded in memory but failed disk persistence (`M13`),

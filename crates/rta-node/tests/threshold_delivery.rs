@@ -8,7 +8,7 @@ use rta_core::{
     chain_kernel::{
         compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
         PasskeyCredential, SystemPrimitivePayload as Tx, ThresholdSyscallReceipt as Receipt,
-        MIN_L2_SIGNER_BOND_UQTN,
+        MIN_L2_SIGNER_BOND_URTA,
     },
     committee::{
         compute_tkd_share_commitment, CommitteeEpochState, L2SignerRegistration,
@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 #[test]
 fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let mut rng = ChaCha20Rng::seed_from_u64(777);
-    let chain_id = "qtn-derivation-roundtrip";
+    let chain_id = "rta-derivation-roundtrip";
     let ts = 1_780_000_000_000;
     let mut genesis = GenesisTemplate::deterministic(chain_id, 31, ts, BTreeMap::new());
     let books = setup_pairwise_prf_network(13, &mut rng);
@@ -63,8 +63,8 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         leader
             .apply_system_op(SystemOp::RegisterAccount {
                 account: acct,
-                add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
-                add_liquid_uqtn: 5_000_000,
+                add_bond_urta: MIN_L2_SIGNER_BOND_URTA,
+                add_liquid_urta: 5_000_000,
                 credential: PasskeyCredential {
                     webauthn_rp_id_sha256: None,
                     cred_id: "pass".into(),
@@ -75,7 +75,9 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
                 pq_lock: true,
             })
             .unwrap();
-        leader.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        leader
+            .seed_genesis_l2_signer_bond(acct, MIN_L2_SIGNER_BOND_URTA)
+            .unwrap();
         let ek = rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([seed; 32], [seed; 32]).0;
         leader.l2_signers.insert(
             acct,
@@ -141,10 +143,10 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let txs = vec![
         sign(
             1,
-            Tx::BurnQtnForGas {
+            Tx::BurnRtaForGas {
                 recipient: caller,
                 gas_amount: 100,
-                max_burn_uqtn: 5_000_000,
+                max_burn_urta: 5_000_000,
             },
         ),
         sign(
@@ -551,7 +553,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     let mut silent_fork = genesis
         .instantiate_chain(&leader.export_ledger_snapshot())
         .unwrap();
-    let pre_slashed = silent_fork.cumulative_slashed_uqtn;
+    let pre_slashed = silent_fork.cumulative_slashed_urta;
     let exon_blk = silent_fork
         .execute_simplex_block(
             caller,
@@ -570,7 +572,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             )],
         )
         .unwrap();
-    assert_eq!(silent_fork.cumulative_slashed_uqtn, pre_slashed);
+    assert_eq!(silent_fork.cumulative_slashed_urta, pre_slashed);
     assert_eq!(exon_blk.gas_refunded, 0);
     silent_fork.beacon_window_slots = 0;
     for h in 6..306u64 {
@@ -604,7 +606,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         false_refund_err.contains("TKD_DELIVERED_AGGREGATE_IS_VALID"),
         "expected honest aggregate refund proof rejection, got: {false_refund_err}"
     );
-    let pre_finalize_bond = silent_fork.accounts[&caller].locked_bond_uqtn;
+    let pre_finalize_bond = silent_fork.accounts[&caller].signer_bond();
     let close_blk = silent_fork
         .execute_simplex_block(
             caller,
@@ -622,10 +624,10 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
             )],
         )
         .unwrap();
-    assert_eq!(silent_fork.cumulative_slashed_uqtn, pre_slashed);
+    assert_eq!(silent_fork.cumulative_slashed_urta, pre_slashed);
     assert_eq!(close_blk.gas_refunded, 0);
     assert_eq!(
-        silent_fork.accounts[&caller].locked_bond_uqtn,
+        silent_fork.accounts[&caller].signer_bond(),
         pre_finalize_bond
     );
 
@@ -633,7 +635,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
     //    poisoned delivery) slashes the culprit and refunds `paid_gas` strictly into `received_gas`!
     let pre_minted = leader.accounts[&caller].minted_gas;
     let pre_received = leader.accounts[&caller].received_gas;
-    let pre_leader_slashed = leader.cumulative_slashed_uqtn;
+    let pre_leader_slashed = leader.cumulative_slashed_urta;
     let slash_blk = leader
         .execute_simplex_block(
             caller,
@@ -653,7 +655,7 @@ fn authorized_derivation_is_delivered_once_and_replays_without_l2() {
         )
         .unwrap();
     follower.replay_simplex_block(&slash_blk).unwrap();
-    assert!(leader.cumulative_slashed_uqtn > pre_leader_slashed);
+    assert!(leader.cumulative_slashed_urta > pre_leader_slashed);
     assert_eq!(slash_blk.gas_refunded, 50);
     assert_eq!(leader.accounts[&caller].received_gas, pre_received + 50);
     assert_eq!(leader.accounts[&caller].minted_gas, pre_minted - 1);

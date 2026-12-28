@@ -9,11 +9,11 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
     use fips204::ml_dsa_65;
     use fips204::traits::{KeyGen, SerDes};
     use rta_core::{
-        chain_kernel::{PasskeyCredential, MICRO_QTN},
+        chain_kernel::{PasskeyCredential, MICRO_RTA},
         mtc_plants::{
             encode_mtc_serial, leaf_or_mtc_cert_smt_key, CertLifecycleStatus, CtCertRecord,
             MtcCaTrack,
-            MtcLogEntry, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, QTN_DEFAULT_PEN,
+            MtcLogEntry, TbsCertLogEntryParams, DER_ALG_ID_ML_DSA_65, RTA_DEFAULT_PEN,
         },
         state_delta::{acct_state_key, cert_state_key},
         system_ops::SystemOp,
@@ -65,8 +65,8 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
     genesis_chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: alice,
-            add_bond_uqtn: 0,
-            add_liquid_uqtn: 5_000 * MICRO_QTN,
+            add_bond_urta: 0,
+            add_liquid_urta: 5_000 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "alice-0".into(),
@@ -80,8 +80,8 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
     genesis_chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: proposer,
-            add_bond_uqtn: 1_000 * MICRO_QTN,
-            add_liquid_uqtn: 50 * MICRO_QTN,
+            add_bond_urta: 1_000 * MICRO_RTA,
+            add_liquid_urta: 50 * MICRO_RTA,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "prop-0".into(),
@@ -102,12 +102,12 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
     let track_a = MtcCaTrack::TrackAPublicWebPki;
     let mtc_entry = MtcLogEntry::new_tbs_cert(
         (TbsCertLogEntryParams {
-            issuer_ca_id: track_a.ca_id(QTN_DEFAULT_PEN),
+            issuer_ca_id: track_a.ca_id(RTA_DEFAULT_PEN),
             track: track_a,
             not_before_unix: 1_750_000_000,
             not_after_unix: 1_750_600_000,
-            common_name: "window-b.qtn.network".into(),
-            dns_sans: vec!["window-b.qtn.network".into()],
+            common_name: "window-b.rta.network".into(),
+            dns_sans: vec!["window-b.rta.network".into()],
             ip_sans: vec![],
             uri_sans: vec![],
             email_sans: vec![],
@@ -122,7 +122,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
     );
     let mtc_entry_tls = mtc_entry.encode().unwrap();
     let cert_serial = encode_mtc_serial(1, 0).unwrap().to_be_bytes().to_vec();
-    let smt_key = leaf_or_mtc_cert_smt_key(&ica_ski, QTN_DEFAULT_PEN, &cert_serial);
+    let smt_key = leaf_or_mtc_cert_smt_key(&ica_ski, RTA_DEFAULT_PEN, &cert_serial);
 
     // =========================================================================
     // Crash 1 (Window A): Commit Block #1 cleanly, then write Block #2 into
@@ -178,10 +178,10 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
                     alice,
                     "alice-0",
                     1,
-                    SystemPrimitivePayload::BurnQtnForGas {
+                    SystemPrimitivePayload::BurnRtaForGas {
                         recipient: alice,
                         gas_amount: 20,
-                        max_burn_uqtn: 5 * MICRO_QTN,
+                        max_burn_urta: 5 * MICRO_RTA,
                     },
                     Some(&alice_sk),
                     None,
@@ -226,7 +226,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
                 // Window A (after BlockMmb + CtMmb + BlockArchive synced, BEFORE StateDb::commit)!
                 let ct_rec = CtCertRecord {
                     serial_bytes: cert_serial.clone().into(),
-                    subject_dn: "CN=window-b.qtn.network".into(),
+                    subject_dn: "CN=window-b.rta.network".into(),
                     spki_sha256: ByteArray::new([0x55; 32]),
                     logged_at_height: 2,
                     updated_at_height: 2,
@@ -363,7 +363,7 @@ fn four_pillar_storage_survives_faulty_torn_writes_across_window_a_b_c_and_pruni
                 // Commit Block #2 (with CT cert record; triggers prune_interval_blocks = 2!)
                 let ct_rec = CtCertRecord {
                     serial_bytes: cert_serial.clone().into(),
-                    subject_dn: "CN=window-b.qtn.network".into(),
+                    subject_dn: "CN=window-b.rta.network".into(),
                     spki_sha256: ByteArray::new([0x55; 32]),
                     logged_at_height: 2,
                     updated_at_height: 2,
@@ -620,7 +620,7 @@ fn four_pillar_storage_survives_nonzero_write_failure_rate_without_panicking() {
     let val_pk = MlDsa65PrivateKey::from_seed_bytes([0x61; 32]).public_key();
     let proposer = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, val_pk.as_array(), 0);
     let template = GenesisTemplate::deterministic(
-        "qtn-io-fault-sim",
+        "rta-io-fault-sim",
         0xF00D_7777,
         1_750_000_000_000,
         BTreeMap::from([(val_pk, proposer)]),

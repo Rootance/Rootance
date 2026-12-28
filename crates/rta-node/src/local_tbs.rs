@@ -392,7 +392,7 @@ mod tests {
         let verifier = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), participants);
 
         let template = GenesisTemplate::deterministic(
-            "qtn-tbs-test",
+            "rta-tbs-test",
             0x7B5,
             ts_ms - 2_000,
             BTreeMap::new(),
@@ -512,7 +512,7 @@ mod tests {
             issuer_dn: DistinguishedName {
                 country: "US".into(),
                 organization: "Rootance".into(),
-                common_name: "QTN ICA".into(),
+                common_name: "RTA ICA".into(),
             },
             issuer_ski: [0x22; 20],
             common_name: "edge.rootance.org".into(),
@@ -532,10 +532,10 @@ mod tests {
         validate_leaf_policy(now_secs, 1, &att_pks, &order).unwrap();
         use crate::finality_wire::FinalityPacket;
         let wire = FinalityPacket::encode(&entry).unwrap();
-        let decoded = FinalityPacket::verify(&wire, &verifier, "qtn-tbs-test", 1, &[]).unwrap();
+        let decoded = FinalityPacket::verify(&wire, &verifier, "rta-tbs-test", 1, &[]).unwrap();
         assert_eq!(decoded.digest, entry.digest);
         assert!(FinalityPacket::verify(&wire, &verifier, "other-chain", 1, &[]).is_err());
-        assert!(FinalityPacket::verify(&wire, &verifier, "qtn-tbs-test", 2, &[]).is_err());
+        assert!(FinalityPacket::verify(&wire, &verifier, "rta-tbs-test", 2, &[]).is_err());
         let mut tampered = order.clone();
         tampered.dacme_attestations[0].caa_checked_unix_secs += 1;
         assert!(validate_leaf_policy(now_secs, 1, &att_pks, &tampered).is_err());

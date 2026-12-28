@@ -59,7 +59,7 @@ pub use verify::{
 };
 
 /// Default Rootance prototype IANA Private Enterprise Number (`1.3.6.1.4.1.56555`).
-pub const QTN_DEFAULT_PEN: u64 = 56_555;
+pub const RTA_DEFAULT_PEN: u64 = 56_555;
 
 /// `id-alg-mtcProof` (`1.3.6.1.5.5.7.6.67`, parameters MUST be ABSENT; `draft-09` §6.2 & Appendix A).
 pub const OID_ALG_MTC_PROOF: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x43];
@@ -75,8 +75,8 @@ pub const OID_EXT_MTC_CA_SHA256: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0
 /// `c2sp.org/mtc-tlog@v0.2.0` non-critical log URL prefix extension (`1.3.6.1.4.1.64829.2.2`,
 /// `extnValue` = DER `IA5String` URL prefix for `/checkpoint`, `/landmarks`, and `/tile/*`, `M07`, `MT-08`).
 ///
-/// > **Interoperability Profile Notice (`M07`, `MT-08`)**: QTN's default MTC profile uses
-/// > `ML-DSA-44` cosigners (matching `c2sp.org/mtc-tlog` / Chrome CQRP) and QTN PEN `TrustAnchorId`
+/// > **Interoperability Profile Notice (`M07`, `MT-08`)**: RTA's default MTC profile uses
+/// > `ML-DSA-44` cosigners (matching `c2sp.org/mtc-tlog` / Chrome CQRP) and RTA PEN `TrustAnchorId`
 /// > (`1.3.6.1.4.1.56555.<track>`) over standard `c2sp.org/signed-note` checkpoint framing (with
 /// > PK-bound 4-byte key IDs and per-mirror witness timestamps) + height-8 `C2SP tlog-tiles` layout.
 pub const OID_EXT_C2SP_MTC_LOG_PREFIX: &[u8] =
@@ -158,7 +158,7 @@ pub const PEM_LABEL_TBS_CERT_LOG_ENTRY: &str = "TBS CERTIFICATE LOG ENTRY";
 // W1B.1 — `TrustAnchorId`, Dual-Track CA Isolation & RFC 9925 Unsigned CA Cert
 // ============================================================================
 
-/// Strictly isolated Rootance MTC CA tracks (`QTN-REFACTOR-MTC-V3` §2.1).
+/// Strictly isolated Rootance MTC CA tracks (`RTA-REFACTOR-MTC-V3` §2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Cbor)]
 pub enum MtcCaTrack {
     /// Track A (`<PEN>.1`): Public WebPKI / Chrome CQRP (`id-kp-serverAuth` only, DNS/IP SAN only,
@@ -257,11 +257,11 @@ impl MtcCaTrack {
     }
 }
 
-/// Deterministic 20-byte ledger namespace key for an MTC CA (`SHA-256("QTN-MTC-ISSUER-SKI-V3|" || ca_id)[..20]`),
+/// Deterministic 20-byte ledger namespace key for an MTC CA (`SHA-256("RTA-MTC-ISSUER-SKI-V3|" || ca_id)[..20]`),
 /// isolating Track A and Track B MTC records from the traditional X.509 ICA CRL (`M10`).
 pub fn mtc_issuer_ski_20(ca_id: &TrustAnchorId) -> [u8; 20] {
     let mut h = Sha256::new();
-    h.update(b"QTN-MTC-ISSUER-SKI-V3|");
+    h.update(b"RTA-MTC-ISSUER-SKI-V3|");
     h.update(ca_id.as_bytes());
     let d = h.finalize();
     d[..20].try_into().unwrap()
@@ -589,7 +589,7 @@ impl MtcCosignerSigAlg {
     /// key IDs (`SHA-256(name || "\n" || [type_byte] || raw_pk)[0..4]`).
     ///
     /// - `ML-DSA-44`: `0x06` per `c2sp.org/tlog-checkpoint@v1.1.0` timestamped ML-DSA-44 checkpoints (`M03`).
-    /// - `ML-DSA-65`: `0x65` (QTN experimental extension; Track A checkpoints always use `ML-DSA-44`).
+    /// - `ML-DSA-65`: `0x65` (RTA experimental extension; Track A checkpoints always use `ML-DSA-44`).
     #[inline]
     pub const fn c2sp_note_type_byte(self) -> u8 {
         match self {
@@ -2387,10 +2387,10 @@ pub fn format_mtc_pem_with_properties(
 }
 
 /// Domain-separation prefix for CA-signed MTC revocation, retired-generation & active-landmark status responses (`M04`, `S1`).
-pub const MTC_REVOCATION_STATUS_SIG_LABEL: &[u8; 30] = b"QTN-MTC-REVOCATION-STATUS-V3\n\0";
+pub const MTC_REVOCATION_STATUS_SIG_LABEL: &[u8; 30] = b"RTA-MTC-REVOCATION-STATUS-V3\n\0";
 
 /// Domain-separation prefix for CA-signed external Landmark promotion authorization (`S2`).
-pub const MTC_LANDMARK_ALLOC_AUTH_LABEL: &[u8; 27] = b"QTN-MTC-LANDMARK-ALLOC-V1\n\0";
+pub const MTC_LANDMARK_ALLOC_AUTH_LABEL: &[u8; 27] = b"RTA-MTC-LANDMARK-ALLOC-V1\n\0";
 
 /// Default freshness TTL (`3,600 s` = 1 hour) for CA-signed MTC revocation status responses (`M04`).
 pub const MTC_REVOCATION_STATUS_TTL_SECS: u64 = 3_600;

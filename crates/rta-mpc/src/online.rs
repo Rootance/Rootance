@@ -1,5 +1,5 @@
 //! V3 Online Private Rejection-Sampling MPC, Pre-Open MAC Gate & Fault-Isolated Dispute Mode
-//! (`QTN-REFACTOR-TSS-V3` §4.2, §4.3 & §5.1).
+//! (`RTA-REFACTOR-TSS-V3` §4.2, §4.3 & §5.1).
 //!
 //! Key guarantees:
 //! 1. **Zero Plaintext Rejected-`z` Leakage**: All four FIPS 204 rejection predicates
@@ -65,7 +65,7 @@ pub struct MpcPrivateRejectionReport {
     pub metrics: MpcMetrics,
 }
 
-/// On-chain slashable evidence produced by On-Demand Dispute Mode (`QTN-REFACTOR-TSS-V3` §4.3).
+/// On-chain slashable evidence produced by On-Demand Dispute Mode (`RTA-REFACTOR-TSS-V3` §4.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ThresholdDisputeEvidence {
     /// Two valid `ML-DSA-65`-signed frames from `culprit` for the exact same `(session_id, round)`
@@ -96,7 +96,7 @@ impl ThresholdDisputeEvidence {
     }
 }
 
-/// Outcome of a single V3 online threshold signing attempt (`QTN-REFACTOR-TSS-V3` §4.3).
+/// Outcome of a single V3 online threshold signing attempt (`RTA-REFACTOR-TSS-V3` §4.3).
 #[derive(Clone, Debug)]
 pub enum SignAttemptOutcome {
     /// Verified standard FIPS 204 `ML-DSA-65` signature (`3,309 B`) + zero-leakage telemetry.
@@ -114,7 +114,7 @@ pub enum SignAttemptOutcome {
     Dispute(ThresholdDisputeEvidence),
 }
 
-/// WAL lifecycle events recorded by each isolated signer actor (`QTN-REFACTOR-TSS-V3` §5.1).
+/// WAL lifecycle events recorded by each isolated signer actor (`RTA-REFACTOR-TSS-V3` §5.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnlineWalEvent {
     ReserveBundle { bundle_id: u64 },
@@ -689,7 +689,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
     let mut session_id = [0u8; 32];
     {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-AEAD-ONLINE-SIGN-V3|");
+        h.update(b"RTA-AEAD-ONLINE-SIGN-V3|");
         h.update(chain_id.as_bytes());
         h.update(exec_epoch.to_be_bytes());
         h.update(pub_bundle.bundle_id.to_be_bytes());

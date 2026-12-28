@@ -13,7 +13,7 @@
 //! (`Chain::replay_block`), so every committed state root is reproducible.
 //!
 //! Trust model: system operations are authorized by the GATEWAY OPERATOR, not by user signatures
-//! (the faucet and the welcome grant mint devnet QTN). Replay proves that the published
+//! (the faucet and the welcome grant mint devnet RTA). Replay proves that the published
 //! operations and transactions deterministically produce the committed state; it does not prove
 //! that the operator was entitled to perform them. A production network has to turn them into
 //! signed transactions or drop them.
@@ -52,9 +52,9 @@ pub enum SystemOp {
         #[cbor(key = 2)]
         opening: Option<FaucetAccountOpening>,
         #[cbor(key = 3)]
-        add_bond_uqtn: u64,
+        add_bond_urta: u64,
         #[cbor(key = 4)]
-        add_liquid_uqtn: u64,
+        add_liquid_urta: u64,
         #[cbor(key = 5)]
         add_gas: u64,
     },
@@ -64,9 +64,9 @@ pub enum SystemOp {
         #[cbor(key = 1)]
         account: AccountId,
         #[cbor(key = 3)]
-        add_bond_uqtn: u64,
+        add_bond_urta: u64,
         #[cbor(key = 4)]
-        add_liquid_uqtn: u64,
+        add_liquid_urta: u64,
         #[cbor(key = 6)]
         credential: PasskeyCredential,
         #[cbor(key = 7)]
@@ -81,15 +81,15 @@ pub enum SystemOp {
         #[cbor(key = 1)]
         account: AccountId,
         #[cbor(key = 3)]
-        add_bond_uqtn: u64,
+        add_bond_urta: u64,
         #[cbor(key = 4)]
-        add_liquid_uqtn: u64,
+        add_liquid_urta: u64,
         #[cbor(key = 6)]
         credential: PasskeyCredential,
         #[cbor(key = 8)]
         pq_lock: bool,
     },
-    /// 100%-burn `QTN -> Gas` conversion (ACME welcome grant).
+    /// 100%-burn `RTA -> Gas` conversion (ACME welcome grant).
     MintGasByBurn {
         #[cbor(key = 9)]
         payer: AccountId,
@@ -98,7 +98,7 @@ pub enum SystemOp {
         #[cbor(key = 11)]
         gas_amount: u64,
         #[cbor(key = 12)]
-        max_burn_uqtn: u64,
+        max_burn_urta: u64,
     },
     /// Writes an SMT-CT record (`record_key` must be `cert_smt_key(ica_ski, serial)`).
     UpsertCertRecord {
@@ -182,13 +182,13 @@ pub enum SystemOp {
         owner: AccountId,
     },
     /// Slashes a misbehaving validator/signer account (50% burned, 50% to `INSURANCE_POOL`).
-    /// Draws from `locked_bond_uqtn` first and spills into `unbonding_uqtn` so pending unbonds
+    /// Draws from `l1_self_bond_urta` first and spills into L1 `unbond_slots` so pending unbonds
     /// cannot evade slashing.
     SlashValidator {
         #[cbor(key = 1)]
         account: AccountId,
         #[cbor(key = 25)]
-        slash_uqtn: u64,
+        slash_urta: u64,
     },
     /// Pre-commits an L1 validator's 32-byte encrypted `StrongBeacon` seed under `BeaconRound { round }`.
     /// In Simplex BFT proposals, `account` MUST equal `block.proposer_account`.
@@ -514,10 +514,10 @@ impl GatewayFeeRecord {
         }
     }
 
-    /// Digest committed as one "transaction" leaf of the block (`QTN-GATEWAY-OP-V7|`).
+    /// Digest committed as one "transaction" leaf of the block (`RTA-GATEWAY-OP-V7|`).
     pub fn digest(&self, height: u64) -> Hash256 {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-GATEWAY-OP-V7|");
+        h.update(b"RTA-GATEWAY-OP-V7|");
         h.update(height.to_be_bytes());
         let encoded = cbor2::to_canonical_vec(self)
             .expect("GatewayFeeRecord canonical CBOR serialization must be infallible");
@@ -558,21 +558,6 @@ impl Chain {
         witness_free_replay: bool,
     ) -> Result<(), String> {
         self.check_unjournaled_mutation_before_step();
-        // The reviewed H-1 principal and account set must survive until
-        // the activation overlay opens. Do not leave an unsealable journal.
-        if self.g0_cutover.is_some()
-            && self.staking_rewards.g0.is_none()
-            && matches!(
-                &op,
-                SystemOp::FaucetCredit { .. }
-                    | SystemOp::RegisterAccount { .. }
-                    | SystemOp::SeedSponsorAccount { .. }
-                    | SystemOp::SlashValidator { .. }
-                    | SystemOp::SettleEphemeralBeaconRound { .. }
-            )
-        {
-            return Err("G0 cutover requires the reviewed parent stake set".into());
-        }
         // Certificate revocations are NEVER blocked by the pending system-op backlog cap.
         if !matches!(op, SystemOp::RevokeCertRecord { .. })
             && self.pending_system_ops.len() >= MAX_PENDING_SYSTEM_OPS
@@ -612,19 +597,20 @@ impl Chain {
             SystemOp::FaucetCredit {
                 account,
                 opening,
-                add_bond_uqtn,
-                add_liquid_uqtn,
+                add_bond_urta,
+                add_liquid_urta,
                 add_gas,
             } => {
                 let was_new = !self.accounts.contains_key(account);
-                self.faucet_credit_devnet(
+                self.faucet_credit_devnet_inner(
                     *account,
                     opening.clone(),
-                    *add_bond_uqtn,
-                    *add_liquid_uqtn,
+                    *add_bond_urta,
+                    *add_liquid_urta,
                     *add_gas,
+                    true,
+                    dirty.as_deref_mut(),
                 )?;
-                self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                     if was_new {
@@ -634,21 +620,22 @@ impl Chain {
             }
             SystemOp::RegisterAccount {
                 account,
-                add_bond_uqtn,
-                add_liquid_uqtn,
+                add_bond_urta,
+                add_liquid_urta,
                 credential,
                 derivation_nonce,
                 pq_lock,
             } => {
-                self.register_derived_account(
+                self.register_derived_account_inner(
                     *account,
                     credential.clone(),
                     *derivation_nonce,
                     *pq_lock,
-                    *add_bond_uqtn,
-                    *add_liquid_uqtn,
+                    *add_bond_urta,
+                    *add_liquid_urta,
+                    true,
+                    dirty.as_deref_mut(),
                 )?;
-                self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                     d.newly_created_accounts.insert(*account);
@@ -656,19 +643,20 @@ impl Chain {
             }
             SystemOp::SeedSponsorAccount {
                 account,
-                add_bond_uqtn,
-                add_liquid_uqtn,
+                add_bond_urta,
+                add_liquid_urta,
                 credential,
                 pq_lock,
             } => {
-                self.register_passkey_account(
+                self.register_passkey_account_inner(
                     *account,
                     credential.clone(),
                     *pq_lock,
-                    *add_bond_uqtn,
-                    *add_liquid_uqtn,
+                    *add_bond_urta,
+                    *add_liquid_urta,
+                    true,
+                    dirty.as_deref_mut(),
                 )?;
-                self.system_stake_change(*account, *add_bond_uqtn, 0, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                     d.newly_created_accounts.insert(*account);
@@ -678,9 +666,9 @@ impl Chain {
                 payer,
                 recipient,
                 gas_amount,
-                max_burn_uqtn,
+                max_burn_urta,
             } => {
-                self.mint_gas_by_burning_qtn(*payer, *recipient, *gas_amount, *max_burn_uqtn)?;
+                self.mint_gas_by_burning_rta(*payer, *recipient, *gas_amount, *max_burn_urta)?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*payer);
                     d.accounts.insert(*recipient);
@@ -730,7 +718,7 @@ impl Chain {
                     return Err("INVALID_SYSTEM_OP: record.serial_bytes != (log_number << 48) | index".into());
                 }
                 let expected_mtc_ski =
-                    crate::mtc_plants::mtc_issuer_ski_20(&track.ca_id(crate::mtc_plants::QTN_DEFAULT_PEN));
+                    crate::mtc_plants::mtc_issuer_ski_20(&track.ca_id(crate::mtc_plants::RTA_DEFAULT_PEN));
                 if **record_key != cert_smt_key(&expected_mtc_ski, &expected_serial_be) {
                     return Err(
                         "INVALID_SYSTEM_OP: record_key != cert_smt_key(mtc_issuer_ski, serial)"
@@ -777,7 +765,7 @@ impl Chain {
                             .into(),
                     );
                 };
-                if tbs.issuer_ca_id()? != track.ca_id(crate::mtc_plants::QTN_DEFAULT_PEN) {
+                if tbs.issuer_ca_id()? != track.ca_id(crate::mtc_plants::RTA_DEFAULT_PEN) {
                     return Err("APPEND_MTC_LOG_ENTRY_CA_ID_MISMATCH".into());
                 }
                 tbs.validate_for_track(*track)?;
@@ -850,7 +838,7 @@ impl Chain {
                 if let Some(d) = dirty.as_deref_mut() {
                     d.certs.insert(crate::mtc_plants::leaf_or_mtc_cert_smt_key(
                         &self.ica_ski,
-                        crate::mtc_plants::QTN_DEFAULT_PEN,
+                        crate::mtc_plants::RTA_DEFAULT_PEN,
                         serial_be,
                     ));
                 }
@@ -919,9 +907,9 @@ impl Chain {
             }
             SystemOp::SlashValidator {
                 account,
-                slash_uqtn,
+                slash_urta,
             } => {
-                self.slash_validator_inner(*account, *slash_uqtn, dirty.as_deref_mut())?;
+                self.slash_validator_inner(*account, *slash_urta, dirty.as_deref_mut())?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
                     d.accounts.insert(self.insurance_pool_account);
@@ -1291,8 +1279,8 @@ mod tests {
         let ops = vec![
             SystemOp::RegisterAccount {
                 account: AccountId::from_bytes([9; 16]),
-                add_bond_uqtn: 1,
-                add_liquid_uqtn: 2,
+                add_bond_urta: 1,
+                add_liquid_urta: 2,
                 credential: cred.clone(),
                 derivation_nonce: u128::MAX,
                 pq_lock: true,
@@ -1305,8 +1293,8 @@ mod tests {
                     pq_lock: false,
                     pop_cose_sign1: vec![7; 4].into(),
                 }),
-                add_bond_uqtn: 0,
-                add_liquid_uqtn: 5,
+                add_bond_urta: 0,
+                add_liquid_urta: 5,
                 add_gas: 0,
             },
             SystemOp::RevokeCertRecord {

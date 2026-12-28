@@ -44,28 +44,28 @@ public struct Site {
     public func blindTag(root: Data) throws -> Data {
         guard root.count == 96 else { throw SiteError.invalidMaterial }
         let salt = SymmetricKey(data: root.dropFirst(32).prefix(32))
-        return Data(HMAC<SHA256>.authenticationCode(for: utf8("QTN-PQAUTH-BLIND-V1|") + long, using: salt))
+        return Data(HMAC<SHA256>.authenticationCode(for: utf8("RTA-PQAUTH-BLIND-V1|") + long, using: salt))
     }
 
     public func subject(root: Data) throws -> String {
         guard root.count == 96 else { throw SiteError.invalidMaterial }
         let key = SymmetricKey(data: root.suffix(32))
-        let mac = HMAC<SHA256>.authenticationCode(for: utf8("QTN-PQAUTH-SUB-V2|") + short, using: key)
+        let mac = HMAC<SHA256>.authenticationCode(for: utf8("RTA-PQAUTH-SUB-V2|") + short, using: key)
         return Data(mac).base64EncodedString().replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
     }
 
     public func level1(root: Data) throws -> SymmetricKey {
         guard root.count == 96 else { throw SiteError.invalidMaterial }
-        let salt = utf8("QTN-PQAUTH-L1-SALT-V1|") + chain + utf8("|") + account + bigEndian(generation)
+        let salt = utf8("RTA-PQAUTH-L1-SALT-V1|") + chain + utf8("|") + account + bigEndian(generation)
         return HKDF<SHA512>.deriveKey(inputKeyMaterial: SymmetricKey(data: root.prefix(32)),
-            salt: salt, info: utf8("QTN-PQAUTH-SITE-L1-V1|") + long, outputByteCount: 32)
+            salt: salt, info: utf8("RTA-PQAUTH-SITE-L1-V1|") + long, outputByteCount: 32)
     }
 
     public func level2(siteSeed: Data) throws -> SymmetricKey {
         guard siteSeed.count == 32 else { throw SiteError.invalidMaterial }
         return HKDF<SHA512>.deriveKey(inputKeyMaterial: SymmetricKey(data: siteSeed),
-            salt: utf8("QTN-PQAUTH-L2-SALT-V1|") + chain,
-            info: utf8("QTN-PQAUTH-SITE-L2-V1|") + origin, outputByteCount: 32)
+            salt: utf8("RTA-PQAUTH-L2-SALT-V1|") + chain,
+            info: utf8("RTA-PQAUTH-SITE-L2-V1|") + origin, outputByteCount: 32)
     }
 }

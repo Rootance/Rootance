@@ -31,7 +31,7 @@ export const MTC_OFFLINE_SNAPSHOT: MtcOfflineSnapshot = {
 		errorNote: null,
 		directory: {
 			url: 'https://testnet.rootance.net/acme/directory',
-			chainId: 'qtn-sovereign-devnet-5',
+			chainId: 'rta-sovereign-devnet-5',
 			caaIdentities: ['rootance.org'],
 			externalAccountRequired: false,
 			supportedAccountJwsAlgs: ['ML-DSA-65', 'ES256'],

@@ -30,7 +30,7 @@ fn test_tkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let mut signers = Vec::new();
     for idx in 1..=5u8 {
         let cid = format!("vk-{idx}");
-        let (acct, psk) = open_test_staker(&mut chain, &mut rng, &cid, 200 * MICRO_QTN);
+        let (acct, psk) = open_test_l2_staker(&mut chain, &mut rng, &cid, 200 * MICRO_RTA);
         chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
         let (apk, ask) = keygen_ml_dsa_65(&mut rng);
         let (ek, dk) = ml_kem_768_keygen_from_seed([0xB0 + idx; 32], [0xC0 + idx; 32]);
@@ -68,7 +68,7 @@ fn test_tkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
     let (mpk1, reps1) =
         run_pq_tkd_dkg_with_ids(1, 3, &[1, 2, 3, 4], 4, &prf1, &mut rng).unwrap();
     let secret_msg = b"QNT-M2-TKD-Post-Reshare-Continuity-Secret!";
-    let scope = "qtn-m2-test-scope";
+    let scope = "rta-m2-test-scope";
     let identity = "alice:vault";
     let ct_before_reshare = pq_tkd_encrypt(&mpk1, scope, identity, secret_msg, &mut rng);
     let mpk_cbor = cbor2::to_canonical_vec(&mpk1).unwrap();

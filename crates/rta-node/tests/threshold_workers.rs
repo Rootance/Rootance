@@ -8,7 +8,7 @@ use rta_core::{
     chain_kernel::{
         compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg,
         PasskeyCredential, Chain, SystemPrimitivePayload as Tx,
-        ThresholdSyscallReceipt as Receipt, MIN_L2_SIGNER_BOND_UQTN,
+        ThresholdSyscallReceipt as Receipt, MIN_L2_SIGNER_BOND_URTA,
     },
     committee::{
         compute_tkd_share_commitment, tkd_share_to_vault_bytes, CommitteeEpochState,
@@ -50,7 +50,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const CHAIN: &str = "qtn-worker-loopback-21";
+const CHAIN: &str = "rta-worker-loopback-21";
 type Pk = ByteArray<1952>;
 struct ChildProcess(Child);
 impl Drop for ChildProcess {
@@ -71,8 +71,8 @@ fn account(chain: &mut Chain, key: &Key) -> AccountId {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account,
-            add_bond_uqtn: MIN_L2_SIGNER_BOND_UQTN,
-            add_liquid_uqtn: 10_000_000,
+            add_bond_urta: MIN_L2_SIGNER_BOND_URTA,
+            add_liquid_urta: 10_000_000,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "holder".into(),
@@ -121,8 +121,9 @@ fn fixture(
     let mut val = BTreeMap::new();
     for k in validators {
         let acct = account(&mut chain, k);
-        chain.accounts.get_mut(&acct).unwrap().randao_commit =
-            ByteArray::new(rta_node::genesis::initial_validator_randao_commit(CHAIN, acct, k));
+        chain.accounts.get_mut(&acct).unwrap().set_randao_commit(
+            rta_node::genesis::initial_validator_randao_commit(CHAIN, acct, k),
+        );
         val.insert(k.public_key(), k);
     }
     let books = setup_pairwise_prf_network(13, &mut rng);
@@ -160,7 +161,9 @@ fn fixture(
             };
             let k = Key::from_seed_bytes(*data.auth_sk_seed);
             let a = account(&mut chain, &k);
-            chain.accounts.get_mut(&a).unwrap().is_l2_signer = true;
+            chain
+                .move_genesis_l1_bond_to_l2_signer(a, MIN_L2_SIGNER_BOND_URTA)
+                .unwrap();
             chain.l2_signers.insert(
                 a,
                 L2SignerRegistration {
@@ -250,7 +253,7 @@ fn fixture(
             &mut rng,
         )
     });
-    chain.pending_system_ops.clear();
+    chain.clear_genesis_system_ops();
     let now_ms = rta_core::clock::monotonic_unix_now_ms();
     chain.genesis_unix_ms = now_ms;
     chain.last_block_timestamp_ms = now_ms;
@@ -432,7 +435,7 @@ fn two_batch_ica_workers_reject_then_release() {
 
 fn exercise(signing: bool) {
     let mut rng = os_seeded_rng();
-    let temp = Directory(std::env::temp_dir().join(format!("qtn-v21-{}", rng.random::<u128>())));
+    let temp = Directory(std::env::temp_dir().join(format!("rta-v21-{}", rng.random::<u128>())));
     let dir = &temp.0;
     std::fs::create_dir(dir).unwrap();
     let validators: Vec<_> = (0..4).map(|_| key()).collect();
@@ -484,7 +487,7 @@ fn exercise(signing: bool) {
                 .arg(dir.join("genesis"))
                 .arg("--data-dir")
                 .arg(dir.join(format!("v{i}")))
-                .env("QTN_VALIDATOR_SEED", hex::encode(v.seed_bytes()))
+                .env("RTA_VALIDATOR_SEED", hex::encode(v.seed_bytes()))
                 .env("RAYON_NUM_THREADS", "1")
                 .env("TOKIO_WORKER_THREADS", "2")
                 .stdout(Stdio::null())
@@ -605,10 +608,10 @@ fn exercise(signing: bool) {
         "/rpc/tx",
         &sign(
             1,
-            Tx::BurnQtnForGas {
+            Tx::BurnRtaForGas {
                 recipient: caller,
                 gas_amount: 100,
-                max_burn_uqtn: 5_000_000,
+                max_burn_urta: 5_000_000,
             },
         ),
     );

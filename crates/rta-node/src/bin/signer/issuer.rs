@@ -1295,7 +1295,7 @@ fn scripted_worker(node: u32, mut fault: Option<Reply>) -> DriverWorker {
 #[test]
 fn admitted_inventory_is_one_shot_and_requires_the_same_workers_and_manifest() {
     let dir = std::env::temp_dir().join(format!(
-        "qtn-warm-{}-{}",
+        "rta-warm-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -1427,7 +1427,7 @@ fn exercise_parallel_receive(disconnect: bool, complaints: bool) {
     use serde_bytes::{ByteArray, ByteBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = std::env::temp_dir().join(format!(
-        "qtn-par-rx-{disconnect}-{complaints}-{}-{}",
+        "rta-par-rx-{disconnect}-{complaints}-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -1731,7 +1731,7 @@ fn framed_issuer_recovers_after_one_to_three_selected_pipes_exit() {
     // Drive the real mailbox transport, scheduler, pinned close votes and
     // durable outbox. Simulate finality and the expensive MPC result only.
     let dir = std::env::temp_dir().join(format!(
-        "qtn-issuer-{}-{}",
+        "rta-issuer-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -1969,7 +1969,7 @@ fn fault_plan(nonces: rta_core::threshold::Headers) -> IssuerJob {
 #[test]
 fn issuer_falls_back_to_earliest_cooling_holder_when_spares_are_unavailable() {
     let dir = std::env::temp_dir().join(format!(
-        "qtn-cooldown-fallback-{}-{}",
+        "rta-cooldown-fallback-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -2008,7 +2008,7 @@ fn issuer_falls_back_to_earliest_cooling_holder_when_spares_are_unavailable() {
 #[test]
 fn prepare_refusal_only_excludes_missing_listener() {
     let dir = std::env::temp_dir().join(format!(
-        "qtn-missing-{}-{}",
+        "rta-missing-{}-{}",
         std::process::id(),
         rta_core::clock::unix_now_ms()
     ));
@@ -2218,7 +2218,7 @@ fn carry_alarm_exonerates_eight_and_only_reports_a_signed_contradiction() {
     };
     for variant in 0..3 {
         let dir = std::env::temp_dir().join(format!(
-            "qtn-defenses-{}-{variant}-{}",
+            "rta-defenses-{}-{variant}-{}",
             std::process::id(),
             rta_core::clock::unix_now_ms()
         ));

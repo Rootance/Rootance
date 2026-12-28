@@ -2,19 +2,19 @@ use fips204::{ml_dsa_44, ml_dsa_65};
 use fips204::traits::{KeyGen, SerDes};
 use p256::ecdsa::SigningKey as P256SigningKey;
 use rta_core::acme_server::{
-    start_gateway_with_config, start_networked_qtn_acme_cluster, GatewayConfig,
+    start_gateway_with_config, start_networked_rta_acme_cluster, GatewayConfig,
 };
 use rta_core::chain_kernel::{
     compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx, verify_finalized_block,
     CosePasskeyAlg, PasskeyCredential, SystemPrimitivePayload, ThresholdSyscallReceipt,
-    ACCOUNT_STAKE_BOND_UQTN, MICRO_QTN,
+    ACCOUNT_STAKE_BOND_URTA, MICRO_RTA,
 };
 use rta_core::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
     build_unsigned_mtc_ca_certificate_der, sign_cosigned_subtree_mldsa44, verify_mtc_certificate,
     CosignedSubtree, MtcAuthMode, MtcCaCertificateParams, MtcCaTrack, MtcCosignerPolicy,
     MtcCosignerSigAlg, MtcCosignature, MtcLogEntry, MtcVerifierContext, TbsCertLogEntryParams,
-    TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_44, MTC_MIN_SERIAL, QTN_DEFAULT_PEN,
+    TrustAnchorId, TrustedCosignerKey, DER_ALG_ID_ML_DSA_44, MTC_MIN_SERIAL, RTA_DEFAULT_PEN,
     TRACK_A_MAX_SERIAL,
 };
 use rta_core::pki_chain::{DAcmeReplicaAttestation, PkiBlockchain};
@@ -105,7 +105,7 @@ fn export_webpki_and_mtc_artifacts() {
     // unsigned RFC 9925 CA Trust Anchor + Standalone MTC + 0-signature Landmark-Relative MTC:
     let now_unix = unix_now_secs();
     let track_a = MtcCaTrack::TrackAPublicWebPki;
-    let ca_id = track_a.ca_id(QTN_DEFAULT_PEN);
+    let ca_id = track_a.ca_id(RTA_DEFAULT_PEN);
     let mut ca_seed = [0u8; 32];
     rng.fill(&mut ca_seed);
     let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&ca_seed);
@@ -335,7 +335,7 @@ fn run_v4_simulation() {
     export_webpki_and_mtc_artifacts();
 
     let mut rng = os_seeded_rng();
-    let (_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", 18881);
+    let (_addr, shared_st) = start_networked_rta_acme_cluster("127.0.0.1:0", 18881);
     let mut chain = shared_st.lock().unwrap().detach_chain_for_test();
 
     // Provision 13 L1 PoS multi-vantage dACME validator ML-DSA-65 signing keys
@@ -370,8 +370,8 @@ fn run_v4_simulation() {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: alice_id,
-            add_bond_uqtn: 25 * MICRO_QTN, // Self-bonded PoS stake (does not mint free Gas under pure BME)
-            add_liquid_uqtn: 5 * MICRO_QTN, // Liquid QTN to burn into prepaid Gas
+            add_bond_urta: 25 * MICRO_RTA, // Self-bonded PoS stake (does not mint free Gas under pure BME)
+            add_liquid_urta: 5 * MICRO_RTA, // Liquid RTA to burn into prepaid Gas
             credential: alice_init_cred,
             derivation_nonce: 0,
             pq_lock: false,
@@ -384,8 +384,8 @@ fn run_v4_simulation() {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: enterprise_id,
-            add_bond_uqtn: 50 * MICRO_QTN, // Self-bonded PoS stake
-            add_liquid_uqtn: 10 * MICRO_QTN, // Liquid QTN to burn into prepaid Gas & transfers
+            add_bond_urta: 50 * MICRO_RTA, // Self-bonded PoS stake
+            add_liquid_urta: 10 * MICRO_RTA, // Liquid RTA to burn into prepaid Gas & transfers
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "cdn-hsm-cose49".into(),
@@ -403,8 +403,8 @@ fn run_v4_simulation() {
     chain
         .apply_system_op(SystemOp::RegisterAccount {
             account: validator_id,
-            add_bond_uqtn: 1_000 * MICRO_QTN, // Active PoS validator bond
-            add_liquid_uqtn: 0,
+            add_bond_urta: 1_000 * MICRO_RTA, // Active PoS validator bond
+            add_liquid_urta: 0,
             credential: PasskeyCredential {
                 webauthn_rp_id_sha256: None,
                 cred_id: "val-pos-cose49".into(),
@@ -420,22 +420,22 @@ fn run_v4_simulation() {
         &chain.tkd_mpk,
         &compute_kernel_tkd_scope("timelock-seal"),
         "unlock_height:5",
-        b"WinningSealedBid:88800_QTN_for_rootance.org",
+        b"WinningSealedBid:88800_RTA_for_rootance.org",
         &mut rng,
     );
     let (alice_tpk, alice_tsk) = generate_transport_keypair(&mut rng);
 
-    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    let mint_rate = chain.next_block_gas_mint_rate_urta();
     let mut b3_txs = vec![
         // Zero-soft-lock bootstrap: Alice has 0 Gas and auto-mints the 1 Gas tx fee inline!
         sign_passkey_tx(
             alice_id,
             "alice-iphone-es256",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: alice_id,
                 gas_amount: 60,
-                max_burn_uqtn: 61 * mint_rate,
+                max_burn_urta: 61 * mint_rate,
             },
             None,
             Some(&alice_p256_sk),
@@ -460,10 +460,10 @@ fn run_v4_simulation() {
             enterprise_id,
             "cdn-hsm-cose49",
             1,
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient: enterprise_id,
                 gas_amount: 370,
-                max_burn_uqtn: 371 * mint_rate,
+                max_burn_urta: 371 * mint_rate,
             },
             Some(&ent_sk),
             None,
@@ -548,9 +548,9 @@ fn run_v4_simulation() {
         enterprise_id,
         "cdn-hsm-cose49",
         5,
-        SystemPrimitivePayload::TransferQtn {
+        SystemPrimitivePayload::TransferRta {
             to: alice_id,
-            amount_uqtn: 2 * MICRO_QTN,
+            amount_urta: 2 * MICRO_RTA,
         },
         Some(&ent_sk),
         None,
@@ -569,24 +569,24 @@ fn run_v4_simulation() {
         (&blk6, b6_ms),
     ] {
         println!(
-            "[Block #{}] PoS-BFT (stake={:.0} QTN, root={}..) + 43-of-64 (>=128b PQ) Finality in {:>6.1} ms",
+            "[Block #{}] PoS-BFT (stake={:.0} RTA, root={}..) + 43-of-64 (>=128b PQ) Finality in {:>6.1} ms",
             blk.height,
-            blk.pos_seal.total_active_stake_uqtn as f64 / 1e6,
+            blk.pos_seal.total_active_stake_urta as f64 / 1e6,
             &hex::encode(blk.block_state_root)[..10],
             ms
         );
         println!(
-            "  Txs: {} | Gas: +{} minted / -{} used (rate={:.4}, floor={:.4} QTN/Gas) | Burned: {:.2} QTN | Val: +{:.2} | Signers: +{:.2} | Treas: +{:.2} | Ins: +{:.2} | Receipts: {}",
+            "  Txs: {} | Gas: +{} minted / -{} used (rate={:.4}, floor={:.4} RTA/Gas) | Burned: {:.2} RTA | Val: +{:.2} | Signers: +{:.2} | Treas: +{:.2} | Ins: +{:.2} | Receipts: {}",
             blk.tx_count,
             blk.gas_minted,
             blk.gas_consumed,
-            blk.gas_mint_rate_uqtn as f64 / 1e6,
-            blk.reserve_rate_uqtn as f64 / 1e6,
-            blk.burned_uqtn as f64 / 1e6,
-            blk.validator_pool_uqtn as f64 / 1e6,
-            blk.signer_pool_uqtn as f64 / 1e6,
-            blk.treasury_pool_uqtn as f64 / 1e6,
-            blk.insurance_pool_uqtn as f64 / 1e6,
+            blk.gas_mint_rate_urta as f64 / 1e6,
+            blk.reserve_rate_urta as f64 / 1e6,
+            blk.burned_urta as f64 / 1e6,
+            blk.validator_pool_urta as f64 / 1e6,
+            blk.signer_pool_urta as f64 / 1e6,
+            blk.treasury_pool_urta as f64 / 1e6,
+            blk.insurance_pool_urta as f64 / 1e6,
             blk.delivered_receipts.len()
         );
     }
@@ -613,47 +613,47 @@ fn run_v4_simulation() {
         String::from_utf8_lossy(&decrypted_bid)
     );
     println!(
-        "  Alice (`pq_lock=true`)        : Bond = {:.2} QTN | Liquid = {:.2} QTN | Gas = {} (minted={}, received={})",
-        chain.accounts[&alice_id].locked_bond_uqtn as f64 / 1e6,
-        chain.accounts[&alice_id].liquid_uqtn as f64 / 1e6,
+        "  Alice (`pq_lock=true`)        : Bond = {:.2} RTA | Liquid = {:.2} RTA | Gas = {} (minted={}, received={})",
+        chain.accounts[&alice_id].validator_bond() as f64 / 1e6,
+        chain.accounts[&alice_id].liquid_urta as f64 / 1e6,
         chain.accounts[&alice_id].total_gas(),
         chain.accounts[&alice_id].minted_gas,
         chain.accounts[&alice_id].received_gas,
     );
     println!(
-        "  PoS L1 Validator Reward Pool  : {:.2} QTN (0% PoW electricity bleed)",
-        chain.accounts[&validator_id].liquid_uqtn as f64 / 1e6
+        "  PoS L1 Validator Reward Pool  : {:.2} RTA (0% PoW electricity bleed)",
+        chain.accounts[&validator_id].liquid_urta as f64 / 1e6
     );
     println!(
-        "  L2 9-of-13 Signer Pool        : {:.2} QTN",
-        chain.accounts[&chain.signer_pool_account].liquid_uqtn as f64 / 1e6
+        "  L2 9-of-13 Signer Pool        : {:.2} RTA",
+        chain.accounts[&chain.signer_pool_account].liquid_urta as f64 / 1e6
     );
     println!(
-        "  MTC-CT Archive & Cosign Pool  : {:.2} QTN",
-        chain.accounts[&chain.archive_pool_account].liquid_uqtn as f64 / 1e6
+        "  MTC-CT Archive & Cosign Pool  : {:.2} RTA",
+        chain.accounts[&chain.archive_pool_account].liquid_urta as f64 / 1e6
     );
     println!(
-        "  WebTrust / Audit Treasury     : {:.2} QTN (7% pool, 10% hard cap)",
-        chain.accounts[&chain.treasury_pool_account].liquid_uqtn as f64 / 1e6
+        "  WebTrust / Audit Treasury     : {:.2} RTA (7% pool, 10% hard cap)",
+        chain.accounts[&chain.treasury_pool_account].liquid_urta as f64 / 1e6
     );
     println!(
-        "  PKI Insurance Pool (5% cap)   : {:.2} QTN (cap {:.2} QTN)",
-        chain.accounts[&chain.insurance_pool_account].liquid_uqtn as f64 / 1e6,
-        chain.insurance_pool_cap_uqtn() as f64 / 1e6
+        "  PKI Insurance Pool (5% cap)   : {:.2} RTA (cap {:.2} RTA)",
+        chain.accounts[&chain.insurance_pool_account].liquid_urta as f64 / 1e6,
+        chain.insurance_pool_cap_urta() as f64 / 1e6
     );
     println!(
-        "  Cumulative QTN Burned         : {:.2} QTN (100% pure-BME Gas mint burn + insurance overflow)",
-        chain.cumulative_burned_uqtn as f64 / 1e6
+        "  Cumulative RTA Burned         : {:.2} RTA (100% pure-BME Gas mint burn + insurance overflow)",
+        chain.cumulative_burned_urta as f64 / 1e6
     );
     println!(
-        "  Gas Supply / Mint Rate        : {} unspent Gas | {:.4} QTN/Gas (r_reserve={:.4}, target={} Gas/window)",
+        "  Gas Supply / Mint Rate        : {} unspent Gas | {:.4} RTA/Gas (r_reserve={:.4}, target={} Gas/window)",
         chain.total_gas_supply,
-        chain.gas_rate.mint_rate_uqtn as f64 / 1e6,
-        chain.gas_rate.reserve_rate_uqtn as f64 / 1e6,
+        chain.gas_rate.mint_rate_urta as f64 / 1e6,
+        chain.gas_rate.reserve_rate_urta as f64 / 1e6,
         chain.gas_rate.target_gas_per_window,
     );
     println!("  ZK-TKD Ciphertext (packed)  : {} B | AggShare (packed): {} B", sealed_ct.compact_wire_bytes(), aggregated_share.compact_wire_bytes());
-    println!("  Min PoS Bond Reference        : {:.0} QTN (14-day cooldown; earns R_base, zero free Gas)", ACCOUNT_STAKE_BOND_UQTN as f64 / 1e6);
+    println!("  Min PoS Bond Reference        : {:.0} RTA (14-day cooldown; earns R_base, zero free Gas)", ACCOUNT_STAKE_BOND_URTA as f64 / 1e6);
     println!("==========================================================================================");
 }
 
@@ -685,7 +685,7 @@ LOCAL DEVELOPMENT ONLY (never on a network-reachable node; all single-host Root/
   --loopback-http01             Validate HTTP-01 against 127.0.0.1:<http01-port> for ANY domain
   --http01-port <PORT>          Loopback HTTP-01 challenge port (default: 18881)
   --enable-faucet               Enable the unauthenticated POST /chain/faucet endpoint
-  --auto-fund                   ACME welcome grant (50 QTN + 1,000 Gas per new non-EAB account)
+  --auto-fund                   ACME welcome grant (50 RTA + 1,000 Gas per new non-EAB account)
   --devnet-sponsor              Register the publicly known `devnet-sponsor-1` EAB secret
   (legacy no-ops kept for compatibility: --public-http01, --strict-billing, --no-faucet)
 
@@ -895,7 +895,7 @@ fn main() {
             "public DNS port 80 (private-IP SSRF blocked)".to_string()
         };
         let billing_mode = if cfg.auto_fund_devnet_acme {
-            "devnet-welcome-grant (real Gas/QTN burn active)"
+            "devnet-welcome-grant (real Gas/RTA burn active)"
         } else {
             "strict (requires funded account or EAB sponsor)"
         };

@@ -1,17 +1,25 @@
-//! The G0 bridge is independent of application profiles. These fixtures use
-//! a real finalized legacy block, then exercise both execution and replay.
+//! Native genesis-first per-source stake, lazy `Q64.64` F1 rewards, active-committee L2
+//! `SIGNER_POOL` gating, zero-stake auto-collapse, and on-chain `VestingSchedule` fixtures.
 use super::*;
 use crate::{
-    chain_kernel::{L2_SIGNER_UNBOND_COOLDOWN_MS, UNBOND_COOLDOWN_BLOCKS, UNBOND_COOLDOWN_MS},
+    chain_kernel::{
+        GatewayOperation, L2_SIGNER_UNBOND_COOLDOWN_MS, UNBOND_COOLDOWN_BLOCKS, UNBOND_COOLDOWN_MS,
+    },
+    committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot},
     stake::*,
 };
+use fips204::traits::KeyGen;
+use std::collections::BTreeMap;
 use SystemPrimitivePayload as P;
 
 const DAY: u64 = 20_000;
+
 pub(super) fn setup(count: u64, clocked: bool) -> (Box<Chain>, Vec<User>) {
     let (mut c, _) = boot_headless_test_chain();
+    // Fund users while `last_block_timestamp_ms == 0` (`day == 0`) so their 20 RTA genesis
+    // self-bond is already >= 7 days mature at `DAY = 20_000`.
     let users = (800..800 + count).map(|i| User::fund(&mut c, i)).collect();
-    c.pending_system_ops.clear();
+    c.clear_genesis_system_ops();
     c.beacon_window_slots = 0;
     c.beacon_window_blocks = 0;
     if clocked {
@@ -20,9 +28,11 @@ pub(super) fn setup(count: u64, clocked: bool) -> (Box<Chain>, Vec<User>) {
     c.last_block_timestamp_ms = DAY * DAY_MS;
     (c, users)
 }
+
 pub(super) fn tx(c: &Chain, u: &User, n: u64, p: P) -> SignedPasskeyTx {
     sign_passkey_tx_for_chain(&c.chain_id, u.0, "k", n, p, Some(&u.1), None)
 }
+
 pub(super) fn at(
     c: &mut Chain,
     ms: u64,
@@ -35,61 +45,7 @@ pub(super) fn at(
         .map(|_| headless_gateway_randao(c));
     c.execute_simplex_block_with_randao(PROPOSER, h, ms, h, [0x55; 32], randao, vec![], txs)
 }
-pub(super) fn mapped(c: &Chain) -> StakeMapping {
-    let mut m = StakeMapping::default();
-    for a in c
-        .accounts
-        .values()
-        .filter(|a| !a.account_id.is_system_reserved())
-    {
-        let l2 = if a.is_l2_signer { 10 * MICRO_QTN } else { 0 };
-        let unbonding = if a.unbonding_uqtn == 0 {
-            vec![]
-        } else {
-            vec![UnbondTranche {
-                source: if a.is_l2_signer {
-                    UnbondSource::L2SignerSelf
-                } else {
-                    UnbondSource::L1ValidatorSelf
-                },
-                amount_uqtn: a.unbonding_uqtn,
-                unlock_height: a.unbond_unlock_height,
-                unlock_unix_ms: a.unbond_unlock_unix_ms,
-                previous: None,
-            }]
-        };
-        m.accounts.insert(
-            a.account_id,
-            StakeSources {
-                l1_self: a.locked_bond_uqtn - l2,
-                l2_self: l2,
-                l1_history: Default::default(),
-                unbonding,
-            },
-        );
-    }
-    for &key in c.delegations.keys() {
-        m.edge_history.insert(key, Default::default());
-    }
-    m
-}
-pub(super) fn enable(c: &mut Chain, mapping: StakeMapping) -> StakeAudit {
-    let mut snap = c.export_ledger_snapshot();
-    let h = snap.height + 1;
-    let root = c.v8_state_root();
-    let audit = snap.review_g0(h, &mapping).unwrap();
-    assert!(snap.schedule_g0(h, mapping.clone(), [0; 32]).is_err());
-    snap.schedule_g0(h, mapping, *audit.digest).unwrap();
-    let bytes = to_canonical_compact_vec(&snap).unwrap();
-    c.restore_ledger_snapshot(from_compact_slice(&bytes).unwrap())
-        .unwrap();
-    assert_eq!(
-        root,
-        c.v8_state_root(),
-        "the H-1 commitment must not change"
-    );
-    audit
-}
+
 pub(super) fn cold(c: &Chain) -> Box<Chain> {
     let (root, kv) = (c.v8_state_root(), c.build_standalone_v8_kv_map().unwrap());
     let mut peer = boot_headless_replica_from(c);
@@ -109,18 +65,17 @@ pub(super) fn cold(c: &Chain) -> Box<Chain> {
     assert_eq!(root, peer.v8_state_root());
     peer
 }
+
 fn solvency(c: &Chain) {
     super::super::assert_reward_pools_solvent(c);
     let mut total = 0u128;
     for a in c.accounts.values() {
-        total += a.liquid_uqtn as u128
-            + a.locked_bond_uqtn as u128
-            + a.delegated_uqtn as u128
-            + a.unbonding_uqtn as u128;
+        total += a.own_total_urta().unwrap() as u128;
     }
-    assert_eq!(total, c.total_liquid_and_locked_supply_uqtn as u128);
-    c.export_ledger_snapshot().validate_g0().unwrap();
+    assert_eq!(total, c.total_liquid_and_locked_supply_urta as u128);
+    let _ = cold(c);
 }
+
 fn window(n: u64, height: u64, idx: u32) -> Observation {
     Observation {
         id: WindowId {
@@ -132,81 +87,113 @@ fn window(n: u64, height: u64, idx: u32) -> Observation {
         period_ms: MAX_WINDOW_MS,
     }
 }
+
+fn open_window_on_chain(c: &mut Chain, obs: Observation) {
+    let now = StakeTime {
+        height: c.height,
+        timestamp_ms: c.last_block_timestamp_ms,
+        clocked: c.genesis_unix_ms != 0,
+    };
+    c.staking_rewards.header.open(obs, now).unwrap();
+}
+
+fn seed_active_ica_committee(c: &mut Chain, members: &[AccountId], l2_bond_each: u64) {
+    assert!(members.len() >= 2);
+    for (idx, &acct) in members.iter().enumerate() {
+        c.seed_genesis_l2_signer_bond(acct, l2_bond_each).unwrap();
+        let (ek, _) =
+            rta_zk::ml_kem_768_keygen_from_seed([idx as u8 + 1; 32], [idx as u8 + 41; 32]);
+        c.l2_signers.insert(
+            acct,
+            L2SignerRegistration {
+                account: acct,
+                auth_pk: ml_dsa_65::KG::keygen_from_seed(&[71 + idx as u8; 32])
+                    .0
+                    .into_bytes()
+                    .into(),
+                kem_ek: ek.to_vec().into(),
+                endpoint_hint: "127.0.0.1:9100".into(),
+                registered_height: 0,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+    }
+    let pk = ml_dsa_65::KG::keygen_from_seed(&[91; 32]).0.into_bytes();
+    c.bootstrap_committee_epoch(CommitteeEpochState {
+        key_slot: ThresholdKeySlot::Ica,
+        epoch: 1,
+        threshold: 2,
+        public_key_bytes: pk.to_vec().into(),
+        members: members
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (i as u32 + 1, id))
+            .collect(),
+        share_commitments: members
+            .iter()
+            .enumerate()
+            .map(|(i, _)| (i as u32 + 1, [i as u8 + 1; 32].into()))
+            .collect(),
+        transport_keys: BTreeMap::new(),
+        pending_reshare: None,
+        pairwise_seed_commitments: BTreeMap::new(),
+        pair_versions: BTreeMap::new(),
+        active_signing_disputes: BTreeMap::new(),
+    })
+    .unwrap();
+    c.clear_genesis_system_ops();
+}
+
 pub(super) fn delegate(v: AccountId, amount: u64) -> P {
     P::DelegateStake {
         validator_account: v,
-        amount_uqtn: amount,
+        amount_urta: amount,
     }
 }
+
 pub(super) fn withdraw(v: AccountId, amount: u64) -> P {
     P::UndelegateStake {
         validator_account: v,
-        amount_uqtn: amount,
+        amount_urta: amount,
     }
 }
+
 pub(super) fn switch(from: AccountId, to: AccountId, amount: u64) -> P {
     P::RedelegateStake {
         validator_account: from,
         new_validator_account: to,
-        amount_uqtn: amount,
+        amount_urta: amount,
     }
 }
 
 #[test]
-fn records_g0_cutover_reconciliation_preview_undo_and_cold_replay() {
+fn records_g0_filtered_undo_checkpoints_and_snapshot_invariants() {
     let (mut c, u) = setup(3, true);
     let (a, b, d) = (&u[0], &u[1], &u[2]);
-    c.set_l2_signer_status(a.0, true).unwrap();
-    let inactive = tx(&c, a, 1, P::BondL2SignerStake { amount_uqtn: 5 });
-    assert!(ChainAuthSnapshot::from_chain(&c)
-        .verify_mempool_tx_admission(&inactive)
-        .is_err());
-    assert!(step(&mut c, vec![inactive]).is_err());
-    let genesis_actions = vec![
-        tx(&c, a, 1, P::InitiateUnbond { amount_uqtn: 10 }),
+    let setup_txs = vec![
+        tx(&c, a, 1, P::InitiateUnbond { amount_urta: 10 }),
         tx(&c, d, 1, delegate(b.0, 100)),
     ];
-    step(&mut c, genesis_actions).unwrap();
-    let snap = c.export_ledger_snapshot();
-    let mut m = mapped(&c);
-    let observed = window(1, 2, 0);
-    m.observations.push(observed);
-    let mut bad = m.clone();
-    bad.accounts.remove(&a.0);
-    assert!(snap.review_g0(2, &bad).is_err());
-    let mut bad = m.clone();
-    bad.accounts.get_mut(&a.0).unwrap().l2_self += 1;
-    assert!(snap.review_g0(2, &bad).is_err());
-    let mut bad = m.clone();
-    bad.accounts.get_mut(&a.0).unwrap().unbonding[0].unlock_unix_ms -= 1;
-    assert!(snap.review_g0(2, &bad).is_err());
-    let mut bad = m.clone();
-    bad.edge_history.clear();
-    assert!(snap.review_g0(2, &bad).is_err());
-    let mut insolvent = snap.clone();
-    insolvent.staking_rewards.signer_carry_uqtn += 1;
-    assert!(insolvent.review_g0(2, &m).is_err());
-    let audit = enable(&mut c, m);
-    let old = &audit.accounts[&a.0];
-    assert_eq!(old.before_principal, 20 * MICRO_QTN);
-    assert_eq!(old.before_principal, old.after_principal);
-    assert_eq!(old.old_weights, [20 * MICRO_QTN - 10; 2]);
-    assert_eq!(old.new_weights, [10 * MICRO_QTN - 10, 10 * MICRO_QTN]);
-    assert_eq!(old.cooling, 10);
-    assert_eq!(old.pending, c.staking_rewards.pending[&a.0]);
-    for i in 0..2 {
-        assert_eq!(audit.pool_balances[i], audit.pending[i] + audit.carry[i]);
-    }
+    step(&mut c, setup_txs).unwrap();
+    // Advance 8 days so the 100 uRTA delegation from `d -> b` matures before checkpointing.
+    let mature_ts = c.last_block_timestamp_ms + 8 * DAY_MS;
+    at(&mut c, mature_ts, vec![]).unwrap();
+    let observed = window(1, c.height, 0);
+    open_window_on_chain(&mut c, observed);
+    let mature_global_at_open = c.staking_rewards.header.global.principal;
+
     let mut peer = cold(&c);
     let root = c.v8_state_root();
+    let next_h = c.height + 1;
     let first = tx(&c, d, 2, withdraw(b.0, 30));
     let rejected = tx(&c, d, 2, switch(b.0, AccountId::from_u128(1u128 << 90), 30));
     let outcome = c
         .prepare_simplex_block_filtered_with_randao(
             PROPOSER,
-            2,
+            next_h,
             c.last_block_timestamp_ms + 2000,
-            2,
+            next_h,
             [0x55; 32],
             c.accounts
                 .get(&PROPOSER)
@@ -243,8 +230,7 @@ fn records_g0_cutover_reconciliation_preview_undo_and_cold_replay() {
     assert_eq!(c.v8_state_root(), root);
     replay(&mut c, &mut peer, vec![first]);
     assert_eq!(expected, c.v8_state_root());
-    assert!(c.delegations.is_empty());
-    assert_eq!(c.validator_delegated_stake_uqtn(&b.0), 70);
+    assert_eq!(c.validator_delegated_stake_urta(&b.0), 70);
     let edge = StakeObject::Edge {
         owner: d.0,
         validator: b.0,
@@ -258,13 +244,10 @@ fn records_g0_cutover_reconciliation_preview_undo_and_cold_replay() {
     );
     assert_eq!(
         c.stake_at(observed.id, StakeObject::Global).unwrap().mature,
-        audit.new_weights[0]
-    );
-    assert_eq!(
-        c.accounts[&a.0].signer_cooldown(),
-        (old.cooling, old.unlock_height, old.unlock_ms)
+        mature_global_at_open
     );
     solvency(&c);
+
     let mut other = cold(&c);
     let mut corrupt = c.export_ledger_snapshot();
     corrupt
@@ -272,39 +255,89 @@ fn records_g0_cutover_reconciliation_preview_undo_and_cold_replay() {
         .iter_mut()
         .find(|acct| acct.account_id == a.0)
         .unwrap()
-        .locked_bond_uqtn += 1;
-    assert!(other.restore_ledger_snapshot(corrupt).is_err());
-    let mut corrupt = c.export_ledger_snapshot();
-    corrupt
-        .staking_rewards
-        .g0
+        .stake
         .as_mut()
         .unwrap()
-        .validator
-        .division_remainder ^= 1;
+        .l1_self_bond_urta += 1;
     assert!(other.restore_ledger_snapshot(corrupt).is_err());
+
+    let mut corrupt = c.export_ledger_snapshot();
+    corrupt.staking_rewards.header.validator.division_remainder ^= 1;
+    assert!(other.restore_ledger_snapshot(corrupt).is_err());
+
     let mut corrupt = c.export_ledger_snapshot();
     corrupt.stake_rows.pop();
     assert!(other.restore_ledger_snapshot(corrupt).is_err());
+
     let mut corrupt = c.export_ledger_snapshot();
     corrupt
-        .g0_cutover
+        .accounts
+        .iter_mut()
+        .find(|acct| acct.account_id == a.0)
+        .unwrap()
+        .stake
         .as_mut()
         .unwrap()
-        .mapping
-        .observations
-        .clear();
-    assert!(other.restore_ledger_snapshot(corrupt).is_err());
+        .l2_reward_active = true;
+    assert!(
+        other.restore_ledger_snapshot(corrupt).is_err(),
+        "forged l2_reward_active without active committee membership must fail restore"
+    );
     assert_eq!(other.v8_state_root(), c.v8_state_root());
 }
 
 #[test]
 fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
-    let (mut c, u) = setup(2, true);
-    let a = &u[0];
-    c.set_l2_signer_status(a.0, true).unwrap();
-    let m = mapped(&c);
-    enable(&mut c, m);
+    let (mut c, u) = setup(3, true);
+    // `u[0]` and `u[1]` serve on the active Ica committee (10 RTA L2 bond each); `u[2]` is a
+    // registered L2 signer NOT on any active committee (`l2_reward_active == false`).
+    let (a, b, standby) = (&u[0], &u[1], &u[2]);
+    // Move 10 RTA of `a`'s 20 RTA L1 bond into L2 bond so `a` starts with 10 L1 + 10 L2;
+    // keep `b` at 20 L1 and add 10 L2; give `standby` 10 L2 outside the committee.
+    c.move_genesis_l1_bond_to_l2_signer(a.0, 10 * MICRO_RTA)
+        .unwrap();
+    c.seed_genesis_l2_signer_bond(b.0, 10 * MICRO_RTA).unwrap();
+    c.seed_genesis_l2_signer_bond(standby.0, 10 * MICRO_RTA)
+        .unwrap();
+    for (idx, acct) in [a.0, b.0, standby.0].into_iter().enumerate() {
+        let (ek, _) =
+            rta_zk::ml_kem_768_keygen_from_seed([idx as u8 + 1; 32], [idx as u8 + 31; 32]);
+        c.l2_signers.insert(
+            acct,
+            L2SignerRegistration {
+                account: acct,
+                auth_pk: ml_dsa_65::KG::keygen_from_seed(&[81 + idx as u8; 32])
+                    .0
+                    .into_bytes()
+                    .into(),
+                kem_ek: ek.to_vec().into(),
+                endpoint_hint: "127.0.0.1:9100".into(),
+                registered_height: 0,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+    }
+    let pk = ml_dsa_65::KG::keygen_from_seed(&[92; 32]).0.into_bytes();
+    c.bootstrap_committee_epoch(CommitteeEpochState {
+        key_slot: ThresholdKeySlot::Ica,
+        epoch: 1,
+        threshold: 2,
+        public_key_bytes: pk.to_vec().into(),
+        members: [(1, a.0), (2, b.0)].into(),
+        share_commitments: [(1, [1; 32].into()), (2, [2; 32].into())].into(),
+        transport_keys: BTreeMap::new(),
+        pending_reshare: None,
+        pairwise_seed_commitments: BTreeMap::new(),
+        pair_versions: BTreeMap::new(),
+        active_signing_disputes: BTreeMap::new(),
+    })
+    .unwrap();
+    c.clear_genesis_system_ops();
+    assert!(c.accounts[&a.0].l2_reward_active());
+    assert!(c.accounts[&b.0].l2_reward_active());
+    assert!(!c.accounts[&standby.0].l2_reward_active());
+
     let mut r = cold(&c);
     let actions = vec![
         tx(
@@ -312,7 +345,7 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
             a,
             1,
             P::BondL2SignerStake {
-                amount_uqtn: 2 * MICRO_QTN,
+                amount_urta: 2 * MICRO_RTA,
             },
         ),
         tx(
@@ -320,7 +353,7 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
             a,
             2,
             P::InitiateL2Unbond {
-                amount_uqtn: 5 * MICRO_QTN,
+                amount_urta: 5 * MICRO_RTA,
             },
         ),
         tx(
@@ -328,7 +361,7 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
             a,
             3,
             P::InitiateUnbond {
-                amount_uqtn: 3 * MICRO_QTN,
+                amount_urta: 3 * MICRO_RTA,
             },
         ),
     ];
@@ -336,27 +369,37 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
     let first = c.last_block_timestamp_ms;
     assert_eq!(c.accounts[&a.0].total_gas(), 497);
     let acct = &c.accounts[&a.0];
-    assert_eq!(acct.signer_bond(), 7 * MICRO_QTN);
-    assert_eq!(acct.validator_bond(), 7 * MICRO_QTN);
-    assert_eq!(acct.locked_bond_uqtn, 14 * MICRO_QTN);
-    assert_eq!(acct.unbonding_uqtn, 8 * MICRO_QTN);
+    assert_eq!(acct.signer_bond(), 7 * MICRO_RTA);
+    assert_eq!(acct.validator_bond(), 7 * MICRO_RTA);
+    assert_eq!(acct.unbonding_total(), 8 * MICRO_RTA);
+    assert_eq!(acct.stake.as_ref().unwrap().unbonding.len(), 2);
     assert_eq!(
-        acct.unbond_unlock_unix_ms,
-        first + L2_SIGNER_UNBOND_COOLDOWN_MS
+        acct.signer_cooldown(),
+        (
+            5 * MICRO_RTA,
+            c.height + crate::chain_kernel::L2_SIGNER_UNBOND_COOLDOWN_BLOCKS,
+            first + L2_SIGNER_UNBOND_COOLDOWN_MS
+        )
     );
-    assert_eq!(acct.stake_sheet.as_ref().unwrap().unbonding.len(), 2);
     let paid = c.staking_reward_balance(&a.0).unwrap();
-    let v = c.accounts[&AccountId::VALIDATOR_POOL].liquid_uqtn;
-    assert!(paid.validator_uqtn.abs_diff(v / 3) <= 1);
-    assert!(paid.signer_uqtn > 0);
-    let liquid = acct.liquid_uqtn;
+    assert!(paid.validator_urta > 0);
+    assert!(paid.signer_urta > 0);
+    assert_eq!(
+        c.staking_reward_balance(&standby.0).unwrap().signer_urta,
+        0,
+        "non-committee L2 registrant must earn 0 SIGNER_POOL"
+    );
+
+    let liquid = acct.liquid_urta;
     let claim = tx(&c, a, 4, P::ClaimStakingRewards);
     replay(&mut c, &mut r, vec![claim]);
-    assert_eq!(c.accounts[&a.0].liquid_uqtn, liquid + paid.total().unwrap());
+    assert_eq!(c.accounts[&a.0].liquid_urta, liquid + paid.total().unwrap());
+
     let early = tx(&c, a, 5, P::ClaimUnbonded);
     assert!(at(&mut c, first + UNBOND_COOLDOWN_MS - 1, vec![early.clone()]).is_err());
     at(&mut c, first + UNBOND_COOLDOWN_MS, vec![early]).unwrap();
-    assert_eq!(c.accounts[&a.0].unbonding_uqtn, 5 * MICRO_QTN);
+    assert_eq!(c.accounts[&a.0].unbonding_total(), 5 * MICRO_RTA);
+
     let mut c = cold(&c);
     let unlock = tx(&c, a, 6, P::ClaimUnbonded);
     assert!(at(
@@ -366,8 +409,7 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
     )
     .is_err());
     at(&mut c, first + L2_SIGNER_UNBOND_COOLDOWN_MS, vec![unlock]).unwrap();
-    assert_eq!(c.accounts[&a.0].unbonding_uqtn, 0);
-    assert_eq!(c.accounts[&a.0].unbond_unlock_height, 0);
+    assert_eq!(c.accounts[&a.0].unbonding_total(), 0);
     solvency(&c);
 }
 
@@ -375,22 +417,18 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
 fn records_g0_redelegation_original_dates_and_liability_no_snapshot_reassignment() {
     let (mut c, u) = setup(4, true);
     let (d, other, v, w) = (&u[0], &u[1], u[2].0, u[3].0);
-    let h1 = vec![
-        tx(&c, d, 1, delegate(v, 100)),
-        tx(&c, other, 1, delegate(v, 77)),
-    ];
-    step(&mut c, h1).unwrap();
-    let mut m = mapped(&c);
-    m.edge_history.insert(
-        (other.0, v),
-        WarmupRing16 {
-            slots: vec![(DAY as u32, 77)],
-        },
-    );
-    let before = window(1, 2, 0);
-    let after = window(2, 2, 1);
-    m.observations = vec![before, after];
-    enable(&mut c, m);
+    // Delegate `d -> v` (100) 8 days before `other -> v` (77) so `d`'s lot is mature at `DAY + 8`
+    // while `other`'s lot is still in warmup on `DAY + 8`.
+    let d_tx = tx(&c, d, 1, delegate(v, 100));
+    step(&mut c, vec![d_tx]).unwrap();
+    let day_plus_8_ms = (DAY + 8) * DAY_MS;
+    let other_tx = tx(&c, other, 1, delegate(v, 77));
+    at(&mut c, day_plus_8_ms, vec![other_tx]).unwrap();
+    let before = window(1, c.height, 0);
+    let after = window(2, c.height, 1);
+    open_window_on_chain(&mut c, before);
+    open_window_on_chain(&mut c, after);
+
     let mut r = cold(&c);
     let txs = vec![
         tx(&c, d, 2, switch(v, w, 70)),
@@ -409,22 +447,22 @@ fn records_g0_redelegation_original_dates_and_liability_no_snapshot_reassignment
     };
     assert_eq!(c.stake_at(before.id, src).unwrap().mature, 100);
     assert_eq!(c.stake_at(before.id, dst).unwrap().mature, 0);
-    assert_eq!(c.stake_at(after.id, src).unwrap().mature, 30);
-    assert_eq!(c.stake_at(after.id, dst).unwrap().mature, 70);
+    assert_eq!(c.stake_at(after.id, src).unwrap().mature, 100);
+    assert_eq!(c.stake_at(after.id, dst).unwrap().mature, 0);
     assert_eq!(
         c.stake_at(after.id, StakeObject::Inbound { account: v })
             .unwrap()
             .mature,
-        30
+        100
     );
     assert_eq!(
         c.accounts[&v]
-            .stake_sheet
+            .stake
             .as_ref()
             .unwrap()
             .inbound_warmup
             .slots,
-        vec![(DAY as u32, 77)]
+        vec![(DAY as u32, 20), ((DAY + 8) as u32, 77)]
     );
     let original = c.delegated_position(d.0, w).unwrap().lots[0]
         .previous
@@ -433,11 +471,11 @@ fn records_g0_redelegation_original_dates_and_liability_no_snapshot_reassignment
     assert_eq!(original.until_unix_ms, start + UNBOND_COOLDOWN_MS);
     let withdraw_moved = tx(&c, d, 4, withdraw(w, 20));
     replay(&mut c, &mut r, vec![withdraw_moved]);
-    let s = c.accounts[&d.0].stake_sheet.as_ref().unwrap();
+    let s = c.accounts[&d.0].stake.as_ref().unwrap();
     assert!(s
         .unbonding
         .iter()
-        .any(|t| t.previous == Some(original) && t.amount_uqtn == 20));
+        .any(|t| t.previous == Some(original) && t.amount_urta == 20));
     let root = c.v8_state_root();
     let locked = tx(&c, d, 5, switch(w, v, 50));
     assert!(at(&mut c, start + UNBOND_COOLDOWN_MS - 1, vec![locked.clone()]).is_err());
@@ -445,18 +483,15 @@ fn records_g0_redelegation_original_dates_and_liability_no_snapshot_reassignment
     at(&mut c, start + UNBOND_COOLDOWN_MS, vec![locked]).unwrap();
     assert!(c.delegated_position(d.0, w).is_none());
     assert!(c.stake_at(before.id, src).is_err());
-    assert!(c.staking_rewards.g0.as_ref().unwrap().windows.is_empty());
-    assert_eq!(c.validator_delegated_stake_uqtn(&v), 147);
+    assert!(c.staking_rewards.header.windows.is_empty());
+    assert_eq!(c.validator_delegated_stake_urta(&v), 147);
     solvency(&c);
-    cold(&c);
 }
 
 #[test]
 fn records_g0_clockless_height_eight_slots_and_merge_only_same_source() {
     let (mut c, u) = setup(10, false);
     let a = &u[0];
-    let m = mapped(&c);
-    enable(&mut c, m);
     let mut txs = vec![];
     for (i, v) in u[1..].iter().enumerate() {
         txs.push(tx(&c, a, 1 + i as u64, delegate(v.0, 40)));
@@ -476,9 +511,9 @@ fn records_g0_clockless_height_eight_slots_and_merge_only_same_source() {
     assert_eq!(c.v8_state_root(), root);
     let merge = tx(&c, a, 18, withdraw(u[1].0, 11));
     step(&mut c, vec![merge]).unwrap();
-    let s = c.accounts[&a.0].stake_sheet.as_ref().unwrap();
+    let s = c.accounts[&a.0].stake.as_ref().unwrap();
     assert_eq!(s.unbonding.len(), MAX_UNBOND_TRANCHES);
-    assert_eq!(s.unbonding[0].amount_uqtn, 21);
+    assert_eq!(s.unbonding[0].amount_urta, 21);
     assert_eq!(
         s.unbonding[0].unlock_height,
         c.height + UNBOND_COOLDOWN_BLOCKS
@@ -486,23 +521,23 @@ fn records_g0_clockless_height_eight_slots_and_merge_only_same_source() {
     let claim = tx(&c, a, 19, P::ClaimUnbonded);
     assert!(at(&mut c, (DAY + 100) * DAY_MS, vec![claim]).is_err());
     solvency(&c);
-    cold(&c);
 }
 
 #[test]
 fn records_g0_split_penalties_and_gateway_rollback() {
     let (mut c, users) = setup(2, true);
     let a = &users[0];
-    c.set_l2_signer_status(a.0, true).unwrap();
-    let mut m = mapped(&c);
-    let w = window(1, 1, 0);
-    m.observations.push(w);
-    enable(&mut c, m);
-    let penalty = |slash_uqtn| SystemOp::SlashValidator {
+    c.move_genesis_l1_bond_to_l2_signer(a.0, 10 * MICRO_RTA)
+        .unwrap();
+    seed_active_ica_committee(&mut c, &[a.0, users[1].0], 0);
+    step(&mut c, vec![]).unwrap();
+    let w = window(1, c.height, 0);
+    open_window_on_chain(&mut c, w);
+    let penalty = |slash_urta| SystemOp::SlashValidator {
         account: a.0,
-        slash_uqtn,
+        slash_urta,
     };
-    assert!(c.apply_system_op(penalty(1)).is_err());
+    assert!(c.apply_system_op(penalty(10 * MICRO_RTA + 1)).is_err());
     assert!(c.pending_system_ops.is_empty());
     let txs = vec![
         tx(
@@ -510,7 +545,7 @@ fn records_g0_split_penalties_and_gateway_rollback() {
             a,
             1,
             P::InitiateL2Unbond {
-                amount_uqtn: 3 * MICRO_QTN,
+                amount_urta: 3 * MICRO_RTA,
             },
         ),
         tx(&c, a, 2, delegate(users[1].0, 10)),
@@ -522,19 +557,19 @@ fn records_g0_split_penalties_and_gateway_rollback() {
     let credit = SystemOp::FaucetCredit {
         account: a.0,
         opening: None,
-        add_bond_uqtn: 37,
-        add_liquid_uqtn: 1,
+        add_bond_urta: 37,
+        add_liquid_urta: 1,
         add_gas: 0,
     };
     assert!(c
-        .apply_system_ops_atomic(vec![credit.clone(), penalty(3), penalty(11 * MICRO_QTN)])
+        .apply_system_ops_atomic(vec![credit.clone(), penalty(3), penalty(11 * MICRO_RTA)])
         .is_err());
     assert_eq!(
         to_canonical_compact_vec(&before).unwrap(),
         to_canonical_compact_vec(&c.export_ledger_snapshot()).unwrap()
     );
     let mut signer = c.accounts[&a.0].clone();
-    let mut header = c.staking_rewards.g0.clone();
+    let mut header = c.staking_rewards.header.clone();
     let now = StakeTime {
         height: c.height,
         timestamp_ms: c.last_block_timestamp_ms,
@@ -543,43 +578,42 @@ fn records_g0_split_penalties_and_gateway_rollback() {
     let mut rows = crate::mtc_plants::OverlayMap::new(&c.stake_rows);
     assert_eq!(
         signer.slashable(true).unwrap(),
-        (7 * MICRO_QTN, 10 * MICRO_QTN)
+        (7 * MICRO_RTA, 10 * MICRO_RTA)
     );
     signer
         .apply_slash(
-            header.as_deref_mut(),
+            &mut header,
             &mut rows,
             now,
             true,
-            7 * MICRO_QTN,
-            2 * MICRO_QTN,
+            7 * MICRO_RTA,
+            2 * MICRO_RTA,
         )
         .unwrap();
-    assert_eq!(signer.signer_cooldown().0, MICRO_QTN);
+    assert_eq!(signer.signer_cooldown().0, MICRO_RTA);
     assert_eq!(signer.signer_bond(), 0);
-    assert_eq!(signer.validator_bond(), 10 * MICRO_QTN);
-    assert_eq!(signer.delegated_uqtn, 10);
-    assert_eq!(header, c.staking_rewards.g0);
-    c.apply_system_ops_atomic(vec![credit, penalty(10 * MICRO_QTN)])
+    assert_eq!(signer.validator_bond(), 10 * MICRO_RTA);
+    assert_eq!(signer.outbound_delegated(), 10);
+    c.apply_system_ops_atomic(vec![credit, penalty(10 * MICRO_RTA)])
         .unwrap();
     let acct = &c.accounts[&a.0];
     assert_eq!(acct.validator_bond(), 37);
-    assert_eq!(acct.signer_bond(), 7 * MICRO_QTN);
-    assert_eq!(acct.signer_cooldown().0, 3 * MICRO_QTN);
-    assert_eq!(acct.delegated_uqtn, 10);
+    assert_eq!(acct.signer_bond(), 7 * MICRO_RTA);
+    assert_eq!(acct.signer_cooldown().0, 3 * MICRO_RTA);
+    assert_eq!(acct.outbound_delegated(), 10);
     assert_eq!(c.stake_at(w.id, obj).unwrap(), old);
-    assert_eq!(old.mature, 10 * MICRO_QTN);
+    assert_eq!(old.mature, 10 * MICRO_RTA);
     solvency(&c);
 }
 
 #[test]
 fn records_g0_action_wire_and_signing_vectors() {
     // Independent canonical CBOR and SHA3-256 vectors, chain g0, account
-    // 1 << 64, credential k, nonce 1, amount 42 micro-QTN.
+    // 1 << 64, credential k, nonce 1, amount 42 micro-RTA.
     for (payload, wire, digest) in [
-        (P::BondL2SignerStake { amount_uqtn:42 },"a171426f6e644c325369676e65725374616b65a10d182a","38810522aa37ce5a98657dcceb6b5896393912c1f2eb6c00e4ea9d42999d2dad"),
-        (P::InitiateL2Unbond { amount_uqtn:42 },"a170496e6974696174654c32556e626f6e64a10d182a","4494130a2b6a4faa10c392074183278c8af83cde04ff7b54d1327888a43485a3"),
-        (switch(AccountId::from_u128(2 << 64),AccountId::from_u128(3 << 64),42),"a16f526564656c65676174655374616b65a30d182a0e500000000000000002000000000000000018695000000000000000030000000000000000","016757e98cfdc2d6b5fb8922a2042edefb5acb45d5aef36bc460a19956d38d11"),
+        (P::BondL2SignerStake { amount_urta:42 },"a171426f6e644c325369676e65725374616b65a10d182a","c730fd4dc1fa73b0eac6438ab71857027a020cab09a5e527bebb008fba06fc31"),
+        (P::InitiateL2Unbond { amount_urta:42 },"a170496e6974696174654c32556e626f6e64a10d182a","c974542cb796b5ecdcff7193f48648b1712a55fdb36a695a5e24ea33dd195f22"),
+        (switch(AccountId::from_u128(2 << 64),AccountId::from_u128(3 << 64),42),"a16f526564656c65676174655374616b65a30d182a0e500000000000000002000000000000000018695000000000000000030000000000000000","ef4b589ed4c5234ba88c1b903f9ceeca888e7e1127d6410850afaa73f5303c61"),
     ] {
         let tx = SignedPasskeyTx {
             chain_id:"g0".into(),
@@ -598,21 +632,19 @@ fn records_g0_action_wire_and_signing_vectors() {
 #[test]
 fn records_g0_system_weights_wait_for_the_executing_block() {
     let (mut c, u) = setup(2, true);
-    let mapping = mapped(&c);
-    enable(&mut c, mapping);
     let midnight = (DAY + 1) * DAY_MS;
     at(&mut c, midnight - 2000, vec![]).unwrap();
     let mut peer = cold(&c);
     let newcomer = User::fund(&mut c, 981);
     let mut c = cold(&c); // persist the unsealed journal too
-    let amount = 20 * MICRO_QTN;
+    let amount = 20 * MICRO_RTA;
     let ms = midnight + 3_600_000;
     let bond = tx(
         &c,
         &u[0],
         1,
         P::BondStake {
-            amount_uqtn: amount,
+            amount_urta: amount,
         },
     );
     let before = c.v8_state_root();
@@ -625,20 +657,20 @@ fn records_g0_system_weights_wait_for_the_executing_block() {
         None,
     );
     peer.replay_canonical_block(
-        &StoredCanonicalBlock::from_finalized(header, &block, "g0"),
+        &StoredCanonicalBlock::from_finalized(header, &block, "stake"),
         None,
     )
     .unwrap();
     assert_eq!(c.v8_state_root(), peer.v8_state_root());
     for id in [u[0].0, newcomer.0] {
-        let sheet = c.accounts[&id].stake_sheet.as_ref().unwrap();
+        let sheet = c.accounts[&id].stake.as_ref().unwrap();
         assert_eq!(sheet.l1_self_warmup.slots, vec![((DAY + 1) as u32, amount)]);
         assert!(sheet.pending_system.is_none());
     }
     assert_eq!(
         c.staking_reward_balance(&newcomer.0)
             .unwrap()
-            .validator_uqtn,
+            .validator_urta,
         0
     );
     assert_eq!(
@@ -649,6 +681,185 @@ fn records_g0_system_weights_wait_for_the_executing_block() {
     let next = User::fund(&mut c, 982);
     let same = at(&mut c, ms + 1, vec![]).unwrap();
     assert_eq!(same.emission_slots, 0);
-    assert_eq!(c.staking_reward_balance(&next.0).unwrap().validator_uqtn, 0);
+    assert_eq!(
+        c.staking_reward_balance(&next.0).unwrap().validator_urta,
+        0
+    );
     solvency(&cold(&c));
+}
+
+#[test]
+fn records_g0_vesting_allows_staking_blocks_unvested_debits_clamps_on_slash_and_clears() {
+    let (mut c, u) = setup(3, true);
+    let (founder, validator, recipient) = (&u[0], &u[1], &u[2]);
+    // Anchor the vesting test clock ahead of host wall-clock (`25_000` days > 2038) so
+    // `settle_gateway_operation` (`SystemTime::now().max(last_ts + 1)`) stays before the cliff.
+    c.genesis_unix_ms = 25_000 * DAY_MS;
+    c.last_block_timestamp_ms = 25_000 * DAY_MS;
+    let t0 = c.last_block_timestamp_ms;
+    // `founder` starts with 20 RTA bonded + 100 RTA liquid = 120 RTA `own_total_urta`.
+    // Lock 100 RTA under a 30-day cliff / 100-day linear vesting schedule -> 20 RTA unlocked!
+    c.accounts.get_mut(&founder.0).unwrap().vesting = Some(Box::new(VestingSchedule {
+        initial_locked_urta: 100 * MICRO_RTA,
+        start_unix_ms: t0,
+        cliff_unix_ms: t0 + 30 * DAY_MS,
+        end_unix_ms: t0 + 100 * DAY_MS,
+    }));
+    solvency(&c);
+    assert_eq!(
+        c.accounts[&founder.0].spendable_liquid_urta(t0).unwrap(),
+        20 * MICRO_RTA
+    );
+
+    // 1. Before cliff: staking and delegating unvested liquid principal is ALLOWED!
+    let stake_txs = vec![
+        tx(
+            &c,
+            founder,
+            1,
+            P::BondStake {
+                amount_urta: 40 * MICRO_RTA,
+            },
+        ),
+        tx(&c, founder, 2, delegate(validator.0, 30 * MICRO_RTA)),
+    ];
+    step(&mut c, stake_txs).unwrap();
+    assert_eq!(c.accounts[&founder.0].liquid_urta, 30 * MICRO_RTA);
+    assert_eq!(
+        c.accounts[&founder.0].own_total_urta().unwrap(),
+        120 * MICRO_RTA
+    );
+    assert_eq!(
+        c.accounts[&founder.0]
+            .spendable_liquid_urta(c.last_block_timestamp_ms)
+            .unwrap(),
+        20 * MICRO_RTA
+    );
+
+    // 2. Outbound debits exceeding unlocked balance (20 RTA) fail with `VESTING_LOCKED`.
+    let over_transfer = tx(
+        &c,
+        founder,
+        3,
+        P::TransferRta {
+            to: recipient.0,
+            amount_urta: 21 * MICRO_RTA,
+        },
+    );
+    assert!(step(&mut c, vec![over_transfer])
+        .unwrap_err()
+        .contains("VESTING_LOCKED"));
+
+    let rate = c.gas_rate.mint_rate_urta;
+    let over_gas_burn = tx(
+        &c,
+        founder,
+        3,
+        P::BurnRtaForGas {
+            recipient: founder.0,
+            gas_amount: (21 * MICRO_RTA) / rate,
+            max_burn_urta: 30 * MICRO_RTA,
+        },
+    );
+    assert!(step(&mut c, vec![over_gas_burn])
+        .unwrap_err()
+        .contains("VESTING_LOCKED"));
+
+    // Gateway auto-mint fee burn also respects `VestingSchedule`.
+    let founder_gas = c.accounts[&founder.0].minted_gas;
+    c.accounts.get_mut(&founder.0).unwrap().minted_gas = 0;
+    c.total_gas_supply -= founder_gas;
+    assert!(c
+        .settle_gateway_operation(
+            PROPOSER,
+            GatewayOperation {
+                payer_account: recipient.0,
+                sponsor: Some((founder.0, "vested-eab".into())),
+                gas_cost: (21 * MICRO_RTA) / rate,
+                note: "vesting-gw-check".into(),
+                ..Default::default()
+            }
+        )
+        .unwrap_err()
+        .contains("VESTING_LOCKED"));
+    c.accounts.get_mut(&founder.0).unwrap().minted_gas = founder_gas;
+    c.total_gas_supply += founder_gas;
+
+    // 3. Spending within unlocked head-room (15 RTA <= 20 RTA) + claiming earned rewards works!
+    let ok_transfer = tx(
+        &c,
+        founder,
+        3,
+        P::TransferRta {
+            to: recipient.0,
+            amount_urta: 15 * MICRO_RTA,
+        },
+    );
+    let claim = tx(&c, founder, 4, P::ClaimStakingRewards);
+    step(&mut c, vec![ok_transfer, claim]).unwrap();
+    assert!(c.accounts[&founder.0].own_total_urta().unwrap() > 105 * MICRO_RTA);
+
+    // 4. Slashing below `unvested_floor` clamps `vesting.initial_locked_urta` so snapshot validation
+    //    stays clean.
+    c.slash_validator(founder.0, 50 * MICRO_RTA).unwrap();
+    assert!(
+        c.accounts[&founder.0]
+            .vesting
+            .as_ref()
+            .unwrap()
+            .initial_locked_urta
+            <= c.accounts[&founder.0].own_total_urta().unwrap()
+    );
+    step(&mut c, vec![]).unwrap();
+    solvency(&c);
+
+    // 5. After `end_unix_ms`, an outbound debit auto-clears `vesting` to `None`.
+    let final_tx = tx(
+        &c,
+        founder,
+        5,
+        P::TransferRta {
+            to: recipient.0,
+            amount_urta: MICRO_RTA,
+        },
+    );
+    at(&mut c, t0 + 100 * DAY_MS, vec![final_tx]).unwrap();
+    assert!(c.accounts[&founder.0].vesting.is_none());
+    solvency(&c);
+}
+
+#[test]
+fn records_g0_zero_stake_and_zero_reward_auto_collapses_stake_extension() {
+    let (mut c, u) = setup(2, true);
+    let (leaver, _stayer) = (&u[0], &u[1]);
+    assert!(c.accounts[&leaver.0].stake.is_some());
+
+    // Unbond all 20 RTA of `leaver`'s L1 bond.
+    let unbond_tx = tx(
+        &c,
+        leaver,
+        1,
+        P::InitiateUnbond {
+            amount_urta: 20 * MICRO_RTA,
+        },
+    );
+    step(&mut c, vec![unbond_tx]).unwrap();
+    let unbond_ts = c.last_block_timestamp_ms;
+
+    // Wait 14 days, then claim both unbonded principal and accrued rewards in the same block:
+    // because `leaver` has 0 active stake weight during this block, post-block reward accrual is 0
+    // too, so `leaver.stake` collapses cleanly back to `None` (`!is_resident_core_account`)!
+    let claim_txs = vec![
+        tx(&c, leaver, 2, P::ClaimUnbonded),
+        tx(&c, leaver, 3, P::ClaimStakingRewards),
+    ];
+    at(&mut c, unbond_ts + UNBOND_COOLDOWN_MS, claim_txs).unwrap();
+    assert!(
+        c.accounts[&leaver.0].stake.is_none(),
+        "zero-principal zero-reward account must auto-collapse stake extension to None"
+    );
+    assert!(!crate::chain_kernel::is_resident_core_account(
+        &c.accounts[&leaver.0]
+    ));
+    solvency(&c);
 }

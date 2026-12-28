@@ -109,7 +109,7 @@ pub struct SignDisputeWitness<'a> {
 
 fn deal_fs_seed(stmt: &ReshareDealStatement<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-RESHARE-DEAL-FS-V3-KB|");
+    h.update(b"RTA-ZK-RESHARE-DEAL-FS-V3-KB|");
     h.update(stmt.rotation_id);
     h.update([stmt.key_slot_tag]);
     h.update(stmt.old_epoch.to_be_bytes());
@@ -127,7 +127,7 @@ fn deal_fs_seed(stmt: &ReshareDealStatement<'_>) -> [u8; 32] {
 
 fn acc_fs_seed(stmt: &ReshareAccStatement<'_>) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-RESHARE-ACC-FS-V3-KB|");
+    h.update(b"RTA-ZK-RESHARE-ACC-FS-V3-KB|");
     h.update(stmt.rotation_id);
     h.update([stmt.key_slot_tag]);
     h.update(stmt.target_epoch.to_be_bytes());
@@ -143,7 +143,7 @@ fn acc_fs_seed(stmt: &ReshareAccStatement<'_>) -> [u8; 32] {
 
 fn sign_dispute_fs_seed(stmt: &SignDisputeStatement<'_>, quot_commitment: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-SIGN-DISPUTE-FS-V3-KB|");
+    h.update(b"RTA-ZK-SIGN-DISPUTE-FS-V3-KB|");
     h.update([stmt.key_slot_tag]);
     h.update(stmt.epoch.to_be_bytes());
     h.update(stmt.bundle_id.to_be_bytes());
@@ -723,7 +723,7 @@ fn zk_sign_dispute_v4_fs_seed(
     quot_commitment: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-ZK-SIGN-DISPUTE-FS-V4-ZERO-Z|");
+    h.update(b"RTA-ZK-SIGN-DISPUTE-FS-V4-ZERO-Z|");
     h.update([stmt.key_slot_tag]);
     h.update(stmt.epoch.to_be_bytes());
     h.update(stmt.bundle_id.to_be_bytes());

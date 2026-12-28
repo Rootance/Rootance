@@ -1,6 +1,6 @@
 //! Rootance (`rta-zk`) — Plonky3 31-bit `KoalaBear` + quintic extension (`p^5 ≈ 2^154.94`)
 //! + LogUp (`Range13` + `Poseidon2Perm16` Bus) Zero-Knowledge STARK & FIPS 203 `ML-KEM-768`
-//! verifiable threshold cryptography crate (`QTN-REFACTOR-V3`).
+//! verifiable threshold cryptography crate (`RTA-REFACTOR-V3`).
 //!
 //! Provides:
 //! - [`stark_config`]: `KoalaBear` + `QuinticTrinomialExtensionField<KoalaBear>`, `Poseidon2KoalaBear<16>` /
@@ -441,7 +441,7 @@ mod tests {
         let (val_root, tree_depth, _) = build_validator_merkle_tree(&pks).unwrap();
         assert_eq!(tree_depth, 6);
         let ckpt_digest = compute_finality_checkpoint_digest(
-            "qtn-testnet-1",
+            "rta-testnet-1",
             1,
             1024,
             1025,

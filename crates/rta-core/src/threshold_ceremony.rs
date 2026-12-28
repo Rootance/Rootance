@@ -11,7 +11,7 @@ use crate::{
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
-pub const SELF_TEST_CTX: &[u8] = b"qtn-committee-self-test-21";
+pub const SELF_TEST_CTX: &[u8] = b"rta-committee-self-test-21";
 pub const SELF_TEST_SCOPE: &str = "sys:tkd::committee-self-test-21";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]

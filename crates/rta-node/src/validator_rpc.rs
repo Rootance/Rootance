@@ -256,7 +256,7 @@ fn parse_head(
                 accept = v_trim.to_string();
             } else if k_lower == "connection" {
                 keep_alive = v_trim.to_ascii_lowercase().contains("keep-alive");
-            } else if k_lower == "x-qtn-operator-token" {
+            } else if k_lower == "x-rta-operator-token" {
                 if !v_trim.is_empty() {
                     operator_token = Some(v_trim.to_string());
                 }
@@ -389,7 +389,7 @@ pub(crate) fn write_http_response_with_cors(
          {retry_line}\
          Content-Length: {}\r\n\
          {conn_line}\
-         X-QTN-Version: {}\r\n\r\n",
+         X-RTA-Version: {}\r\n\r\n",
         body.len(),
         env!("CARGO_PKG_VERSION")
     );

@@ -27,8 +27,8 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
     use rta_core::chain_kernel::GatewayOperation;
     let (mut chain, mut rng, shares) = headless_chain_with_shares(501);
     let (payer, _, _) =
-        register_pq_account(&mut chain, &mut rng, "payer", 20 * MICRO_QTN, 5 * MICRO_QTN);
-    chain.pending_system_ops.clear();
+        register_pq_account(&mut chain, &mut rng, "payer", 20 * MICRO_RTA, 5 * MICRO_RTA);
+    chain.clear_genesis_system_ops();
     let scope = TkdIdentityScope::TimeLockUnixSec {
         unlock_unix_secs: 1,
     }
@@ -98,7 +98,7 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
     );
     let stored: StoredCanonicalBlock = cbor2::from_slice(&bytes).unwrap();
     let expected_log = chain.header_log_frontier.root_hash();
-    let expected_balance = chain.accounts[&payer].liquid_uqtn;
+    let expected_balance = chain.accounts[&payer].liquid_urta;
     chain.restore_ledger_snapshot(parent).unwrap();
     let mut tampered = stored.clone();
     tampered.gateway_fees[0].gas_cost = 0;
@@ -107,9 +107,9 @@ fn permanent_timelock_replays_from_canonical_gateway_block() {
     assert_eq!(replayed.gateway_fees, block.gateway_fees);
     assert_eq!(chain.v8_state_root(), block.state_root);
     assert_eq!(chain.header_log_frontier.root_hash(), expected_log);
-    assert_eq!(chain.accounts[&payer].liquid_uqtn, expected_balance);
+    assert_eq!(chain.accounts[&payer].liquid_urta, expected_balance);
     assert_eq!(
-        delta.accounts[&payer].as_ref().unwrap().liquid_uqtn,
+        delta.accounts[&payer].as_ref().unwrap().liquid_urta,
         expected_balance
     );
     let key = timelock_utc_state_key(1);
@@ -207,7 +207,7 @@ fn key_scoped_timelock_utc_archive_isolation_and_replay() {
         ready_sigs.insert(
             nid,
             ByteBuf::from(
-                sk.try_sign(&ready_digest, b"QTN-TKD-MASTER-READY-SIG-V1")
+                sk.try_sign(&ready_digest, b"RTA-TKD-MASTER-READY-SIG-V1")
                     .unwrap()
                     .to_vec(),
             ),

@@ -155,7 +155,7 @@ impl TrustedLandmarkSubtree {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustedCosignerKey {
     pub cosigner_id: TrustAnchorId,
-    /// Independent operator organization identifier (e.g. `"qtn-ca"`, `"cloudflare-mirror"`, `"digicert-mirror"`).
+    /// Independent operator organization identifier (e.g. `"rta-ca"`, `"cloudflare-mirror"`, `"digicert-mirror"`).
     /// Multiple keys sharing the same `operator_org_id` count as **at most 1** independent Mirror organization!
     pub operator_org_id: String,
     pub is_ca_cosigner: bool,
@@ -272,7 +272,7 @@ impl PreparedCosigner {
     }
 }
 
-/// Relying-party cosigner quorum policy (`draft-09` §7.3 & Chrome CQRP `QTN-REFACTOR-MTC-V3` §2.1).
+/// Relying-party cosigner quorum policy (`draft-09` §7.3 & Chrome CQRP `RTA-REFACTOR-MTC-V3` §2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MtcCosignerPolicy {
     pub require_ca_cosigner: bool,
@@ -518,7 +518,7 @@ impl MtcVerifierContext {
         normalize_revoked_ranges(&mut normalized_revoked);
         let expected_issuer_dn_tlv = parsed.ca_id.to_pkix_dn_der();
         let mut fp_hasher = Sha256::new();
-        fp_hasher.update(b"QTN-MTC-TRUST-FP-V1|");
+        fp_hasher.update(b"RTA-MTC-TRUST-FP-V1|");
         fp_hasher.update([track as u8, u8::from(enforced_policy.require_ca_cosigner)]);
         fp_hasher.update((enforced_policy.min_independent_mirror_orgs as u64).to_be_bytes());
         fp_hasher.update((trusted_cosigners.len() as u32).to_be_bytes());
@@ -1360,7 +1360,7 @@ mod tests {
         build_tbs_certificate_log_entry, build_unsigned_mtc_ca_certificate_der,
         mth_from_leaf_hashes, sign_cosigned_subtree_mldsa44, MtcCaCertificateParams,
         MtcCosignature, MtcLeafCertParams, MtcLogEntry, MtcProof, OID_ALG_MTC_PROOF,
-        OID_ML_DSA_44, QTN_DEFAULT_PEN, TRACK_A_MAX_CERT_LIFETIME_SECS,
+        OID_ML_DSA_44, RTA_DEFAULT_PEN, TRACK_A_MAX_CERT_LIFETIME_SECS,
         TRACK_A_SHORTLIVED_LIFETIME_SECS,
     };
     use crate::x509::{
@@ -1399,7 +1399,7 @@ mod tests {
     }
 
     fn build_track_a_fixture() -> TrackAFixture {
-        let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
+        let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN);
         let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x11; 32]);
         let ca_cert_der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
             ca_id: ca_id.clone(),
@@ -1546,7 +1546,7 @@ mod tests {
         assert_eq!(log.landmarks.latest_landmark_number(), 0);
 
         let track = MtcCaTrack::TrackBSovereignAgent;
-        let id = track.ca_id(QTN_DEFAULT_PEN);
+        let id = track.ca_id(RTA_DEFAULT_PEN);
         let (pk, sk) = ml_dsa_44::KG::keygen_from_seed(&[0x66; 32]);
         let der = build_unsigned_mtc_ca_certificate_der(&MtcCaCertificateParams {
             ca_id: id.clone(),
@@ -2038,7 +2038,7 @@ mod tests {
         assert!(verify_mtc_certificate(&lm8, &ctx, valid_now).is_ok());
 
         // 6. Cross-track isolation: Track B (`<PEN>.2`) cert or `clientAuth` EKU rejected by Track A!
-        let track_b_ca_id = MtcCaTrack::TrackBSovereignAgent.ca_id(QTN_DEFAULT_PEN);
+        let track_b_ca_id = MtcCaTrack::TrackBSovereignAgent.ca_id(RTA_DEFAULT_PEN);
         let (tb_pk, _) = ml_dsa_65::KG::keygen_from_seed(&[0xEE; 32]);
         let tb_params = MtcLeafCertParams {
             ca_id: track_b_ca_id,
@@ -2049,7 +2049,7 @@ mod tests {
             spki_der: crate::x509::encode_spki_ml_dsa_65(&tb_pk.into_bytes()),
             dns_sans: Vec::new(),
             ip_sans: Vec::new(),
-            uri_sans: vec!["spiffe://qtn.sovereign/agent/1".into()],
+            uri_sans: vec!["spiffe://rta.sovereign/agent/1".into()],
             email_sans: Vec::new(),
             eku_oids: vec![OID_KP_SERVER_AUTH.to_vec(), OID_KP_CLIENT_AUTH.to_vec()],
             crl_dp_url: None,

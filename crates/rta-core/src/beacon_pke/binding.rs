@@ -43,7 +43,7 @@ pub(super) fn project_dealer_pads(
     let (pads, masks) = data.split_at(data.len() - 7 * width);
     let mut out = zeroize::Zeroizing::new(masks.to_vec());
     let mut h = Shake256::default();
-    shake::Update::update(&mut h, b"QTN-BEACON-DEALER-PADS-V1|");
+    shake::Update::update(&mut h, b"RTA-BEACON-DEALER-PADS-V1|");
     shake::Update::update(&mut h, seed);
     let mut xof = h.finalize_xof();
     for lane in out.chunks_exact_mut(width) {
@@ -104,7 +104,7 @@ pub fn beacon_binding_challenge(
     let mut base = manifest.clone();
     base.member_checks.clear();
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-MASKED-CHECK-V1|");
+    h.update(b"RTA-BEACON-MASKED-CHECK-V1|");
     h.update(base.signing_digest(chain)?);
     Ok(h.finalize().into())
 }
@@ -191,7 +191,7 @@ pub fn verify_beacon_member_checks(m: &BeaconPkBatchManifest) -> Result<(), Stri
 
 pub fn image_digest(raw: &[u8]) -> ByteArray<32> {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-SHARE-IMAGE-V1|");
+    h.update(b"RTA-BEACON-SHARE-IMAGE-V1|");
     h.update(raw);
     ByteArray::new(h.finalize().into())
 }

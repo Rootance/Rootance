@@ -859,7 +859,7 @@ impl WorkerNetwork {
         let priv_key = ml_dsa_65::PrivateKey::try_from_bytes(*sk.raw_sk_bytes())
             .map_err(|_| "invalid local ML-DSA-65 private key".to_string())?;
         let sig = priv_key
-            .try_sign(&digest, b"QTN-TKD-MASTER-REPLENISH-SIG-V1")
+            .try_sign(&digest, b"RTA-TKD-MASTER-REPLENISH-SIG-V1")
             .map_err(|_| "failed to sign master pool replenishment".to_string())?;
         let mut readiness_signatures = BTreeMap::new();
         for (&id, raw_sig) in pending.participants.iter().zip(actor.broadcast_public(43, &sig)?) {
@@ -869,7 +869,7 @@ impl WorkerNetwork {
                 .map_err(|_| "invalid peer replenishment signature length".to_string())?;
             let pub_key = ml_dsa_65::PublicKey::try_from_bytes(*self.peers[&id].auth)
                 .map_err(|_| "invalid peer ML-DSA-65 public key".to_string())?;
-            if !pub_key.verify(&digest, &sig_arr, b"QTN-TKD-MASTER-REPLENISH-SIG-V1") {
+            if !pub_key.verify(&digest, &sig_arr, b"RTA-TKD-MASTER-REPLENISH-SIG-V1") {
                 return Err(format!("invalid master pool replenishment signature from node {id}"));
             }
             readiness_signatures.insert(id, ByteBuf::from(raw_sig));

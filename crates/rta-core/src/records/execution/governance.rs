@@ -4,7 +4,7 @@ use super::*;
 use crate::chain_kernel::PasskeyCredential;
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::records::governance::member_weight;
-use crate::stake::{gov_day, G0Header, StakeCutover, StakeKey, StakeObject, StakeRow, StakeTime};
+use crate::stake::{gov_day, StakeHeader, StakeKey, StakeObject, StakeRow, StakeTime};
 use GovernanceCommand as Cmd;
 mod sealed;
 mod system;
@@ -13,8 +13,7 @@ use ModuleRole as Role;
 pub(crate) struct GovernanceContext<'a, 'b> {
     pub accounts: Metered<'a, 'b, AccountId, AccountState>,
     pub stake: Metered<'a, 'b, StakeKey, StakeRow>,
-    pub header: Option<&'a mut G0Header>,
-    pub cutover: Option<&'a StakeCutover>,
+    pub header: &'a mut StakeHeader,
     pub committees: Metered<'a, 'b, ThresholdKeySlot, CommitteeEpochState>,
     pub registrations: Metered<'a, 'b, AccountId, L2SignerRegistration>,
     pub gas_target: u64,
@@ -30,7 +29,7 @@ pub(super) struct Effects {
     pub(super) lock: u64,
     release: Option<(AccountId, u64, bool)>,
     refund_pulse: Option<AccountId>,
-    payment: Option<(AccountId, AccountId, u64)>,
+    payment: Option<(AccountId, AccountId, u64, u64)>,
     credentials: Option<(AccountId, Vec<PasskeyCredential>, bool)>,
     pub(super) protocol: ProtocolChanges,
 }
@@ -43,7 +42,7 @@ impl Effects {
         if let Some(id) = self.refund_pulse {
             ids.insert(id);
         }
-        if let Some((from, to, _)) = self.payment {
+        if let Some((from, to, _, _)) = self.payment {
             ids.extend([from, to]);
         }
         if let Some((id, _, _)) = self.credentials {
@@ -84,7 +83,7 @@ impl Effects {
             a.credentials = keys.into_iter().map(|c| (c.cred_id.clone(), c)).collect();
             a.pq_lock |= pq;
             a.key_epoch = add(a.key_epoch, 1)?;
-            a.pending_recovery = None;
+            a.clear_pending_recovery();
             crate::chain_kernel::check_credential_invariants(a)?;
             dirty.insert(id);
         }
@@ -110,16 +109,16 @@ impl Effects {
             a.received_gas = add(a.received_gas, PULSE_FEE)?;
             dirty.insert(id);
         }
-        if let Some((owner, recipient, amount)) = self.payment {
+        if let Some((owner, recipient, amount, now_ms)) = self.payment {
             let a = accounts.get_mut(&owner).ok_or("missing team treasury")?;
-            a.liquid_uqtn = a
-                .liquid_uqtn
-                .checked_sub(amount)
-                .ok_or("insufficient treasury")?;
+            if a.liquid_urta < amount {
+                return Err("insufficient treasury".into());
+            }
+            a.debit_unlocked_liquid(amount, now_ms)?;
             let b = accounts
                 .get_mut(&recipient)
                 .ok_or("unknown treasury recipient")?;
-            b.liquid_uqtn = add(b.liquid_uqtn, amount)?;
+            b.liquid_urta = add(b.liquid_urta, amount)?;
             dirty.extend([owner, recipient]);
         }
         Ok(())
@@ -129,17 +128,7 @@ impl Effects {
 impl GovernanceContext<'_, '_> {
     fn open(&mut self, p: &mut GovernanceProposal, is_protocol: bool) -> Result<(), String> {
         let o = p.observation()?;
-        if self
-            .cutover
-            .is_some_and(|c| c.mapping.observations.iter().any(|x| x.id == o.id))
-        {
-            return Err("reserved G0 observation".into());
-        }
-        let h = self
-            .header
-            .as_deref_mut()
-            .ok_or("native governance requires G0")?;
-        h.open_scoped(
+        self.header.open_scoped(
             o,
             StakeTime {
                 height: p.created_height,
@@ -148,12 +137,12 @@ impl GovernanceContext<'_, '_> {
             },
             is_protocol,
         )?;
-        p.tally.quorum_denominator = h.global.mature(p.tally.snapshot_gov_day)?;
+        p.tally.quorum_denominator = self.header.global.mature(p.tally.snapshot_gov_day)?;
         Ok(())
     }
     fn mature(&self, p: &GovernanceProposal, object: StakeObject) -> Result<u64, String> {
         let o = p.observation()?;
-        let h = self.header.as_deref().ok_or("G0 inactive")?;
+        let h = &*self.header;
         let window = h
             .windows
             .iter()
@@ -409,9 +398,6 @@ impl Execution<'_, '_> {
                 if weights.keys().any(|id| !ctx.accounts.contains_key(id)) {
                     return Err("missing fixed voter".into());
                 }
-            }
-            VoteWeightSource::NativeL1MatureStake if ctx.header.is_none() => {
-                return Err("native governance requires G0".into())
             }
             _ => {}
         }
@@ -673,7 +659,7 @@ impl Execution<'_, '_> {
                             validator,
                         },
                     )?;
-                    scratch.abstain = slot.effective_counted_uqtn;
+                    scratch.abstain = slot.effective_counted_urta;
                     slot.take_edge(
                         if ticket.is_some() {
                             &mut scratch
@@ -798,7 +784,7 @@ impl Execution<'_, '_> {
             Signaling { .. } => Ok(()),
             AccountTreasurySpend {
                 recipient,
-                amount_uqtn,
+                amount_urta,
                 ..
             } => {
                 let owner = spec.ns_owner.account()?;
@@ -806,11 +792,14 @@ impl Execution<'_, '_> {
                     || ctx
                         .accounts
                         .get(&owner)
-                        .is_none_or(|a| a.liquid_uqtn < *amount_uqtn)
+                        .is_none_or(|a| a.liquid_urta < *amount_urta)
                 {
                     return Err("unknown recipient or insufficient treasury".into());
                 }
-                effects.payment = Some((owner, *recipient, *amount_uqtn));
+                if let Some(a) = ctx.accounts.get(&owner) {
+                    a.ensure_unlocked_liquid(*amount_urta, self.pos.timestamp_ms)?;
+                }
+                effects.payment = Some((owner, *recipient, *amount_urta, self.pos.timestamp_ms));
                 Ok(())
             }
             UpdateGovernanceModuleConfig { next_config } => {

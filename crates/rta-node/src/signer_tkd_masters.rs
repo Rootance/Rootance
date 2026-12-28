@@ -244,7 +244,7 @@ fn parse_slot_chunk_blob_name(name: &[u8]) -> Option<(u64, u32, [u8; 32])> {
 
 fn kem_dk_hash(data: &SignerVaultData) -> [u8; 32] {
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-VAULT-KEM-HASH-V1|");
+    h.update(b"RTA-TKD-VAULT-KEM-HASH-V1|");
     h.update(data.node_id.to_be_bytes());
     h.update(data.epoch.to_be_bytes());
     h.update(data.kem_dk.as_slice());

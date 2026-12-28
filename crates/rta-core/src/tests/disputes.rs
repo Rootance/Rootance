@@ -23,17 +23,18 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     use serde_bytes::{ByteArray, ByteBuf};
 
     let assert_supply_conserved = |c: &Chain| {
-        let sum: u64 = c.accounts.values().fold(0u64, |acc, a| {
-            acc + a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn
-        });
-        assert_eq!(sum, c.total_liquid_and_locked_supply_uqtn, "QTN supply conservation");
+        let sum: u64 = c
+            .accounts
+            .values()
+            .fold(0u64, |acc, a| acc + a.own_total_urta().unwrap());
+        assert_eq!(sum, c.total_liquid_and_locked_supply_urta, "RTA supply conservation");
     };
 
     let mut rng = ChaCha20Rng::seed_from_u64(0x51A5_4001);
     let (mut chain, _) = boot_headless_test_chain();
     let proposer = AccountId::GATEWAY_PROPOSER;
 
-    // Open and register 7 L2 signers with 200 QTN bond each and real ML-KEM-768 keypairs.
+    // Open and register 7 L2 signers with 200 RTA bond each and real ML-KEM-768 keypairs.
     struct SignerRec {
         acct: AccountId,
         cid: String,
@@ -47,7 +48,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     let mut signers = Vec::new();
     for idx in 1..=7u8 {
         let cid = format!("l2-{idx}");
-        let (acct, passkey_sk) = open_test_staker(&mut chain, &mut rng, &cid, 200 * MICRO_QTN);
+        let (acct, passkey_sk) = open_test_l2_staker(&mut chain, &mut rng, &cid, 200 * MICRO_RTA);
         chain.faucet_credit_devnet(acct, None, 0, 0, 500).unwrap();
         let (auth_pk, auth_sk) = keygen_ml_dsa_65(&mut rng);
         let (ek, dk) = ml_kem_768_keygen_from_seed([idx; 32], [idx.wrapping_add(0x70); 32]);
@@ -245,7 +246,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
 
     // A. False complaint: honest dealer 1 sends valid ML-KEM-768 ciphertext to receiver 3 (s4);
     //    malicious s4 files false complaint; on-chain FIPS 203 Encaps_internal + AEAD + Poseidon2
-    //    replay returns Ok(true) -> slashes complainant s4 by 25% (50 QTN) and aborts round!
+    //    replay returns Ok(true) -> slashes complainant s4 by 25% (50 RTA) and aborts round!
     let target_a_eks = vec![
         (1u32, signers[0].kem_ek.clone()),
         (2, signers[1].kem_ek.clone()),
@@ -359,13 +360,13 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     verify_finalized_block(&ba, None, &chain.fast_consensus.pk).unwrap();
     blocks.push(ba.clone());
     assert_eq!(
-        chain.accounts[&signers[3].acct].locked_bond_uqtn,
-        200 * MICRO_QTN
+        chain.accounts[&signers[3].acct].signer_bond(),
+        200 * MICRO_RTA
     );
     assert!(chain.l2_signers[&signers[3].acct].active);
     assert!(
-        chain.accounts[&signers[3].acct].is_l2_signer,
-        "28d cooldown stays locked"
+        chain.accounts[&signers[3].acct].signer_bond() > 0,
+        "28d L2 signer bond stays locked"
     );
     assert!(chain.committee_epochs[&ThresholdKeySlot::Root]
         .pending_reshare
@@ -375,7 +376,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     // B. Bad ciphertext dealer fraud: dealer 2 proves valid ReshareDealAir, but encrypts a
     //    corrupted sub-share to receiver 3 (s5)! Receiver decrypts & fails commitment check,
     //    files complaint; on-chain FIPS 203 Encaps_internal replay detects wrong Poseidon2
-    //    opening -> slashes dealer 2 (s2) by 25% (50 QTN) and aborts round!
+    //    opening -> slashes dealer 2 (s2) by 25% (50 RTA) and aborts round!
     let target_b_eks = vec![
         (1u32, signers[0].kem_ek.clone()),
         (2, signers[2].kem_ek.clone()),
@@ -505,8 +506,8 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     verify_finalized_block(&bb, Some(&ba), &chain.fast_consensus.pk).unwrap();
     blocks.push(bb.clone());
     assert_eq!(
-        chain.accounts[&signers[1].acct].locked_bond_uqtn,
-        150 * MICRO_QTN
+        chain.accounts[&signers[1].acct].signer_bond(),
+        150 * MICRO_RTA
     );
     assert!(!chain.l2_signers[&signers[1].acct].active);
     // Slashed signer cannot self-reactivate via RegisterL2Signer.
@@ -599,7 +600,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     verify_finalized_block(&b_conv1, Some(&bb), &chain.fast_consensus.pk).unwrap();
     blocks.push(b_conv1.clone());
 
-    // C. Cryptographic COSE_Sign1 bundle equivocation slashes s1 by 50% (100 QTN).
+    // C. Cryptographic COSE_Sign1 bundle equivocation slashes s1 by 50% (100 RTA).
     let sh = ThresholdSigShareBundle {
         node_id: 1,
         bundle_id: 999,
@@ -653,7 +654,7 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     let bc = chain.produce_and_finalize_block(proposer, vec![fraud_tx]).unwrap();
     verify_finalized_block(&bc, Some(&b_conv1), &chain.fast_consensus.pk).unwrap();
     blocks.push(bc.clone());
-    assert_eq!(chain.accounts[&signers[0].acct].locked_bond_uqtn, 100 * MICRO_QTN);
+    assert_eq!(chain.accounts[&signers[0].acct].signer_bond(), 100 * MICRO_RTA);
     assert!(!chain.l2_signers[&signers[0].acct].active);
     assert_supply_conserved(&chain);
 
@@ -689,12 +690,12 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
     }
     assert_eq!(replayer.aux_root(), chain.aux_root());
     assert_eq!(
-        replayer.cumulative_slashed_uqtn,
-        chain.cumulative_slashed_uqtn
+        replayer.cumulative_slashed_urta,
+        chain.cumulative_slashed_urta
     );
     assert_eq!(
-        replayer.total_liquid_and_locked_supply_uqtn,
-        chain.total_liquid_and_locked_supply_uqtn
+        replayer.total_liquid_and_locked_supply_urta,
+        chain.total_liquid_and_locked_supply_urta
     );
 
     // Finish Root convergence after ComplaintWindow closes -> epoch 2 promoted with real fips204!
@@ -1044,8 +1045,8 @@ fn test_committee_dispute_timeout_and_equivocation_slashing_with_replay() {
         .unwrap();
     verify_finalized_block(&bd2, Some(&bd1), &chain.fast_consensus.pk).unwrap();
     assert_eq!(
-        chain.accounts[&signers[2].acct].locked_bond_uqtn,
-        200 * MICRO_QTN
+        chain.accounts[&signers[2].acct].signer_bond(),
+        200 * MICRO_RTA
     );
     assert!(chain.l2_signers[&signers[2].acct].active);
     assert!(chain.committee_epochs[&ThresholdKeySlot::Ica]

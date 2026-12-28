@@ -27,7 +27,7 @@ pub fn verify_beacon_reveal_share(
         .try_into()
         .map_err(|_| "INVALID_BEACON_REVEAL_SIG_LEN".to_string())?;
     let digest = share.signing_digest(chain_id);
-    if !pk.verify(&digest, &sig, b"QTN-BEACON-PKE-REVEAL-SIG-V1") {
+    if !pk.verify(&digest, &sig, b"RTA-BEACON-PKE-REVEAL-SIG-V1") {
         return Err("BEACON_REVEAL_BAD_SIGNATURE".into());
     }
     if share.s_share_packed.len() != BEACON_PKE_VEC_PACKED_BYTES
@@ -530,7 +530,7 @@ fn recover_round_secret_by_norm_filter(
         // Deterministic Fiat-Shamir bounded subset search (`MAX_BEACON_SUBSET_TRIALS = 16,384`)
         // when `C(m, t) > 16,384`.
         let mut h = Shake256::default();
-        shake::Update::update(&mut h, b"QTN-BEACON-SUBSET-SAMPLE-V1|");
+        shake::Update::update(&mut h, b"RTA-BEACON-SUBSET-SAMPLE-V1|");
         shake::Update::update(&mut h, &manifest.batch_id.to_be_bytes());
         shake::Update::update(&mut h, &pk.round.to_be_bytes());
         for &id in ids {
@@ -627,7 +627,7 @@ fn locate_inconsistent_shares(
 ) -> BTreeSet<NodeId> {
     let q = BEACON_PKE_Q as i64;
     let mut h = Sha3_256::new();
-    h.update(b"QTN-BEACON-RS-AUDIT-V1|");
+    h.update(b"RTA-BEACON-RS-AUDIT-V1|");
     h.update(batch_id.to_be_bytes());
     h.update(round.to_be_bytes());
     for (id, (s, e)) in shares {

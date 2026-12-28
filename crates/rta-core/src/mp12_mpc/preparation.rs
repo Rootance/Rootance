@@ -35,7 +35,7 @@ pub fn sample_g_batch_slot_digest(batch_digest: [u8; 32], slot_idx: usize) -> [u
         return batch_digest;
     }
     let mut h = Sha3_256::new();
-    h.update(b"QTN-SAMPLEG-BATCH-SLOT-V1|");
+    h.update(b"RTA-SAMPLEG-BATCH-SLOT-V1|");
     h.update(batch_digest);
     h.update((slot_idx as u32).to_be_bytes());
     h.finalize().into()
@@ -470,7 +470,7 @@ pub fn prepare_batch_on_links(
                 return Err("wrong SampleG preparation participants".into());
             }
             let mut h = Sha3_256::new();
-            h.update(b"QTN-MP12-PREPARE-BROADCAST|");
+            h.update(b"RTA-MP12-PREPARE-BROADCAST|");
             h.update(previous);
             h.update(round.to_be_bytes());
             let mut rows = Vec::with_capacity(ids.len());

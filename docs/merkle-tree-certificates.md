@@ -147,7 +147,7 @@ cargo build --profile ci -p rta-core -p rta-cli
 
 # 2. Run the live ACME v2 + PLANTS MTC issuance & Landmark upgrade suite in Terminal 2
 #    (or connect any RFC 8555 ACME v2 client to http://127.0.0.1:18880/acme/directory)
-QTN_PROFILE=ci python3 -B scripts/e2e_acme_client.py
+RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 
 # 3. Fetch the Track A RFC 9925 unsigned MTC CA, cosigners/revocation feed, & C2SP checkpoint
 ./target/ci/rta-cli mtc tree-head

@@ -28,7 +28,7 @@ where
                 }
                 let root_seed: [u8; 32] = self.rng.random();
                 let mut h = Sha3_256::new();
-                h.update(b"QTN-DN07-PRSS-SEED-COM-V4|");
+                h.update(b"RTA-DN07-PRSS-SEED-COM-V4|");
                 h.update((s_idx as u16).to_be_bytes());
                 h.update(root_seed);
                 let com: [u8; 32] = h.finalize().into();
@@ -47,7 +47,7 @@ where
         let my_coin0_seed: [u8; 32] = self.rng.random();
         self.dzk_coin0_seed = Some(my_coin0_seed);
         let mut ch0 = Sha3_256::new();
-        ch0.update(b"QTN-DZK-PRECOM0-V4|");
+        ch0.update(b"RTA-DZK-PRECOM0-V4|");
         ch0.update(self.my_id.to_be_bytes());
         ch0.update(my_coin0_seed);
         let my_coin0_com: [u8; 32] = ch0.finalize().into();
@@ -135,7 +135,7 @@ where
         }
 
         let mut all_com_hasher = Sha3_256::new();
-        all_com_hasher.update(b"QTN-DN07-PRSS-COM-ECHO-V4|");
+        all_com_hasher.update(b"RTA-DN07-PRSS-COM-ECHO-V4|");
         all_com_hasher.update([prss::SUITE]);
         for (s_idx, opt) in com_by_subset.iter().enumerate() {
             let com = opt.ok_or_else(|| format!("MISSING_PRSS_SUBSET_COMMITMENT_{s_idx}"))?;
@@ -158,7 +158,7 @@ where
                     .remove(&s_idx)
                     .ok_or("MISSING_EXPECTED_DN07_PRSS_SEED")?;
                 let mut h = Sha3_256::new();
-                h.update(b"QTN-DN07-PRSS-SEED-COM-V4|");
+                h.update(b"RTA-DN07-PRSS-SEED-COM-V4|");
                 h.update((s_idx as u16).to_be_bytes());
                 h.update(&*root_seed);
                 let actual_com: [u8; 32] = h.finalize().into();
@@ -182,7 +182,7 @@ where
                 }
 
                 let mut sh = Sha3_256::new();
-                sh.update(b"QTN-DN07-SUBSTREAM-GF128-V4|");
+                sh.update(b"RTA-DN07-SUBSTREAM-GF128-V4|");
                 sh.update((s_idx as u16).to_be_bytes());
                 sh.update(&*root_seed);
                 let rng_gf128 = PrssStream::from_seed(sh.finalize().into());

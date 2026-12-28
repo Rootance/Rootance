@@ -229,21 +229,6 @@ impl Chain {
                     {
                         return Err("G2_DERIVATIONS_PAUSED".into());
                     }
-                    if tx.payload.requires_g0() && staged.maps.rewards.g0.is_none() {
-                        return Err("G0 inactive".into());
-                    }
-                    // Only successful transactions consume an ordinal. Filtering
-                    // rolls the header and every checkpoint back on rejection.
-                    if let (Some(h), Some(plan)) = (&mut staged.maps.rewards.g0, &self.g0_cutover) {
-                        for o in &plan.mapping.observations {
-                            if o.created_height == new_height
-                                && o.created_tx_idx as usize == accepted_ordinal
-                                && h.checkpoint_capacity(o.id.instance)
-                            {
-                                h.open(*o, stake_time)?;
-                            }
-                        }
-                    }
                     if !is_user_tx
                         && (!simplex
                             || !matches!(
@@ -411,8 +396,7 @@ impl Chain {
                                         |k| k.state_key(),
                                         StakeRow::wire_len,
                                     ),
-                                    header: staged.maps.rewards.g0.as_deref_mut(),
-                                    cutover: self.g0_cutover.as_deref(),
+                                    header: &mut staged.maps.rewards.header,
                                     committees: budget.map(
                                         &staged.maps.committee_epochs,
                                         |k| db::comm_state_key(*k),
@@ -439,7 +423,7 @@ impl Chain {
                             if let Some(roster) = &staged.next_beacon {
                                 global.beacon_l1_validators = roster.iter().copied().collect();
                             }
-                            global.g0 = staged.maps.rewards.g0.clone();
+                            global.stake_header = staged.maps.rewards.header.clone();
                             plan.check_budget(request, &budget, &staged.maps.accounts, global)?;
                             Some(plan)
                         } else {
@@ -741,6 +725,7 @@ impl Chain {
                         next_block_gas,
                         active_rate,
                         active_tkd_shards: block.active_tkd_shards,
+                        timestamp_unix_ms,
                     }
                     .settle(staged, &tx, &mut tx_dirty)?;
 
@@ -1016,10 +1001,10 @@ impl Chain {
             | SystemPrimitivePayload::BatchRegisterAccounts { .. } => {
                 ActionPlan::Credentials(self.plan_credentials(ctx, tx, staged)?)
             }
-            SystemPrimitivePayload::BurnQtnForGas { .. }
+            SystemPrimitivePayload::BurnRtaForGas { .. }
             | SystemPrimitivePayload::TransferGas { .. }
             | SystemPrimitivePayload::SetReserveGasRateVote { .. }
-            | SystemPrimitivePayload::TransferQtn { .. } => {
+            | SystemPrimitivePayload::TransferRta { .. } => {
                 ActionPlan::Transfers(self.plan_transfers(tx, staged)?)
             }
             SystemPrimitivePayload::RedelegateStake { .. }
@@ -1174,7 +1159,7 @@ impl Chain {
             ActionPlan::Fraud(v) => {
                 let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
                 Self::slash_account_on_staged(
-                    staged.maps.rewards.g0.as_deref_mut(),
+                    &mut staged.maps.rewards.header,
                     &mut staged.maps.stake,
                     stake_time,
                     true,
@@ -1183,8 +1168,8 @@ impl Chain {
                     self.insurance_pool_account,
                     v.culprit,
                     v.bps,
-                    &mut staged.amounts.slashed_uqtn,
-                    &mut staged.amounts.slash_burned_uqtn,
+                    &mut staged.amounts.slashed_urta,
+                    &mut staged.amounts.slash_burned_urta,
                 )?;
                 tx_dirty
                     .accounts

@@ -88,7 +88,7 @@ use rta_core::{
     mtc_plants::{
         evaluate_subtree_inclusion_proof, l1_header_leaf_hash, mtc_leaf_hash,
         tiled_log::{L1HeaderTiledLog, MtcDualTrackFrontier, MtcSingleLogFrontier},
-        MtcCaTrack, MtcLogEntry, QTN_DEFAULT_PEN,
+        MtcCaTrack, MtcLogEntry, RTA_DEFAULT_PEN,
     },
     state_delta::{
         acct_state_key, cert_state_key, comm_state_key, decode_acct_value, decode_cert_value,
@@ -106,7 +106,7 @@ use std::sync::Arc;
 pub const GRAFT_CHUNK_BYTES: usize = 32;
 
 /// Maximum encoded size of a single state value inside `StateDb` (`1 MiB`).
-pub const QTN_STATE_MAX_VALUE_BYTES: usize = 1024 * 1024;
+pub const RTA_STATE_MAX_VALUE_BYTES: usize = 1024 * 1024;
 
 /// Maximum encoded CBOR size of a `StoredBlockRecord` in `BlockArchive` (`8 MiB`).
 pub const MAX_STORED_BLOCK_RECORD_BYTES: usize = 8 * 1024 * 1024;
@@ -138,7 +138,6 @@ const META_PREFIX_ANCHOR: u8 = 1;
 const META_PREFIX_GENESIS_DIGEST: u8 = 2;
 const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
-const META_PREFIX_G0: u8 = 5;
 const META_PREFIX_PENDING_MTC: u8 = 6;
 const META_PREFIX_PAGED_INDEX: u8 = 7;
 
@@ -262,7 +261,7 @@ fn meta_genesis_digest_key() -> U64 {
 
 // Legacy releases wrote a whole anchor to key 0. Keep reading those
 // snapshots, but atomically publish new large anchors in bounded chunks.
-const MAX_MTC_AUX_BYTES: usize = 64 * QTN_STATE_MAX_VALUE_BYTES;
+const MAX_MTC_AUX_BYTES: usize = 64 * RTA_STATE_MAX_VALUE_BYTES;
 fn mtc_aux_parts(raw: &[u8]) -> Result<usize, String> {
     if !raw.starts_with(b"MAUX") {
         return Ok(0);
@@ -271,10 +270,10 @@ fn mtc_aux_parts(raw: &[u8]) -> Result<usize, String> {
         return Err("invalid MTC anchor index".into());
     }
     let len = u32::from_be_bytes(raw[4..].try_into().unwrap()) as usize;
-    if !(QTN_STATE_MAX_VALUE_BYTES + 1..=MAX_MTC_AUX_BYTES).contains(&len) {
+    if !(RTA_STATE_MAX_VALUE_BYTES + 1..=MAX_MTC_AUX_BYTES).contains(&len) {
         return Err("invalid MTC anchor size".into());
     }
-    Ok(len.div_ceil(QTN_STATE_MAX_VALUE_BYTES))
+    Ok(len.div_ceil(RTA_STATE_MAX_VALUE_BYTES))
 }
 
 fn read_mtc_aux<E: commonware_storage::Context>(
@@ -292,7 +291,7 @@ fn read_mtc_aux<E: commonware_storage::Context>(
             let part = meta
                 .get(&U64::new(META_PREFIX_MTC_AUX, i as u64))
                 .ok_or("missing MTC anchor chunk")?;
-            if part.len() > QTN_STATE_MAX_VALUE_BYTES {
+            if part.len() > RTA_STATE_MAX_VALUE_BYTES {
                 return Err("oversized MTC anchor chunk".into());
             }
             joined.extend_from_slice(part);
@@ -318,8 +317,8 @@ fn write_mtc_aux<E: commonware_storage::Context>(
         .get(&meta_mtc_aux_key())
         .map_or(Ok(0), |v| mtc_aux_parts(v))?;
     let mut count = 0;
-    if bytes.len() > QTN_STATE_MAX_VALUE_BYTES {
-        for part in bytes.chunks(QTN_STATE_MAX_VALUE_BYTES) {
+    if bytes.len() > RTA_STATE_MAX_VALUE_BYTES {
+        for part in bytes.chunks(RTA_STATE_MAX_VALUE_BYTES) {
             count += 1;
             meta.put(U64::new(META_PREFIX_MTC_AUX, count as u64), part.to_vec());
         }
@@ -1104,7 +1103,7 @@ impl AnchoredMtcInclusionProof {
                     return Err("MTC_HISTORICAL_GENERATION_NOT_IN_BINDING".into());
                 }
                 let mut hh = <sha2::Sha256 as sha2::Digest>::new();
-                sha2::Digest::update(&mut hh, b"QTN-MTC-HIST-GENS-V3|");
+                sha2::Digest::update(&mut hh, b"RTA-MTC-HIST-GENS-V3|");
                 sha2::Digest::update(
                     &mut hh,
                     (hb.track_a_historical_logs.len() as u32).to_be_bytes(),
@@ -1170,7 +1169,7 @@ impl AnchoredMtcInclusionProof {
             ),
         };
         let mut h = <sha2::Sha256 as sha2::Digest>::new();
-        sha2::Digest::update(&mut h, b"QTN-MTC-DUAL-TRACK-ROOT-V3|");
+        sha2::Digest::update(&mut h, b"RTA-MTC-DUAL-TRACK-ROOT-V3|");
         sha2::Digest::update(&mut h, self.pen.to_be_bytes());
         sha2::Digest::update(&mut h, a_log.to_be_bytes());
         sha2::Digest::update(&mut h, a_sz.to_be_bytes());
@@ -1286,7 +1285,7 @@ impl VerifiableStateProof {
         state_root: &Sha256Digest,
     ) -> Result<Option<&'a [u8]>, String> {
         let key_fb = FixedBytes::new(*state_key);
-        let val_cfg: (RangeCfg<usize>, ()) = ((0..=QTN_STATE_MAX_VALUE_BYTES).into(), ());
+        let val_cfg: (RangeCfg<usize>, ()) = ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ());
         match self {
             Self::Inclusion {
                 encoded_value,

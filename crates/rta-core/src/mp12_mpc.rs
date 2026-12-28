@@ -105,7 +105,7 @@ const NUM_Y: usize = TKD_M1_MP12 * MP12_N;
 const NUM_S_CAND: usize = NUM_Y + 96;
 const TOTAL_MASK_CANDS: usize = NUM_M_CAND + NUM_S_CAND;
 
-const SAMPLEG_ROUND_SIG_CTX: &[u8] = b"QTN-TKD-OBLIVIOUS-SAMPLEG-ROUND-V5";
+const SAMPLEG_ROUND_SIG_CTX: &[u8] = b"RTA-TKD-OBLIVIOUS-SAMPLEG-ROUND-V5";
 
 #[inline]
 pub fn signed_to_mp12_i64(v: i64) -> u32 {
@@ -541,7 +541,7 @@ impl TkdSampleGRoundMsg {
 
     pub fn canonical_body_digest(&self) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-TKD-OBL-SAMPLEG-MSG-V5|");
+        h.update(b"RTA-TKD-OBL-SAMPLEG-MSG-V5|");
         h.update(self.sender_id.to_be_bytes());
         h.update(self.round.to_be_bytes());
         h.update(self.epoch.to_be_bytes());
@@ -598,7 +598,7 @@ pub fn chain_sample_g_round_transcript(
         return Err("SAMPLEG_ROUND_MSG_COUNT_MISMATCH".into());
     }
     let mut h = Sha3_256::new();
-    h.update(b"QTN-TKD-OBL-SAMPLEG-CHAIN-V5|");
+    h.update(b"RTA-TKD-OBL-SAMPLEG-CHAIN-V5|");
     h.update(prev);
     h.update(round.to_be_bytes());
     for &id in sorted_signers {
@@ -642,7 +642,7 @@ fn derive_round_aead_key(
     let lo = dealer_id.min(receiver_id);
     let hi = dealer_id.max(receiver_id);
     let mut h = Shake256::default();
-    shake::Update::update(&mut h, b"QTN-MP12-MPC-AEAD-V5|");
+    shake::Update::update(&mut h, b"RTA-MP12-MPC-AEAD-V5|");
     shake::Update::update(&mut h, pair_seed);
     shake::Update::update(&mut h, &epoch.to_be_bytes());
     shake::Update::update(&mut h, &session_id.to_be_bytes());
@@ -681,7 +681,7 @@ fn derive_prg_scalars(
     count: usize,
 ) -> Vec<u32> {
     let mut h = Shake256::default();
-    shake::Update::update(&mut h, b"QTN-MP12-MPC-PRG-V5|");
+    shake::Update::update(&mut h, b"RTA-MP12-MPC-PRG-V5|");
     shake::Update::update(&mut h, domain);
     shake::Update::update(&mut h, pair_seed);
     shake::Update::update(&mut h, &epoch.to_be_bytes());
@@ -1312,7 +1312,7 @@ where
         self.rng.fill(&mut *my_seed);
         let commit_of = |id: NodeId, seed: &[u8], tr: &[u8; 32]| -> [u8; 32] {
             let mut h = Sha3_256::new();
-            h.update(b"QTN-MP12-COIN-COM-V5|");
+            h.update(b"RTA-MP12-COIN-COM-V5|");
             h.update(tag);
             h.update(tr);
             h.update(id.to_be_bytes());
@@ -1334,7 +1334,7 @@ where
         my_seed.zeroize();
 
         let mut joint = Sha3_256::new();
-        joint.update(b"QTN-MP12-COIN-OUT-V5|");
+        joint.update(b"RTA-MP12-COIN-OUT-V5|");
         joint.update(tag);
         joint.update(tr1);
         if revs.len() != coms.len() {
@@ -2408,7 +2408,7 @@ fn run_quorum_from_round<R: Rng>(
 
     // Initial domain-separated transcript anchor binding `(mpk, epoch, session, slot, S, scope, identity)`:
     let mut init_h = Sha3_256::new();
-    init_h.update(b"QTN-TKD-OBL-SAMPLEG-INIT-V5|");
+    init_h.update(b"RTA-TKD-OBL-SAMPLEG-INIT-V5|");
     init_h.update(mpk_digest);
     init_h.update(epoch.to_be_bytes());
     init_h.update(session_id.to_be_bytes());
@@ -2643,7 +2643,7 @@ impl InteractiveObliviousSampleG {
         let f = (sorted_s.len() - 1) / 2;
 
         let mut init_h = Sha3_256::new();
-        init_h.update(b"QTN-TKD-OBL-SAMPLEG-INIT-V5|");
+        init_h.update(b"RTA-TKD-OBL-SAMPLEG-INIT-V5|");
         init_h.update(mpk_digest);
         init_h.update(epoch.to_be_bytes());
         init_h.update(session_id.to_be_bytes());
@@ -2814,7 +2814,7 @@ mod tests;
 #[test]
 #[ignore = "opt-in single-order 9-of-13 latency measurement"]
 fn sample_g_order_latency() {
-    let delays = if std::env::var("QTN_BENCH_REVERSE_RTT").as_deref() == Ok("1") {
+    let delays = if std::env::var("RTA_BENCH_REVERSE_RTT").as_deref() == Ok("1") {
         [10, 2]
     } else {
         [2, 10]

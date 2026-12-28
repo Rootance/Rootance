@@ -9,8 +9,8 @@ use fips204::{
 use rta_core::chain_kernel::CosePasskeyAlg;
 use std::collections::BTreeMap;
 
-const SESSION: &[u8] = b"QTN-PQAUTH-SESSION-V1";
-const LINK: &[u8] = b"QTN-PQAUTH-GENERATION-LINK-V1";
+const SESSION: &[u8] = b"RTA-PQAUTH-SESSION-V1";
+const LINK: &[u8] = b"RTA-PQAUTH-GENERATION-LINK-V1";
 pub const MAX_SESSION_SECS: u64 = 8 * 3600;
 pub const MAX_CHALLENGE_SECS: u64 = 300;
 pub const MAX_PENDING_CHALLENGES: usize = 16_384;
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn records_q4_rp_challenge_table_evicts_oldest_at_capacity() {
-        let mut rp = RelyingParty::new("qtn-test", "https://app.example.test")
+        let mut rp = RelyingParty::new("rta-test", "https://app.example.test")
             .unwrap()
             .with_max_challenges(2);
         let c1: [u8; 32] = rp.challenge(10).unwrap().as_ref().try_into().unwrap();

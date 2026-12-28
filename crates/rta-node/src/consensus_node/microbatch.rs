@@ -67,7 +67,7 @@ impl MicroBatch {
     /// Deterministic SHA-256 digest committing the full `MicroBatch` (including witnesses).
     pub fn batch_digest(&self) -> [u8; 32] {
         let raw = cbor2::to_canonical_vec(self).expect("MicroBatch canonical CBOR");
-        digest_bytes(&Sha256::hash(&[b"QTN-MICRO-BATCH-V1|", &raw]))
+        digest_bytes(&Sha256::hash(&[b"RTA-MICRO-BATCH-V1|", &raw]))
     }
 
     pub fn reconstruct_txs(&self) -> Result<Vec<SignedPasskeyTx>, String> {

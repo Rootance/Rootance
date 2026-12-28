@@ -1,5 +1,5 @@
 //! `C2SP mtc-tlog@v0.2.0` + `tlog-tiles@v1.0.0` Height-8 (`8,192 B` Immutable Tile) Dual-Track
-//! MTC Log Storage Engine & Independent Mirror Cosigner Auditor (`QTN-REFACTOR-MTC-V3` §4.2 / `W1B.5`).
+//! MTC Log Storage Engine & Independent Mirror Cosigner Auditor (`RTA-REFACTOR-MTC-V3` §4.2 / `W1B.5`).
 //!
 //! Provides:
 //! - [`MtcTiledLogStore`]: Node-level persistent dual-track (`TrackA <PEN>.1` / `TrackB <PEN>.2`)
@@ -22,7 +22,7 @@ use rta_core::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
     sign_cosigned_subtree_mldsa44, verify_subtree_consistency_proof, CosignedSubtree, MtcCaTrack,
     MtcCosignature, MtcCosignerSigAlg, MtcLogEntry, MtcLogEntryPayload, MtcSingleLogFrontier,
-    RevokedSerialRange, TrustAnchorId, TrustedCosignerKey, QTN_DEFAULT_PEN,
+    RevokedSerialRange, TrustAnchorId, TrustedCosignerKey, RTA_DEFAULT_PEN,
 };
 use rta_core::ring::ct_eq_bytes;
 use serde_bytes::ByteBuf;
@@ -87,9 +87,9 @@ impl MtcTiledLogStore {
         Self { inner }
     }
 
-    /// Creates an in-memory dual-track tiled MTC store under [`QTN_DEFAULT_PEN`].
+    /// Creates an in-memory dual-track tiled MTC store under [`RTA_DEFAULT_PEN`].
     pub fn default_in_memory() -> Self {
-        Self::new_in_memory(QTN_DEFAULT_PEN)
+        Self::new_in_memory(RTA_DEFAULT_PEN)
     }
 
     /// Opens or initializes a persistent disk-backed dual-track height-8 tiled MTC store at `base_dir`.
@@ -492,7 +492,7 @@ mod tests {
             "tile/entries/002"
         );
 
-        let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(QTN_DEFAULT_PEN);
+        let ca_id = MtcCaTrack::TrackAPublicWebPki.ca_id(RTA_DEFAULT_PEN);
         let (ca_pk, ca_sk) = ml_dsa_44::KG::keygen_from_seed(&[0x51; 32]);
         let ca_pk_bytes = ca_pk.into_bytes();
         let base_t = 1_785_000_000u64;
@@ -574,12 +574,12 @@ mod tests {
 
         // 2. Persistent disk-backed store: `8,192 B` immutable tiles, cold-restart, Mirror Cosigners, Landmark & O(1) pruning!
         let tmp_dir = std::env::temp_dir().join(format!(
-            "qtn-mtc-tiled-w1b-{}",
+            "rta-mtc-tiled-w1b-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         {
-            let mut disk_store = MtcTiledLogStore::open_or_init(&tmp_dir, QTN_DEFAULT_PEN).unwrap();
+            let mut disk_store = MtcTiledLogStore::open_or_init(&tmp_dir, RTA_DEFAULT_PEN).unwrap();
             let fsync_before = disk_store
                 .current_log(MtcCaTrack::TrackAPublicWebPki)
                 .fsync_count();
@@ -787,7 +787,7 @@ mod tests {
 
         // 3. Cold-restart recovery from disk + generation rotation (`log 1 -> log 2`) + `O(1)` directory pruning!
         {
-            let mut reopened = MtcTiledLogStore::open_or_init(&tmp_dir, QTN_DEFAULT_PEN).unwrap();
+            let mut reopened = MtcTiledLogStore::open_or_init(&tmp_dir, RTA_DEFAULT_PEN).unwrap();
             assert_eq!(reopened.ct_mmb_root(), outcome.ct_mmb_root);
             assert_eq!(
                 reopened

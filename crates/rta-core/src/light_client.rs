@@ -2,7 +2,7 @@
 //! `GET /chain/account/{id}/proof` and `GET /chain/state/proof`.
 //!
 //! A bundle is accepted only if all four links of the chain of custody hold:
-//! 1. the state key derives deterministically via `Sha256("QTN-STATE-V8|<NS>|" || canonical_id)`
+//! 1. the state key derives deterministically via `Sha256("RTA-STATE-V8|<NS>|" || canonical_id)`
 //!    and (for inclusion proofs) the decoded record hashes/matches the committed `StateDb` value,
 //! 2. the `V8StateProof` (inclusion or adjacent-key exclusion) verifies against `stateRootHex`,
 //! 3. the block header fields (`stateRootHex`, `blockMmbRootHex`, `ctMmbRootHex`, and accounting)
@@ -20,7 +20,7 @@ use crate::chain_kernel::{
     AccountState, FinalizedPublicBlock, SignedPasskeyTx, StateRootInputs, SystemPrimitivePayload,
 };
 use crate::committee::{
-    qtn_mldsa65_namespaced_payload, QTN_COMMONWARE_MLDSA65_CTX, QTN_SIMPLEX_BASE_NAMESPACE,
+    rta_mldsa65_namespaced_payload, RTA_COMMONWARE_MLDSA65_CTX, RTA_SIMPLEX_BASE_NAMESPACE,
 };
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
 use crate::mtc_plants::{evaluate_subtree_inclusion_proof, Hash256};
@@ -362,22 +362,22 @@ pub struct PortableSimplexBlock {
 }
 
 impl PortableSimplexBlock {
-    /// Exact SHA-256 commitment matching `SimplexBlock::digest()` (`"QTN-SIMPLEX-BLOCK-V1|" || cbor`).
+    /// Exact SHA-256 commitment matching `SimplexBlock::digest()` (`"RTA-SIMPLEX-BLOCK-V1|" || cbor`).
     pub fn digest_of_raw_cbor(raw_cbor: &[u8]) -> Hash256 {
         use sha2::Digest;
         let mut h = Sha256::new();
-        h.update(b"QTN-SIMPLEX-BLOCK-V1|");
+        h.update(b"RTA-SIMPLEX-BLOCK-V1|");
         h.update(raw_cbor);
         h.finalize().into()
     }
 }
 
 /// Computes the canonical `SHA3-256` trust-pin digest over a sorted multi-host L1 Simplex
-/// validator set (`"QTN-SIMPLEX-VALIDATOR-SET-V1|" || n_be32 || pk_0 || ... || pk_{n-1}`).
+/// validator set (`"RTA-SIMPLEX-VALIDATOR-SET-V1|" || n_be32 || pk_0 || ... || pk_{n-1}`).
 pub fn compute_simplex_validator_set_digest(sorted_pks: &[[u8; PK_BYTES]]) -> Hash256 {
     use sha3::{Digest, Sha3_256};
     let mut h = Sha3_256::new();
-    h.update(b"QTN-SIMPLEX-VALIDATOR-SET-V1|");
+    h.update(b"RTA-SIMPLEX-VALIDATOR-SET-V1|");
     h.update((sorted_pks.len() as u32).to_be_bytes());
     for pk in sorted_pks {
         h.update(pk);
@@ -752,14 +752,14 @@ fn verify_raw_simplex_quorum_signatures(
             .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: validator PK[{i}] invalid"))?;
         parsed_pks.push(pk);
     }
-    let mut finalize_ns = QTN_SIMPLEX_BASE_NAMESPACE.to_vec();
+    let mut finalize_ns = RTA_SIMPLEX_BASE_NAMESPACE.to_vec();
     finalize_ns.extend_from_slice(b"_FINALIZE");
     let mut msg = Vec::with_capacity(64);
     encode_commonware_varint_u64(epoch, &mut msg);
     encode_commonware_varint_u64(view, &mut msg);
     encode_commonware_varint_u64(parent_view, &mut msg);
     msg.extend_from_slice(certified_digest);
-    let payload = qtn_mldsa65_namespaced_payload(&finalize_ns, &msg);
+    let payload = rta_mldsa65_namespaced_payload(&finalize_ns, &msg);
 
     let required_quorum = bft_quorum(parsed_pks.len());
     let mut seen = BTreeSet::new();
@@ -775,7 +775,7 @@ fn verify_raw_simplex_quorum_signatures(
             .as_slice()
             .try_into()
             .map_err(|_| "SIMPLEX_PROOF_MALFORMED: signature must be 3309 B".to_string())?;
-        if !parsed_pks[idx].verify(&payload, &sig_arr, QTN_COMMONWARE_MLDSA65_CTX) {
+        if !parsed_pks[idx].verify(&payload, &sig_arr, RTA_COMMONWARE_MLDSA65_CTX) {
             return Err(format!(
                 "SIMPLEX_PROOF_INVALID: ML-DSA-65 finality signature failed for validator {idx}"
             ));
@@ -1134,15 +1134,15 @@ pub struct StandaloneFinalityHeader {
     #[cbor(key = 10)]
     pub receipts_root: ByteArray<32>,
     #[cbor(key = 11)]
-    pub total_supply_uqtn: u64,
+    pub total_supply_urta: u64,
     #[cbor(key = 12)]
-    pub cumulative_burned_uqtn: u64,
+    pub cumulative_burned_urta: u64,
     #[cbor(key = 13)]
     pub total_gas_supply: u64,
     #[cbor(key = 14)]
-    pub gas_mint_rate_uqtn: u64,
+    pub gas_mint_rate_urta: u64,
     #[cbor(key = 15)]
-    pub reserve_rate_uqtn: u64,
+    pub reserve_rate_urta: u64,
     #[cbor(key = 16)]
     pub gas_refunded: u64,
     #[cbor(key = 17)]
@@ -1170,11 +1170,11 @@ impl StandaloneFinalityHeader {
             tx_merkle_root: ByteArray::new(blk.tx_merkle_root),
             pending_syscalls_root: ByteArray::new(blk.pending_syscalls_root),
             receipts_root: ByteArray::new(blk.receipts_root),
-            total_supply_uqtn: blk.total_supply_uqtn,
-            cumulative_burned_uqtn: blk.cumulative_burned_uqtn,
+            total_supply_urta: blk.total_supply_urta,
+            cumulative_burned_urta: blk.cumulative_burned_urta,
             total_gas_supply: blk.total_gas_supply,
-            gas_mint_rate_uqtn: blk.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: blk.reserve_rate_uqtn,
+            gas_mint_rate_urta: blk.gas_mint_rate_urta,
+            reserve_rate_urta: blk.reserve_rate_urta,
             gas_refunded: blk.gas_refunded,
             emission_slots: blk.emission_slots,
             system_ops_root: ByteArray::new(blk.system_ops_root),
@@ -1196,11 +1196,11 @@ impl StandaloneFinalityHeader {
             tx_merkle_root: &self.tx_merkle_root,
             pending_syscalls_root: &self.pending_syscalls_root,
             receipts_root: &self.receipts_root,
-            total_supply_uqtn: self.total_supply_uqtn,
-            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            total_supply_urta: self.total_supply_urta,
+            cumulative_burned_urta: self.cumulative_burned_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
-            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            gas_mint_rate_urta: self.gas_mint_rate_urta,
+            reserve_rate_urta: self.reserve_rate_urta,
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
             system_ops_root: &self.system_ops_root,

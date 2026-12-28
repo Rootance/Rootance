@@ -1,7 +1,7 @@
 //! Session-level Post-Quantum Mutually Authenticated AEAD Channel (`ML-KEM-768` + `ML-DSA-65`
 //! handshake -> direction-isolated `ChaCha20-Poly1305` streams), 1-RTT pipelined framing,
 //! incremental `SHA3-256` Echo-Broadcast Transcript Hasher, and On-Demand Signed Dispute Replay
-//! (`QTN-REFACTOR-TSS-V3` §4.3).
+//! (`RTA-REFACTOR-TSS-V3` §4.3).
 //!
 //! Eliminates per-round 4-RTT commit-echo-reveal broadcasts and per-packet `ML-DSA-65` signing
 //! during active MPC execution:
@@ -40,8 +40,8 @@ pub const MLKEM768_CT_BYTES: usize = ml_kem_768::CT_LEN;
 pub const MLDSA65_SK_BYTES: usize = ml_dsa_65::SK_LEN;
 
 // Fixed protocol bytes, independent of crate names.
-const HANDSHAKE_SIG_CTX: &[u8] = b"qtn-mpc-aead-hs-v3";
-const ECHO_PERMIT_SIG_CTX: &[u8] = b"qtn-mpc-echo-permit-v3";
+const HANDSHAKE_SIG_CTX: &[u8] = b"rta-mpc-aead-hs-v3";
+const ECHO_PERMIT_SIG_CTX: &[u8] = b"rta-mpc-echo-permit-v3";
 
 /// Public identity bundle registered on-chain for one L2 threshold signer.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -151,7 +151,7 @@ impl MpcAeadHandshakeMsg {
         kem_ct: &[u8; MLKEM768_CT_BYTES],
     ) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-MPC-AEAD-HS-V3|");
+        h.update(b"RTA-MPC-AEAD-HS-V3|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(exec_epoch.to_be_bytes());
@@ -362,7 +362,7 @@ pub fn finalize_handshake_half(
 
     let derive_dir = |dir_label: &[u8]| -> (Zeroizing<[u8; 32]>, [u8; 4]) {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-MPC-AEAD-KDF-V3|");
+        h.update(b"RTA-MPC-AEAD-KDF-V3|");
         h.update(dir_label);
         h.update(pending.chain_id.as_bytes());
         h.update(pending.exec_epoch.to_be_bytes());
@@ -376,7 +376,7 @@ pub fn finalize_handshake_half(
         let key: [u8; 32] = h.finalize().into();
 
         let mut h_iv = Sha3_256::new();
-        h_iv.update(b"QTN-MPC-AEAD-IV-V3|");
+        h_iv.update(b"RTA-MPC-AEAD-IV-V3|");
         h_iv.update(dir_label);
         h_iv.update(key);
         let iv_full: [u8; 32] = h_iv.finalize().into();
@@ -634,7 +634,7 @@ pub struct EchoPermitVote {
 impl EchoTranscriptHasher {
     pub fn new(chain_id: &str, session_id: [u8; 32], participants: &[NodeId]) -> Self {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-MPC-ECHO-INIT-V3|");
+        h.update(b"RTA-MPC-ECHO-INIT-V3|");
         h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(session_id);
@@ -653,7 +653,7 @@ impl EchoTranscriptHasher {
     /// Absorbs a canonical ordered vector of broadcast payloads `(sender_id, payload_bytes)` for `round`.
     pub fn absorb_broadcast_round(&mut self, round: u64, domain: u8, ordered_msgs: &[(NodeId, &[u8])]) {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-MPC-ECHO-ROUND-V3|");
+        h.update(b"RTA-MPC-ECHO-ROUND-V3|");
         h.update(self.state_digest);
         h.update(round.to_be_bytes());
         h.update([domain]);
@@ -1057,17 +1057,17 @@ mod tests {
         let session = [0x55; 32];
 
         // 1. 1-RTT mutual handshake.
-        let (hs1, pend1) = initiate_handshake_half("qtn-dev", 3, session, &id1, &pub2).unwrap();
-        let (hs2, pend2) = initiate_handshake_half("qtn-dev", 3, session, &id2, &pub1).unwrap();
+        let (hs1, pend1) = initiate_handshake_half("rta-dev", 3, session, &id1, &pub2).unwrap();
+        let (hs2, pend2) = initiate_handshake_half("rta-dev", 3, session, &id2, &pub1).unwrap();
         // Pin the signature contexts independently of the receiving peer.
         let pk1 = ml_dsa_65::PublicKey::try_from_bytes(id1.auth_pk).unwrap();
         let digest = MpcAeadHandshakeMsg::signing_transcript(
-            "qtn-dev", 3, &session, 1, 2, &hs1.kem_ciphertext,
+            "rta-dev", 3, &session, 1, 2, &hs1.kem_ciphertext,
         );
         assert!(pk1.verify(
             &digest,
             &hs1.signature.as_slice().try_into().unwrap(),
-            b"qtn-mpc-aead-hs-v3",
+            b"rta-mpc-aead-hs-v3",
         ));
 
         let mut link1 = finalize_handshake_half(pend1, &id1, &pub2, &hs2).unwrap();
@@ -1092,8 +1092,8 @@ mod tests {
 
         // 3. Echo-broadcast transcript agreement vs divergence vs silent peer isolation.
         let roster_pks = BTreeMap::from([(1, id1.auth_pk), (2, id2.auth_pk)]);
-        let mut echo1 = EchoTranscriptHasher::new("qtn-dev", session, &[1, 2]);
-        let mut echo2 = EchoTranscriptHasher::new("qtn-dev", session, &[1, 2]);
+        let mut echo1 = EchoTranscriptHasher::new("rta-dev", session, &[1, 2]);
+        let mut echo2 = EchoTranscriptHasher::new("rta-dev", session, &[1, 2]);
         echo1.absorb_broadcast_round(1, 3, &[(1, b"m1"), (2, b"m2")]);
         echo2.absorb_broadcast_round(1, 3, &[(1, b"m1"), (2, b"m2")]);
 
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(pk1.verify(
             &EchoTranscriptHasher::permit_message(&session, 0, &echo1.current_digest()),
             &v1.signature.as_slice().try_into().unwrap(),
-            b"qtn-mpc-echo-permit-v3",
+            b"rta-mpc-echo-permit-v3",
         ));
         echo1
             .verify_echo_quorum_before_open(0, &[v1.clone(), v2], &roster_pks)
@@ -1119,7 +1119,7 @@ mod tests {
         );
 
         // Byzantine equivocation by node 2 -> echo divergence + verifiable on-chain slash evidence!
-        let mut echo2_bad = EchoTranscriptHasher::new("qtn-dev", session, &[1, 2]);
+        let mut echo2_bad = EchoTranscriptHasher::new("rta-dev", session, &[1, 2]);
         echo2_bad.absorb_broadcast_round(1, 3, &[(1, b"m1"), (2, b"m2_EQUIVOCATED")]);
         let v2_bad = echo2_bad.sign_open_winner_permit(0, &id2).unwrap();
         assert!(matches!(
@@ -1141,7 +1141,7 @@ mod tests {
             payload_sha3_b: df_b.payload_sha3,
             sig_b: ByteArray::new(df_b.signature.as_slice().try_into().unwrap()),
         };
-        assert_eq!(MPC_DISPUTE_FRAME_CTX, b"qtn-mpc-dispute-frame-v3");
+        assert_eq!(MPC_DISPUTE_FRAME_CTX, b"rta-mpc-dispute-frame-v3");
         rta_core::committee::verify_signing_fraud_evidence(
             1,
             &id2.auth_pk,

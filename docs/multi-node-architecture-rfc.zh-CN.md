@@ -38,7 +38,7 @@
 
 链上共识状态不再将可逆矩阵 $B$ 的 `s1_commitments` 作为追责锚点，而是为活跃 epoch $e$ 的每个委员会成员 $i \in \{1, \dots, n\}$ 维护一个 **32 字节 Poseidon2 哈希承诺**：
 
-$$C_i^{(e)} = \mathsf{Poseidon2}\Big(\texttt{"QTN-SHARE-COM-V1|"} \parallel \mathsf{key\_id} \parallel e \parallel i \parallel s_{1,i}^{(e)} \parallel \rho_i^{(e)}\Big)$$
+$$C_i^{(e)} = \mathsf{Poseidon2}\Big(\texttt{"RTA-SHARE-COM-V1|"} \parallel \mathsf{key\_id} \parallel e \parallel i \parallel s_{1,i}^{(e)} \parallel \rho_i^{(e)}\Big)$$
 
 其中 $s_{1,i}^{(e)} \in R_q^L$ 包含 $5 \times 256 = 1{,}280$ 个规范 23-bit 模 $q$ 系数（压缩后 `3,680 B`），$\rho_i^{(e)} \xleftarrow{\$} \{0,1\}^{256}$ 为成员 $i$ 本地随机盐。
 
@@ -177,7 +177,7 @@ Profile P2 **不依赖任何 TEE 证明硬件、芯片厂商或未冻结外部�
 
 ## 4. 基于 Commonware 的多主机拜占庭容错组网改造
 
-启用[分源质押](verifiable-records-reference.zh-CN.md#分源质押)时，各副本须固定相同的分源映射、H−1 区块头和核对摘要。签名创世还会校验各角色分源后的质押。H 需一次性重写用户账户和委托值。后续区块通过同一可回滚增量更新变动账户、委托边、检查点和全局分红指数。冷启动副本也需匹配的静态锚点。 既有账本使用[已批准的迁移包](user-guide.zh-CN.md#既有账本的-g0-迁移)，节点在 H−1 核对法定人数签名，单独保存批准文件，每次重启重新核验。
+原生[分源质押](verifiable-records-reference.zh-CN.md#分源质押)自创世第 0 块生效，签名创世直接核验各角色的 L1 验证与 L2 签名质押，后续区块通过同一可回滚 `StateDelta` 更新变动的质押扩展、带日期委托边、治理检查点和全局 `Q64.64` 分红指数。冷启动副本在启动时核验匹配的静态锚点。
 
 开启[团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)后，各副本按最终接受顺序核对成员和原生快照。过滤无效提案时，观察窗口、Gas 和 Q1 记录一起回滚。团队否决共享紧急调度容量，清理和卸载使用后台预算。重放按规范交易重新计算票数、动作和一次性押金结算。
 
@@ -240,9 +240,9 @@ flowchart TB
 
 1. **`rta-validator`（L1 共识）**
    - 如果乱序到达的交易占满单个发送者的额度，验证者会在该账户补交下一笔可执行交易时，优先移除该账户 nonce 最高的待处理交易。账户和全局上限保持不变。
-   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`（通过 `--page-cache-mb 256` 与 `--app-cache-mb 128` 调优；设 `0` 可禁用分页并使用全内存可验证记录/G0 热行缓存）；
+   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`（通过 `--page-cache-mb 256` 与 `--app-cache-mb 128` 调优；设 `0` 可禁用分页并使用全内存可验证记录/质押热行缓存）；
    - 内存仅保留最近的终局块（最多 `512` 个且不超过 `256 MiB`）、最多 `16,384` 笔的交易池（总计不超过 `64 MiB`，每个发送者约 `1 MiB`）、`<= 64 MiB` 的 `VerifiedBatchStore`，以及地标记录的小型索引；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
-   - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
+   - 启用可选的 WOTS 聚合时，每个验证者通过 `RTA_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
    - 纪元 0 从创世开始。使用 `--epoch N`（`N > 0`）时，`PublicGenesis` 必须包含 CBOR 键 11，格式为 `{1: 纪元, 2: 高度, 3: 摘要}`，指明新纪元接续哪个终局区块。先停止全部验证者，再让每个节点在旧纪元下单独运行（此时无法终局新区块），比较各自已提交的高度。取其中最高的区块，从 `/rpc/block/{height}` 读取它的 `digest`。验证者以 BFT 法定人数签署 `PublicGenesis::validator_vote_digest()`，它覆盖创世摘要和键 11。创世摘要本身不变，因此委员会投票和验证者数据目录继续有效。若 `--epoch` 与签名的纪元不同、本地在该高度的区块不同，或本地已在其他纪元提交了更高的区块，验证者会拒绝启动。尚未到达该高度的验证者可以启动，并从对端补齐缺少的区块。
    - 每条轨道通过 `--mtc-trust FILE` 独立固定 CA 证书和镜像机构公钥。未配置该轨道时拒绝发布。WOTS 聚合器按本地地标进度保留最近 512 个已证明编号和最多 32 组提前到达的份额。
    - 按签名创世文件指定的独立见证密钥核验 dACME 证据。见证者名单与 L1 验证者及 L2 委员会分离。
@@ -261,7 +261,7 @@ flowchart TB
 - **状态流转**：
   `Active(e)` → `Dealing(e→e+1, deadline_1)` → *（前 `t` 个合法发牌）* → `ComplaintWindow(deadline_2)` → *（无未决争议）* → `Accumulating(deadline_3)` → *（全部 `n'` 个合法新承诺）* → `SelfTest(deadline_4)` → *（`Root`/`Ica` 通过 `fips204` 验签，`Tkd` 通过 `>= t'` 名新成员 `TkdSelfTestAttestation` `ML-DSA-65` 共签）* → `Active(e+1)`。
 - **新增 `SystemPrimitivePayload` 交易**（全部由已注册验证者/签名者账户 `COSE_Sign1` 签名）：
-  1. `RegisterL2Signer { auth_pk, kem_ek, endpoint_hint }`（强制 `locked_bond_uqtn >= MIN_L2_SIGNER_BOND_UQTN` 并锁定 28 天解押冷却）；
+  1. `RegisterL2Signer { auth_pk, kem_ek, endpoint_hint }`（强制 `l2_signer_bond_urta >= MIN_L2_SIGNER_BOND_URTA` 并锁定 28 天解押冷却）；
   2. `ProposeCommitteeRotation { key_slot, target_members, new_threshold, consent }`
   3. `SubmitReshareDealing { key_slot, rotation_id, epoch, d_commitments, ct_digests_or_cts, deal_stark_proof }`；
   4. `FileReshareComplaint { key_slot, rotation_id, epoch, dealer_id, receiver_id }` 与 `RespondReshareComplaint { key_slot, rotation_id, epoch, receiver_id, kem_seed_m }`；

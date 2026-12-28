@@ -1,18 +1,18 @@
 mod records;
 
-use crate::acme_server::start_cached_test_qtn_acme_cluster;
+use crate::acme_server::start_cached_test_rta_acme_cluster;
 use crate::chain_kernel::{
-    block_base_emission_uqtn, compute_kernel_tkd_scope, compute_stake_weighted_median_rate,
+    block_base_emission_urta, compute_kernel_tkd_scope, compute_stake_weighted_median_rate,
     derive_account_id, sign_account_registration_pop, sign_passkey_tx, verify_finalized_block,
     AccountId, CosePasskeyAlg, EmissionEmaState, FaucetAccountOpening, GasRateState,
     PasskeyCredential, Chain, SystemPrimitivePayload, ThresholdSyscallReceipt,
-    ACCOUNT_STAKE_BOND_UQTN, BASE_BLOCK_REWARD_UQTN, BURN_RECYCLE_BPS, DEFAULT_CHAIN_ID,
+    ACCOUNT_STAKE_BOND_URTA, BASE_BLOCK_REWARD_URTA, BURN_RECYCLE_BPS, DEFAULT_CHAIN_ID,
     DEFAULT_TARGET_GAS_PER_WINDOW, EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS,
     GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY, GAS_COST_MTC_SHORTLIVED, GAS_COST_REVOCATION,
     GAS_COST_THRESHOLD_X509, GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_OVERHANG_BUFFER_WINDOWS,
-    GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN, INITIAL_GAS_MINT_RATE_UQTN,
-    L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
-    MIN_GAS_MINT_RATE_UQTN, TAIL_BLOCK_REWARD_UQTN, UNBOND_COOLDOWN_BLOCKS,
+    GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_URTA, INITIAL_GAS_MINT_RATE_URTA,
+    L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, MAX_GAS_MINT_RATE_URTA, MICRO_RTA,
+    MIN_GAS_MINT_RATE_URTA, TAIL_BLOCK_REWARD_URTA, UNBOND_COOLDOWN_BLOCKS,
 };
 use crate::dkg::{proactive_refresh_shares, reshare_to_new_committee, run_distributed_keygen};
 use crate::fast_plane::{
@@ -115,7 +115,7 @@ fn test_faucet_opening(
 #[inline(never)]
 fn boot_test_sovereign_chain() -> (Box<Chain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
     let mut rng = ChaCha20Rng::seed_from_u64(909);
-    let (_addr, shared_st) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
+    let (_addr, shared_st) = start_cached_test_rta_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
     let mut sks = BTreeMap::new();
     let mut pks = BTreeMap::new();
@@ -138,7 +138,7 @@ fn headless_gateway_randao(chain: &Chain) -> ([u8; 32], [u8; 32]) {
         &seed,
         &chain.chain_id,
         proposer,
-        chain.accounts[&proposer].randao_nonce,
+        chain.accounts[&proposer].randao_nonce(),
     )
 }
 
@@ -149,7 +149,7 @@ fn boot_headless_test_chain_seeded(
 ) -> (Box<Chain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let fast = FastConsensusPlane::bootstrap(2, 3, &mut rng);
-    let (ica_transcript, _) = run_distributed_keygen("qtn-headless-ica", 2, 3, &mut rng);
+    let (ica_transcript, _) = run_distributed_keygen("rta-headless-ica", 2, 3, &mut rng);
     let prf = setup_pairwise_prf_network(3, &mut rng);
     let (tkd_mpk, _) =
         run_pq_tkd_dkg_with_ids(1, 2, &[1, 2, 3], 1, &prf, &mut rng).unwrap();
@@ -357,27 +357,46 @@ fn open_test_staker(
     chain: &mut Chain,
     rng: &mut ChaCha20Rng,
     cred_id: &str,
-    bond_uqtn: u64,
+    bond_urta: u64,
 ) -> (AccountId, ml_dsa_65::PrivateKey) {
     let (pk, sk) = keygen_ml_dsa_65(rng);
     let pk_b = pk.into_bytes();
     let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
     let open = test_faucet_opening(&chain.chain_id, id, cred_id, &pk_b, &sk, true);
     chain
-        .faucet_credit_devnet(id, Some(open), bond_uqtn, 5 * MICRO_QTN, 50)
+        .faucet_credit_devnet(id, Some(open), bond_urta, 5 * MICRO_RTA, 50)
         .unwrap();
+    (id, sk)
+}
+
+fn open_test_l2_staker(
+    chain: &mut Chain,
+    rng: &mut ChaCha20Rng,
+    cred_id: &str,
+    l2_bond_urta: u64,
+) -> (AccountId, ml_dsa_65::PrivateKey) {
+    let (pk, sk) = keygen_ml_dsa_65(rng);
+    let pk_b = pk.into_bytes();
+    let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
+    let open = test_faucet_opening(&chain.chain_id, id, cred_id, &pk_b, &sk, true);
+    chain
+        .faucet_credit_devnet(id, Some(open), 0, 5 * MICRO_RTA, 50)
+        .unwrap();
+    if l2_bond_urta > 0 {
+        chain.seed_genesis_l2_signer_bond(id, l2_bond_urta).unwrap();
+    }
     (id, sk)
 }
 
 fn assert_reward_pools_solvent(chain: &Chain) {
     let (pv, ps) = chain.staking_rewards.pending_totals();
     assert_eq!(
-        chain.accounts[&AccountId::VALIDATOR_POOL].liquid_uqtn,
-        pv + chain.staking_rewards.validator_carry_uqtn
+        chain.accounts[&AccountId::VALIDATOR_POOL].liquid_urta,
+        pv + chain.staking_rewards.validator_carry_urta
     );
     assert_eq!(
-        chain.accounts[&AccountId::SIGNER_POOL].liquid_uqtn,
-        ps + chain.staking_rewards.signer_carry_uqtn
+        chain.accounts[&AccountId::SIGNER_POOL].liquid_urta,
+        ps + chain.staking_rewards.signer_carry_urta
     );
 }
 

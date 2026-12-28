@@ -81,7 +81,7 @@ pub type Dft = Radix2DitParallel<Val>;
 pub type Challenger = DuplexChallenger<Val, Perm24, 24, 12>;
 /// Zero-knowledge hiding FRI PCS (`num_random_codewords = 5 == Challenge::DIMENSION`).
 pub type ZkFriPcs = HidingFriPcs<Val, Dft, ValHidingMmcs, ChallengeHidingMmcs, StdRng>;
-/// Full QTN V3 Zero-Knowledge STARK configuration.
+/// Full RTA V3 Zero-Knowledge STARK configuration.
 pub type ZkStarkConfig = StarkConfig<ZkFriPcs, Challenge, Challenger>;
 /// Serialized Plonky3 uni-stark proof type for [`ZkStarkConfig`].
 pub type ZkStarkProof = p3_uni_stark::Proof<ZkStarkConfig>;
@@ -135,7 +135,7 @@ impl ZkStarkProofV3 {
     /// Computes the domain-separated SHA3-256 digest over `(air_id, public_values)`.
     pub fn digest_public_values(air_id: u8, public_values: &[Val]) -> [u8; 32] {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-ZK-STARK-V3-PV|");
+        h.update(b"RTA-ZK-STARK-V3-PV|");
         h.update([air_id]);
         h.update((public_values.len() as u64).to_le_bytes());
         for pv in public_values {

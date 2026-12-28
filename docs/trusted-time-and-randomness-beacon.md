@@ -55,7 +55,7 @@ flowchart LR
 
 - **Adaptive Pacing**: Under load, Simplex proposes burst blocks every **`250 ms`** (`MIN_BURST_PACE_MS`); when idle, it maintains a steady **`2,000 ms`** (`TARGET_SIMPLEX_PACE_MS`) heartbeat so time-locks and timestamps advance smoothly even with zero user traffic.
 - **Wall-Slot Decoupling**: Protocol windows, committee cooldown deadlines, and `StrongBeacon` collection intervals all advance by **elapsed 2-second physical wall slots**, *not* raw block height. Four `250 ms` burst blocks inside the same 2-second slot advance the wall-slot clock **once** (`1` slot on the first block, **`0` slots** on the remaining three).
-- **Physical Unbonding Cooldowns (`unbond_unlock_unix_ms`)**: Staking unbonding enforces real physical milliseconds — **14 days** (`1,209,600,000 ms`) for L1 validators/delegators and **28 days** (`2,419,200,000 ms`) for L2 signers — impervious to block-rate bursts.
+- **Physical Unbonding Cooldowns (`unlock_unix_ms`)**: Staking unbonding tranches enforce real physical milliseconds — **14 days** (`1,209,600,000 ms`) for L1 validators/delegators and **28 days** (`2,419,200,000 ms`) for L2 signers — impervious to block-rate bursts.
 - [Stake accounting](verifiable-records-reference.md#stake-accounting) tracks deadlines per source. Only clockless test snapshots use height. A mixed account can claim its released L1 tranche while L2 continues cooling. The UTC day used for maturity never rounds down an unlock time. Beacon eligibility and penalties use L1 collateral.
 - [Team governance](verifiable-records-reference.md#transparent-team-governance) uses the accepted block timestamp for voting, veto and dispatch. Voting ends at the deadline, execution starts at unlock, and the execution window excludes its end. Native snapshots use the UTC day at submission and the accepted ordinal within that block.
 - [Protocol governance](verifiable-records-reference.md#protocol-governance) limits beacon roster and window changes to idle rounds. Upgrade plans require both the committed height and BFT timestamp. Fast blocks alone cannot shorten the preparation interval.
@@ -106,7 +106,7 @@ sequenceDiagram
 Traditional `RANDAO` implementations force validators to pre-compute a 1,000,000-step hash chain and store it on disk — if a disk crashes or fails over, the validator loses its place and bricks its node.
 
 Rootance uses **stateless-seed forward commitments**:
-- At proposal `nonce = k`, the validator deterministically derives its current reveal $r_k = \text{SHA3-256}(\text{"QTN-RANDAO-SECRET-V1|"} \parallel \text{seed} \parallel \text{chain\_id} \parallel \text{acct} \parallel k)$ and its *next* commitment $C_{k+1} = \text{SHA3-256}(\text{"QTN-RANDAO-COMMIT-V1|"} \parallel \dots \parallel r_{k+1})$ in microseconds with **zero mutable RANDAO disk files**.
+- At proposal `nonce = k`, the validator deterministically derives its current reveal $r_k = \text{SHA3-256}(\text{"RTA-RANDAO-SECRET-V1|"} \parallel \text{seed} \parallel \text{chain\_id} \parallel \text{acct} \parallel k)$ and its *next* commitment $C_{k+1} = \text{SHA3-256}(\text{"RTA-RANDAO-COMMIT-V1|"} \parallel \dots \parallel r_{k+1})$ in microseconds with **zero mutable RANDAO disk files**.
 - Consensus verifies $\text{SHA3-256}(\dots \parallel k \parallel r_k) == \text{AccountState.randao\_commit}$ (`INVALID_RANDAO_REVEAL` on mismatch or omission), advances `randao_nonce = k + 1`, and mixes $r_k$ with `latest_strong_beacon` from the parent state to produce `fast_beacon` (`block.block_entropy`). (If a new `StrongBeacon` settles in the same block, it enters `fast_beacon` starting on the next block.)
 
 ### 3.2 Finalized Seed Sets & Ephemeral Threshold Opening
@@ -123,8 +123,8 @@ Before settlement, validators verify every ciphertext against its frozen commitm
 
 - Fetch the latest or historical beacon with light-client proofs via `GET /chain/randomness/latest`, `GET /chain/randomness/{height}`, or `GET /chain/randomness/round/{round}` (returning isomorphic JSON or CBOR `BeaconProofEnvelope` bundles—standalone Merkle proofs with authenticated summary/window metadata, or multi-host 3-tier Simplex `Landmark`, `Stark`, and `Mldsa65` finality proofs).
 - Derive collision-free per-application randomness using:
-  - `derive_onchain_randomness` (`"QTN-RANDOM-TAPE-V1|"`) on tip/height proofs (binding `(chain_id, height, fast_beacon, latest_strong_beacon, app_domain, app_context)`), or
-  - `derive_strong_beacon_round_randomness` (`"QTN-STRONG-BEACON-DERIVE-V1|"`) on `round` queries (binding `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)` so the derived output never changes as later blocks finalize, and rejecting `weak == true` rounds).
+  - `derive_onchain_randomness` (`"RTA-RANDOM-TAPE-V1|"`) on tip/height proofs (binding `(chain_id, height, fast_beacon, latest_strong_beacon, app_domain, app_context)`), or
+  - `derive_strong_beacon_round_randomness` (`"RTA-STRONG-BEACON-DERIVE-V1|"`) on `round` queries (binding `(chain_id, round, resolved_height, strong_beacon, app_domain, app_context)` so the derived output never changes as later blocks finalize, and rejecting `weak == true` rounds).
 - Internally, Rootance already feeds this entropy into **126-bit X.509 certificate serials**, **unbiased Fisher-Yates `dACME` attestor sampling**, and **committee epoch self-test challenges**.
 
 For a roster of `n` dACME attestors the sample size is `min(n, max(13, bft_quorum(n) + 4))`. If the sample is smaller than the roster, every attestation for a name must use the same signed `issued_at_height`. Validators reproduce the draw using the beacons and candidate IDs from the 32-height checkpoint interval containing the issuance height. Checkpoints cover the full 14,400-block lifetime. Current keys and the full current roster still determine the quorum. Both 13- and 14-member pools use the full roster, with quorums of 9 and 10 respectively.
@@ -196,7 +196,7 @@ curl -s http://127.0.0.1:18880/pki/tkd/mpk -o /tmp/mpk.json
 UNLOCK_UTC=$(($(date +%s) + 3))
 ./target/ci/rta-cli tkd timelock-encrypt \
   --mpk /tmp/mpk.json \
-  --chain-id qtn-sovereign-devnet-5 \
+  --chain-id rta-sovereign-devnet-5 \
   --unlock-utc "$UNLOCK_UTC" \
   --message "Embargoed until $UNLOCK_UTC UTC!" \
   --out /tmp/sealed.ct.json

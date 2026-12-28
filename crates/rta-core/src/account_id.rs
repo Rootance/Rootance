@@ -17,7 +17,7 @@
 //! starts with exactly `AAAAAAAAAAAAAAAA` (16 `'A'` characters) in Base64URL.
 //!
 //! ## Deterministic Derivation & Vanity Mining
-//! `AccountId = SHA3-256("QTN-ACCOUNT-ID|" || alg_be32 || pk_len_be32 || canonical_pk || nonce_be128)[0..16]`.
+//! `AccountId = SHA3-256("RTA-ACCOUNT-ID|" || alg_be32 || pk_len_be32 || canonical_pk || nonce_be128)[0..16]`.
 //! Placing `nonce` at the tail ensures that `ES256` (33 B) and `ML-DSA-44/65/87` (1312/1952/2592 B)
 //! all require **exactly 1 `Keccak-f[1600]` permutation per vanity attempt** via [`AccountIdDeriver`],
 //! eliminating the 15× post-quantum penalty while supporting zero-private-key outsourced mining.
@@ -43,7 +43,7 @@ pub const ACCOUNT_ID_BYTES: usize = 16;
 /// Fixed ASCII length of the canonical unpadded Base64URL representation (`ceil(128 / 6)`).
 pub const ACCOUNT_ID_B64URL_LEN: usize = 22;
 /// Permanent domain separation tag for deterministic `AccountId` derivation.
-pub const ACCOUNT_ID_DOMAIN: &[u8] = b"QTN-ACCOUNT-ID|";
+pub const ACCOUNT_ID_DOMAIN: &[u8] = b"RTA-ACCOUNT-ID|";
 /// Inclusive upper bound of the system reserved ID namespace (`0..=u32::MAX`).
 pub const SYSTEM_RESERVED_MAX: u128 = u32::MAX as u128;
 /// Start of the Devnet / local testnet / unit-test reserved sub-range (prohibited on mainnet).
@@ -131,7 +131,7 @@ impl AccountId {
     pub const VALIDATOR_POOL: Self = Self::from_system_u32(6);
 
     /// Built-in system module pseudo-account identifiers (`0x0100..=0x0FFF`).
-    pub const SYS_QTN: Self = Self::from_system_u32(0x0100);
+    pub const SYS_RTA: Self = Self::from_system_u32(0x0100);
     pub const SYS_PQ_TKD: Self = Self::from_system_u32(0x0101);
     pub const SYS_MTC_CT: Self = Self::from_system_u32(0x0102);
     pub const SYS_DACME: Self = Self::from_system_u32(0x0103);
@@ -281,10 +281,10 @@ impl AccountId {
         Ok(Self(out))
     }
 
-    /// Returns a 4-character optional UX checksum (`SHA3-256("QTN-ADDR-CHK|" || raw)[0..3]`).
+    /// Returns a 4-character optional UX checksum (`SHA3-256("RTA-ADDR-CHK|" || raw)[0..3]`).
     pub fn ux_checksum(self) -> String {
         let mut h = Sha3_256::new();
-        h.update(b"QTN-ADDR-CHK|");
+        h.update(b"RTA-ADDR-CHK|");
         h.update(self.0);
         let d = h.finalize();
         URL_SAFE_NO_PAD.encode(&d[..3])
@@ -472,7 +472,7 @@ pub fn canonicalize_public_key_bytes(
         CosePasskeyAlg::HybridBiometricPq => {
             if public_key_bytes.len() != 2017 || public_key_bytes[1985..] == [0; 32] {
                 return Err(AccountIdError::InvalidPublicKey(
-                    "invalid QTN hybrid key or RP hash".into(),
+                    "invalid RTA hybrid key or RP hash".into(),
                 ));
             }
             validate_canonical_public_key_bytes(
@@ -537,7 +537,7 @@ pub fn validate_canonical_public_key_bytes(
 }
 
 /// Pre-hashed `AccountId` deriver caching the SHA3-256 sponge after absorbing
-/// `("QTN-ACCOUNT-ID|" || alg_be32 || pk_len_be32 || canonical_pk)`.
+/// `("RTA-ACCOUNT-ID|" || alg_be32 || pk_len_be32 || canonical_pk)`.
 ///
 /// Every call to [`Self::derive`] clones the ~224 B sponge state, absorbs the 16-byte `nonce`,
 /// and performs **exactly 1 `Keccak-f[1600]` permutation** for `ES256` and `ML-DSA-44/65/87`.
@@ -575,7 +575,7 @@ impl AccountIdDeriver {
     }
 }
 
-/// Deterministic 16-byte `AccountId` derivation function (`QTN-ACCOUNT-ID|`).
+/// Deterministic 16-byte `AccountId` derivation function (`RTA-ACCOUNT-ID|`).
 ///
 /// Callers MUST supply canonical public key bytes (1,952 B FIPS 204 for `ML-DSA-65`;
 /// 33 B compressed SEC1 for `ES256`). For automatic canonicalization + reserved-range check,
@@ -889,7 +889,7 @@ mod tests {
             (AccountId::INSURANCE_POOL, 3, "AAAAAAAAAAAAAAAAAAAAAw", true),
             (AccountId::TREASURY_POOL, 4, "AAAAAAAAAAAAAAAAAAAABA", true),
             (AccountId::GATEWAY_PROPOSER, 5, "AAAAAAAAAAAAAAAAAAAABQ", true),
-            (AccountId::SYS_QTN, 0x100, "AAAAAAAAAAAAAAAAAAABAA", true),
+            (AccountId::SYS_RTA, 0x100, "AAAAAAAAAAAAAAAAAAABAA", true),
             (AccountId::SYS_PQ_TKD, 0x101, "AAAAAAAAAAAAAAAAAAABAQ", true),
             (AccountId::SYS_MTC_CT, 0x102, "AAAAAAAAAAAAAAAAAAABAg", true),
             (AccountId::SYS_DACME, 0x103, "AAAAAAAAAAAAAAAAAAABAw", true),
@@ -941,9 +941,9 @@ mod tests {
                 .unwrap();
 
         let id0 = try_derive_user_account_id(CosePasskeyAlg::Es256Classical, &p256_g, 0).unwrap();
-        assert_eq!(hex::encode(id0.to_bytes()), "b53b233a14e8c90bef47c8606bab34ec");
-        assert_eq!(id0.to_u128(), 240897327237764001863865502740890989804u128);
-        assert_eq!(id0.to_base64url(), "tTsjOhToyQvvR8hga6s07A");
+        assert_eq!(hex::encode(id0.to_bytes()), "770c39e1cf459cabf6200c224a82ca70");
+        assert_eq!(id0.to_u128(), 158241613048538933437657121252098361968u128);
+        assert_eq!(id0.to_base64url(), "dww54c9FnKv2IAwiSoLKcA");
 
         // Uncompressed 65-byte SEC1 for the same P-256 generator G MUST canonicalize to the same ID!
         let vk = P256VerifyingKey::from_sec1_bytes(&p256_g).unwrap();
@@ -959,26 +959,26 @@ mod tests {
         ));
 
         let id1 = try_derive_user_account_id(CosePasskeyAlg::Es256Classical, &p256_g, 1).unwrap();
-        assert_eq!(hex::encode(id1.to_bytes()), "f35135f0fe31a5e3e18fe438081a08c3");
-        assert_eq!(id1.to_u128(), 323424073082413088369426380524348901571u128);
-        assert_eq!(id1.to_base64url(), "81E18P4xpePhj-Q4CBoIww");
+        assert_eq!(hex::encode(id1.to_bytes()), "662317c476f8b6e04b6ae35c8a4606d9");
+        assert_eq!(id1.to_u128(), 135763468021070783157804913459703711449u128);
+        assert_eq!(id1.to_base64url(), "ZiMXxHb4tuBLauNcikYG2Q");
 
         let vanity =
-            try_derive_user_account_id(CosePasskeyAlg::Es256Classical, &p256_g, 316877).unwrap();
-        assert_eq!(vanity.to_base64url(), "QTNdzbf8aQzacORUZSJIsg");
+            try_derive_user_account_id(CosePasskeyAlg::Es256Classical, &p256_g, 340302).unwrap();
+        assert_eq!(vanity.to_base64url(), "RTATq8PKNUuWGo4m0oHQ3g");
         assert!(verify_user_account_derivation(
             vanity,
             CosePasskeyAlg::Es256Classical,
             &p256_g,
-            316877
+            340302
         )
         .is_ok());
 
         // Formula-only synthetic ML-DSA-65 all-zero 1952-byte input
         let zeros = vec![0u8; PK_BYTES];
         let mldsa_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &zeros, 0);
-        assert_eq!(hex::encode(mldsa_id.to_bytes()), "7df6c35fb8cdacf7690fd4c172277db4");
-        assert_eq!(mldsa_id.to_base64url(), "ffbDX7jNrPdpD9TBcid9tA");
+        assert_eq!(hex::encode(mldsa_id.to_bytes()), "dbf26e03e5c02ed7f9a56c3ab133ba34");
+        assert_eq!(mldsa_id.to_base64url(), "2_JuA-XALtf5pWw6sTO6NA");
     }
 
     #[test]
@@ -1034,10 +1034,10 @@ mod tests {
 
     #[test]
     fn test_dual_track_serde_json_and_cbor() {
-        let id = AccountId::from_base64url("QTNdzbf8aQzacORUZSJIsg").unwrap();
+        let id = AccountId::from_base64url("RTATq8PKNUuWGo4m0oHQ3g").unwrap();
         // JSON -> 22-char base64url string
         let j = serde_json::to_string(&id).unwrap();
-        assert_eq!(j, "\"QTNdzbf8aQzacORUZSJIsg\"");
+        assert_eq!(j, "\"RTATq8PKNUuWGo4m0oHQ3g\"");
         let j_back: AccountId = serde_json::from_str(&j).unwrap();
         assert_eq!(j_back, id);
 
@@ -1068,7 +1068,7 @@ mod tests {
 
     #[test]
     fn test_vanity_filter_validation_and_fast_mining() {
-        assert!(VanityFilter::new("", "QTN", false).is_err()); // 'N' not in {A,Q,g,w}
+        assert!(VanityFilter::new("", "RTB", false).is_err()); // 'B' not in {A,Q,g,w}
         assert!(VanityFilter::new("AAAAAAAAAAAAAAAA", "", false).is_err()); // reserved range
         assert!(VanityFilter::new("AB", "CA", false).is_ok());
 
@@ -1079,12 +1079,12 @@ mod tests {
         let p256_g =
             hex::decode("036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296")
                 .unwrap();
-        let filter = VanityFilter::new("QT", "A", false).unwrap();
+        let filter = VanityFilter::new("RT", "A", false).unwrap();
         let (found_id, nonce, attempts) =
             mine_vanity_account_id(CosePasskeyAlg::Es256Classical, &p256_g, &filter, 2).unwrap();
         assert!(attempts > 0);
         let s = found_id.to_base64url();
-        assert!(s.starts_with("QT") && s.ends_with('A'), "got {}", s);
+        assert!(s.starts_with("RT") && s.ends_with('A'), "got {}", s);
         assert_eq!(
             try_derive_user_account_id(CosePasskeyAlg::Es256Classical, &p256_g, nonce).unwrap(),
             found_id

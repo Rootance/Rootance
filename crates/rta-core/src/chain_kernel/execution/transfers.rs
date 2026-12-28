@@ -9,7 +9,7 @@ impl Chain {
         staged: &ExecutionOverlay<'_>,
     ) -> Result<Plan, String> {
         match &tx.payload {
-            SystemPrimitivePayload::BurnQtnForGas {
+            SystemPrimitivePayload::BurnRtaForGas {
                 recipient,
                 gas_amount,
                 ..
@@ -50,20 +50,17 @@ impl Chain {
                     );
                 }
             }
-            SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
-                if *reserve_rate_uqtn < MIN_GAS_MINT_RATE_UQTN
-                    || *reserve_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+            SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_urta } => {
+                if *reserve_rate_urta < MIN_GAS_MINT_RATE_URTA
+                    || *reserve_rate_urta > MAX_GAS_MINT_RATE_URTA
                 {
                     return Err(format!(
-                        "INVALID_RESERVE_RATE_VOTE: reserve_rate_uqtn {} outside [{}, {}]",
-                        reserve_rate_uqtn, MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN
+                        "INVALID_RESERVE_RATE_VOTE: reserve_rate_urta {} outside [{}, {}]",
+                        reserve_rate_urta, MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA
                     ));
                 }
-                let eff_stake = Self::effective_validator_stake_on(
-                    &staged.maps.accounts,
-                    staged.maps.delegations.iter(),
-                    &tx.sender,
-                );
+                let eff_stake =
+                    Self::effective_validator_stake_on(&staged.maps.accounts, &tx.sender);
                 if eff_stake == 0 {
                     return Err(
                         "INSUFFICIENT_VALIDATOR_STAKE: sender must have self-bonded or delegated stake > 0 to vote on reserve gas rate"
@@ -71,10 +68,10 @@ impl Chain {
                     );
                 }
             }
-            SystemPrimitivePayload::TransferQtn { to, .. } => {
+            SystemPrimitivePayload::TransferRta { to, .. } => {
                 if to.is_system_reserved() {
                     return Err(
-                        "ACCOUNT_ID_SYSTEM_RESERVED: cannot transfer QTN to ZERO or a system reserved account"
+                        "ACCOUNT_ID_SYSTEM_RESERVED: cannot transfer RTA to ZERO or a system reserved account"
                             .into(),
                     );
                 }
@@ -99,23 +96,24 @@ impl Chain {
         _plan: Plan,
     ) -> Result<(), String> {
         let TxContext { gas_cost, .. } = *ctx;
+        let timestamp_unix_ms = ctx.block.timestamp_unix_ms;
 
         match tx.payload {
-            SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
+            SystemPrimitivePayload::TransferRta { to, amount_urta } => {
                 tx_dirty.accounts.insert(to);
                 staged
                     .maps
                     .accounts
                     .get_mut(&tx.sender)
                     .unwrap()
-                    .liquid_uqtn -= amount_uqtn;
+                    .debit_unlocked_liquid(amount_urta, timestamp_unix_ms)?;
                 let dst = staged.maps.accounts.get_mut(&to).unwrap();
-                dst.liquid_uqtn = dst
-                    .liquid_uqtn
-                    .checked_add(amount_uqtn)
+                dst.liquid_urta = dst
+                    .liquid_urta
+                    .checked_add(amount_urta)
                     .ok_or("recipient balance overflow")?;
             }
-            SystemPrimitivePayload::BurnQtnForGas { recipient, .. } => {
+            SystemPrimitivePayload::BurnRtaForGas { recipient, .. } => {
                 // Already applied atomically in the pure-BME Gas accounting phase above.
                 tx_dirty.accounts.insert(recipient);
             }
@@ -141,11 +139,11 @@ impl Chain {
                     .ok_or("recipient total gas overflow")?;
                 dst.received_gas = new_recv;
             }
-            SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
+            SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_urta } => {
                 staged
                     .maps
                     .reserve_votes
-                    .insert(tx.sender, reserve_rate_uqtn);
+                    .insert(tx.sender, reserve_rate_urta);
                 tx_dirty.reserve_rate_votes.insert(tx.sender);
             }
             _ => return Err("invalid transfers action".into()),
