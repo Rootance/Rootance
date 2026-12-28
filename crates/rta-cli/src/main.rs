@@ -1116,9 +1116,9 @@ COMMANDS:
                          (validator Passkey vote on next 24h epoch r_reserve floor, in RTA per 1 Gas)
         transfer         --to <22-b64url> --amount <RTA>
         bond             --amount <RTA>
-        bond-l2          --amount <RTA> (G0 signer collateral)
-        unbond-l2        --amount <RTA> (G0 signer cooldown)
-        redelegate       --validator <from> --to-validator <to> --amount <RTA> (G0)
+        bond-l2          --amount <RTA> (L2 signer collateral)
+        unbond-l2        --amount <RTA> (L2 signer 28-day cooldown)
+        redelegate       --validator <from> --to-validator <to> --amount <RTA>
         unbond           --amount <RTA>
         claim            (withdraw matured unbonding stake)
         claim-rewards    (withdraw pending validator / L2 signer staking rewards)

@@ -963,14 +963,18 @@ impl Chain {
                         &staged.maps.committee_epochs,
                         &staged.maps.l2_signers,
                     );
-                    if let Some(acct) = staged.maps.accounts.get_mut(&member_acct) {
-                        if acct.l2_reward_active() != active {
-                            acct.set_l2_reward_active_on_staged(
-                                &staged.maps.rewards.header,
-                                active,
-                            )?;
-                            tx_dirty.accounts.insert(member_acct);
-                        }
+                    if staged
+                        .maps
+                        .accounts
+                        .get(&member_acct)
+                        .is_some_and(|acct| acct.l2_reward_active() != active)
+                    {
+                        let acct = staged.maps.accounts.get_mut(&member_acct).unwrap();
+                        acct.set_l2_reward_active_on_staged(
+                            &staged.maps.rewards.header,
+                            active,
+                        )?;
+                        tx_dirty.accounts.insert(member_acct);
                     }
                 }
             }

@@ -395,9 +395,9 @@ impl Chain {
             }
             h.reweight(old, new)?;
         }
-        if !journaled {
-            h.collapse_account_if_empty(&mut account, &mut v_carry, &mut s_carry)?;
-        }
+        // Collapses only when `pending_system.is_none()` and all stake/reward fields are zero
+        // (e.g., a cooling-only slash that empties `unbonding` without changing active weight).
+        h.collapse_account_if_empty(&mut account, &mut v_carry, &mut s_carry)?;
         let delta = rows.detach();
         if let Some(d) = dirty.as_mut() {
             d.accounts.insert(id);

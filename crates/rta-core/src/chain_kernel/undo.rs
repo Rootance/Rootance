@@ -7,6 +7,7 @@ use super::*;
 /// by `ops`, plus dual-track MTC log sizes (`O(|ops|)` instead of full-table `.clone()`).
 pub(super) struct LedgerUndo {
     stake_header: StakeHeader,
+    reward_carries: (u64, u64),
     stake_keys: BTreeMap<StakeKey, Option<StakeRow>>,
     accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     cert_records: BTreeMap<Hash256, Option<CtCertRecord>>,
@@ -322,6 +323,10 @@ impl LedgerUndo {
         }
         Self {
             stake_header: c.staking_rewards.header.clone(),
+            reward_carries: (
+                c.staking_rewards.validator_carry_urta,
+                c.staking_rewards.signer_carry_urta,
+            ),
             stake_keys,
             accounts,
             cert_records,
@@ -371,6 +376,8 @@ impl LedgerUndo {
 
     pub(super) fn restore(self, c: &mut Chain) {
         c.staking_rewards.header = self.stake_header;
+        c.staking_rewards.validator_carry_urta = self.reward_carries.0;
+        c.staking_rewards.signer_carry_urta = self.reward_carries.1;
         for (k, row) in self.stake_keys {
             if let Some(v) = row {
                 c.stake_rows.insert(k, v);

@@ -19,6 +19,7 @@ build/
 misc/
 output/
 tmp/
+.build/
 .next/
 .vite/
 .turbo/

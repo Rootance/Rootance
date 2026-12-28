@@ -618,7 +618,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; genesis_unix_ms = 34, fast_beacon = 35, latest_strong_beacon = 36, latest_strong_beacon_round = 37,
 ; beacon_window_blocks = 38, beacon_buffer = 39, beacon_entries = 40,
 ; beacon_l1_validators = 41, beacon_window_slots = 42, active_beacon_round_start_height = 43, active_beacon_round_start_slot = 44, header_log_peaks = 45, header_log_tree_size = 46,
-; active_beacon_batch_id = 47, tkd_masters = 48, tkd_directory = 49, records = 50, app_rows = 51, stake_rows = 53, governed_dacme = 54; key 8 and key 52 are retired).
+; active_beacon_batch_id = 47, tkd_masters = 48, tkd_directory = 49, records = 50, app_rows = 51, stake_rows = 53, governed_dacme = 54; key 7 and key 52 are retired).
 ; SystemPrimitivePayload keys 57..=64 cover online signing dispute transactions:
 ; OpenSigningDispute (57..=61), RespondSigningDispute (62..=64), FinalizeSigningDispute;
 tkd-ibe-ciphertext = {

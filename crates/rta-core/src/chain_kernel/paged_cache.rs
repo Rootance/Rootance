@@ -1181,6 +1181,12 @@ impl Chain {
                 account_ids.insert(payer);
             }
         }
+        for state in self.committee_epochs.values() {
+            account_ids.extend(state.members.values().copied());
+            if let Some(ref reshare) = state.pending_reshare {
+                account_ids.extend(reshare.target_members.values().copied());
+            }
+        }
         for op in self.pending_system_ops.iter().chain(extra_sys_ops.iter()) {
             match op {
                 SystemOp::FaucetCredit { account, .. }

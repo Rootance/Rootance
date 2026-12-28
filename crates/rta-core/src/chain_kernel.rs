@@ -1216,7 +1216,7 @@ impl Chain {
                 reg.active = false;
             }
         }
-        Self::slash_validator_stake_on_staged(
+        let slashed = Self::slash_validator_stake_on_staged(
             header,
             rows,
             now,
@@ -1227,7 +1227,17 @@ impl Chain {
             bps,
             block_slashed_urta,
             block_slash_burned_urta,
-        )
+        )?;
+        if l2
+            && staged_accounts
+                .map_get(&culprit)
+                .is_some_and(AccountState::l2_reward_active)
+        {
+            if let Some(a) = staged_accounts.map_get_mut(&culprit) {
+                a.set_l2_reward_active_on_staged(header, false)?;
+            }
+        }
+        Ok(slashed)
     }
 
     /// Height, timestamp and proposer entropy of the next block. Live: wall clock / manual clock

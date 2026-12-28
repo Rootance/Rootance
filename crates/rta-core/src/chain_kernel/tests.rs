@@ -45,6 +45,68 @@ fn handover_reserve_expires_and_never_holds_surplus() {
 }
 
 #[test]
+fn l2_slash_with_zero_slashed_amount_still_disables_l2_reward_active() {
+    use crate::stake::{AccountStakeState, StakeHeader, StakeTime};
+    let culprit = AccountId::from_u128(1 << 40);
+    let ins = AccountId::INSURANCE_POOL;
+    let mut acct = AccountState {
+        account_id: culprit,
+        ..test_account_template()
+    };
+    let mut stake = AccountStakeState::default();
+    // Active committee member with 0 remaining slashable L2 bond (e.g., exited L2 bond or genesis slot):
+    // slashing jails the signer with `slash_urta == 0` and must still clear `l2_reward_active`.
+    stake.l2_reward_active = true;
+    acct.stake = Some(Box::new(stake));
+
+    let base_accts = BTreeMap::from([
+        (culprit, acct),
+        (ins, AccountState::empty_system_pool(ins)),
+    ]);
+    let base_l2 = BTreeMap::from([(
+        culprit,
+        L2SignerRegistration {
+            account: culprit,
+            auth_pk: ByteArray::new([0u8; PK_BYTES]),
+            kem_ek: ByteBuf::new(),
+            endpoint_hint: "127.0.0.1:9100".into(),
+            registered_height: 0,
+            active: true,
+            key_lock_until_height: 0,
+        },
+    )]);
+    let base_rows = BTreeMap::new();
+    let mut accounts = OverlayMap::new(&base_accts);
+    let mut l2_signers = OverlayMap::new(&base_l2);
+    let mut rows = OverlayMap::new(&base_rows);
+    let mut header = StakeHeader::default();
+    let mut slashed = 0;
+    let mut burned = 0;
+
+    let amt = Chain::slash_account_on_staged(
+        &mut header,
+        &mut rows,
+        StakeTime {
+            height: 1,
+            timestamp_ms: 1_000,
+            clocked: true,
+        },
+        true,
+        &mut accounts,
+        &mut l2_signers,
+        ins,
+        culprit,
+        SLASH_BPS_COMPLAINT_FAULT,
+        &mut slashed,
+        &mut burned,
+    )
+    .unwrap();
+    assert_eq!(amt, 0);
+    assert!(!l2_signers[&culprit].active);
+    assert!(!accounts[&culprit].l2_reward_active());
+}
+
+#[test]
 fn block_rewards_f1_index_distributes_o1_with_100k_accounts() {
     use std::time::Instant;
     let template = test_account_template();

@@ -863,3 +863,63 @@ fn records_g0_zero_stake_and_zero_reward_auto_collapses_stake_extension() {
     ));
     solvency(&c);
 }
+
+#[test]
+fn records_g0_cooling_only_slash_to_zero_collapses_and_restores_on_rollback() {
+    let (mut c, u) = setup(2, true);
+    let (leaver, _stayer) = (&u[0], &u[1]);
+    let unbond_tx = tx(
+        &c,
+        leaver,
+        1,
+        P::InitiateUnbond {
+            amount_urta: 20 * MICRO_RTA,
+        },
+    );
+    step(&mut c, vec![unbond_tx]).unwrap();
+    let claim_tx = tx(&c, leaver, 2, P::ClaimStakingRewards);
+    step(&mut c, vec![claim_tx]).unwrap();
+    assert_eq!(c.accounts[&leaver.0].validator_bond(), 0);
+    assert_eq!(c.accounts[&leaver.0].unbonding_total(), 20 * MICRO_RTA);
+
+    // Atomic rollback restores both `stake` and any recycled reward carries.
+    let before = c.export_ledger_snapshot();
+    assert!(c
+        .apply_system_ops_atomic(vec![
+            SystemOp::SlashValidator {
+                account: leaver.0,
+                slash_urta: 20 * MICRO_RTA,
+            },
+            SystemOp::SlashValidator {
+                account: leaver.0,
+                slash_urta: 1,
+            },
+        ])
+        .is_err());
+    assert_eq!(
+        to_canonical_compact_vec(&before).unwrap(),
+        to_canonical_compact_vec(&c.export_ledger_snapshot()).unwrap()
+    );
+
+    // Slashing all remaining cooling stake collapses `stake` immediately and stays valid across seal + cold restore.
+    c.apply_system_op(SystemOp::SlashValidator {
+        account: leaver.0,
+        slash_urta: 20 * MICRO_RTA,
+    })
+    .unwrap();
+    assert!(c.accounts[&leaver.0].stake.is_none());
+    solvency(&c);
+    step(&mut c, vec![]).unwrap();
+    assert!(c.accounts[&leaver.0].stake.is_none());
+    solvency(&c);
+}
+
+#[test]
+fn records_g0_ambient_prefetch_includes_committee_members() {
+    let (mut c, u) = setup(2, true);
+    seed_active_ica_committee(&mut c, &[u[0].0, u[1].0], 10 * MICRO_RTA);
+    let mut ids = std::collections::BTreeSet::new();
+    c.collect_ambient_prefetch_accounts(&[], &mut ids);
+    assert!(ids.contains(&u[0].0));
+    assert!(ids.contains(&u[1].0));
+}
