@@ -345,7 +345,7 @@ Rootance 拒绝以营销日历倒推安全发布，严格按**可公开复核的
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
 | **Phase 0：全栈核心子系统、L1 默克尔树区块（`MTB`）、可验证记录与多节点 BFT 原型**<br>*（仓库当前已落地）* | 开源 `rta-zk`（`KoalaBear` 5 次扩域 + 58 查询 Proven Johnson-Bound STARK）、`rta-core`、`rta-mpc`、`rta-node`（Commonware `simplex` BFT、L1 `MTB` 分离见证与 `1,024` 笔/块紧凑提案、高度-8 RFC 9162 `L1HeaderTiledLog`、`< 1 KB` 零签名地标证明、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `StorageEngine`）与零依赖 `rta-cli`；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-TKD`、按轮次终局确认的 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；可选启用的可验证记录、条件多主密钥 `PQ-TKD`、组织 RA 认证、共识 WebAuthn 断言与 48h 时间锁恢复以及 `G0–G3` 治理分级；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与确定性资源准入内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
-| **Phase 1：密码加固、默认启用与公开多机测试网**<br>*（公开测试网创世时版本号统一重置为 `1`）* | 单一诚实多数恶意安全位切片 MPC 引擎收敛、可验证应用状态与 WebAuthn/时间锁恢复的全网默认启用与互通联调、跨分布式 L1 验证者的多 ASN MPIC 域名校验网络及首轮独立第三方密码学审计 | 跨云独立验证者与门限签名集群经广域网混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
+| **Phase 1：密码加固、默认启用与公开多机测试网**<br>*（公开测试网创世时版本号统一重置为 `1`）* | 单一诚实多数恶意安全位切片 MPC 引擎收敛、可验证记录与 WebAuthn/时间锁恢复的全网默认启用与互通联调、跨分布式 L1 验证者的多 ASN MPIC 域名校验网络及首轮独立第三方密码学审计 | 跨云独立验证者与门限签名集群经广域网混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线**<br>*（Track B Sovereign Mainnet）* | Rootance 主网创世启动；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台、离线 `PQ-TKD` 与多云零信任 `mTLS`；发布多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，多运营方 L1 验证者与 L2 门限签名委员会全链路稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `Rootance Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，完成浏览器 MTC 互通验收与 WebTrust / ETSI 年度审计，向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |
 

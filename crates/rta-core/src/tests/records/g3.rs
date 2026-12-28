@@ -1289,7 +1289,7 @@ fn records_phase1_security_and_governance_invariants() {
             .verify_mempool_tx_admission(&pipelined)
             .unwrap_err()
             .contains("ZERO_GAS_PIPELINE_DENIED"));
-        // Missing record record revocation -> rejected immediately!
+        // Missing record revocation -> rejected immediately!
         let fake_app = broke.sign(
             &zc,
             n1,

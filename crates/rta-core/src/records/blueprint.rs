@@ -74,7 +74,7 @@ impl AppBlueprint {
                 .get(r.collection_index as usize)
                 .ok_or("bad record initial index")?;
             if r.value.expected_seq_no != 0 || r.value.body.len() > MAX_APP_RECORD_WIRE_BYTES {
-                return Err("invalid initial record record".into());
+                return Err("invalid initial record".into());
             }
             super::state::validate_attrs(&r.value.attrs)?;
             let f =

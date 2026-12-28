@@ -66,7 +66,7 @@ impl AppQuery {
                     *who,
                     *slug,
                     Some(ByteBuf::from(
-                        hex::decode(key).map_err(|_| "invalid record record hex")?,
+                        hex::decode(key).map_err(|_| "invalid record key hex")?,
                     )),
                 )
             }

@@ -721,7 +721,7 @@ impl AppValue {
                         && !v.ns_owner.is_ra()
                         && !v.ns_owner.is_gov())
                 {
-                    return Err("invalid record formal record".into());
+                    return Err("invalid formal record".into());
                 }
                 if let RecordLifecycleStatus::Revoked {
                     revoked_at_unix_ms, ..
@@ -839,11 +839,11 @@ impl AppCollectionSpec {
 
     pub(crate) fn check_size(&self, value: &AppValue) -> Result<(), String> {
         if value.storage_rate() != self.storage_bytes_per_gas {
-            return Err("record record price does not match collection".into());
+            return Err("record storage price does not match collection".into());
         }
         let max = usize::from(self.max_record_bytes);
         if value.wire_len()? > max {
-            return Err("record collection record limit".into());
+            return Err("collection record limit".into());
         }
         let stamp = value.structural_stamp();
         if let Some((_, future_len)) = value.wire_cache().get_metrics(stamp) {
@@ -1009,7 +1009,7 @@ pub(crate) fn restore_rows_with_predecoded(
                         && r.expires_at_unix_ms != 0
                         && r.expires_at_unix_ms < r.updated_at_unix_ms)
                 {
-                    return Err("invalid record record time".into());
+                    return Err("invalid record time".into());
                 }
                 (
                     &v.ns_owner,
@@ -1064,7 +1064,7 @@ pub(crate) fn restore_rows_with_predecoded(
         };
         let key = app_collection_state_key(owner, slug)?;
         let Some(AppValue::Collection(v)) = values.get(&key) else {
-            return Err("orphan record record".into());
+            return Err("orphan record".into());
         };
         let s = &v.spec;
         if let AppValue::Staged(row) = value {
@@ -1085,11 +1085,11 @@ pub(crate) fn restore_rows_with_predecoded(
             || matches!(value, AppValue::Record(r) if r.record.revocable!=(s.mutation_mode==MutationMode::RevocableClaim))
             || matches!(value, AppValue::Record(row) if !s.permits_record_version(&row.record))
         {
-            return Err("record record collection mismatch".into());
+            return Err("record collection mismatch".into());
         }
         s.check_size(value)?;
         let (count, allocated) = counts.entry(key).or_default();
-        *count = count.checked_add(1).ok_or("record record count overflow")?;
+        *count = count.checked_add(1).ok_or("record count overflow")?;
         let sum = match payer {
             Some(id) => locked.entry(id).or_default(),
             None => allocated,
@@ -1128,7 +1128,7 @@ impl NamespaceOwner {
             Self::Account { owner_account } if !owner_account.is_system_reserved() => {
                 Ok(*owner_account)
             }
-            _ => Err("record requires a user namespace".into()),
+            _ => Err("records require a user namespace".into()),
         }
     }
 }

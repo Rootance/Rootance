@@ -251,7 +251,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
         if !self.is_unsealed_genesis() || height <= self.height {
             return Err("Q1 requires an unsealed genesis and future height".into());
         }
-        let q = self.records.as_mut().ok_or("schedule record before Q1")?;
+        let q = self.records.as_mut().ok_or("schedule records before Q1")?;
         if q.q1_activation_height.is_some() || height < q.activation_height {
             return Err("invalid record Q1 genesis schedule".into());
         }
@@ -263,7 +263,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
     /// A running network cannot opt in by changing a transaction or a local flag.
     pub fn schedule_records(&mut self, activation_height: u64) -> Result<(), String> {
         if !self.is_unsealed_genesis() || activation_height <= self.height || self.records.is_some() {
-            return Err("record requires a clean, unscheduled genesis".into());
+            return Err("records require a clean, unscheduled genesis".into());
         }
         self.records = Some(RecordsEconomics::at_height(activation_height));
         Ok(())
@@ -351,7 +351,7 @@ pub fn app_record_state_key(
     key: &[u8],
 ) -> Result<Hash256, String> {
     if !matches!(slot, FORMAL_SLOT | STAGED_SLOT) || !(1..=128).contains(&key.len()) {
-        return Err("invalid record slot or record key".into());
+        return Err("invalid record slot or key".into());
     }
     let mut p = prefix(owner, slug)?;
     p.push(slot);

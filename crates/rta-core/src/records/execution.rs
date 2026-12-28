@@ -715,7 +715,7 @@ impl Execution<'_, '_> {
                 reason_code,
                 ..
             } => {
-                let r = formal.ok_or("absent record record")?;
+                let r = formal.ok_or("absent formal record")?;
                 if s.mutation_mode != MutationMode::RevocableClaim
                     || seq != *expected_seq_no
                     || !r.record.active_at(now)
@@ -734,7 +734,7 @@ impl Execution<'_, '_> {
             DeleteOrSweepAppRecord {
                 expected_seq_no, ..
             } => {
-                let r = current.ok_or("missing record record")?;
+                let r = current.ok_or("missing record")?;
                 if staged.is_some() || seq != *expected_seq_no {
                     return Err("record deletion conflict".into());
                 }

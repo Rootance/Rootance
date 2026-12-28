@@ -2604,7 +2604,7 @@ impl ChainAuthSnapshot {
                         if !live_app_keys.contains(&target_col)
                             || !live_app_keys.contains(&k)
                         {
-                            return Err("ZERO_GAS_TARGET_MISSING: absent record formal record".into());
+                            return Err("ZERO_GAS_TARGET_MISSING: absent formal record".into());
                         }
                     }
                     RecordAction::VetoStagedAppRecord { record_key, .. }
@@ -2614,7 +2614,7 @@ impl ChainAuthSnapshot {
                             || !live_app_keys.contains(&k)
                         {
                             return Err(
-                                "ZERO_GAS_TARGET_MISSING: absent record staged candidate".into(),
+                                "ZERO_GAS_TARGET_MISSING: absent staged candidate".into(),
                             );
                         }
                     }
