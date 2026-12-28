@@ -277,8 +277,8 @@
 
 <div class="flex flex-col gap-6">
 	<div>
-		<h2 class="text-[1.45rem] text-bone">{ex.title}</h2>
-		<p class="mt-2 max-w-[74ch] text-[0.95rem] text-silver">{ex.lead}</p>
+		<h2 class="text-xl text-bone md:text-2xl">{ex.title}</h2>
+		<p class="mt-2 max-w-[74ch] text-base text-silver">{ex.lead}</p>
 	</div>
 
 	<!-- 1. Signed-Note Checkpoint & Cosigner Verification -->
@@ -332,8 +332,8 @@
 								{sig.role.toUpperCase()}
 							</Badge>
 						</div>
-						<p class="mt-1.5 truncate font-mono text-[0.72rem] text-slate">{sig.signerName}</p>
-						<dl class="mt-2.5 grid grid-cols-2 gap-1.5 font-mono text-[0.74rem]">
+						<p class="mt-1.5 truncate font-mono text-xs text-slate">{sig.signerName}</p>
+						<dl class="mt-2.5 grid grid-cols-2 gap-1.5 font-mono text-xs">
 							<dt class="text-slate">Key ID (0x06)</dt>
 							<dd class="text-right text-bone">{sig.keyIdHex}</dd>
 							<dt class="text-slate">Witness Time</dt>
@@ -388,7 +388,7 @@
 				</div>
 			</div>
 
-			<div class="mt-2.5 flex flex-wrap justify-between gap-2 font-mono text-[0.74rem]">
+			<div class="mt-2.5 flex flex-wrap justify-between gap-2 font-mono text-xs">
 				<span class="text-gold">■ {ex.landmarkCovered} ([0, {highestLandmarkEnd}))</span>
 				<span class="text-slate">
 					■ {ex.landmarkUncovered} ([{highestLandmarkEnd}, {activeTrack.treeSize}))
@@ -485,7 +485,7 @@
 						{consistencyResult.newSize}]
 					</p>
 					{#if consistencyResult.steps.length > 0}
-						<ol class="mt-2.5 flex list-none flex-col gap-1 p-0 font-mono text-[0.72rem]">
+						<ol class="mt-2.5 flex list-none flex-col gap-1 p-0 font-mono text-xs">
 							{#each consistencyResult.steps as step (step.index)}
 								<li class="text-silver">
 									#{step.index} [{step.op}] {step.siblingHex}

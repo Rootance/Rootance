@@ -50,7 +50,7 @@
 	>
 		<div bind:this={copyEl} class="rta-hero-copy min-w-0">
 			<p
-				class="mb-6 flex items-center gap-2.5 font-mono text-[0.825rem] text-silver max-[48rem]:mb-4 max-[48rem]:text-xs"
+				class="mb-6 flex items-center gap-2.5 font-mono text-sm text-silver max-[48rem]:mb-4 max-[48rem]:text-xs"
 			>
 				<span class="size-[7px] flex-none bg-gold" aria-hidden="true"></span>
 				{m.hero.stage}
@@ -59,11 +59,10 @@
 			<h1
 				id="hero-title"
 				class={cn(
-					'text-bone',
+					'text-3xl text-bone min-[24rem]:text-4xl lg:text-5xl xl:text-6xl',
 					locale === 'zh'
-						? 'text-[clamp(2.5rem,4.6vw,4rem)] leading-[1.18] tracking-[-0.035em]'
-						: 'text-[clamp(2.5rem,4.5vw,4rem)] leading-[1.06] tracking-[-0.04em]',
-					'max-[48rem]:text-[clamp(1.95rem,8.52vw,2.95rem)]'
+						? 'leading-[1.18] tracking-[-0.035em]'
+						: 'leading-[1.06] tracking-[-0.04em]'
 				)}
 			>
 				<span class="block">{m.hero.line1}</span>
@@ -71,7 +70,7 @@
 			</h1>
 
 			<p
-				class="mt-6 mb-8 max-w-[52ch] text-[clamp(1.05rem,1.32vw,1.17rem)] leading-[1.72] text-silver max-[48rem]:mt-4 max-[48rem]:mb-5.5 max-[48rem]:text-base"
+				class="mt-6 mb-8 max-w-[52ch] text-lg leading-relaxed text-silver max-[48rem]:mt-4 max-[48rem]:mb-5.5 max-[48rem]:text-base"
 			>
 				{m.hero.sub}
 			</p>
@@ -81,7 +80,7 @@
 					href="/sandbox/mtc?tab=verifier"
 					variant="gold"
 					size="lg"
-					class="group no-underline hover:no-underline max-[48rem]:px-3.5 max-[48rem]:text-[0.88rem]"
+					class="group no-underline hover:no-underline max-[48rem]:px-3.5 max-[48rem]:text-sm"
 				>
 					<span>{m.hero.verify}</span>
 					<ArrowRight
@@ -92,7 +91,7 @@
 					href="#quickstart"
 					variant="outline"
 					size="lg"
-					class="no-underline hover:no-underline max-[48rem]:px-3.5 max-[48rem]:text-[0.88rem]"
+					class="no-underline hover:no-underline max-[48rem]:px-3.5 max-[48rem]:text-sm"
 				>
 					{m.hero.run}
 				</Button>

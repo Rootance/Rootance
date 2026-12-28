@@ -48,7 +48,7 @@
 		{#snippet trigger()}
 			<span class="sr-only">{i18n.m.a11y.lang}</span>
 			<Languages />
-			<span class="text-[0.83rem] font-medium">{localeNames[i18n.locale]}</span>
+			<span class="text-sm font-medium">{localeNames[i18n.locale]}</span>
 			<ChevronDown class="opacity-65 group-data-[state=open]:rotate-180" />
 		{/snippet}
 	</DropdownMenu>

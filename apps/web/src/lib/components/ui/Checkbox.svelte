@@ -45,7 +45,7 @@
 	<Label.Root
 		id="{id}-label"
 		for={id}
-		class="cursor-pointer font-mono text-[0.8125rem] text-silver select-none hover:text-bone"
+		class="cursor-pointer font-mono text-sm text-silver select-none hover:text-bone"
 	>
 		{label}
 	</Label.Root>

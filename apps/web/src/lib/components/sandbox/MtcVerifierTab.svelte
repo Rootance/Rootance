@@ -201,8 +201,8 @@
 
 <div class="flex flex-col gap-6">
 	<div>
-		<h2 class="text-[1.45rem] text-bone">{vf.title}</h2>
-		<p class="mt-2 max-w-[74ch] text-[0.95rem] text-silver">{vf.lead}</p>
+		<h2 class="text-xl text-bone md:text-2xl">{vf.title}</h2>
+		<p class="mt-2 max-w-[74ch] text-base text-silver">{vf.lead}</p>
 	</div>
 
 	<Card class="p-5">
@@ -340,23 +340,23 @@
 
 				<div class="mt-4 grid grid-cols-4 gap-3 max-[48rem]:grid-cols-2">
 					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricTime}</p>
+						<p class="font-mono text-xs text-slate uppercase">{vf.metricTime}</p>
 						<p class="mt-1 font-mono text-base font-semibold text-gold">{report.durationMs} ms</p>
 					</div>
 					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricDer}</p>
+						<p class="font-mono text-xs text-slate uppercase">{vf.metricDer}</p>
 						<p class="mt-1 font-mono text-base font-semibold text-bone">
 							{report.certDerBytes.toLocaleString()} B
 						</p>
 					</div>
 					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricProof}</p>
+						<p class="font-mono text-xs text-slate uppercase">{vf.metricProof}</p>
 						<p class="mt-1 font-mono text-base font-semibold text-bone">
 							{report.proofBytes.toLocaleString()} B
 						</p>
 					</div>
 					<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-3">
-						<p class="font-mono text-[0.7rem] text-slate uppercase">{vf.metricSigs}</p>
+						<p class="font-mono text-xs text-slate uppercase">{vf.metricSigs}</p>
 						<p class="mt-1 font-mono text-base font-semibold text-bone">
 							{report.mode === 'landmark-relative'
 								? '0 (Landmark fast path)'
@@ -401,7 +401,7 @@
 									<Badge tone={stepBadge(st.status)}>{st.status.toUpperCase()}</Badge>
 								</div>
 								{#if st.detail}
-									<p class="mt-1 font-mono text-[0.74rem] break-all text-slate">{st.detail}</p>
+									<p class="mt-1 font-mono text-xs break-all text-slate">{st.detail}</p>
 								{/if}
 							</li>
 						{/each}

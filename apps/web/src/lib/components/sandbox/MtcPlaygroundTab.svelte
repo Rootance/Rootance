@@ -486,8 +486,8 @@
 
 <div class="flex flex-col gap-6">
 	<div>
-		<h2 class="text-[1.45rem] text-bone">{pg.title}</h2>
-		<p class="mt-2 max-w-[74ch] text-[0.95rem] text-silver">{pg.lead}</p>
+		<h2 class="text-xl text-bone md:text-2xl">{pg.title}</h2>
+		<p class="mt-2 max-w-[74ch] text-base text-silver">{pg.lead}</p>
 	</div>
 
 	{#if !overview.browserIssuanceEnabled}

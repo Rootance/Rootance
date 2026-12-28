@@ -14,7 +14,7 @@
 	const locale = $derived(i18n.locale)
 
 	const linkCls =
-		'block w-fit py-[5px] text-[0.88rem] text-silver no-underline transition-colors hover:text-bone hover:underline hover:underline-offset-4'
+		'block w-fit py-[5px] text-sm text-silver no-underline transition-colors hover:text-bone hover:underline hover:underline-offset-4'
 </script>
 
 <footer class="border-t border-line py-12">
@@ -23,32 +23,32 @@
 	>
 		<div class="max-[52rem]:col-span-full">
 			<BrandMark href={isHome ? '#top' : '/'} ariaLabel={m.a11y.home} interactive={false} />
-			<dl class="mt-3.5 max-w-[38ch] space-y-2 text-[0.83rem] leading-[1.58]">
+			<dl class="mt-3.5 max-w-[38ch] space-y-2 text-sm leading-relaxed">
 				<div>
-					<dt class="font-mono text-[0.7rem] tracking-[0.06em] text-slate uppercase">
+					<dt class="font-mono text-xs tracking-[0.06em] text-slate uppercase">
 						{m.foot.missionLabel}
 					</dt>
 					<dd class="mt-0.5 text-silver">{m.foot.mission}</dd>
 				</div>
 				<div>
-					<dt class="font-mono text-[0.7rem] tracking-[0.06em] text-slate uppercase">
+					<dt class="font-mono text-xs tracking-[0.06em] text-slate uppercase">
 						{m.foot.visionLabel}
 					</dt>
 					<dd class="mt-0.5 text-silver">{m.foot.vision}</dd>
 				</div>
 			</dl>
-			<p class="mt-3.5 font-mono text-[0.78rem] text-slate">Apache-2.0 · Open Source</p>
+			<p class="mt-3.5 font-mono text-xs text-slate">Apache-2.0 · Open Source</p>
 		</div>
 
 		<div>
-			<h2 class="mb-3 text-[0.94rem] font-semibold text-bone">{m.foot.docs}</h2>
+			<h2 class="mb-3 text-base font-semibold text-bone">{m.foot.docs}</h2>
 			<a href={docUrl('user-guide', locale)} class={linkCls}>{m.foot.guide}</a>
 			<a href={docUrl('api-reference', locale)} class={linkCls}>{m.foot.api}</a>
 			<a href={docUrl('account-id-design', locale)} class={linkCls}>{m.foot.acct}</a>
 		</div>
 
 		<div>
-			<h2 class="mb-3 text-[0.94rem] font-semibold text-bone">{m.foot.project}</h2>
+			<h2 class="mb-3 text-base font-semibold text-bone">{m.foot.project}</h2>
 			<a href={GITHUB_REPO_URL} class={linkCls}>{m.foot.github}</a>
 			<a href={X_URL} class={linkCls}>X (@Rootance)</a>
 			<a href={docUrl('whitepaper', locale)} class={linkCls}>{m.foot.whitepaper}</a>
@@ -57,7 +57,7 @@
 		</div>
 
 		<div>
-			<h2 class="mb-3 text-[0.94rem] font-semibold text-bone">{m.foot.tools}</h2>
+			<h2 class="mb-3 text-base font-semibold text-bone">{m.foot.tools}</h2>
 			<a href="/sandbox/mtc" class={linkCls}>{m.nav.sandbox}</a>
 			<a href="/caa" class={linkCls}>{m.tool.caa}</a>
 			<a href={docUrl('master-key-custody-explained', locale)} class={linkCls}>{m.foot.custody}</a>

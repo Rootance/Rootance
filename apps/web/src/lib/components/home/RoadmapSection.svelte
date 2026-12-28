@@ -45,7 +45,7 @@
 		>
 			{#each columns as column (column.done)}
 				<article>
-					<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+					<h3 class="text-xl leading-snug text-bone max-[48rem]:text-lg">
 						{column.title}
 					</h3>
 					<ul class="mt-4 flex list-none flex-col p-0">
@@ -97,6 +97,6 @@
 			</ul>
 		</Disclosure>
 
-		<p class="mt-[26px] border-t border-line pt-6 text-[0.925rem] text-silver">{m.road.notice}</p>
+		<p class="mt-[26px] border-t border-line pt-6 text-sm text-silver">{m.road.notice}</p>
 	</div>
 </section>

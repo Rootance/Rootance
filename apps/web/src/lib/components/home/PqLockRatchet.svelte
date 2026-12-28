@@ -68,7 +68,7 @@
 <div
 	class="flex flex-col gap-3 rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-4 max-[40rem]:p-3"
 >
-	<div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[0.8125rem]">
+	<div class="flex flex-wrap items-center justify-between gap-2 font-mono text-sm">
 		<span class="text-slate">{m.crypto.lockPolicy}</span>
 		<span bind:this={statusEl} class="inline-flex">
 			<Badge tone={locked ? 'gold-solid' : 'neutral'}>
@@ -84,7 +84,7 @@
 			type="button"
 			onclick={tryLegacy}
 			class={cn(
-				'min-h-10 rounded-[var(--radius-rta)] border px-2 py-2.5 font-mono text-[0.8125rem] transition-[background-color,border-color,opacity] duration-120',
+				'min-h-10 rounded-[var(--radius-rta)] border px-2 py-2.5 font-mono text-sm transition-[background-color,border-color,opacity] duration-120',
 				!locked
 					? 'border-gold bg-gold-tint font-semibold text-gold'
 					: 'border-dashed border-line-strong bg-titanium text-bone opacity-45 hover:opacity-70',
@@ -107,7 +107,7 @@
 			type="button"
 			onclick={engageLock}
 			class={cn(
-				'min-h-10 rounded-[var(--radius-rta)] border px-2 py-2.5 font-mono text-[0.8125rem] transition-[background-color,border-color,opacity] duration-120',
+				'min-h-10 rounded-[var(--radius-rta)] border px-2 py-2.5 font-mono text-sm transition-[background-color,border-color,opacity] duration-120',
 				locked
 					? 'border-gold bg-gold-tint font-semibold text-gold'
 					: 'border-line-strong bg-titanium text-bone hover:border-gold hover:bg-titanium-raised'
@@ -120,7 +120,7 @@
 	<div
 		role="status"
 		class={cn(
-			'flex min-h-6 flex-wrap items-center justify-between gap-2.5 font-mono text-[0.8125rem] max-[40rem]:flex-col max-[40rem]:items-start',
+			'flex min-h-6 flex-wrap items-center justify-between gap-2.5 font-mono text-sm max-[40rem]:flex-col max-[40rem]:items-start',
 			tone === 'idle' && 'text-silver',
 			tone === 'ok' && 'text-gold',
 			tone === 'err' && 'text-coral-soft'
@@ -131,7 +131,7 @@
 			<button
 				type="button"
 				onclick={resetDemo}
-				class="border-0 bg-transparent py-0.5 font-mono text-[0.8125rem] whitespace-nowrap text-bone underline underline-offset-4 hover:text-gold"
+				class="border-0 bg-transparent py-0.5 font-mono text-sm whitespace-nowrap text-bone underline underline-offset-4 hover:text-gold"
 			>
 				{m.crypto.lockReset}
 			</button>

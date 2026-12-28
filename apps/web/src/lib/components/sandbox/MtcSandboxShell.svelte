@@ -131,7 +131,7 @@
 						<Tabs.Trigger
 							value={item.value}
 							class={cn(
-								'rta-tab-trigger inline-flex min-h-11 items-center px-4 py-2.5 font-mono text-[0.84rem] whitespace-nowrap text-silver transition-colors',
+								'rta-tab-trigger inline-flex min-h-11 items-center px-4 py-2.5 font-mono text-sm whitespace-nowrap text-silver transition-colors',
 								'hover:text-bone data-[state=active]:text-gold'
 							)}
 						>

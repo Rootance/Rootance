@@ -29,7 +29,7 @@
 <Collapsible.Root {id} bind:open {onOpenChange} class={cn('min-w-0', className)}>
 	<Collapsible.Trigger
 		class={cn(
-			'group flex min-h-[46px] w-full items-center gap-3 text-left text-[0.925rem] font-[550] text-silver transition-colors hover:text-bone data-[state=open]:text-bone',
+			'group flex min-h-[46px] w-full items-center gap-3 text-left text-base font-[550] text-silver transition-colors hover:text-bone data-[state=open]:text-bone',
 			triggerClass
 		)}
 	>

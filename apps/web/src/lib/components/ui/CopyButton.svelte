@@ -87,7 +87,7 @@
 		data-copied={status === 'copied' ? '' : undefined}
 		data-failed={status === 'failed' ? '' : undefined}
 		class={cn(
-			'min-h-7 min-w-[62px] rounded-[var(--radius-rta)] border border-line-strong bg-titanium px-2.5 py-1 font-mono text-[0.8125rem] whitespace-nowrap text-bone transition-colors duration-120',
+			'min-h-7 min-w-[62px] rounded-[var(--radius-rta)] border border-line-strong bg-titanium px-2.5 py-1 font-mono text-xs whitespace-nowrap text-bone transition-colors duration-120',
 			'not-disabled:hover:border-gold not-disabled:hover:bg-titanium-raised',
 			status === 'copied' && 'border-gold bg-gold text-basalt',
 			status === 'failed' && 'border-coral bg-coral text-white',

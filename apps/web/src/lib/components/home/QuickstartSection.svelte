@@ -107,7 +107,7 @@ python3 -B scripts/accept_threshold_light.py`
 							class={cn(
 								'group flex min-h-[46px] w-full items-center gap-3 py-4 text-left transition-colors',
 								step.optional
-									? 'text-[0.9rem] font-[450] text-silver hover:text-bone data-[state=open]:text-bone'
+									? 'text-sm font-[450] text-silver hover:text-bone data-[state=open]:text-bone'
 									: 'font-[550] text-bone'
 							)}
 						>
@@ -116,9 +116,7 @@ python3 -B scripts/accept_threshold_light.py`
 								class="ml-0.5 inline-block size-[0.42em] flex-none -rotate-45 border-r-[1.5px] border-b-[1.5px] border-current transition-transform duration-150 group-data-[state=open]:-translate-y-0.5 group-data-[state=open]:rotate-45"
 							></span>
 							{#if step.index}
-								<span
-									class="font-mono text-[0.825rem] text-silver group-data-[state=open]:text-gold"
-								>
+								<span class="font-mono text-sm text-silver group-data-[state=open]:text-gold">
 									{step.index}
 								</span>
 							{/if}
@@ -134,7 +132,7 @@ python3 -B scripts/accept_threshold_light.py`
 							class="rta-scan-line max-w-full min-w-0 rounded-[var(--radius-rta)] border border-line bg-basalt-deep px-[18px] py-3.5 max-[40rem]:p-3"
 						>
 							<div
-								class="mb-3.5 flex items-center justify-between gap-3 border-b border-line pb-2.5 font-mono text-[0.8125rem] text-slate"
+								class="mb-3.5 flex items-center justify-between gap-3 border-b border-line pb-2.5 font-mono text-xs text-slate"
 							>
 								<span>Shell</span>
 								<CopyButton text={step.code} srContext={step.title} />
@@ -145,7 +143,7 @@ python3 -B scripts/accept_threshold_light.py`
 								tabindex="0"
 								role="region"
 								aria-labelledby="step-{step.id}"
-								class="m-0 max-w-full rta-scrollbar overflow-x-auto pb-1.5 font-mono text-[0.84rem] leading-[1.7] whitespace-pre [tab-size:2] text-bone"><code
+								class="m-0 max-w-full rta-scrollbar overflow-x-auto pb-1.5 font-mono text-sm leading-relaxed whitespace-pre [tab-size:2] text-bone"><code
 									class="font-mono">{step.code}</code
 								></pre>
 						</div>

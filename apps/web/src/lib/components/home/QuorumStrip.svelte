@@ -13,12 +13,12 @@
 </script>
 
 <div {@attach inView()}>
-	<h3 class="mb-4 text-[1.125rem] leading-[1.35] text-bone">{m.safe.quorums}</h3>
+	<h3 class="mb-4 text-lg leading-snug text-bone">{m.safe.quorums}</h3>
 	<dl class="m-0 grid grid-cols-3 gap-[clamp(20px,4vw,56px)] max-[48rem]:grid-cols-1">
 		{#each committees as { label, threshold, total } (label)}
 			<div class="border-t border-line pt-4">
-				<dt class="text-[0.93rem] text-silver">{label}</dt>
-				<dd class="m-0 mt-1 font-mono text-[1.5rem] leading-tight font-semibold text-bone">
+				<dt class="text-sm text-silver">{label}</dt>
+				<dd class="m-0 mt-1 font-mono text-2xl leading-tight font-semibold text-bone">
 					{m.safe.of(threshold, total)}
 				</dd>
 				<dd aria-hidden="true" class="m-0 mt-3.5 grid w-fit grid-cols-[repeat(16,9px)] gap-[4px]">

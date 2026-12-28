@@ -30,7 +30,7 @@
 		<!-- One ledger forks into two isolated roots: solid gold (usable) and dashed silver (pending). -->
 		<div class="mt-9 max-[48rem]:mt-7" {@attach inView()}>
 			<p
-				class="mx-auto flex w-fit items-center gap-3 border border-line-strong bg-basalt-deep px-5 py-3 text-[0.95rem] font-medium text-bone max-[48rem]:mx-0 max-[48rem]:w-full"
+				class="mx-auto flex w-fit items-center gap-3 border border-line-strong bg-basalt-deep px-5 py-3 text-base font-medium text-bone max-[48rem]:mx-0 max-[48rem]:w-full"
 			>
 				<span aria-hidden="true" class="grid grid-cols-3 gap-[3px]">
 					{#each [0, 1, 2, 3, 4, 5, 6, 7, 8] as i (i)}
@@ -50,10 +50,10 @@
 			<div class="grid grid-cols-2 gap-[clamp(16px,2.4vw,32px)] max-[48rem]:grid-cols-1">
 				<article class="{cardCls} border-t-gold">
 					<div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-						<span class="font-mono text-[0.825rem] text-gold">{m.arch.bTag}</span>
+						<span class="font-mono text-sm text-gold">{m.arch.bTag}</span>
 						<Badge tone="gold" mono={false}>{m.arch.bStatus}</Badge>
 					</div>
-					<h3 class="text-[1.4rem] leading-[1.3] text-bone">{m.arch.b}</h3>
+					<h3 class="text-2xl leading-snug text-bone">{m.arch.b}</h3>
 					<p class="mt-2.5 text-silver">{m.arch.bDesc}</p>
 					<p class="mt-3 text-silver">{m.arch.bExample}</p>
 					<ul class={listCls}>
@@ -80,10 +80,10 @@
 
 				<article class="{cardCls} [border-top-style:dashed] border-t-silver">
 					<div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-						<span class="font-mono text-[0.825rem] text-silver">{m.arch.aTag}</span>
+						<span class="font-mono text-sm text-silver">{m.arch.aTag}</span>
 						<Badge tone="neutral" mono={false}>{m.arch.aStatus}</Badge>
 					</div>
-					<h3 class="text-[1.4rem] leading-[1.3] text-bone">{m.arch.a}</h3>
+					<h3 class="text-2xl leading-snug text-bone">{m.arch.a}</h3>
 					<p class="mt-2.5 text-silver">{m.arch.aDesc}</p>
 					<ul class={listCls}>
 						<li>

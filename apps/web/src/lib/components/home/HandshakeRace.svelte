@@ -150,7 +150,7 @@
 		class="flex flex-wrap items-center justify-between gap-3.5 border-b border-line bg-basalt-deep px-[22px] py-[18px] max-[40rem]:grid max-[40rem]:grid-cols-1 max-[40rem]:p-3.5"
 	>
 		<div class="min-w-0">
-			<h3 class="text-[1.125rem] font-semibold text-bone">{m.race.title}</h3>
+			<h3 class="text-lg font-semibold text-bone">{m.race.title}</h3>
 			<p class="mt-1 max-w-[78ch] text-sm text-silver">{m.race.sub}</p>
 		</div>
 
@@ -173,8 +173,8 @@
 			class="grid min-w-0 gap-2.5 rounded-[var(--radius-rta)] border border-line bg-basalt-deep px-[18px] py-4 max-[40rem]:p-3.5"
 		>
 			<div class="flex flex-wrap items-baseline justify-between gap-2">
-				<span class="text-[0.9375rem] font-semibold text-bone">{m.race.legacyName}</span>
-				<span class="font-mono text-[0.8125rem] text-silver">{m.race.legacyStat}</span>
+				<span class="text-base font-semibold text-bone">{m.race.legacyName}</span>
+				<span class="font-mono text-sm text-silver">{m.race.legacyStat}</span>
 			</div>
 
 			<div class="relative mt-3.5">
@@ -209,9 +209,7 @@
 				{/if}
 			</div>
 
-			<div
-				class="flex flex-wrap items-center justify-between gap-2 font-mono text-[0.8125rem] text-slate"
-			>
+			<div class="flex flex-wrap items-center justify-between gap-2 font-mono text-sm text-slate">
 				<span class="text-coral-soft">{m.race.legacyWarn}</span>
 				<span>{legacyStateLabel}</span>
 			</div>
@@ -222,8 +220,8 @@
 			class="grid min-w-0 gap-2.5 rounded-[var(--radius-rta)] border border-gold/45 bg-basalt-deep px-[18px] py-4 max-[40rem]:p-3.5"
 		>
 			<div class="flex flex-wrap items-baseline justify-between gap-2">
-				<span class="text-[0.9375rem] font-semibold text-bone">{m.race.mtcName}</span>
-				<span class="font-mono text-[0.8125rem] font-semibold text-gold">
+				<span class="text-base font-semibold text-bone">{m.race.mtcName}</span>
+				<span class="font-mono text-sm font-semibold text-gold">
 					{m.race.mtcStat(certLabel, reductionPct)}
 				</span>
 			</div>
@@ -254,9 +252,7 @@
 				></span>
 			</div>
 
-			<div
-				class="flex flex-wrap items-center justify-between gap-2 font-mono text-[0.8125rem] text-slate"
-			>
+			<div class="flex flex-wrap items-center justify-between gap-2 font-mono text-sm text-slate">
 				<span class="text-gold">{m.race.mtcOk(proofBytes)}</span>
 				<span>{rtaStateLabel}</span>
 			</div>

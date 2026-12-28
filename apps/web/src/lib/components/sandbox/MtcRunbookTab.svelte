@@ -357,7 +357,7 @@
 						<label for="rb-domain" class="font-mono text-xs text-silver">
 							{rb.domainLabel}
 						</label>
-						<span id="rb-domain-hint" class="text-[0.75rem] text-slate">{rb.domainHint}</span>
+						<span id="rb-domain-hint" class="text-xs text-slate">{rb.domainHint}</span>
 						<input
 							id="rb-domain"
 							type="text"
@@ -375,7 +375,7 @@
 								if (domainTouched && domainValid) errorAnnouncer = ''
 							}}
 							class={cn(
-								'rta-validated-input h-9 w-full rounded-[var(--radius-rta)] border border-line-strong bg-basalt-deep px-2.5 font-mono text-xs text-bone focus:border-gold focus:ring-0',
+								'rta-validated-input h-9 w-full rounded-[var(--radius-rta)] border border-line-strong bg-basalt-deep px-2.5 font-mono text-sm text-bone focus:border-gold focus:ring-0 max-sm:text-base',
 								domainInvalid && 'rta-user-invalid'
 							)}
 						/>
@@ -388,7 +388,7 @@
 						<label for="rb-uri" class="font-mono text-xs text-silver">
 							{rb.uriLabel}
 						</label>
-						<span id="rb-uri-hint" class="text-[0.75rem] text-slate">{rb.uriHint}</span>
+						<span id="rb-uri-hint" class="text-xs text-slate">{rb.uriHint}</span>
 						<input
 							id="rb-uri"
 							type="text"
@@ -406,7 +406,7 @@
 								if (uriTouched && uriValid) errorAnnouncer = ''
 							}}
 							class={cn(
-								'rta-validated-input h-9 w-full rounded-[var(--radius-rta)] border border-line-strong bg-basalt-deep px-2.5 font-mono text-xs text-bone focus:border-gold focus:ring-0',
+								'rta-validated-input h-9 w-full rounded-[var(--radius-rta)] border border-line-strong bg-basalt-deep px-2.5 font-mono text-sm text-bone focus:border-gold focus:ring-0 max-sm:text-base',
 								uriInvalid && 'rta-user-invalid'
 							)}
 						/>
@@ -420,7 +420,7 @@
 					<label for="rb-email" class="font-mono text-xs text-silver">
 						{rb.emailLabel}
 					</label>
-					<span id="rb-email-hint" class="text-[0.75rem] text-slate">{rb.emailHint}</span>
+					<span id="rb-email-hint" class="text-xs text-slate">{rb.emailHint}</span>
 					<input
 						id="rb-email"
 						type="email"
@@ -437,7 +437,7 @@
 							if (emailTouched && emailValid) errorAnnouncer = ''
 						}}
 						class={cn(
-							'rta-validated-input h-9 w-full rounded-[var(--radius-rta)] border border-line-strong bg-basalt-deep px-2.5 font-mono text-xs text-bone focus:border-gold focus:ring-0',
+							'rta-validated-input h-9 w-full rounded-[var(--radius-rta)] border border-line-strong bg-basalt-deep px-2.5 font-mono text-sm text-bone focus:border-gold focus:ring-0 max-sm:text-base',
 							emailInvalid && 'rta-user-invalid'
 						)}
 					/>
@@ -457,7 +457,7 @@
 					<li>
 						<a
 							href="#{item.id}"
-							class="block py-1 text-[0.84rem] text-silver no-underline transition-colors hover:text-gold"
+							class="block py-1 text-sm text-silver no-underline transition-colors hover:text-gold"
 						>
 							{item.label}
 						</a>
@@ -471,46 +471,46 @@
 	<div class="flex min-w-0 flex-col gap-9">
 		<!-- Section 1: 5-Stage Issuance Timeline -->
 		<section id="rb-overview" class="scroll-mt-[calc(var(--nav-h)+18px)]">
-			<h2 class="text-[1.4rem] text-bone">{rb.s1Title}</h2>
-			<p class="mt-2.5 max-w-[72ch] text-[0.95rem] text-silver">{rb.s1Body}</p>
+			<h2 class="text-xl text-bone md:text-2xl">{rb.s1Title}</h2>
+			<p class="mt-2.5 max-w-[72ch] text-base text-silver">{rb.s1Body}</p>
 
 			<ol
 				class="mt-5 grid list-none grid-cols-5 gap-2.5 p-0 max-[52rem]:grid-cols-2 max-[32rem]:grid-cols-1"
 			>
 				<li class="rounded-[var(--radius-rta)] border border-line bg-titanium p-3">
-					<p class="font-mono text-[0.7rem] text-gold">01</p>
+					<p class="font-mono text-xs text-gold">01</p>
 					<p class="mt-1 text-sm font-semibold text-bone">{rb.stageOrder}</p>
-					<p class="mt-0.5 font-mono text-[0.75rem] text-slate">{rb.stageOrderSub}</p>
+					<p class="mt-0.5 font-mono text-xs text-slate">{rb.stageOrderSub}</p>
 				</li>
 				<li class="rounded-[var(--radius-rta)] border border-line bg-titanium p-3">
-					<p class="font-mono text-[0.7rem] text-gold">02</p>
+					<p class="font-mono text-xs text-gold">02</p>
 					<p class="mt-1 text-sm font-semibold text-bone">{rb.stageChallenge}</p>
-					<p class="mt-0.5 font-mono text-[0.75rem] text-slate">{rb.stageChallengeSub}</p>
+					<p class="mt-0.5 font-mono text-xs text-slate">{rb.stageChallengeSub}</p>
 				</li>
 				<li class="rounded-[var(--radius-rta)] border border-line bg-titanium p-3">
-					<p class="font-mono text-[0.7rem] text-gold">03</p>
+					<p class="font-mono text-xs text-gold">03</p>
 					<p class="mt-1 text-sm font-semibold text-bone">{rb.stageSeal}</p>
-					<p class="mt-0.5 font-mono text-[0.75rem] text-slate">{rb.stageSealSub}</p>
+					<p class="mt-0.5 font-mono text-xs text-slate">{rb.stageSealSub}</p>
 				</li>
 				<li class="rounded-[var(--radius-rta)] border border-gold/50 bg-titanium p-3">
-					<p class="font-mono text-[0.7rem] text-gold">04</p>
+					<p class="font-mono text-xs text-gold">04</p>
 					<p class="mt-1 text-sm font-semibold text-bone">{rb.stageStandalone}</p>
-					<p class="mt-0.5 font-mono text-[0.75rem] text-gold">{rb.stageStandaloneSub}</p>
+					<p class="mt-0.5 font-mono text-xs text-gold">{rb.stageStandaloneSub}</p>
 				</li>
 				<li
 					class="rounded-[var(--radius-rta)] border border-dashed border-gold/70 bg-gold-tint p-3"
 				>
-					<p class="font-mono text-[0.7rem] text-gold">05 · OPT</p>
+					<p class="font-mono text-xs text-gold">05 · OPT</p>
 					<p class="mt-1 text-sm font-semibold text-bone">{rb.stageLandmark}</p>
-					<p class="mt-0.5 font-mono text-[0.75rem] text-bone/90">{rb.stageLandmarkSub}</p>
+					<p class="mt-0.5 font-mono text-xs text-bone/90">{rb.stageLandmarkSub}</p>
 				</li>
 			</ol>
 		</section>
 
 		<!-- Section 2: Prerequisites & CAA -->
 		<section id="rb-prereqs" class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7">
-			<h2 class="text-[1.4rem] text-bone">{rb.s2Title}</h2>
-			<p class="mt-2.5 max-w-[72ch] text-[0.95rem] text-silver">{rb.s2KeyNote}</p>
+			<h2 class="text-xl text-bone md:text-2xl">{rb.s2Title}</h2>
+			<p class="mt-2.5 max-w-[72ch] text-base text-silver">{rb.s2KeyNote}</p>
 
 			{#if challenge !== 'track-b-uri'}
 				<Card class="mt-4 bg-basalt-deep p-4">
@@ -531,7 +531,7 @@
 
 		<!-- Section 3: Install & ML-DSA-44 CSR -->
 		<section id="rb-csr" class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7">
-			<h2 class="text-[1.4rem] text-bone">{rb.s3Title}</h2>
+			<h2 class="text-xl text-bone md:text-2xl">{rb.s3Title}</h2>
 			<div class="mt-4 flex flex-col gap-4">
 				<CodeSnippet
 					code={snippets.installCmd}
@@ -545,7 +545,7 @@
 		<!-- Section 4: Issue Standalone MTC -->
 		<section id="rb-issue" class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7">
 			<div class="flex flex-wrap items-center gap-2.5">
-				<h2 class="text-[1.4rem] text-bone">{rb.s4Title}</h2>
+				<h2 class="text-xl text-bone md:text-2xl">{rb.s4Title}</h2>
 				<Badge tone="gold">{profile}</Badge>
 			</div>
 			<div class="mt-4">
@@ -564,8 +564,8 @@
 
 		<!-- Section 5: Landmark Upgrade -->
 		<section id="rb-landmark" class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7">
-			<h2 class="text-[1.4rem] text-bone">{rb.s5Title}</h2>
-			<p class="mt-2.5 max-w-[72ch] text-[0.95rem] text-silver">{rb.s5Body}</p>
+			<h2 class="text-xl text-bone md:text-2xl">{rb.s5Title}</h2>
+			<p class="mt-2.5 max-w-[72ch] text-base text-silver">{rb.s5Body}</p>
 			<div class="mt-4">
 				<CodeSnippet
 					code={snippets.landmarkCmd}
@@ -578,7 +578,7 @@
 		<!-- Section 6: Inspect & 12-Step Offline Verify -->
 		<section id="rb-verify" class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7">
 			<div class="flex flex-wrap items-center justify-between gap-3">
-				<h2 class="text-[1.4rem] text-bone">{rb.s6Title}</h2>
+				<h2 class="text-xl text-bone md:text-2xl">{rb.s6Title}</h2>
 				<Button variant="gold" size="sm" onclick={onOpenVerifier}>
 					{rb.s6OpenVerifier}
 				</Button>
@@ -595,8 +595,8 @@
 
 		<!-- Section 7: Revoke & ARI Renewal -->
 		<section id="rb-revoke" class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7">
-			<h2 class="text-[1.4rem] text-bone">{rb.s7Title}</h2>
-			<p class="mt-2.5 max-w-[72ch] text-[0.95rem] text-silver">{rb.s7Body}</p>
+			<h2 class="text-xl text-bone md:text-2xl">{rb.s7Title}</h2>
+			<p class="mt-2.5 max-w-[72ch] text-base text-silver">{rb.s7Body}</p>
 			<div class="mt-4 flex flex-col gap-4">
 				<CodeSnippet
 					code={snippets.revokeAndAriCmd}
@@ -613,7 +613,7 @@
 
 		<!-- Section 8: Support Matrix (`responsive-table` guide: sticky headers + @container stacked cards) -->
 		<section id="rb-matrix" class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7">
-			<h2 id="rb-matrix-heading" class="mb-4 text-[1.4rem] text-bone">{rb.matrixTitle}</h2>
+			<h2 id="rb-matrix-heading" class="mb-4 text-xl text-bone md:text-2xl">{rb.matrixTitle}</h2>
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
 				tabindex="0"
@@ -666,7 +666,7 @@
 			id="rb-troubleshoot"
 			class="scroll-mt-[calc(var(--nav-h)+18px)] border-t border-line pt-7"
 		>
-			<h2 class="mb-4 text-[1.4rem] text-bone">{rb.troubleTitle}</h2>
+			<h2 class="mb-4 text-xl text-bone md:text-2xl">{rb.troubleTitle}</h2>
 			<Accordion.Root type="multiple" bind:value={openTroubles} class="min-w-0">
 				{#each troubleItems as item (item.id)}
 					<Accordion.Item
@@ -675,7 +675,7 @@
 					>
 						<Accordion.Header level={3}>
 							<Accordion.Trigger
-								class="group flex min-h-11 w-full items-center gap-3 py-3 text-left text-[0.95rem] font-medium text-bone transition-colors hover:text-gold"
+								class="group flex min-h-11 w-full items-center gap-3 py-3 text-left text-base font-medium text-bone transition-colors hover:text-gold"
 							>
 								<span
 									aria-hidden="true"

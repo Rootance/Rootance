@@ -42,10 +42,10 @@
 	}
 
 	const sizes = {
-		xs: 'min-h-8 px-2.5 py-1 text-[0.8125rem] rounded-[var(--radius-rta)]',
+		xs: 'min-h-8 px-2.5 py-1 text-xs rounded-[var(--radius-rta)]',
 		sm: 'min-h-[34px] px-3.5 py-1.5 text-sm rounded-[var(--radius-rta)]',
 		md: 'min-h-[42px] px-[18px] py-2.5 text-sm rounded-[var(--radius-rta)]',
-		lg: 'min-h-12 px-[22px] py-3 text-[0.955rem] rounded-[var(--radius-rta)]'
+		lg: 'min-h-12 px-[22px] py-3 text-base rounded-[var(--radius-rta)]'
 	}
 
 	const cls = $derived(

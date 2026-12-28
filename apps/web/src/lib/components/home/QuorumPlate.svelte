@@ -158,7 +158,7 @@
 	>
 		<span
 			role="status"
-			class={cn('text-[0.86rem] tabular-nums', valid ? 'text-silver' : 'text-coral-soft')}
+			class={cn('text-sm tabular-nums', valid ? 'text-silver' : 'text-coral-soft')}
 		>
 			{valid ? m.quorum.ok(onlineCount) : m.quorum.unmet(onlineCount)}
 		</span>

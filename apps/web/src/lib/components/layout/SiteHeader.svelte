@@ -113,7 +113,7 @@
 								href={item.href}
 								aria-current={isHome && activeSection === item.id ? 'location' : undefined}
 								class={cn(
-									'inline-flex min-h-10 items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+									'inline-flex min-h-10 items-center text-sm font-medium no-underline transition-colors hover:text-bone hover:no-underline',
 									item.emphasized ? 'text-bone' : 'text-silver'
 								)}
 							>
@@ -126,7 +126,7 @@
 							href="/sandbox/mtc"
 							aria-current={isSandboxPage ? 'page' : undefined}
 							class={cn(
-								'inline-flex min-h-10 items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+								'inline-flex min-h-10 items-center text-sm font-medium no-underline transition-colors hover:text-bone hover:no-underline',
 								isSandboxPage ? 'text-gold underline underline-offset-[7px]' : 'text-gold/90'
 							)}
 						>
@@ -139,7 +139,7 @@
 								href="/caa"
 								aria-current={isCaaPage ? 'page' : undefined}
 								class={cn(
-									'inline-flex min-h-10 items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+									'inline-flex min-h-10 items-center text-sm font-medium no-underline transition-colors hover:text-bone hover:no-underline',
 									isCaaPage ? 'text-bone underline underline-offset-[7px]' : 'text-silver'
 								)}
 							>
@@ -155,7 +155,7 @@
 			<div class="flex items-center min-[62rem]:hidden">
 				<Dialog.Root bind:open={mobileOpen}>
 					<Dialog.Trigger
-						class="inline-flex min-h-10 items-center text-[0.9rem] font-medium text-silver transition-colors hover:text-bone"
+						class="inline-flex min-h-10 items-center text-sm font-medium text-silver transition-colors hover:text-bone"
 					>
 						{mobileOpen ? m.nav.close : m.nav.menu}
 					</Dialog.Trigger>
@@ -179,7 +179,7 @@
 											aria-current={isHome && activeSection === item.id ? 'location' : undefined}
 											onclick={() => (mobileOpen = false)}
 											class={cn(
-												'inline-flex min-h-11 w-full items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+												'inline-flex min-h-11 w-full items-center text-sm font-medium no-underline transition-colors hover:text-bone hover:no-underline',
 												isHome && activeSection === item.id
 													? 'text-bone underline underline-offset-[7px]'
 													: item.emphasized
@@ -197,7 +197,7 @@
 										aria-current={isSandboxPage ? 'page' : undefined}
 										onclick={() => (mobileOpen = false)}
 										class={cn(
-											'inline-flex min-h-11 w-full items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+											'inline-flex min-h-11 w-full items-center text-sm font-medium no-underline transition-colors hover:text-bone hover:no-underline',
 											isSandboxPage ? 'text-gold underline underline-offset-[7px]' : 'text-gold/90'
 										)}
 									>
@@ -211,7 +211,7 @@
 											aria-current={isCaaPage ? 'page' : undefined}
 											onclick={() => (mobileOpen = false)}
 											class={cn(
-												'inline-flex min-h-11 w-full items-center text-[0.9rem] font-medium no-underline transition-colors hover:text-bone hover:no-underline',
+												'inline-flex min-h-11 w-full items-center text-sm font-medium no-underline transition-colors hover:text-bone hover:no-underline',
 												isCaaPage ? 'text-bone underline underline-offset-[7px]' : 'text-silver'
 											)}
 										>

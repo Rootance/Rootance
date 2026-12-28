@@ -72,7 +72,7 @@
 <div
 	class="flex flex-col gap-3 rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-4 max-[40rem]:p-3"
 >
-	<div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[0.8125rem]">
+	<div class="flex flex-wrap items-center justify-between gap-2 font-mono text-sm">
 		<span class="text-slate">{m.crypto.revWallet}</span>
 		<span bind:this={badgeWrap} class="inline-flex">
 			<Badge tone={phase === 'done' ? 'gold' : 'neutral'}>
@@ -86,7 +86,7 @@
 			<div
 				data-done={idx < completedSteps}
 				class={cn(
-					'rta-revoke-step rounded-[var(--radius-rta)] border bg-titanium py-[9px] pr-7 pl-2.5 font-mono text-xs leading-[1.4] transition-[border-color,background-color,color] duration-180',
+					'rta-revoke-step rounded-[var(--radius-rta)] border bg-titanium py-[9px] pr-7 pl-2.5 font-mono text-sm leading-snug transition-[border-color,background-color,color] duration-180',
 					idx < completedSteps ? 'border-gold text-bone' : 'border-line text-slate'
 				)}
 			>
@@ -99,6 +99,6 @@
 		<Button variant="micro" onclick={runOrReset}>
 			{phase === 'idle' ? m.crypto.revBtn : m.crypto.revResetBtn}
 		</Button>
-		<span role="status" class="font-mono text-[0.8125rem] text-gold">{statusText}</span>
+		<span role="status" class="font-mono text-sm text-gold">{statusText}</span>
 	</div>
 </div>

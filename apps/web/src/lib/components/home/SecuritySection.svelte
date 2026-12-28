@@ -23,10 +23,10 @@
 
 	// Landmark-relative inclusion proofs: 32 B per sibling (docs/whitepaper.md, section 5.1).
 	const smtBars = [
-		{ x: 82, bytes: 300, scale: '256' },
-		{ x: 162, bytes: 556, scale: '65K' },
-		{ x: 242, bytes: 684, scale: '1M' },
-		{ x: 322, bytes: 812, scale: '16.7M' }
+		{ x: 78, bytes: 300, scale: '256' },
+		{ x: 154, bytes: 556, scale: '65K' },
+		{ x: 230, bytes: 684, scale: '1M' },
+		{ x: 306, bytes: 812, scale: '16.7M' }
 	].map((bar) => ({ ...bar, h: Math.round(bar.bytes * 0.12) }))
 
 	const params = $derived([
@@ -66,7 +66,7 @@
 			<article
 				class="row-span-3 grid min-w-0 grid-rows-subgrid gap-y-0 max-[48rem]:row-span-1 max-[48rem]:block"
 			>
-				<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+				<h3 class="text-xl leading-snug text-bone max-[48rem]:text-lg">
 					{m.safe.lock}
 				</h3>
 				<p class="mt-2.5 mb-5 text-silver">{m.safe.lockDesc}</p>
@@ -75,7 +75,7 @@
 			<article
 				class="row-span-3 grid min-w-0 grid-rows-subgrid gap-y-0 max-[48rem]:row-span-1 max-[48rem]:block"
 			>
-				<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+				<h3 class="text-xl leading-snug text-bone max-[48rem]:text-lg">
 					{m.safe.revoke}
 				</h3>
 				<p class="mt-2.5 mb-5 text-silver">{m.safe.revokeDesc}</p>
@@ -87,7 +87,7 @@
 			class="mt-12 grid grid-cols-[minmax(0,0.8fr)_minmax(0,1.4fr)] gap-[clamp(28px,6vw,90px)] max-[62rem]:grid-cols-1 max-[48rem]:mt-10"
 		>
 			<article>
-				<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+				<h3 class="text-xl leading-snug text-bone max-[48rem]:text-lg">
 					{m.safe.ledger}
 				</h3>
 				<p class="mt-2.5 mb-3 text-silver">{m.safe.ledgerDesc}</p>
@@ -98,10 +98,10 @@
 			</article>
 
 			<div id="capabilities" class="min-w-0">
-				<table class="w-full border-collapse text-[0.94rem] tabular-nums">
+				<table class="w-full border-collapse text-base tabular-nums">
 					<caption class="sr-only">{m.cap.caption}</caption>
 					<thead class="max-[40rem]:sr-only">
-						<tr class="border-b border-line-strong text-left text-[0.86rem] text-silver">
+						<tr class="border-b border-line-strong text-left text-sm text-silver">
 							<th scope="col" class="py-2 pr-5 font-semibold">{m.cap.service}</th>
 							<th scope="col" class="py-2 font-semibold">{m.cap.spec}</th>
 						</tr>
@@ -118,7 +118,7 @@
 									{row.service}
 								</th>
 								<td
-									class="py-2.5 align-top font-mono text-[0.86rem] text-silver max-[40rem]:block max-[40rem]:py-1"
+									class="py-2.5 align-top font-mono text-sm text-silver max-[40rem]:block max-[40rem]:py-1"
 								>
 									<!-- Break only between facts, never inside names such as ML-DSA-65. -->
 									<span class="flex flex-wrap gap-x-5">
@@ -153,21 +153,21 @@
 
 					{#key auditOpen}
 						<svg
-							viewBox="0 0 420 214"
+							viewBox="0 0 380 216"
 							role="img"
 							aria-label={m.a11y.smtChart}
 							class="block w-full rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-2.5"
 						>
 							<g stroke="#272D38" stroke-width="1">
-								<line x1="64" y1="28" x2="406" y2="28" stroke-dasharray="3 3" />
-								<line x1="64" y1="68" x2="406" y2="68" stroke-dasharray="3 3" />
-								<line x1="64" y1="108" x2="406" y2="108" stroke-dasharray="3 3" />
-								<line x1="64" y1="148" x2="406" y2="148" />
+								<line x1="64" y1="28" x2="370" y2="28" stroke-dasharray="3 3" />
+								<line x1="64" y1="68" x2="370" y2="68" stroke-dasharray="3 3" />
+								<line x1="64" y1="108" x2="370" y2="108" stroke-dasharray="3 3" />
+								<line x1="64" y1="148" x2="370" y2="148" />
 							</g>
 							<g
 								fill="#8B93A3"
 								font-family="ui-monospace, Menlo, monospace"
-								font-size="13"
+								font-size="14"
 								text-anchor="end"
 							>
 								<text x="56" y="33">1000 B</text>
@@ -182,27 +182,27 @@
 										style="--i: {i}"
 										x={bar.x}
 										y={148 - bar.h}
-										width="52"
+										width="48"
 										height={bar.h}
 										rx="1"
 										fill="#D9A441"
 									/>
 									<text
-										x={bar.x + 26}
+										x={bar.x + 24}
 										y={140 - bar.h}
 										fill="#F0EFEA"
 										font-family="ui-monospace, Menlo, monospace"
-										font-size="13"
+										font-size="14"
 										text-anchor="middle"
 									>
 										~{bar.bytes} B
 									</text>
 									<text
-										x={bar.x + 26}
+										x={bar.x + 24}
 										y="170"
 										fill="#A4AAB6"
 										font-family="ui-monospace, Menlo, monospace"
-										font-size="13"
+										font-size="14"
 										text-anchor="middle"
 									>
 										{bar.scale}
@@ -210,11 +210,11 @@
 								{/each}
 							</g>
 							<text
-								x="234"
-								y="198"
+								x="217"
+								y="200"
 								fill="#8B93A3"
 								font-family="ui-monospace, Menlo, monospace"
-								font-size="13"
+								font-size="14"
 								text-anchor="middle"
 							>
 								{m.crypto.smtAxis}
@@ -234,14 +234,14 @@
 						{#each params as tile (tile.title)}
 							<div class="rounded-[var(--radius-rta)] border border-line bg-basalt-deep p-[15px]">
 								<div
-									class="font-mono text-[1.3125rem] leading-[1.15] font-semibold {tile.gold
+									class="font-mono text-xl leading-tight font-semibold {tile.gold
 										? 'text-gold'
 										: 'text-bone'}"
 								>
 									{tile.num}
 								</div>
 								<div class="mt-1.5 font-mono text-xs text-silver">{tile.title}</div>
-								<div class="mt-1.5 text-[0.8125rem] leading-[1.48] text-slate">{tile.note}</div>
+								<div class="mt-1.5 text-sm text-slate">{tile.note}</div>
 							</div>
 						{/each}
 					</div>

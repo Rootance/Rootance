@@ -25,7 +25,7 @@
 		class="rta-container flex flex-1 flex-col items-center justify-center py-20 text-center"
 	>
 		<p class="font-mono text-sm text-gold">{page.status}</p>
-		<h1 class="mt-3 text-[clamp(1.8rem,3vw,2.4rem)] text-bone">
+		<h1 class="mt-3 text-3xl text-bone md:text-4xl">
 			{isNotFound ? m.errorPage.notFoundTitle : m.errorPage.errorTitle}
 		</h1>
 		<p class="mt-3 max-w-[48ch] text-silver">

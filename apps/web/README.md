@@ -6,6 +6,7 @@ Bilingual (**English / 简体中文**) SvelteKit web application for `https://ro
 
 ```text
 apps/web/
+├── DESIGN.md                 # Design system, strict Tailwind v4 font-size scale & 12px floor
 ├── package.json              # Workspace scripts (`@rootance/web`)
 ├── svelte.config.js          # Svelte 5 runes mode, Cloudflare adapter & CSP
 ├── vite.config.ts            # Vite + @tailwindcss/vite + Vitest

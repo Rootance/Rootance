@@ -63,8 +63,8 @@
 					</span>
 					<Badge tone={modeBadgeVariant}>{modeLabel}</Badge>
 				</div>
-				<h1 class="text-[clamp(1.75rem,3.1vw,2.45rem)] leading-[1.18] text-bone">{sb.title}</h1>
-				<p class="mt-3 text-[0.98rem] text-silver">{sb.lead}</p>
+				<h1 class="text-3xl leading-tight text-bone md:text-4xl">{sb.title}</h1>
+				<p class="mt-3 text-base text-silver">{sb.lead}</p>
 			</div>
 
 			<div class="flex flex-wrap items-center gap-2.5">
@@ -81,7 +81,7 @@
 		</div>
 
 		<p
-			class="mt-4 rounded-[var(--radius-rta)] border border-line bg-basalt-deep px-3.5 py-2.5 text-[0.84rem] text-silver"
+			class="mt-4 rounded-[var(--radius-rta)] border border-line bg-basalt-deep px-3.5 py-2.5 text-sm text-silver"
 		>
 			<strong class="font-mono text-xs text-gold uppercase">{sb.noticeLabel} · </strong>
 			{sb.caveat}
@@ -90,7 +90,7 @@
 		{#if overview.mode === 'offline-snapshot'}
 			<p
 				role="status"
-				class="mt-3 rounded-[var(--radius-rta)] border border-line-strong bg-titanium px-3.5 py-2.5 text-[0.84rem] text-bone"
+				class="mt-3 rounded-[var(--radius-rta)] border border-line-strong bg-titanium px-3.5 py-2.5 text-sm text-bone"
 			>
 				{sb.offlineBanner}
 			</p>
@@ -99,55 +99,55 @@
 		<!-- Live KPI Telemetry Grid -->
 		<div class="mt-5 grid grid-cols-6 gap-2.5 max-[62rem]:grid-cols-3 max-[36rem]:grid-cols-2">
 			<Card class="bg-basalt-deep px-3.5 py-3">
-				<p class="font-mono text-[0.72rem] text-slate uppercase">{sb.statLog}</p>
+				<p class="font-mono text-xs text-slate uppercase">{sb.statLog}</p>
 				<p class="mt-1 font-mono text-lg font-semibold text-bone">
 					#{activeTrack.logNumber}
 				</p>
-				<p class="mt-0.5 truncate font-mono text-[0.72rem] text-silver">
+				<p class="mt-0.5 truncate font-mono text-xs text-silver">
 					ID {activeTrack.caIdDotted}
 				</p>
 			</Card>
 
 			<Card class="bg-basalt-deep px-3.5 py-3">
-				<p class="font-mono text-[0.72rem] text-slate uppercase">{sb.statTreeSize}</p>
+				<p class="font-mono text-xs text-slate uppercase">{sb.statTreeSize}</p>
 				<p class="mt-1 font-mono text-lg font-semibold text-bone">
 					{activeTrack.treeSize.toLocaleString()}
 				</p>
-				<p class="mt-0.5 truncate font-mono text-[0.72rem] text-silver">
+				<p class="mt-0.5 truncate font-mono text-xs text-silver">
 					{track === 'track-a' ? 'pure serverAuth' : 'agent / mTLS'}
 				</p>
 			</Card>
 
 			<Card class="bg-basalt-deep px-3.5 py-3">
-				<p class="font-mono text-[0.72rem] text-slate uppercase">{sb.statLandmark}</p>
+				<p class="font-mono text-xs text-slate uppercase">{sb.statLandmark}</p>
 				<p class="mt-1 font-mono text-lg font-semibold text-gold">
 					{activeTrack.latestLandmark > 0 ? `#${activeTrack.latestLandmark}` : '—'}
 				</p>
-				<p class="mt-0.5 truncate font-mono text-[0.72rem] text-silver">
+				<p class="mt-0.5 truncate font-mono text-xs text-silver">
 					{activeTrack.cosigners.activeLandmarkSubtrees.length} active
 				</p>
 			</Card>
 
 			<Card class="bg-basalt-deep px-3.5 py-3">
-				<p class="font-mono text-[0.72rem] text-slate uppercase">{sb.statMirrors}</p>
+				<p class="font-mono text-xs text-slate uppercase">{sb.statMirrors}</p>
 				<p class="mt-1 font-mono text-lg font-semibold text-bone">
 					CA + {mirrorCount}/{requiredMirrors}
 				</p>
-				<p class="mt-0.5 truncate font-mono text-[0.72rem] text-silver">C2SP 0x06</p>
+				<p class="mt-0.5 truncate font-mono text-xs text-silver">C2SP 0x06</p>
 			</Card>
 
 			<Card class="bg-basalt-deep px-3.5 py-3">
-				<p class="font-mono text-[0.72rem] text-slate uppercase">{sb.statRevoked}</p>
+				<p class="font-mono text-xs text-slate uppercase">{sb.statRevoked}</p>
 				<p class="mt-1 font-mono text-lg font-semibold text-bone">
 					{activeTrack.revokedCount}
 				</p>
-				<p class="mt-0.5 truncate font-mono text-[0.72rem] text-silver">O(log R) feed</p>
+				<p class="mt-0.5 truncate font-mono text-xs text-silver">O(log R) feed</p>
 			</Card>
 
 			<Card class="bg-basalt-deep px-3.5 py-3">
-				<p class="font-mono text-[0.72rem] text-slate uppercase">{sb.statLeafAlg}</p>
+				<p class="font-mono text-xs text-slate uppercase">{sb.statLeafAlg}</p>
 				<p class="mt-1 font-mono text-lg font-semibold text-gold">ML-DSA-44</p>
-				<p class="mt-0.5 truncate font-mono text-[0.72rem] text-silver">1,312 B PK · FIPS 204</p>
+				<p class="mt-0.5 truncate font-mono text-xs text-silver">1,312 B PK · FIPS 204</p>
 			</Card>
 		</div>
 

@@ -31,7 +31,7 @@
 		tabindex="0"
 		role="region"
 		aria-label={label}
-		class="m-0 max-w-full rta-scrollbar overflow-x-auto pb-1 font-mono text-[0.8125rem] leading-[1.65] whitespace-pre [tab-size:2] text-bone"><code
+		class="m-0 max-w-full rta-scrollbar overflow-x-auto pb-1 font-mono text-sm leading-relaxed whitespace-pre [tab-size:2] text-bone"><code
 			class="font-mono">{code}</code
 		></pre>
 </div>

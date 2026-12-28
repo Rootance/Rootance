@@ -2,6 +2,9 @@
 @import 'tw-animate-css';
 @plugin '@tailwindcss/forms';
 @plugin '@tailwindcss/typography';
+@source not '../DESIGN.md';
+@source not '../README.md';
+@source not './lib/typography.test.ts';
 
 /* Display face for headings and the wordmark. Latin only: Chinese falls through to the system font. */
 @font-face {
@@ -189,9 +192,14 @@
 }
 
 @utility rta-h2 {
-	font-size: clamp(1.8rem, 3vw, 2.4rem);
-	line-height: 1.22;
+	font-size: var(--text-3xl);
+	line-height: var(--text-3xl--line-height);
 	color: var(--color-bone);
+
+	@media (min-width: 48rem) {
+		font-size: var(--text-4xl);
+		line-height: var(--text-4xl--line-height);
+	}
 }
 
 @utility rta-link {
@@ -199,7 +207,8 @@
 	align-items: center;
 	gap: 6px;
 	padding-block: 5px;
-	font-size: 0.93rem;
+	font-size: var(--text-sm);
+	line-height: var(--text-sm--line-height);
 	font-weight: 550;
 	color: var(--color-bone);
 	text-decoration: none;
@@ -870,7 +879,8 @@ html[data-motion='on'] .rta-smt-bar {
 		display: inline-block;
 		margin-inline-end: 0.35rem;
 		font-family: var(--font-mono);
-		font-size: 0.75rem;
+		font-size: var(--text-xs);
+		line-height: var(--text-xs--line-height);
 		color: var(--color-slate);
 	}
 }

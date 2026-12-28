@@ -51,8 +51,8 @@
 					style="--i: {i}"
 					class="rta-reveal rta-rule row-span-3 grid grid-rows-subgrid gap-y-0 pt-5 max-[48rem]:row-span-1 max-[48rem]:block"
 				>
-					<p class="pb-4 text-[0.93rem] text-slate">{@render prose(item.problem)}</p>
-					<h3 class="text-[1.28rem] leading-[1.35] text-bone max-[48rem]:text-[1.125rem]">
+					<p class="pb-4 text-sm text-slate">{@render prose(item.problem)}</p>
+					<h3 class="text-xl leading-snug text-bone max-[48rem]:text-lg">
 						{item.title}
 					</h3>
 					<p class="mt-2.5 text-silver">{@render prose(item.body)}</p>
