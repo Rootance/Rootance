@@ -77,7 +77,7 @@ OPTIONS:
   --epoch <U64>                    Simplex consensus epoch (default: 0). Later epochs need a --genesis
                                    file whose validator votes cover the epoch start block
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
-  --app-cache-mb <MB>              Bounded verifiable-records/G0 hot row cache in MiB (default: 128; 0 = unpaged full-RAM)
+  --app-cache-mb <MB>              Bounded verifiable-records/stake hot row cache in MiB (default: 128; 0 = unpaged full-RAM)
   --target-gas-per-window <GAS>    Initial 1-hour window Gas target (--dev without --genesis only)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
   --threads <N>                    Rayon parallel worker threads for StateDb/MMB merkleization & ML-DSA-65 batch verify

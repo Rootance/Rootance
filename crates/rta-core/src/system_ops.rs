@@ -182,8 +182,8 @@ pub enum SystemOp {
         owner: AccountId,
     },
     /// Slashes a misbehaving validator/signer account (50% burned, 50% to `INSURANCE_POOL`).
-    /// Draws from `l1_self_bond_urta` first and spills into L1 `unbond_slots` so pending unbonds
-    /// cannot evade slashing.
+    /// Draws from `l1_self_bond_urta` first and spills into `L1ValidatorSelf` unbonding tranches
+    /// so pending unbonds cannot evade slashing.
     SlashValidator {
         #[cbor(key = 1)]
         account: AccountId,

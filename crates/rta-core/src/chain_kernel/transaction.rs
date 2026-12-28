@@ -307,7 +307,7 @@ pub enum SystemPrimitivePayload {
     },
     /// Registers or updates an L2 threshold signer account with its persistent `ML-DSA-65`
     /// identity key and canonical FIPS 203 `ML-KEM-768` encapsulation key (`1,184 B`).
-    /// Requires the L2 minimum (G0 counts only signer principal).
+    /// Requires the L2 minimum (`l2_signer_bond_urta` only; L1 self-bond does not count).
     RegisterL2Signer {
         #[cbor(key = 36)]
         auth_pk: ByteArray<PK_BYTES>,

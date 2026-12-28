@@ -402,9 +402,10 @@ pub struct PersistedCertState {
 
 /// Strictly constant-size (`~200 B`) global chain economics header stored at `GLOBAL | ""`.
 ///
-/// All variable-cardinality tables (`staking_rewards.pending`, `pending_syscalls`,
-/// `completed_receipts`, and `pending_system_ops`) live in dedicated per-item namespaces
-/// (`REWARD`, `SYSCALL`, `RECEIPT`, `SYSOP`) so `GLOBAL` can never approach `RTA_STATE_MAX_VALUE_BYTES`.
+/// All variable-cardinality tables (`pending_syscalls`, `completed_receipts`, and
+/// `pending_system_ops`) live in dedicated per-item namespaces (`SYSCALL`, `RECEIPT`, `SYSOP`);
+/// per-account reward cursors live in `ACCT` and the bounded `stake_header` stays under 4,096 B,
+/// so `GLOBAL` can never approach `RTA_STATE_MAX_VALUE_BYTES`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalEconomicsState {
     pub stake_header: StakeHeader,
@@ -1411,7 +1412,7 @@ pub fn decode_state_db_entry(
         TAG_STAKE_EDGE | TAG_STAKE_CHECKPOINT => {
             let row = StakeRow::decode(raw)?;
             if &row.key().state_key() != expected_key {
-                return Err("corrupt G0 stake key".into());
+                return Err("corrupt stake row key".into());
             }
             Ok(DecodedStateEntry::Stake(row))
         }

@@ -233,7 +233,7 @@ impl crate::chain_kernel::ChainLedgerSnapshot {
         Ok(())
     }
 
-    /// Explicit activation at genesis. Native voting separately requires a G0 cutover.
+    /// Explicit activation at genesis. Native voting uses the genesis-first stake ledger.
     pub fn schedule_records_g1(&mut self, height: u64) -> Result<(), String> {
         if !self.unsealed_head() || height <= self.height {
             return Err("G1 requires unsealed genesis".into());

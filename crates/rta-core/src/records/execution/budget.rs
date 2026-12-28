@@ -155,7 +155,7 @@ impl Plan {
         if let Some(beacon) = &self.effects.protocol.beacon {
             global.beacon_l1_validators = beacon.iter().copied().collect();
         }
-        // Reserve the entire bounded G0 header for new observation windows,
+        // Reserve the entire bounded stake header for new observation windows,
         // plus maximum growth of fixed-width economic counters.
         writes.insert(
             global_state_key(),

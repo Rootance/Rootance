@@ -121,7 +121,7 @@ pub struct PagedChainCache {
     pub account_cache: BoundedRowCache<AccountId, Option<PasskeyAccountState>>,
     pub app_cache: BoundedRowCache<Hash256, Option<AppValue>>,
     pub stake_cache: BoundedRowCache<StakeKey, Option<StakeRow>>,
-    /// Compact active G0 checkpoint key index (`<= 65,536` keys total) so `G0Header::cleanup`
+    /// Compact active stake checkpoint key index (`<= 65,536` keys total) so `StakeHeader::cleanup`
     /// selects expired checkpoints in `O(log C)` without holding `stake_rows` in RAM.
     pub checkpoint_keys: BTreeSet<StakeKey>,
     pub total_paged_accounts: usize,
@@ -177,7 +177,7 @@ impl PagedChainCache {
     }
 
     /// Evicts all cached account, app, and stake row payloads while preserving exact partition
-    /// cardinalities, active G0 `checkpoint_keys`, and `active_sealed_proposals` (`RFC-005` §4.5).
+    /// cardinalities, active stake `checkpoint_keys`, and `active_sealed_proposals` (`RFC-005` §4.5).
     pub fn clear_hot_rows(&mut self) {
         self.account_cache.clear();
         self.app_cache.clear();
@@ -1283,7 +1283,7 @@ impl Chain {
     /// Converts `self` in-place into a zero-index stateless verification core (`RFC-005` §4.5 & §9.1):
     /// strips all non-staker ordinary user accounts, `app_rows`, and `stake_rows` from RAM while
     /// attaching a `0`-byte [`PagedChainCache`] that retains exact partition cardinalities, active
-    /// G0 `checkpoint_keys`, and `active_sealed_proposals`.
+    /// stake `checkpoint_keys`, and `active_sealed_proposals`.
     pub fn strip_to_stateless_core(&mut self) {
         if self.paged_cache.is_none() {
             self.enable_paged_row_cache(0, true, true);
@@ -1312,7 +1312,7 @@ impl Chain {
     }
 
     /// Exposes the unpaged in-memory `stake_rows` map when `!self.is_paged_mode()` so Round-1
-    /// prefetch planning can scan expired G0 checkpoints on unpaged chains.
+    /// prefetch planning can scan expired stake checkpoints on unpaged chains.
     pub fn unpaged_stake_rows_ref(&self) -> Option<&BTreeMap<StakeKey, StakeRow>> {
         (!self.is_paged_mode()).then_some(&*self.stake_rows)
     }
