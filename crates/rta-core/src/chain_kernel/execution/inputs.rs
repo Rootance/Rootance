@@ -775,6 +775,7 @@ impl Chain {
                         gas_cost,
                         next_block_gas,
                         active_rate,
+                        active_tkd_shards: block.active_tkd_shards,
                     }
                     .settle(staged, &tx, &mut tx_dirty)?;
 

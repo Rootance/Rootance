@@ -77,7 +77,7 @@ flowchart TB
 | 逻辑域标签 (`<NS>`) | 键原像 (`canonical_id`) | 值结构 | 轻客户端证明语义 |
 | :--- | :--- | :--- | :--- |
 | `GLOBAL` | 空串 `b""` | 大小有界的 `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
-| `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额、质押、Gas 和凭证。`ExclusionProof` 证明账户未注册。[PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 4 绑定 RP，账户键 28–30 承诺守护策略、未决恢复和冻结截止时间，账户键 33 承诺可选的 `128 B` `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
+| `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额、质押、Gas 和凭证。`ExclusionProof` 证明账户未注册。[PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 4 绑定 RP，账户键 28–30 承诺守护策略、未决恢复和冻结截止时间，账户键 33 承诺可选的紧凑 `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
 | `DELEG` | 委托人 16 字节 ‖ 验证者 16 字节 | 旧金额或 G0 `0x17` 委托边 | H 前后键不变。逐份保存本金、日期与原验证者责任，归零删除。 |
 | `STKCP` | 规范 CBOR `[window_id, object]` | `0x18` 检查点 | 证明旧本金和成熟权重，含零值。活动窗口未写入检查点时还需验证当前对象的证明。 |
 | `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |

@@ -207,7 +207,7 @@ impl PinnedDirectory {
         let saved_shards = self.sharded_identity.clone();
         match prev_entry.purpose {
             Purpose::Identity => {
-                if self.identity != Some(prev_key) {
+                if self.identity != Some(prev_key) && self.identity.is_some() {
                     return Err("PREMATURE_IDENTITY_SWITCH".into());
                 }
                 self.identity = None;

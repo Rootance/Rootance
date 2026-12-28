@@ -1654,6 +1654,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             acct.validate_recovery(0, None).ok();
                             if let Some(ref inline) = acct.inline_pq_auth_anchor {
                                 inline.validate()?;
+                                if !acct.pq_lock
+                                    && !acct.credentials.values().any(|c| c.alg.is_pq())
+                                {
+                                    return Err(format!(
+                                        "corrupt StateDb: paged account {} holds inline_pq_auth_anchor without PQ credential",
+                                        acct.account_id
+                                    ));
+                                }
                             }
                             for c in acct.credentials.values() {
                                 rta_core::chain_kernel::validate_passkey_credential(c)?;

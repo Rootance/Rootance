@@ -293,18 +293,17 @@ pub fn generate_masked_perturbation_pool_parallel(
     mpk: &TkdIbeMasterPublicKeyV3,
     r_signed: &[[[i32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
     lr_q20: &[[[i64; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12],
-    mut master_seed: [u8; 32],
+    master_seed: [u8; 32],
 ) -> Result<BTreeMap<NodeId, BTreeMap<u64, Mp12ReplicaPerturbationSlot>>, String> {
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
     use rayon::prelude::*;
 
+    let master_seed = Zeroizing::new(master_seed);
     if num_slots == 0 {
-        master_seed.zeroize();
         return Err("EMPTY_PERTURBATION_POOL_BATCH".into());
     }
     if threshold < 2 || threshold > MAX_TKD_THRESHOLD || threshold > member_ids.len() {
-        master_seed.zeroize();
         return Err("INVALID_TKD_PERTURBATION_POOL_PARAMS".into());
     }
     let _ = start_slot_id
@@ -319,8 +318,7 @@ pub fn generate_masked_perturbation_pool_parallel(
             PolyMp12(core::array::from_fn(|m| signed_to_mp12(r_signed[l][n][m] as i64))).ntt()
         })
     });
-    let seed_copy = master_seed;
-    master_seed.zeroize();
+    let seed_ref: &[u8; 32] = &master_seed;
 
     let slot_results: Result<Vec<(u64, BTreeMap<NodeId, Mp12ReplicaPerturbationSlot>)>, String> =
         (0..num_slots)
@@ -329,7 +327,7 @@ pub fn generate_masked_perturbation_pool_parallel(
                 let slot_id = start_slot_id + offset as u64;
                 let mut h = Sha3Hasher::new();
                 h.update(b"QTN-TKD-PAR-PERTURB-SLOT-V1|");
-                h.update(seed_copy);
+                h.update(seed_ref);
                 h.update(epoch.to_be_bytes());
                 h.update(slot_id.to_be_bytes());
                 let mut sub_seed = h.finalize();

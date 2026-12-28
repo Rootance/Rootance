@@ -6,6 +6,7 @@ pub(super) struct FeePlan {
     pub(super) gas_cost: u64,
     pub(super) next_block_gas: u64,
     pub(super) active_rate: u64,
+    pub(super) active_tkd_shards: usize,
 }
 
 impl FeePlan {
@@ -140,6 +141,7 @@ impl FeePlan {
             gas_cost,
             next_block_gas,
             active_rate,
+            active_tkd_shards,
         } = self;
         // Pure BME one-hop `Gas` debit (`received_gas` is always spent before `minted_gas`;
         // `BurnQtnForGas` auto-mints its 1 Gas tx fee inline if `sender.total_gas() == 0`
@@ -165,12 +167,12 @@ impl FeePlan {
                 .window_gas_minted
                 .checked_add(total_minted)
                 .ok_or("window gas mint overflow")?;
-            if new_win_minted > staged.gas_rate.max_mint_per_window() {
+            if new_win_minted > staged.gas_rate.max_mint_per_window_for_shards(active_tkd_shards) {
                 return Err(format!(
                     "GAS_WINDOW_MINT_CAP_EXCEEDED: requested {} Gas (incl. {} auto-fee), remaining window capacity {} Gas",
                     total_minted,
                     fee_auto_mint,
-                    staged.gas_rate.remaining_mint_capacity()
+                    staged.gas_rate.remaining_mint_capacity_for_shards(active_tkd_shards)
                 ));
             }
             let burn_uqtn = staged.gas_rate.quote_burn_uqtn(total_minted)?;

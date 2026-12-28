@@ -1592,6 +1592,189 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
     );
     assert!(good_out.rejected_txs.is_empty());
     replay(&mut c, &mut rep, good_out.accepted_txs);
+
+    // 3. Verify `GasRateState` 1h mint window scales with the 4 active horizontal TKD shards
+    //    (minting > 2 * DEFAULT_TARGET_GAS_PER_WINDOW succeeds once 4 shards are active!):
+    assert_eq!(c.active_tkd_shard_count(), 4);
+    let big_mint = c.gas_rate.max_mint_per_window() + 5_000;
+    let faucet_op = SystemOp::FaucetCredit {
+        account: roster[0].0,
+        opening: None,
+        add_bond_uqtn: 0,
+        add_liquid_uqtn: 500 * MICRO_QTN,
+        add_gas: 0,
+    };
+    c.apply_system_op(faucet_op.clone()).unwrap();
+    rep.apply_system_op(faucet_op).unwrap();
+    c.pending_system_ops.clear();
+    rep.pending_system_ops.clear();
+    let burn_tx = tx(
+        &c,
+        &roster[0],
+        P::BurnQtnForGas {
+            recipient: roster[0].0,
+            gas_amount: big_mint,
+            max_burn_uqtn: u64::MAX,
+        },
+    );
+    replay(&mut c, &mut rep, vec![burn_tx]);
+    assert!(c.gas_rate.window_gas_minted >= big_mint);
+}
+
+#[test]
+fn rfc005_review_guards_inline_anchor_last_pq_revoke_and_recovery_prefetch() {
+    use crate::chain_kernel::paged_cache::{
+        collect_block_prefetch_round1, collect_recovery_execution_round2_keys,
+    };
+    use crate::qvsp::{
+        AccountCoSignerClaim, GuardianPolicyRef, InlinePqAuthAnchor, PendingAccountRecovery,
+        QvspTxProjection, RecoveryRequest,
+    };
+    use crate::pq_tkd::{ENVELOPE_FORMAT, EXACT_SUITE};
+    use p256::ecdsa::SigningKey as P256SigningKey;
+    use std::collections::BTreeSet;
+
+    let (mut c, _) = boot_headless_test_chain();
+    let owner_u = User::fund(&mut c, 960);
+    c.accounts.get_mut(&owner_u.0).unwrap().pq_lock = false;
+    let guardian_u = User::fund(&mut c, 961);
+    let cosigner_u = User::fund(&mut c, 962);
+    c.pending_system_ops.clear();
+
+    // Add a classical ES256 credential on an unlocked account (`pq_lock = false`), attach an
+    // `inline_pq_auth_anchor`, then verify `RevokePasskey` refuses revoking the last PQ credential
+    // so snapshot invariants (`restore_ledger_snapshot`) can never be violated!
+    let p256_sk = P256SigningKey::from_slice(&[0x55; 32]).unwrap();
+    let p256_pk = p256_sk.verifying_key().to_sec1_point(true).as_bytes().to_vec();
+    let es_cred = PasskeyCredential {
+        webauthn_rp_id_sha256: None,
+        cred_id: "es-backup".into(),
+        alg: CosePasskeyAlg::Es256Classical,
+        public_key_bytes: ByteBuf::from(p256_pk),
+    };
+    let mut rep = replica(&c);
+    let add_es = tx(
+        &c,
+        &owner_u,
+        P::RotateOrAddPasskey {
+            new_cred: es_cred,
+            enable_pq_lock: false,
+        },
+    );
+    replay(&mut c, &mut rep, vec![add_es]);
+    assert!(!c.accounts[&owner_u.0].pq_lock);
+
+    let set_anchor = tx(
+        &c,
+        &owner_u,
+        P::SetInlinePqAuthAnchor {
+            inline_anchor: InlinePqAuthAnchor::new(
+                1,
+                [0x12; 32],
+                [0x34; 32],
+                ENVELOPE_FORMAT,
+                EXACT_SUITE,
+                vec![],
+            )
+            .unwrap(),
+        },
+    );
+    replay(&mut c, &mut rep, vec![set_anchor]);
+
+    let pq_cred_id = c.accounts[&owner_u.0]
+        .credentials
+        .values()
+        .find(|cr| cr.alg.is_pq())
+        .unwrap()
+        .cred_id
+        .clone();
+    let bad_revoke = tx(&c, &owner_u, P::RevokePasskey { cred_id: pq_cred_id });
+    let h = c.height + 1;
+    let ts = c.last_block_timestamp_ms + 2_000;
+    let out = c
+        .prepare_simplex_block_filtered_with_randao(
+            PROPOSER,
+            h,
+            ts,
+            h,
+            [0x44; 32],
+            None,
+            vec![],
+            vec![],
+            vec![],
+            vec![bad_revoke],
+            false,
+        )
+        .unwrap();
+    assert_eq!(out.accepted_txs.len(), 0);
+    assert!(out.rejected_txs[0].4.contains("LOCKOUT_GUARD"));
+    let mut snap_check = replica(&c);
+    snap_check.restore_ledger_snapshot(c.export_ledger_snapshot()).unwrap();
+
+    // Verify Round-1 prefetch includes `StageAccountRecovery` co-signers and Round-2 discovers
+    // `ExecuteAccountRecovery`'s `guardian_account` + `policy_ref.collection_key`:
+    let policy_col_key = [0xAA; 32];
+    let stage_tx = tx(
+        &c,
+        &guardian_u,
+        P::StageAccountRecovery {
+            recovery: Box::new(RecoveryRequest {
+                target: owner_u.0,
+                target_key_epoch: 1,
+                guardian_account: None,
+                policy_ref: Some(GuardianPolicyRef {
+                    collection_key: ByteArray::new(policy_col_key),
+                    expected_instance_id: 1,
+                    expected_policy_seq: 1,
+                }),
+                proposed_credentials: vec![],
+                enable_pq_lock: true,
+                projection: QvspTxProjection {
+                    co_signers: vec![AccountCoSignerClaim {
+                        account: cosigner_u.0,
+                        cred_id: "co".into(),
+                    }],
+                    ..Default::default()
+                },
+            }),
+        },
+    );
+    let r1 = collect_block_prefetch_round1(PROPOSER, ts, None, None, None, &[stage_tx], &[]);
+    assert!(r1.account_ids.contains(&cosigner_u.0));
+    assert!(r1.app_keys.contains(&policy_col_key));
+
+    let mut target_acct = c.accounts[&owner_u.0].clone();
+    target_acct.pending_recovery = Some(Box::new(PendingAccountRecovery {
+        proposer: guardian_u.0,
+        proposed_credentials: vec![],
+        staged_at_unix_ms: ts,
+        executable_after_unix_ms: ts + 1,
+        target_key_epoch: 1,
+        policy_ref: Some(GuardianPolicyRef {
+            collection_key: ByteArray::new(policy_col_key),
+            expected_instance_id: 1,
+            expected_policy_seq: 1,
+        }),
+        guardian_account: Some(guardian_u.0),
+        enable_pq_lock: true,
+        recovery_id: ByteArray::new([0x77; 32]),
+    }));
+    let exec_tx = tx(
+        &c,
+        &owner_u,
+        P::ExecuteAccountRecovery {
+            recovery_target: owner_u.0,
+            recovery_id: ByteArray::new([0x77; 32]),
+        },
+    );
+    let (r2_apps, r2_accts) = collect_recovery_execution_round2_keys(
+        std::iter::once((&owner_u.0, &target_acct)),
+        &[exec_tx],
+        &BTreeSet::new(),
+        &BTreeSet::from([owner_u.0]),
+    );
+    assert!(r2_apps.contains(&policy_col_key));
+    assert!(r2_accts.contains(&guardian_u.0));
 }
 
 #[test]

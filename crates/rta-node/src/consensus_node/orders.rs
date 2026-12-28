@@ -558,7 +558,8 @@ impl ConsensusState {
         candidate_orders: &[rta_core::threshold::GatewayOrder],
     ) -> Option<rta_core::chain_kernel::paged_cache::BlockPrefetchContext> {
         use rta_core::chain_kernel::paged_cache::{
-            collect_block_prefetch_round2, BlockPrefetchContext,
+            collect_block_prefetch_round2, collect_recovery_execution_round2_keys,
+            BlockPrefetchContext,
         };
         use rta_core::mtc_plants::PrefetchedBacking;
         use rta_core::state_delta::{decode_state_db_entry, DecodedStateEntry};
@@ -639,7 +640,7 @@ impl ConsensusState {
         }
 
         for _ in 0..2 {
-            let (extra_apps, raw_extra_accts) = collect_block_prefetch_round2(
+            let (mut extra_apps, mut raw_extra_accts) = collect_block_prefetch_round2(
                 app_map
                     .iter()
                     .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
@@ -647,6 +648,16 @@ impl ConsensusState {
                 candidate_orders,
                 &plan.app_keys,
             );
+            let (rec_apps, rec_accts) = collect_recovery_execution_round2_keys(
+                acct_map
+                    .iter()
+                    .filter_map(|(id, opt)| opt.as_ref().map(|a| (id, a))),
+                candidate_txs,
+                &plan.app_keys,
+                &plan.account_ids,
+            );
+            extra_apps.extend(rec_apps);
+            raw_extra_accts.extend(rec_accts);
             let extra_accts: BTreeSet<AccountId> = raw_extra_accts
                 .into_iter()
                 .filter(|id| !plan.account_ids.contains(id))

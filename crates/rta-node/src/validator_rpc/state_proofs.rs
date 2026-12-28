@@ -119,6 +119,7 @@ pub(super) fn account(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,
     auth_handle: &RwLock<Arc<ChainAuthSnapshot>>,
+    archive: Option<&ArchiveSender>,
     p: &str,
 ) {
     let Some(fmt) = negotiate_or_406(stream, req) else {
@@ -139,12 +140,48 @@ pub(super) fn account(
         }
     };
     let auth_snap = auth_handle.read().unwrap().clone();
-    if let Some(a) = auth_snap.get_account(&acct_id) {
-        let view = account_state_to_view(a);
+    if let Some(a) = auth_snap.get_account_arc(&acct_id) {
+        let view = account_state_to_view(&a);
         write_wire(stream, fmt, 200, "OK", &view);
-    } else {
-        write_wire_error(stream, fmt, 404, "Not Found", "account not found");
+        return;
     }
+    if auth_snap.is_paged() {
+        let state_key = acct_state_key(&acct_id);
+        let Some(fetched) = query_archive_blocking(archive, |tx| {
+            ArchiveRequest::PrefetchRawStates(vec![state_key], tx)
+        }) else {
+            write_wire_error(
+                stream,
+                fmt,
+                503,
+                "Service Unavailable",
+                "storage proof engine unavailable",
+            );
+            return;
+        };
+        if let Some((_, Some(raw))) = fetched.into_iter().next() {
+            match decode_acct_value(&acct_id, raw.as_slice()) {
+                Ok(a) => {
+                    let view = account_state_to_view(&a);
+                    auth_snap.seed_cold_accounts(&[(acct_id, Some(a))]);
+                    write_wire(stream, fmt, 200, "OK", &view);
+                    return;
+                }
+                Err(e) => {
+                    write_wire_error(
+                        stream,
+                        fmt,
+                        500,
+                        "Internal Server Error",
+                        format!("corrupt AccountState entry: {e}"),
+                    );
+                    return;
+                }
+            }
+        }
+        auth_snap.seed_cold_accounts(&[(acct_id, None)]);
+    }
+    write_wire_error(stream, fmt, 404, "Not Found", "account not found");
 }
 
 pub(super) fn certificate(

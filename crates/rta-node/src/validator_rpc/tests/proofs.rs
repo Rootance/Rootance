@@ -1220,3 +1220,104 @@ fn http_bare_lf_smuggling_cbor_batch_precheck_and_rpc_recovery_gate() {
 
     rpc.shutdown();
 }
+
+#[test]
+fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
+    use commonware_utils::channel::fallible::OneshotExt as _;
+    use futures::StreamExt;
+    use rta_core::chain_kernel::{PasskeyAccountState, PasskeyCredential};
+    use rta_core::state_delta::{acct_state_key, encode_acct_value};
+    use serde_bytes::ByteArray;
+
+    let sk = MlDsa65PrivateKey::from_seed_bytes([0x69; 32]);
+    let pk = sk.public_key();
+    let participants = [pk.clone()].into_iter().try_collect().unwrap();
+    let val_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
+    let template = GenesisTemplate::deterministic(
+        "qtn-paged-acct-rpc",
+        0x9393,
+        1_750_000_000_000,
+        BTreeMap::from([(pk.clone(), val_acct)]),
+    );
+    let scheme =
+        MlDsa65SimplexScheme::signer(b"QTN-SIMPLEX-V1", participants, sk).unwrap();
+    let mut paged_chain = template
+        .instantiate_chain(&template.genesis_snapshot)
+        .unwrap();
+    paged_chain.enable_paged_row_cache(1024, true, false);
+    let genesis_digest = template.genesis_digest();
+    let mut st = ConsensusState::new(template, scheme);
+    st.restore_checkpoint_chain(genesis_digest, paged_chain);
+    let state = Arc::new(Mutex::new(st));
+
+    let cold_pk = MlDsa65PrivateKey::from_seed_bytes([0x7A; 32]).public_key();
+    let cold_acct_id =
+        derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, cold_pk.as_array(), 9);
+    let cold_state = PasskeyAccountState {
+        account_id: cold_acct_id,
+        credentials: BTreeMap::from([(
+            "cold-k".into(),
+            PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: "cold-k".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: ByteBuf::from(cold_pk.as_array().to_vec()),
+            },
+        )]),
+        pq_lock: true,
+        key_epoch: 1,
+        tx_nonce: 7,
+        locked_bond_uqtn: 0,
+        delegated_uqtn: 0,
+        unbonding_uqtn: 0,
+        unbond_unlock_height: 0,
+        liquid_uqtn: 0,
+        minted_gas: 5,
+        received_gas: 2,
+        guardian_account: None,
+        guardian_policy_ref: None,
+        pending_recovery: None,
+        recovery_frozen_until_unix_ms: 0,
+        is_l2_signer: false,
+        randao_nonce: 0,
+        randao_commit: ByteArray::new([0u8; 32]),
+        unbond_unlock_unix_ms: 0,
+        stake_sheet: None,
+        locked_governance_gas: 0,
+        locked_storage_gas: 0,
+        inline_pq_auth_anchor: None,
+    };
+    let expected_key = acct_state_key(&cold_acct_id);
+    let encoded_cold = encode_acct_value(&cold_state).unwrap();
+
+    let (arch_tx, mut arch_rx) = futures::channel::mpsc::unbounded();
+    let worker = std::thread::spawn(move || {
+        let req = futures::executor::block_on(arch_rx.next()).unwrap();
+        let ArchiveRequest::PrefetchRawStates(keys, reply) = req else {
+            panic!("expected PrefetchRawStates");
+        };
+        assert_eq!(keys, vec![expected_key]);
+        reply.send_lossy(Some(vec![(expected_key, Some(encoded_cold))]));
+    });
+
+    let rpc = spawn_validator_rpc_server(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&state),
+        pk,
+        Some(arch_tx),
+    )
+    .unwrap();
+    let addr = rpc.local_addr.to_string();
+    let path = format!("/rpc/account/{}", cold_acct_id.to_base64url());
+    let (code, _, _, body) =
+        forward_http_once(&addr, "GET", &path, "application/json", b"", Duration::from_secs(2))
+            .unwrap();
+    assert_eq!(code, 200, "cold paged account must resolve from archive: {}", String::from_utf8_lossy(&body));
+    let view: rta_core::wire_codec::ChainAccountView = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view.account_id, cold_acct_id);
+    assert_eq!(view.tx_nonce, 7);
+    assert_eq!(view.total_gas, 7);
+
+    worker.join().unwrap();
+    rpc.shutdown();
+}

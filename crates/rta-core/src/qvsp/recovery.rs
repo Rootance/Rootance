@@ -143,7 +143,7 @@ impl RecoveryRequest {
         }
         replacement(
             &self.proposed_credentials,
-            target.pq_lock || self.enable_pq_lock,
+            target.pq_lock || self.enable_pq_lock || target.inline_pq_auth_anchor.is_some(),
             q4,
         )?;
         match (self.guardian_account, self.policy_ref) {
@@ -223,7 +223,7 @@ impl AccountState {
             }
             replacement(
                 &p.proposed_credentials,
-                self.pq_lock || p.enable_pq_lock,
+                self.pq_lock || p.enable_pq_lock || self.inline_pq_auth_anchor.is_some(),
                 q4,
             )?;
         }

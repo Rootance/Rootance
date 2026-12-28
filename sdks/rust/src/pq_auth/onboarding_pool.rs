@@ -15,23 +15,23 @@ use rta_core::chain_kernel::{
     MAX_MEMPOOL_NONCE_AHEAD,
 };
 use serde_bytes::ByteBuf;
-use sha3::{Digest, Sha3_256};
 use std::collections::VecDeque;
 
 /// Default sharded faucet pool width (`256` sub-accounts, `RFC-005` §7.2).
 pub const DEFAULT_ONBOARDING_POOL_SHARDS: usize = 256;
 
-/// Deterministic primary validator index matching `rta-node`'s `CH_MEMPOOL_BATCH` routing.
+/// Deterministic primary validator index matching `rta-node`'s `primary_backup_validators_for_sender`
+/// (`CH_MEMPOOL_BATCH` sender routing: `u64::from_le_bytes(sender[0..8]) % n`).
 pub fn micro_batch_primary_validator(sender: &AccountId, validator_count: usize) -> usize {
     if validator_count <= 1 {
         return 0;
     }
-    let mut h = Sha3_256::new();
-    h.update(b"QTN-MB-SENDER-ROUTE-V1|");
-    h.update(sender.as_bytes());
-    let digest = h.finalize();
-    let w = u64::from_be_bytes(digest[..8].try_into().unwrap());
-    (w % (validator_count as u64)) as usize
+    let prefix = u64::from_le_bytes(
+        sender.as_bytes()[0..8]
+            .try_into()
+            .expect("AccountId is 16 bytes"),
+    );
+    (prefix % (validator_count as u64)) as usize
 }
 
 /// Deterministic shard index `0..shard_count` for a prospective `new_account_id`.

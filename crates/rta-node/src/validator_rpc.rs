@@ -1471,7 +1471,7 @@ fn handle_validator_rpc_connection(
             state_proofs::account_proof(stream, &req, state, archive, p)
         }
         ("GET", p) if p.starts_with("/rpc/account/") => {
-            state_proofs::account(stream, &req, auth_handle, p)
+            state_proofs::account(stream, &req, auth_handle, archive, p)
         }
         ("GET", p) if p.starts_with("/rpc/cert/") && p.ends_with("/proof") => {
             state_proofs::certificate(stream, &req, state, archive, p)

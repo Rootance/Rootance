@@ -40,7 +40,8 @@ use rta_core::{
     block::{FinalizedPublicBlock, StoredCanonicalBlock},
     chain_kernel::{
         paged_cache::{
-            collect_block_prefetch_round1, collect_block_prefetch_round2, BlockPrefetchContext,
+            collect_block_prefetch_round1, collect_block_prefetch_round2,
+            collect_recovery_execution_round2_keys, BlockPrefetchContext,
         },
         Chain,
     },
@@ -201,8 +202,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
         let (_, global_proof) = self.prove_state_key(&global_state_key()).await?;
 
-        // Resolve Round-1 app keys first so up to 2 Round-2 indirect discovery iterations cover
-        // governance member rosters, proposal targets, and Q2 read guards.
+        // Resolve Round-1 app and account keys first so up to 2 Round-2 indirect discovery
+        // iterations cover governance member rosters, proposal targets, Q2 guards, and
+        // `ExecuteAccountRecovery` guardian/policy references.
         let mut app_decoded: BTreeMap<[u8; 32], Option<AppValue>> = BTreeMap::new();
         let mut app_proof_map: BTreeMap<[u8; 32], VerifiableStateProof> = BTreeMap::new();
         for &ak in &plan.app_keys {
@@ -221,8 +223,35 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             app_proof_map.insert(ak, p);
         }
 
+        let mut acct_decoded: BTreeMap<AccountId, Option<rta_core::chain_kernel::PasskeyAccountState>> =
+            BTreeMap::new();
+        let mut acct_proof_map: BTreeMap<AccountId, VerifiableStateProof> = BTreeMap::new();
+        for &aid in &plan.account_ids {
+            // Resident staker/validator/signer/pool accounts are permanently part of core
+            // consensus state; every non-resident user account MUST be authenticated via `StateDb`
+            // inclusion/exclusion proofs even when the prover itself runs unpaged!
+            if parent_chain
+                .accounts
+                .get(&aid)
+                .is_some_and(rta_core::chain_kernel::is_resident_core_account)
+            {
+                continue;
+            }
+            let k = acct_state_key(&aid);
+            let (r, p) = self.prove_state_key(&k).await?;
+            if r != parent_root {
+                return Err("concurrent StateDb mutation during account witness build".into());
+            }
+            let acct_opt = match p.verify(&k, &parent_root)? {
+                Some(raw) => Some(decode_acct_value(&aid, raw)?),
+                None => None,
+            };
+            acct_decoded.insert(aid, acct_opt);
+            acct_proof_map.insert(aid, p);
+        }
+
         for _ in 0..2 {
-            let (extra_apps, raw_extra_accts) = collect_block_prefetch_round2(
+            let (mut extra_apps, mut raw_extra_accts) = collect_block_prefetch_round2(
                 app_decoded
                     .iter()
                     .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
@@ -230,6 +259,22 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 &[],
                 &plan.app_keys,
             );
+            let (rec_apps, rec_accts) = collect_recovery_execution_round2_keys(
+                parent_chain
+                    .accounts
+                    .iter()
+                    .filter(|(_, a)| rta_core::chain_kernel::is_resident_core_account(a))
+                    .chain(
+                        acct_decoded
+                            .iter()
+                            .filter_map(|(id, opt)| opt.as_ref().map(|a| (id, a))),
+                    ),
+                &recorded.txs,
+                &plan.app_keys,
+                &plan.account_ids,
+            );
+            extra_apps.extend(rec_apps);
+            raw_extra_accts.extend(rec_accts);
             let new_accts: Vec<AccountId> = raw_extra_accts
                 .into_iter()
                 .filter(|id| !plan.account_ids.contains(id))
@@ -239,6 +284,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             for aid in new_accts {
                 plan.account_ids.insert(aid);
+                if parent_chain
+                    .accounts
+                    .get(&aid)
+                    .is_some_and(rta_core::chain_kernel::is_resident_core_account)
+                {
+                    continue;
+                }
+                let k = acct_state_key(&aid);
+                let (r, p) = self.prove_state_key(&k).await?;
+                if r != parent_root {
+                    return Err("concurrent StateDb mutation during Round-2 account witness build".into());
+                }
+                let acct_opt = match p.verify(&k, &parent_root)? {
+                    Some(raw) => Some(decode_acct_value(&aid, raw)?),
+                    None => None,
+                };
+                acct_decoded.insert(aid, acct_opt);
+                acct_proof_map.insert(aid, p);
             }
             for ak in extra_apps {
                 plan.app_keys.insert(ak);
@@ -258,25 +321,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         }
 
-        let mut account_proofs = Vec::new();
-        for aid in &plan.account_ids {
-            // Resident staker/validator/signer/pool accounts are permanently part of core
-            // consensus state; every non-resident user account MUST be authenticated via `StateDb`
-            // inclusion/exclusion proofs even when the prover itself runs unpaged!
-            if parent_chain
-                .accounts
-                .get(aid)
-                .is_some_and(rta_core::chain_kernel::is_resident_core_account)
-            {
-                continue;
-            }
-            let k = acct_state_key(aid);
-            let (r, p) = self.prove_state_key(&k).await?;
-            if r != parent_root {
-                return Err("concurrent StateDb mutation during account witness build".into());
-            }
-            account_proofs.push((*aid, p));
-        }
+        let account_proofs: Vec<(AccountId, VerifiableStateProof)> =
+            acct_proof_map.into_iter().collect();
 
         let mut stake_proofs = Vec::new();
         for sk in &plan.stake_keys {
@@ -384,6 +430,12 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         let head_state_root = if let Some(meta_bytes) = compact_db.get_metadata() {
             let last_rec: StatelessTransitionRecord = cbor2::from_slice(&meta_bytes)
                 .map_err(|e| format!("decode CompactDb StatelessTransitionRecord: {e}"))?;
+            if last_rec.height != chain.height {
+                return Err(format!(
+                    "STATELESS_REOPEN_HEIGHT_MISMATCH: CompactDb height {} != chain checkpoint height {}",
+                    last_rec.height, chain.height
+                ));
+            }
             if let Some(pc) = chain.paged_cache_mut() {
                 pc.total_paged_accounts = last_rec.total_paged_accounts as usize;
                 pc.total_app_rows = last_rec.total_app_rows as usize;
@@ -541,7 +593,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         self.chain
             .collect_ambient_prefetch_accounts(&recorded.system_ops, &mut required.account_ids);
         for _ in 0..2 {
-            let (extra_apps, raw_extra_accts) = collect_block_prefetch_round2(
+            let (mut extra_apps, mut raw_extra_accts) = collect_block_prefetch_round2(
                 verified_apps
                     .iter()
                     .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
@@ -549,6 +601,18 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                 &[],
                 &required.app_keys,
             );
+            let (rec_apps, rec_accts) = collect_recovery_execution_round2_keys(
+                self.chain.accounts.iter().chain(
+                    verified_accts
+                        .iter()
+                        .filter_map(|(id, opt)| opt.as_ref().map(|a| (id, a))),
+                ),
+                &recorded.txs,
+                &required.app_keys,
+                &required.account_ids,
+            );
+            extra_apps.extend(rec_apps);
+            raw_extra_accts.extend(rec_accts);
             let new_accts: BTreeSet<AccountId> = raw_extra_accts
                 .into_iter()
                 .filter(|id| !required.account_ids.contains(id))
@@ -963,6 +1027,16 @@ mod tests {
                         .verify_and_apply_block(&tampered, &canonical, comm)
                         .await
                         .is_err());
+
+                    // Tampered post-state commitment MUST fail AND roll back `self.chain` cleanly!
+                    let mut bad_comm = comm;
+                    bad_comm.state_root[0] ^= 0xAA;
+                    assert!(stateless
+                        .verify_and_apply_block(&witness, &canonical, bad_comm)
+                        .await
+                        .is_err());
+                    assert_eq!(stateless.chain().height, 3);
+                    assert_eq!(stateless.chain().resident_non_staker_account_count(), 0);
                 }
 
                 // Stateless validator verifies & commits with `0` resident ordinary accounts and `0` cached bytes!
@@ -1009,6 +1083,23 @@ mod tests {
             stateless.sync().await.unwrap();
             let checkpoint_snap = prover_chain.export_ledger_snapshot();
             drop(stateless);
+
+            // Reopening against a mismatched checkpoint height MUST fail closed!
+            let wrong_height_chain =
+                crate::storage_engine::tests::make_small_chain_for_stateless_test(404);
+            let reopen_err = StatelessWitnessValidator::open_simulation(
+                context.child("stateless_bad_reopen"),
+                "stateless-s4",
+                wrong_height_chain,
+                [0u8; 32],
+            )
+            .await
+            .err()
+            .expect("mismatched checkpoint height must fail reopen");
+            assert!(
+                reopen_err.contains("STATELESS_REOPEN_HEIGHT_MISMATCH"),
+                "unexpected reopen error: {reopen_err}"
+            );
 
             // Reopen `StatelessWitnessValidator` from durable `CompactDb` witness journal!
             let mut reopen_chain =

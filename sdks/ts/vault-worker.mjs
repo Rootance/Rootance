@@ -218,6 +218,7 @@ async function handle(data) {
     } finally {
       prf?.fill?.(0);
       root?.fill(0);
+      for (const s of level2Sites) s?.siteSeed?.fill?.(0);
     }
   }
   if (data.action === "ctap-sync-finish") {
@@ -249,6 +250,7 @@ async function handle(data) {
     } finally {
       prf?.fill?.(0);
       opened?.rootSecret?.fill(0);
+      for (const s of opened?.level2Sites ?? []) s?.siteSeed?.fill?.(0);
     }
   }
   const { action, ctx, prf, secret, wrapped, independent } = data;

@@ -588,7 +588,13 @@ fn rfc005_wave_s2_pq_ctap_sync_and_256_shard_onboarding_pool() {
             OnboardingSubAccount::new(aid, "faucet", base_sk.clone(), 0, 5_000, 0)
         })
         .collect();
-    // Confirm senders hash across all 64 L1 validators' MicroBatch pipelines:
+    // Confirm senders match rta-node's `primary_backup_validators_for_sender` (`u64::from_le_bytes(id[0..8]) % n`)
+    // and spread across all 64 L1 validators' MicroBatch pipelines:
+    for s in &shards {
+        let expected =
+            (u64::from_le_bytes(s.account_id.as_bytes()[0..8].try_into().unwrap()) % 64) as usize;
+        assert_eq!(micro_batch_primary_validator(&s.account_id, 64), expected);
+    }
     let covered_validators: std::collections::BTreeSet<usize> = shards
         .iter()
         .map(|s| micro_batch_primary_validator(&s.account_id, 64))
@@ -880,5 +886,32 @@ fn rfc005_wave_s3_sharded_tkd_directory_routing_and_silent_extract_only_reseal()
     )
     .unwrap();
     assert_eq!(verified_env.open(&s1_gen2_mpk, &sk_id).unwrap()[..], root[..]);
+
+    // Verify `PinnedDirectory::switch_sharded_identity` can split an exhausted global
+    // `Purpose::Identity` into all 4 `Purpose::IdentitySharded` sub-shards sequentially:
+    let mut split_dir = PinnedDirectory::new(CHAIN, &k0).unwrap();
+    let (global_raw, _) =
+        run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 4, &Default::default(), rho, &mut rng).unwrap();
+    let global_mpk = ValidatedTkdMpk::try_new(global_raw).unwrap();
+    let global_kid = global_mpk.master_key_id();
+    split_dir
+        .publish(1, 1, Purpose::Identity, global_kid, global_mpk)
+        .unwrap();
+    let mut drained_global = MasterBudget::prepare(global_kid.into(), Purpose::Identity).unwrap();
+    drained_global.used_new = IDENTITY_CAP;
+    drained_global.used = IDENTITY_CAP;
+    for sid in 0..4u16 {
+        let (sub_raw, _) =
+            run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 4, &Default::default(), rho, &mut rng)
+                .unwrap();
+        let sub_mpk = ValidatedTkdMpk::try_new(sub_raw).unwrap();
+        let sub_kid = sub_mpk.master_key_id();
+        split_dir
+            .switch_sharded_identity(2 + sid as u64, 2, &drained_global, 2, sid, sub_kid, sub_mpk)
+            .unwrap();
+    }
+    for sid in 0..4usize {
+        assert!(split_dir.select_for_account(accts[sid]).is_ok());
+    }
     let _ = shard_reps;
 }

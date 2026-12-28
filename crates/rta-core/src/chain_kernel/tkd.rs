@@ -2419,6 +2419,14 @@ impl Chain {
         Ok(())
     }
 
+    /// Active horizontally sharded `Purpose::IdentitySharded` shard count (`0` when unsharded).
+    #[inline]
+    pub fn active_tkd_shard_count(&self) -> usize {
+        self.tkd_directory
+            .as_ref()
+            .map_or(0, |d| d.active_sharded_identity_keys.len())
+    }
+
     /// Deterministically resolves the active on-chain multi-master [`TkdMasterRecord`] for a
     /// [`TkdIdentityScope`] (or `None` to fall back to genesis `K0`).
     pub fn select_tkd_master_for_scope(

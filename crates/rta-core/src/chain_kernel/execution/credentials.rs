@@ -52,7 +52,7 @@ impl Chain {
                         "LOCKOUT_GUARD: cannot revoke the last remaining Passkey credential".into(),
                     );
                 }
-                if acct.pq_lock {
+                if acct.pq_lock || acct.inline_pq_auth_anchor.is_some() {
                     let remaining_pq = acct
                         .credentials
                         .iter()
@@ -60,7 +60,7 @@ impl Chain {
                         .count();
                     if remaining_pq == 0 {
                         return Err(
-                            "LOCKOUT_GUARD: cannot revoke the last COSE -49 ML-DSA-65 credential while pq_lock is enabled"
+                            "LOCKOUT_GUARD: cannot revoke the last PQ credential while pq_lock or inline_pq_auth_anchor is active"
                                 .into(),
                         );
                     }

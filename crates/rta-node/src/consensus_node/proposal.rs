@@ -69,12 +69,43 @@ impl ConsensusState {
             }
         }
         if !next.is_empty() {
-            self.with_parent_chain(parent_digest, |chain| {
-                for (id, nonce) in &mut next {
-                    *nonce = chain.accounts.get(id).map_or(0, |a| a.tx_nonce.saturating_add(1));
+            let ancestors = self.unfinalized_ancestor_deltas(parent_digest)?;
+            let auth_snap = self.auth_snapshot.read().unwrap().clone();
+            let inflight = &self.inflight_paged_commits;
+            let pc_opt = self.canonical_chain.paged_cache_ref();
+            let mut unresolved = Vec::new();
+            for (&id, nonce) in &mut next {
+                if let Some(opt) = ancestors.iter().find_map(|d| d.accounts.get(&id)) {
+                    *nonce = opt.as_ref().map_or(0, |a| a.tx_nonce.saturating_add(1));
+                } else if let Some(a) = self.canonical_chain.accounts.get(&id) {
+                    *nonce = a.tx_nonce.saturating_add(1);
+                } else if let Some(opt) = inflight
+                    .iter()
+                    .rev()
+                    .find_map(|(_, accts, _, _)| accts.get(&id))
+                {
+                    *nonce = opt.as_ref().map_or(0, |a| a.tx_nonce.saturating_add(1));
+                } else if let Some(opt) = pc_opt.and_then(|pc| pc.account_cache.peek(&id)) {
+                    *nonce = opt.as_ref().map_or(0, |a| a.tx_nonce.saturating_add(1));
+                } else if let Some(opt) = prefetch.and_then(|pf| pf.accounts.get_borrowed(&id)) {
+                    *nonce = opt.tx_nonce.saturating_add(1);
+                } else if let Some(a) = auth_snap.get_account_arc(&id) {
+                    *nonce = a.tx_nonce.saturating_add(1);
+                } else {
+                    unresolved.push(id);
                 }
-                Ok(())
-            }).ok()?;
+            }
+            if !unresolved.is_empty() {
+                self.with_parent_chain(parent_digest, |chain| {
+                    for id in &unresolved {
+                        if let Some(a) = chain.accounts.get(id) {
+                            next.insert(*id, a.tx_nonce.saturating_add(1));
+                        }
+                    }
+                    Ok(())
+                })
+                .ok()?;
+            }
         }
         let q1 = self.canonical_chain.qvsp_economics().is_some_and(|q| q.q1_active(next_height));
         let selected_entries = {
@@ -774,6 +805,15 @@ impl ConsensusState {
                     candidate_orders,
                 );
                 chain.collect_ambient_prefetch_accounts(&[], &mut plan.account_ids);
+                let (res_rec_apps, res_rec_accts) =
+                    rta_core::chain_kernel::paged_cache::collect_recovery_execution_round2_keys(
+                        chain.accounts.iter(),
+                        candidate_txs,
+                        &plan.app_keys,
+                        &plan.account_ids,
+                    );
+                plan.app_keys.extend(res_rec_apps);
+                plan.account_ids.extend(res_rec_accts);
                 let resident_hits: BTreeSet<AccountId> = plan
                     .account_ids
                     .iter()

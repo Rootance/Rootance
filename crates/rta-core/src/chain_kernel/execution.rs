@@ -45,6 +45,7 @@ struct BlockContext<'a> {
     simplex: bool,
     witness_free_replay: bool,
     active_rate: u64,
+    active_tkd_shards: usize,
 }
 
 struct BeaconProgress {
@@ -481,12 +482,16 @@ impl Chain {
             &staged.maps.delegations,
             &staged.maps.reserve_votes,
         );
-        staged.gas_rate.advance_to_slot_at_height_with_reserve(
-            effective_slot,
-            new_height,
-            crate::qvsp::liquid_gas_supply(staged.total_gas_supply, self.qvsp),
-            vote_median,
-        );
+        let active_tkd_shards = self.active_tkd_shard_count();
+        staged
+            .gas_rate
+            .advance_to_slot_at_height_with_reserve_for_shards(
+                effective_slot,
+                new_height,
+                crate::qvsp::liquid_gas_supply(staged.total_gas_supply, self.qvsp),
+                vote_median,
+                active_tkd_shards,
+            );
         let active_rate = staged.gas_rate.mint_rate_uqtn;
         let active_reserve = staged.gas_rate.reserve_rate_uqtn;
 
@@ -502,6 +507,7 @@ impl Chain {
             simplex,
             witness_free_replay,
             active_rate,
+            active_tkd_shards,
         };
         let mut beacon = BeaconProgress {
             latest: staged_latest_strong_beacon,

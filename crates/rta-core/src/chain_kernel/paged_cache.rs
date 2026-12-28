@@ -879,6 +879,9 @@ fn collect_single_tx_round1(
             if let Some(g) = recovery.guardian_account {
                 plan.account_ids.insert(g);
             }
+            for co in &recovery.projection.co_signers {
+                plan.account_ids.insert(co.account);
+            }
             if let Some(pref) = &recovery.policy_ref {
                 plan.app_keys.insert(*pref.collection_key);
             }
@@ -1098,6 +1101,48 @@ pub fn collect_block_prefetch_round2<'a>(
     (extra_apps, extra_accounts)
 }
 
+/// Extracts indirect Round-2 keys (`policy_ref.collection_key` and `guardian_account`) referenced
+/// by `pending_recovery` on targets of `ExecuteAccountRecovery` transactions.
+pub fn collect_recovery_execution_round2_keys<'a>(
+    fetched_accounts: impl IntoIterator<Item = (&'a AccountId, &'a PasskeyAccountState)>,
+    candidate_txs: &[SignedPasskeyTx],
+    already_planned_apps: &BTreeSet<Hash256>,
+    already_planned_accounts: &BTreeSet<AccountId>,
+) -> (BTreeSet<Hash256>, BTreeSet<AccountId>) {
+    let mut targets = BTreeSet::new();
+    for tx in candidate_txs {
+        if let SystemPrimitivePayload::ExecuteAccountRecovery {
+            recovery_target, ..
+        } = &tx.payload
+        {
+            targets.insert(*recovery_target);
+        }
+    }
+    if targets.is_empty() {
+        return (BTreeSet::new(), BTreeSet::new());
+    }
+    let mut extra_apps = BTreeSet::new();
+    let mut extra_accounts = BTreeSet::new();
+    for (aid, acct) in fetched_accounts {
+        if !targets.contains(aid) {
+            continue;
+        }
+        if let Some(pending) = acct.pending_recovery.as_deref() {
+            if let Some(pref) = pending.policy_ref {
+                if !already_planned_apps.contains(&*pref.collection_key) {
+                    extra_apps.insert(*pref.collection_key);
+                }
+            }
+            if let Some(g) = pending.guardian_account {
+                if !already_planned_accounts.contains(&g) {
+                    extra_accounts.insert(g);
+                }
+            }
+        }
+    }
+    (extra_apps, extra_accounts)
+}
+
 impl Chain {
     /// Collects ambient accounts referenced by in-flight pending threshold syscalls, active
     /// dispute records, and queued/block `SystemOp`s so Stage 1–3 never miss an unpaged caller/payer.
@@ -1299,6 +1344,19 @@ impl Chain {
         }
 
         self.collect_ambient_prefetch_accounts(&[], &mut r1.account_ids);
+        let (rec_apps, rec_accts) = collect_recovery_execution_round2_keys(
+            r1.account_ids
+                .iter()
+                .filter_map(|id| self.accounts.get(id).map(|a| (id, a))),
+            candidate_txs,
+            &r1.app_keys,
+            &r1.account_ids,
+        );
+        for k in rec_apps {
+            r1.app_keys.insert(k);
+            app_entries.insert(k, self.app_rows.get(&k).cloned());
+        }
+        r1.account_ids.extend(rec_accts);
         let mut account_entries: BTreeMap<AccountId, Option<PasskeyAccountState>> = BTreeMap::new();
         for &id in &r1.account_ids {
             if !self.accounts.contains_key(&id) {

@@ -283,13 +283,23 @@ impl GasRateState {
 
     /// Maximum `Gas` that may be minted inside a single window (`2 × target_gas_per_window`).
     pub fn max_mint_per_window(&self) -> u64 {
-        self.target_gas_per_window
+        self.max_mint_per_window_for_shards(0)
+    }
+
+    /// Maximum `Gas` that may be minted inside a single window given `active_tkd_shards` (`RFC-005` §7.1).
+    pub fn max_mint_per_window_for_shards(&self, active_tkd_shards: usize) -> u64 {
+        self.effective_target_gas_per_window_for_shards(active_tkd_shards)
             .saturating_mul(GAS_WINDOW_MINT_CAP_MULTIPLIER)
     }
 
     /// Remaining mintable `Gas` headroom in the active window.
     pub fn remaining_mint_capacity(&self) -> u64 {
-        self.max_mint_per_window()
+        self.remaining_mint_capacity_for_shards(0)
+    }
+
+    /// Remaining mintable `Gas` headroom in the active window given `active_tkd_shards`.
+    pub fn remaining_mint_capacity_for_shards(&self, active_tkd_shards: usize) -> u64 {
+        self.max_mint_per_window_for_shards(active_tkd_shards)
             .saturating_sub(self.window_gas_minted)
     }
 
@@ -447,6 +457,26 @@ impl GasRateState {
         liquid_gas_supply: u64,
         median_vote: Option<u64>,
     ) {
+        self.advance_to_slot_at_height_with_reserve_for_shards(
+            slot_index,
+            block_height,
+            liquid_gas_supply,
+            median_vote,
+            0,
+        );
+    }
+
+    /// Shard-aware variant scaling the 1h demand target linearly with active horizontal `PQ-TKD`
+    /// shards (`RFC-005` §7.1); bit-identical to [`Self::advance_to_slot_at_height_with_reserve`]
+    /// whenever `active_tkd_shards <= 1`.
+    pub fn advance_to_slot_at_height_with_reserve_for_shards(
+        &mut self,
+        slot_index: u64,
+        block_height: u64,
+        liquid_gas_supply: u64,
+        median_vote: Option<u64>,
+        active_tkd_shards: usize,
+    ) {
         let new_epoch = slot_index / EPOCH_BLOCKS;
         if new_epoch > self.reserve_epoch {
             let elapsed_epochs = new_epoch - self.reserve_epoch;
@@ -468,11 +498,12 @@ impl GasRateState {
             self.mint_rate_uqtn = self.mint_rate_uqtn.clamp(floor, MAX_GAS_MINT_RATE_UQTN);
             return;
         }
+        let effective_target = self.effective_target_gas_per_window_for_shards(active_tkd_shards);
         // Close the active 1h window using its recorded mint/consumption counters + stock overhang.
         self.mint_rate_uqtn = Self::compute_step_rate(
             self.mint_rate_uqtn,
             floor,
-            self.target_gas_per_window,
+            effective_target,
             self.window_gas_minted,
             self.window_gas_consumed,
             liquid_gas_supply,
@@ -488,7 +519,7 @@ impl GasRateState {
             let next = Self::compute_step_rate(
                 self.mint_rate_uqtn,
                 floor,
-                self.target_gas_per_window,
+                effective_target,
                 0,
                 0,
                 liquid_gas_supply,
