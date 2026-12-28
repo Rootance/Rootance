@@ -4,6 +4,7 @@ use super::*;
 /// rather than reported as zero.
 fn account_state_to_view(
     a: &rta_core::chain_kernel::AccountState,
+    timestamp_ms: u64,
 ) -> rta_core::wire_codec::ChainAccountView {
     let creds: Vec<rta_core::chain_kernel::PasskeyCredential> =
         a.credentials.values().cloned().collect();
@@ -16,6 +17,7 @@ fn account_state_to_view(
         key_epoch: a.key_epoch,
         tx_nonce: a.tx_nonce,
         liquid_urta: a.liquid_urta,
+        spendable_liquid_urta: a.spendable_liquid_urta(timestamp_ms).ok(),
         l1_self_bond_urta: a.validator_bond(),
         l2_signer_bond_urta: a.signer_bond(),
         stake: a.stake.clone(),
@@ -141,7 +143,7 @@ pub(super) fn account(
     };
     let auth_snap = auth_handle.read().unwrap().clone();
     if let Some(a) = auth_snap.get_account_arc(&acct_id) {
-        let view = account_state_to_view(&a);
+        let view = account_state_to_view(&a, auth_snap.last_block_timestamp_ms);
         write_wire(stream, fmt, 200, "OK", &view);
         return;
     }
@@ -154,7 +156,8 @@ pub(super) fn account(
         };
         auth_snap.seed_cold_accounts(&rows);
         if let Some((_, Some(a))) = rows.first() {
-            write_wire(stream, fmt, 200, "OK", &account_state_to_view(a));
+            let view = account_state_to_view(a, auth_snap.last_block_timestamp_ms);
+            write_wire(stream, fmt, 200, "OK", &view);
             return;
         }
     }

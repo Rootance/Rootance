@@ -282,6 +282,13 @@ pub struct AccountStateRepr {
 }
 
 impl AccountStateRepr {
+    pub(crate) fn with_id(acct: &AccountState) -> Self {
+        Self {
+            account_id: Some(acct.account_id),
+            ..Self::for_store(acct)
+        }
+    }
+
     pub fn for_store(acct: &AccountState) -> Self {
         Self {
             account_id: None,
@@ -355,9 +362,7 @@ impl StableCodec for AccountState {
         if self.stake.as_ref().is_some_and(|s| s.is_collapsible()) {
             return Err("non-canonical collapsible AccountStakeState".into());
         }
-        let mut repr = AccountStateRepr::for_store(self);
-        repr.account_id = Some(self.account_id);
-        Ok(repr)
+        Ok(AccountStateRepr::with_id(self))
     }
 
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {

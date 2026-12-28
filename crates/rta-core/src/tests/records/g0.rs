@@ -865,6 +865,91 @@ fn records_g0_zero_stake_and_zero_reward_auto_collapses_stake_extension() {
 }
 
 #[test]
+fn records_g0_exited_voter_does_not_require_cold_prefetch() {
+    let (mut c, users) = setup(2, true);
+    let voter = &users[0];
+    let vote = tx(
+        &c,
+        voter,
+        1,
+        P::SetReserveGasRateVote {
+            reserve_rate_urta: 500,
+        },
+    );
+    let exit = tx(
+        &c,
+        voter,
+        2,
+        P::InitiateUnbond {
+            amount_urta: 20 * MICRO_RTA,
+        },
+    );
+    step(&mut c, vec![vote, exit]).unwrap();
+    let unlock = c.last_block_timestamp_ms + UNBOND_COOLDOWN_MS;
+    let claims = vec![
+        tx(&c, voter, 3, P::ClaimUnbonded),
+        tx(&c, voter, 4, P::ClaimStakingRewards),
+    ];
+    at(&mut c, unlock, claims).unwrap();
+    assert!(c.accounts[&voter.0].stake.is_none());
+    assert_eq!(c.current_reserve_vote_median_urta(), None);
+
+    let ts = unlock + 2_000;
+    let h = c.height + 1;
+    let pf = c.build_in_memory_strict_prefetch_view(PROPOSER, ts, &[], &[], false);
+    let randao = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(&c));
+    c.strip_to_stateless_core();
+    assert!(!c.accounts.contains_key(&voter.0));
+    c.prepare_simplex_block_speculative_with_randao_mode_hints_and_prefetch(
+        PROPOSER,
+        h,
+        ts,
+        h,
+        [0x55; 32],
+        randao,
+        vec![],
+        vec![],
+        None,
+        Some(&pf),
+        false,
+        false,
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+fn records_g0_create_collection_after_final_claim_in_same_block() {
+    let (mut c, users) = setup(2, true);
+    let mut genesis = c.export_ledger_snapshot();
+    genesis.schedule_records(1).unwrap();
+    c.restore_ledger_snapshot(genesis).unwrap();
+    let owner = &users[0];
+    let exit = tx(
+        &c,
+        owner,
+        1,
+        P::InitiateUnbond {
+            amount_urta: 20 * MICRO_RTA,
+        },
+    );
+    step(&mut c, vec![exit]).unwrap();
+    let unlock = c.last_block_timestamp_ms + UNBOND_COOLDOWN_MS;
+    let actions = vec![
+        tx(&c, owner, 2, P::ClaimUnbonded),
+        tx(&c, owner, 3, P::ClaimStakingRewards),
+        owner.sign(&c, 4, owner.request("a", 0, create(0))),
+    ];
+    at(&mut c, unlock, actions).unwrap();
+    assert!(c.accounts[&owner.0].stake.is_none());
+    assert!(c.accounts[&owner.0].locked_storage_gas > 0);
+    solvency(&c);
+}
+
+#[test]
 fn records_g0_cooling_only_slash_to_zero_collapses_and_restores_on_rollback() {
     let (mut c, u) = setup(2, true);
     let (leaver, _stayer) = (&u[0], &u[1]);

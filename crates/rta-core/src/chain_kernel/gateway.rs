@@ -659,10 +659,7 @@ impl Chain {
                 timestamp_unix_ms,
             )?;
         }
-        let vote_median = Self::reserve_vote_median_overlay(
-            &staged_accounts,
-            &OverlayMap::new(&self.reserve_rate_votes),
-        );
+        let vote_median = self.current_reserve_vote_median_urta();
         let shards = self.active_tkd_shard_count();
         staged_gas_rate.advance_to_slot_at_height_with_reserve_for_shards(
             effective_slot,

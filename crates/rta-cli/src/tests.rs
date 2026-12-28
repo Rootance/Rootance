@@ -855,6 +855,7 @@ fn cbor_burn_gas_quotes_and_submits_in_selected_format_and_surfaces_http_errors(
         key_epoch: 1,
         tx_nonce: 3,
         liquid_urta: 10_000_000,
+        spendable_liquid_urta: Some(10_000_000),
         l1_self_bond_urta: 0,
         l2_signer_bond_urta: 0,
         stake: None,

@@ -45,6 +45,47 @@ fn handover_reserve_expires_and_never_holds_surplus() {
 }
 
 #[test]
+fn handover_reserve_expires_per_l2_tranche() {
+    use crate::stake::{AccountStakeState, StakeTime, UnbondSource};
+    let mut acct = test_account_template();
+    let mut stake = AccountStakeState {
+        l2_signer_bond_urta: MIN_L2_SIGNER_BOND_URTA - 10,
+        ..Default::default()
+    };
+    for (day, amount) in [(1, 7), (4, 3)] {
+        let now = StakeTime {
+            height: day * EPOCH_BLOCKS,
+            timestamp_ms: day * EPOCH_BLOCKS * SLOT_MS,
+            clocked: true,
+        };
+        stake
+            .queue(UnbondSource::L2SignerSelf, amount, now, None)
+            .unwrap();
+    }
+    acct.stake = Some(Box::new(stake));
+    let reserve = Chain::handover_reserve;
+    let expiry = 30 * EPOCH_BLOCKS;
+    assert_eq!(reserve(&acct, true, true, expiry * SLOT_MS - 1, 0), 10);
+    assert_eq!(reserve(&acct, true, true, expiry * SLOT_MS, 0), 0);
+    assert_eq!(reserve(&acct, true, false, 0, expiry), 0);
+
+    // If the later tranche alone covers the gap, it must not lock the older one.
+    acct.stake.as_mut().unwrap().l2_signer_bond_urta += 8;
+    let now = StakeTime {
+        height: 32 * EPOCH_BLOCKS,
+        timestamp_ms: 32 * EPOCH_BLOCKS * SLOT_MS,
+        clocked: true,
+    };
+    let keep = reserve(&acct, true, true, now.timestamp_ms, now.height);
+    assert_eq!(keep, 2);
+    let stake = acct.stake.as_mut().unwrap();
+    assert_eq!(stake.preview_claim(now, keep).unwrap(), 8);
+    assert_eq!(stake.claim(now, keep).unwrap(), 8);
+    assert_eq!(stake.unbonding.len(), 1);
+    assert_eq!(stake.unbonding[0].unlock_height, now.height);
+}
+
+#[test]
 fn l2_slash_with_zero_slashed_amount_still_disables_l2_reward_active() {
     use crate::stake::{AccountStakeState, StakeHeader, StakeTime};
     let culprit = AccountId::from_u128(1 << 40);

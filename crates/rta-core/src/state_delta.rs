@@ -22,7 +22,7 @@ use crate::pq_tkd::{PqTkdCiphertext, PqTkdMasterPublicKey};
 use crate::stake::{StakeHeader, StakeKey, StakeRow, TAG_STAKE_CHECKPOINT, TAG_STAKE_EDGE};
 pub use crate::stake::NS_STAKE_CHECKPOINT;
 use crate::stable_codec::{
-    compact_serialized_size, from_compact_slice, to_canonical_compact_vec,
+    AccountStateRepr, from_compact_slice, to_canonical_compact_vec,
     to_canonical_compact_vec_into,
 };
 use crate::system_ops::SystemOp;
@@ -1151,7 +1151,10 @@ pub fn encode_acct_value(acct: &PasskeyAccountState) -> Result<Vec<u8>, String> 
 }
 
 pub fn acct_wire_len(acct: &PasskeyAccountState) -> Result<usize, String> {
-    Ok(1 + compact_serialized_size(acct)?)
+    // Record budgets also measure intermediate accounts. An empty stake extension
+    // is valid until finish_block recycles its fractions and drops it.
+    let len = cbor2::serialized_size(&AccountStateRepr::with_id(acct)).map_err(|e| e.to_string())?;
+    Ok(1 + len as usize)
 }
 
 pub fn encode_dacme_roster_value(roster: &crate::records::DacmeRoster) -> Result<Vec<u8>, String> {
@@ -2015,6 +2018,7 @@ fn records_state_registry_has_unique_namespaces_and_tags() {
         NS_APP_RECORD,
         NS_STAKE_CHECKPOINT,
         NS_TKD_KEY,
+        NS_TPK,
     ];
     let tags = [
         TAG_GLOBAL,
@@ -2041,6 +2045,9 @@ fn records_state_registry_has_unique_namespaces_and_tags() {
         TAG_STAKE_CHECKPOINT,
         TAG_DACME_ROSTER,
     ];
-    assert_eq!(std::collections::BTreeSet::from(namespaces).len(), 20);
+    assert_eq!(
+        std::collections::BTreeSet::from(namespaces).len(),
+        namespaces.len()
+    );
     assert_eq!(std::collections::BTreeSet::from(tags).len(), tags.len());
 }

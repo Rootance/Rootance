@@ -681,23 +681,13 @@ impl Chain {
     }
 
     /// Current live stake-weighted 50% median `r_reserve` vote across all active validators.
+    /// System operations already updated the opening balances. All nonzero weights
+    /// are resident, so former voters need no cold account reads or witnesses.
     pub fn current_reserve_vote_median_urta(&self) -> Option<u64> {
         let weighted: Vec<(u64, u64)> = self
             .reserve_rate_votes
             .iter()
             .map(|(acct, &rate)| (rate, Self::effective_validator_stake_on(&self.accounts, acct)))
-            .filter(|(_, w)| *w > 0)
-            .collect();
-        compute_stake_weighted_median_rate(&weighted)
-    }
-
-    pub(super) fn reserve_vote_median_overlay(
-        accounts: &OverlayMap<'_, AccountId, PasskeyAccountState>,
-        votes: &OverlayMap<'_, AccountId, u64>,
-    ) -> Option<u64> {
-        let weighted: Vec<(u64, u64)> = votes
-            .iter()
-            .map(|(acct, &rate)| (rate, Self::effective_validator_stake_on(accounts, acct)))
             .filter(|(_, w)| *w > 0)
             .collect();
         compute_stake_weighted_median_rate(&weighted)

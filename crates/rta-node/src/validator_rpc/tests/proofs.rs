@@ -1244,6 +1244,7 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
     let mut paged_chain = template
         .instantiate_chain(&template.genesis_snapshot)
         .unwrap();
+    let now = paged_chain.last_block_timestamp_ms;
     paged_chain.enable_paged_row_cache(1024, true, false);
     let genesis_digest = template.genesis_digest();
     let mut st = ConsensusState::new(template, scheme);
@@ -1267,14 +1268,19 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
         pq_lock: true,
         key_epoch: 1,
         tx_nonce: 7,
-        liquid_urta: 0,
+        liquid_urta: 100,
         minted_gas: 5,
         received_gas: 2,
         locked_storage_gas: 0,
         locked_governance_gas: 0,
         inline_pq_auth_anchor: None,
         stake: None,
-        vesting: None,
+        vesting: Some(Box::new(rta_core::stake::VestingSchedule {
+            initial_locked_urta: 80,
+            start_unix_ms: now - 1_000,
+            cliff_unix_ms: now,
+            end_unix_ms: now + 1_000,
+        })),
         recovery: None,
         validator_consensus: None,
     };
@@ -1305,6 +1311,7 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
     let view: rta_core::wire_codec::ChainAccountView = serde_json::from_slice(&body).unwrap();
     assert_eq!(view.account_id, cold_acct_id);
     assert_eq!(view.tx_nonce, 7);
+    assert_eq!(view.spendable_liquid_urta, Some(60));
     assert_eq!(view.total_gas, 7);
 
     worker.join().unwrap();

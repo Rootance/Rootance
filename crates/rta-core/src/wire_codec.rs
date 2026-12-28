@@ -623,6 +623,10 @@ pub struct ChainAccountView {
     #[cbor(key = 30)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<(crate::account_id::AccountId, u64)>,
+    /// Liquid amount available for outbound debits at the finalized block timestamp.
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spendable_liquid_urta: Option<u64>,
 }
 
 /// Isomorphic `202 Accepted` async job response for `POST /pki/tkd/derive` & `GET /pki/tkd/derive/{id}`.

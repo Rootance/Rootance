@@ -203,6 +203,18 @@ pub struct UnbondTranche {
     pub previous: Option<Liability>,
 }
 
+impl UnbondTranche {
+    /// Each L2 tranche has its own one-day grace period after normal maturity.
+    pub(crate) fn can_back_handover(&self, now: StakeTime) -> bool {
+        self.source == UnbondSource::L2SignerSelf
+            && !now.ready(
+                self.unlock_height
+                    .saturating_add(crate::chain_kernel::EPOCH_BLOCKS),
+                self.unlock_unix_ms.saturating_add(DAY_MS),
+            )
+    }
+}
+
 /// Deterministic cliff + linear vesting lockup floor (`own_total >= unvested_floor(now_ms)`).
 /// Staking, delegation, redelegation, and unbonding remain freely permitted while vested principal
 /// is locked; newly earned `ClaimStakingRewards` sit above `unvested_floor` and are spendable immediately.
@@ -483,7 +495,7 @@ impl AccountStakeState {
         Ok(())
     }
 
-    /// Previews `(claimable_urta, matured_before_reserve_urta)` without mutating tranches.
+    /// Previews the claimable amount without mutating tranches.
     /// `total_l2_reserve` is the total L2 cooling stake that must remain locked across all
     /// `L2SignerSelf` tranches; unmatured L2 tranches satisfy that reserve first.
     pub(crate) fn preview_claim(&self, now: StakeTime, total_l2_reserve: u64) -> Result<u64, String> {
@@ -503,7 +515,7 @@ impl AccountStakeState {
         let mut sum = 0u64;
         for t in &self.unbonding {
             if now.ready(t.unlock_height, t.unlock_unix_ms) {
-                let keep = if t.source == UnbondSource::L2SignerSelf {
+                let keep = if t.can_back_handover(now) {
                     let k = rem_reserve.min(t.amount_urta);
                     rem_reserve -= k;
                     k
@@ -536,7 +548,7 @@ impl AccountStakeState {
         let mut sum = 0u64;
         for t in &mut self.unbonding {
             if now.ready(t.unlock_height, t.unlock_unix_ms) {
-                let keep = if t.source == UnbondSource::L2SignerSelf {
+                let keep = if t.can_back_handover(now) {
                     let k = rem_reserve.min(t.amount_urta);
                     rem_reserve -= k;
                     k

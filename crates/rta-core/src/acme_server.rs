@@ -2443,6 +2443,7 @@ fn build_chain_account_view(
         key_epoch: a.key_epoch,
         tx_nonce: a.tx_nonce,
         liquid_urta: a.liquid_urta,
+        spendable_liquid_urta: a.spendable_liquid_urta(chain.last_block_timestamp_ms).ok(),
         l1_self_bond_urta: a.validator_bond(),
         l2_signer_bond_urta: a.signer_bond(),
         stake: a.stake.clone(),

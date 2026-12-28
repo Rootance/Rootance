@@ -777,18 +777,23 @@ impl Chain {
         timestamp_ms: u64,
         height: u64,
     ) -> u64 {
-        let (cooling, deadline_h, deadline_ms) = acct.signer_cooldown();
-        let within_grace = if clocked {
-            timestamp_ms < deadline_ms.saturating_add(EPOCH_BLOCKS * SLOT_MS)
-        } else {
-            height < deadline_h.saturating_add(EPOCH_BLOCKS)
-        };
         let gap = MIN_L2_SIGNER_BOND_URTA.saturating_sub(acct.signer_bond());
-        if active_authority && within_grace && gap <= cooling {
-            gap
-        } else {
-            0
+        if !active_authority || gap == 0 {
+            return 0;
         }
+        let now = StakeTime {
+            height,
+            timestamp_ms,
+            clocked,
+        };
+        let eligible = acct.stake.as_ref().map_or(0, |stake| {
+            stake
+                .unbonding
+                .iter()
+                .filter(|t| t.can_back_handover(now))
+                .fold(0u64, |sum, t| sum.saturating_add(t.amount_urta))
+        });
+        if gap <= eligible { gap } else { 0 }
     }
 
     fn handover_checks(&self) -> Result<HandoverChecks, String> {

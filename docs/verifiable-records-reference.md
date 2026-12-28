@@ -228,7 +228,7 @@ System bonds and signed bonds enter the warmup ring on the executing block’s U
 | `RedelegateStake` | Move eligible lots to another validator with their original deposit dates. The former validator remains recorded for 14 days (including through early withdrawal), and a moved lot cannot move again during that interval. |
 | `ClaimUnbonded` | Collect released tranches, respecting outstanding beacon obligations and the L2 handover reserve. |
 
-Each staking action costs `1 Gas`. `AccountStakeState` holds up to eight cooling tranches (`MAX_UNBOND_TRANCHES = 8`). Identical `(source, previous)` tranches merge strictly within the same UTC day bucket (or 1-day block bucket on clockless test fixtures), taking the later deadline on each axis so later unbonds never extend earlier tranches' 14-day / 28-day maturity. Full slots reject a distinct tranche atomically (`UNBOND_SLOTS_FULL`). A live delegation edge supports up to eight lots. Physical BFT wall-clock milliseconds govern release (`unlock_height` is used only on clockless test snapshots). L1 penalties debit `l1_self_bond_urta` and `L1ValidatorSelf` cooling tranches; threshold L2 penalties debit `l2_signer_bond_urta` and `L2SignerSelf` cooling tranches (latest-unlocking tranches slashed first).
+Each staking action costs `1 Gas`. `AccountStakeState` holds up to eight cooling tranches (`MAX_UNBOND_TRANCHES = 8`). Identical `(source, previous)` tranches merge strictly within the same UTC day bucket (or 1-day block bucket on clockless test fixtures), taking the later deadline on each axis. Unbonds on subsequent days leave earlier deadlines unchanged. Each L2 tranche can cover a handover shortfall for up to one day after its own deadline. Full slots reject a distinct tranche atomically (`UNBOND_SLOTS_FULL`). A live delegation edge supports up to eight lots. Physical BFT wall-clock milliseconds govern release (`unlock_height` is used only on clockless test snapshots). L1 penalties debit `l1_self_bond_urta` and `L1ValidatorSelf` cooling tranches; threshold L2 penalties debit `l2_signer_bond_urta` and `L2SignerSelf` cooling tranches (latest-unlocking tranches slashed first).
 
 ### Reward reconciliation & active-committee `SIGNER_POOL` gating
 
@@ -240,7 +240,7 @@ Old weights are settled before changing positions: elapsed emissions credit open
 
 ### Historical balances
 
-The optional cutover observations are test fixtures. Accepted stake-weighted proposals open observation windows. A window starts immediately before the specified accepted transaction (zero-based index). A filtered transaction consumes no ordinal. At UTC day `d = floor(timestamp_ms / 86,400,000)`, principal deposited on day `s` matures at `s + 8`. Each source retains 16 daily slots. Removing principal consumes the source dates newest first and applies those exact dates to its aggregates.
+Accepted stake-weighted proposals open observation windows. A window starts immediately before the specified accepted transaction (zero-based index). A filtered transaction consumes no ordinal. At UTC day `d = floor(timestamp_ms / 86,400,000)`, principal deposited on day `s` matures at `s + 8`. Each source retains 16 daily slots. Removing principal consumes the source dates newest first and applies those exact dates to its aggregates.
 
 Before the first change or day rotation, save principal and mature weight for the affected self, edge, inbound and global objects. A new edge has a frozen zero. Deletion leaves its checkpoint until expiry. `stake_at` falls back to the live object only when it has not changed. For example, a mature edge of 100 reduced by 30 still contributes 100 to the earlier window and 70 to the next one. The global mature denominator is fixed on opening.
 
@@ -250,7 +250,7 @@ The encoding and cleanup fixture (`rta_core::stake::tests`) uses 16 wide day and
 
 ## Transparent team governance
 
-A team can authorize votes over its own namespace. To enable voting, call `snapshot.schedule_records_g1(first)?` after enabling collection policies and before sealing genesis. Fixed committees and permanent member tables work without stake accounting. Native voting additionally requires the reviewed [stake migration](#stake-accounting). System governance, sealed ballots, credential handovers and decryption grants require additional configuration. Liquid-token voting locks are unavailable.
+A team can authorize votes over its own namespace. To enable voting, call `snapshot.schedule_records_g1(first)?` after enabling collection policies and before sealing genesis. Fixed committees and permanent member tables work without stake accounting. Native voting uses the [stake ledger](#stake-accounting) available from genesis. System governance, sealed ballots, credential handovers and decryption grants require additional configuration. Liquid-token voting locks are unavailable.
 
 ### Installation and authority
 
@@ -302,7 +302,7 @@ Use the [wire contract](api-reference.md#g1-transparent-governance) and [CLI gui
 
 ## Protocol governance
 
-Protocol governance is an opt-in test profile. Configure collection policies and team voting on an unsealed genesis. Schedule guarded extraction, organization claims and PQ-Auth as needed, then call `snapshot.schedule_records_g2(height, sponsor, reviewer, council, ballot_vault)?`. Complete the [stake migration](#stake-accounting) before opening a protocol proposal. Use PQ-locked accounts for the sponsor, five distinct council members and an independent reviewer outside that council. The sponsor may be a council member. The sponsor funds descriptors, the active config, the initial council and operator index, the ballot budget and 96 Gas of free capacity in each auxiliary vault. Insufficient funds fail the operation.
+Protocol governance is an opt-in test profile. Configure collection policies and team voting on an unsealed genesis. Schedule guarded extraction, organization claims and PQ-Auth as needed, then call `snapshot.schedule_records_g2(height, sponsor, reviewer, council, ballot_vault)?`. Use PQ-locked accounts for the sponsor, five distinct council members and an independent reviewer outside that council. The sponsor may be a council member. The sponsor funds descriptors, the active config, the initial council and operator index, the ballot budget and 96 Gas of free capacity in each auxiliary vault. Insufficient funds fail the operation.
 
 The protocol instance `sys:gov/core` has six consecutive collection IDs. Read `config/active`, `proposals/<id_be64>`, `ballots/<key>`, `committee-mandates/<slot>`, `upgrade-plan/active` and `security-council/active` through the [application proof API](api-reference.md#g2-protocol-governance). The first three reuse team vote accounting and transparent ballots. Submit a `GovernanceAction::System` against the precise config generation. A team permission mask cannot select a protocol action. A proposer funds the proposal row separately from its deposit. The sponsor can top up the ballot vault. Governance cannot overwrite counters, sponsors or arbitrary descriptors.
 
