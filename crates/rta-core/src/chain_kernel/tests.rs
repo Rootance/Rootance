@@ -86,6 +86,168 @@ fn handover_reserve_expires_per_l2_tranche() {
 }
 
 #[test]
+fn handover_reserve_locks_latest_grace_tranche_first_when_overlapping() {
+    use crate::stake::{AccountStakeState, StakeTime, UnbondSource, DAY_MS};
+    let reserve = Chain::handover_reserve;
+
+    // Clocked overlap: older surplus tranche queued near end of UTC day 1 (`2d - 1s`,
+    // unlocks `30d - 1s`, grace expires `31d - 1s`) and full minimum-bond exit queued on
+    // UTC day 2 (`2d + 12h`, unlocks `30.5d`, grace expires `31.5d`).
+    let mut acct = test_account_template();
+    let mut stake = AccountStakeState::default();
+    let t1 = StakeTime {
+        height: 2 * EPOCH_BLOCKS - 1,
+        timestamp_ms: 2 * DAY_MS - 1_000,
+        clocked: true,
+    };
+    let t2 = StakeTime {
+        height: 2 * EPOCH_BLOCKS + EPOCH_BLOCKS / 2,
+        timestamp_ms: 2 * DAY_MS + DAY_MS / 2,
+        clocked: true,
+    };
+    stake
+        .queue(UnbondSource::L2SignerSelf, 7_000_000, t1, None)
+        .unwrap();
+    stake
+        .queue(
+            UnbondSource::L2SignerSelf,
+            MIN_L2_SIGNER_BOND_URTA,
+            t2,
+            None,
+        )
+        .unwrap();
+    assert_eq!(stake.unbonding.len(), 2);
+    let newer_unlock_ms = stake.unbonding[1].unlock_unix_ms;
+    acct.stake = Some(Box::new(stake));
+
+    // At `30.6d`, both tranches are matured AND both are inside their 1-day handover grace window.
+    // Claiming MUST retain `MIN_L2_SIGNER_BOND_URTA` in the newer (`31.5d`-grace) tranche and
+    // release the older `7 RTA` surplus tranche, so handover backing survives past `31d`!
+    let claim_time = StakeTime {
+        height: 30 * EPOCH_BLOCKS + (EPOCH_BLOCKS * 3) / 5,
+        timestamp_ms: 30 * DAY_MS + (DAY_MS * 3) / 5,
+        clocked: true,
+    };
+    let keep = reserve(&acct, true, true, claim_time.timestamp_ms, claim_time.height);
+    assert_eq!(keep, MIN_L2_SIGNER_BOND_URTA);
+    {
+        let st = acct.stake.as_mut().unwrap();
+        assert_eq!(st.preview_claim(claim_time, keep).unwrap(), 7_000_000);
+        assert_eq!(st.claim(claim_time, keep).unwrap(), 7_000_000);
+        assert_eq!(st.unbonding.len(), 1);
+        assert_eq!(st.unbonding[0].amount_urta, MIN_L2_SIGNER_BOND_URTA);
+        assert_eq!(st.unbonding[0].unlock_unix_ms, newer_unlock_ms);
+    }
+
+    // At `31.0d` (after the older tranche's grace expired, 12h before the newer tranche's grace
+    // expires at `31.5d`), the full minimum-bond reserve MUST still be active and locked!
+    let after_older_grace = StakeTime {
+        height: 31 * EPOCH_BLOCKS,
+        timestamp_ms: 31 * DAY_MS,
+        clocked: true,
+    };
+    let keep_after = reserve(
+        &acct,
+        true,
+        true,
+        after_older_grace.timestamp_ms,
+        after_older_grace.height,
+    );
+    assert_eq!(keep_after, MIN_L2_SIGNER_BOND_URTA);
+    assert_eq!(
+        acct.stake
+            .as_mut()
+            .unwrap()
+            .claim(after_older_grace, keep_after)
+            .unwrap_err(),
+        "TKD_HANDOVER_BOND_LOCKED"
+    );
+
+    // Once `31.5d` arrives, the newer tranche's own 1-day grace expires and releases cleanly.
+    let after_newer_grace = StakeTime {
+        height: 31 * EPOCH_BLOCKS + EPOCH_BLOCKS / 2,
+        timestamp_ms: newer_unlock_ms + DAY_MS,
+        clocked: true,
+    };
+    assert_eq!(
+        reserve(
+            &acct,
+            true,
+            true,
+            after_newer_grace.timestamp_ms,
+            after_newer_grace.height
+        ),
+        0
+    );
+    assert_eq!(
+        acct.stake
+            .as_mut()
+            .unwrap()
+            .claim(after_newer_grace, 0)
+            .unwrap(),
+        MIN_L2_SIGNER_BOND_URTA
+    );
+    assert!(acct.stake.as_ref().unwrap().unbonding.is_empty());
+
+    // Clockless (`clocked: false`) height-axis check with equal timestamps:
+    let mut clockless_acct = test_account_template();
+    let mut clockless_stake = AccountStakeState::default();
+    clockless_stake
+        .queue(
+            UnbondSource::L2SignerSelf,
+            5,
+            StakeTime {
+                height: 2 * EPOCH_BLOCKS - 1,
+                timestamp_ms: 0,
+                clocked: false,
+            },
+            None,
+        )
+        .unwrap();
+    clockless_stake
+        .queue(
+            UnbondSource::L2SignerSelf,
+            MIN_L2_SIGNER_BOND_URTA,
+            StakeTime {
+                height: 2 * EPOCH_BLOCKS + EPOCH_BLOCKS / 2,
+                timestamp_ms: 0,
+                clocked: false,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(clockless_stake.unbonding.len(), 2);
+    let newer_h = clockless_stake.unbonding[1].unlock_height;
+    clockless_acct.stake = Some(Box::new(clockless_stake));
+    let h_overlap = StakeTime {
+        height: newer_h + 1,
+        timestamp_ms: 0,
+        clocked: false,
+    };
+    let h_keep = reserve(&clockless_acct, true, false, 0, h_overlap.height);
+    assert_eq!(h_keep, MIN_L2_SIGNER_BOND_URTA);
+    assert_eq!(
+        clockless_acct
+            .stake
+            .as_mut()
+            .unwrap()
+            .claim(h_overlap, h_keep)
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        reserve(
+            &clockless_acct,
+            true,
+            false,
+            0,
+            2 * EPOCH_BLOCKS - 1 + L2_SIGNER_UNBOND_COOLDOWN_BLOCKS + EPOCH_BLOCKS
+        ),
+        MIN_L2_SIGNER_BOND_URTA
+    );
+}
+
+#[test]
 fn l2_slash_with_zero_slashed_amount_still_disables_l2_reward_active() {
     use crate::stake::{AccountStakeState, StakeHeader, StakeTime};
     let culprit = AccountId::from_u128(1 << 40);

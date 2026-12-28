@@ -495,15 +495,26 @@ impl AccountStakeState {
         Ok(())
     }
 
-    /// Previews the claimable amount without mutating tranches.
+    /// Plans a claim without mutating tranches, returning `(claimable_urta, remaining_per_tranche)`.
     /// `total_l2_reserve` is the total L2 cooling stake that must remain locked across all
-    /// `L2SignerSelf` tranches; unmatured L2 tranches satisfy that reserve first.
-    pub(crate) fn preview_claim(&self, now: StakeTime, total_l2_reserve: u64) -> Result<u64, String> {
+    /// `L2SignerSelf` tranches; unmatured L2 tranches satisfy that reserve first, followed by
+    /// matured handover-eligible L2 tranches ordered latest-unlocking first so claiming earlier
+    /// surplus can never shorten future handover backing.
+    fn plan_claim(&self, now: StakeTime, total_l2_reserve: u64) -> Result<(u64, Vec<u64>), String> {
         let mut unmatured_l2 = 0u64;
         let mut any_matured = false;
-        for t in &self.unbonding {
+        let mut next_amounts: Vec<u64> = self.unbonding.iter().map(|t| t.amount_urta).collect();
+        let mut matured_handover_idxs = Vec::new();
+        let mut sum = 0u64;
+        for (idx, t) in self.unbonding.iter().enumerate() {
             if now.ready(t.unlock_height, t.unlock_unix_ms) {
                 any_matured = true;
+                if t.can_back_handover(now) {
+                    matured_handover_idxs.push(idx);
+                } else {
+                    sum = add(sum, t.amount_urta)?;
+                    next_amounts[idx] = 0;
+                }
             } else if t.source == UnbondSource::L2SignerSelf {
                 unmatured_l2 = add(unmatured_l2, t.amount_urta)?;
             }
@@ -511,56 +522,42 @@ impl AccountStakeState {
         if !any_matured {
             return Err("UNBOND_COOLDOWN_ACTIVE: no released tranche".into());
         }
-        let mut rem_reserve = total_l2_reserve.saturating_sub(unmatured_l2);
-        let mut sum = 0u64;
-        for t in &self.unbonding {
-            if now.ready(t.unlock_height, t.unlock_unix_ms) {
-                let keep = if t.can_back_handover(now) {
-                    let k = rem_reserve.min(t.amount_urta);
-                    rem_reserve -= k;
-                    k
-                } else {
-                    0
-                };
-                sum = add(sum, sub(t.amount_urta, keep)?)?;
+        matured_handover_idxs.sort_by(|&a, &b| {
+            let ta = &self.unbonding[a];
+            let tb = &self.unbonding[b];
+            if now.clocked {
+                tb.unlock_unix_ms
+                    .cmp(&ta.unlock_unix_ms)
+                    .then_with(|| tb.unlock_height.cmp(&ta.unlock_height))
+            } else {
+                tb.unlock_height
+                    .cmp(&ta.unlock_height)
+                    .then_with(|| tb.unlock_unix_ms.cmp(&ta.unlock_unix_ms))
             }
+        });
+        let mut rem_reserve = total_l2_reserve.saturating_sub(unmatured_l2);
+        for idx in matured_handover_idxs {
+            let amt = self.unbonding[idx].amount_urta;
+            let keep = rem_reserve.min(amt);
+            rem_reserve -= keep;
+            sum = add(sum, sub(amt, keep)?)?;
+            next_amounts[idx] = keep;
         }
         if sum == 0 {
             return Err("TKD_HANDOVER_BOND_LOCKED".into());
         }
-        Ok(sum)
+        Ok((sum, next_amounts))
+    }
+
+    /// Previews the claimable amount without mutating tranches.
+    pub(crate) fn preview_claim(&self, now: StakeTime, total_l2_reserve: u64) -> Result<u64, String> {
+        self.plan_claim(now, total_l2_reserve).map(|(sum, _)| sum)
     }
 
     pub(crate) fn claim(&mut self, now: StakeTime, total_l2_reserve: u64) -> Result<u64, String> {
-        let mut unmatured_l2 = 0u64;
-        let mut any_matured = false;
-        for t in &self.unbonding {
-            if now.ready(t.unlock_height, t.unlock_unix_ms) {
-                any_matured = true;
-            } else if t.source == UnbondSource::L2SignerSelf {
-                unmatured_l2 = add(unmatured_l2, t.amount_urta)?;
-            }
-        }
-        if !any_matured {
-            return Err("UNBOND_COOLDOWN_ACTIVE: no released tranche".into());
-        }
-        let mut rem_reserve = total_l2_reserve.saturating_sub(unmatured_l2);
-        let mut sum = 0u64;
-        for t in &mut self.unbonding {
-            if now.ready(t.unlock_height, t.unlock_unix_ms) {
-                let keep = if t.can_back_handover(now) {
-                    let k = rem_reserve.min(t.amount_urta);
-                    rem_reserve -= k;
-                    k
-                } else {
-                    0
-                };
-                sum = add(sum, sub(t.amount_urta, keep)?)?;
-                t.amount_urta = keep;
-            }
-        }
-        if sum == 0 {
-            return Err("TKD_HANDOVER_BOND_LOCKED".into());
+        let (sum, next_amounts) = self.plan_claim(now, total_l2_reserve)?;
+        for (t, keep) in self.unbonding.iter_mut().zip(next_amounts) {
+            t.amount_urta = keep;
         }
         self.unbonding.retain(|t| t.amount_urta != 0);
         Ok(sum)
