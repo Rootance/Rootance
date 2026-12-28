@@ -1796,9 +1796,45 @@ impl Chain {
 
         let new_purpose = rec.purpose;
         let sunset = rec.activated_height.saturating_add(43_200 * 365 * 3); // ~3y extract-only grace
+        let prefix_bucket_range = |p: Purpose| -> Option<std::ops::Range<usize>> {
+            match p {
+                Purpose::Identity => {
+                    Some(0..(1usize << crate::pq_tkd::lifecycle::MAX_TKD_SHARD_PREFIX_BITS))
+                }
+                Purpose::IdentitySharded {
+                    shard_prefix_bits,
+                    shard_id,
+                } => {
+                    let shift =
+                        (crate::pq_tkd::lifecycle::MAX_TKD_SHARD_PREFIX_BITS - shard_prefix_bits)
+                            as usize;
+                    let start = (shard_id as usize) << shift;
+                    let end = ((shard_id as usize) + 1) << shift;
+                    Some(start..end)
+                }
+                _ => None,
+            }
+        };
+        let is_strictly_finer_than = |candidate: Purpose, parent: Purpose| -> bool {
+            match (parent, candidate) {
+                (Purpose::Identity, Purpose::IdentitySharded { .. }) => true,
+                (
+                    Purpose::IdentitySharded {
+                        shard_prefix_bits: ob,
+                        ..
+                    },
+                    Purpose::IdentitySharded {
+                        shard_prefix_bits: nb,
+                        ..
+                    },
+                ) => nb > ob,
+                _ => false,
+            }
+        };
         for (old_id, old_purpose) in prior_overlapping_identities {
-            // Same-depth shard / global rotation transitions immediately; a finer split transitions
-            // the coarser parent shard once every sub-shard under `old_purpose` is covered!
+            // Same-depth shard / global rotation transitions immediately; any symmetric,
+            // asymmetric, or multi-depth finer split transitions `old_purpose` once every one of
+            // its 8-bit prefix buckets (`0..256`) is covered by strictly finer active shards.
             let fully_covered = match (old_purpose, new_purpose) {
                 (Purpose::Identity, Purpose::Identity) => true,
                 (
@@ -1811,47 +1847,30 @@ impl Chain {
                         shard_id: ns,
                     },
                 ) if ob == nb && os == ns => true,
-                (
-                    Purpose::Identity,
-                    Purpose::IdentitySharded {
-                        shard_prefix_bits: nb,
-                        shard_id: ns,
-                    },
-                ) => (0..(1u16 << nb)).all(|sub| {
-                    sub == ns
-                        || self.tkd_masters.values().any(|m| {
-                            m.status == MasterLifecycleStatus::Active
-                                && m.purpose
-                                    == (Purpose::IdentitySharded {
-                                        shard_prefix_bits: nb,
-                                        shard_id: sub,
-                                    })
-                        })
-                }),
-                (
-                    Purpose::IdentitySharded {
-                        shard_prefix_bits: ob,
-                        shard_id: os,
-                    },
-                    Purpose::IdentitySharded {
-                        shard_prefix_bits: nb,
-                        shard_id: ns,
-                    },
-                ) if nb > ob => {
-                    let shift = nb - ob;
-                    let start = os << shift;
-                    let end = (os + 1) << shift;
-                    (start..end).all(|sub| {
-                        sub == ns
-                            || self.tkd_masters.values().any(|m| {
-                                m.status == MasterLifecycleStatus::Active
-                                    && m.purpose
-                                        == (Purpose::IdentitySharded {
-                                            shard_prefix_bits: nb,
-                                            shard_id: sub,
-                                        })
-                            })
-                    })
+                _ if is_strictly_finer_than(new_purpose, old_purpose) => {
+                    if let Some(old_range) = prefix_bucket_range(old_purpose) {
+                        let mut covered =
+                            [false; 1usize << crate::pq_tkd::lifecycle::MAX_TKD_SHARD_PREFIX_BITS];
+                        if let Some(nr) = prefix_bucket_range(new_purpose) {
+                            for slot in &mut covered[nr] {
+                                *slot = true;
+                            }
+                        }
+                        for m in self.tkd_masters.values() {
+                            if m.status == MasterLifecycleStatus::Active
+                                && is_strictly_finer_than(m.purpose, old_purpose)
+                            {
+                                if let Some(mr) = prefix_bucket_range(m.purpose) {
+                                    for slot in &mut covered[mr] {
+                                        *slot = true;
+                                    }
+                                }
+                            }
+                        }
+                        old_range.into_iter().all(|b| covered[b])
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             };

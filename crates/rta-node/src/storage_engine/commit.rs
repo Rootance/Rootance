@@ -601,6 +601,38 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         };
 
+        let mut paged_app_rows_delta = 0i64;
+        let mut paged_stake_rows_delta = 0i64;
+        if self.paged_core_index.is_some()
+            && (!delta.app_rows.is_empty() || !delta.stake_rows.is_empty())
+        {
+            let db_ref = self.try_db_ref()?;
+            for (&k, opt) in &delta.app_rows {
+                let existed = db_ref
+                    .get(&FixedBytes::new(k))
+                    .await
+                    .map_err(|e| format!("StateDb pre-commit app cardinality get failed: {e}"))?
+                    .is_some();
+                if !existed && opt.is_some() {
+                    paged_app_rows_delta += 1;
+                } else if existed && opt.is_none() {
+                    paged_app_rows_delta -= 1;
+                }
+            }
+            for (&sk, opt) in &delta.stake_rows {
+                let existed = db_ref
+                    .get(&FixedBytes::new(sk.state_key()))
+                    .await
+                    .map_err(|e| format!("StateDb pre-commit stake cardinality get failed: {e}"))?
+                    .is_some();
+                if !existed && opt.is_some() {
+                    paged_stake_rows_delta += 1;
+                } else if existed && opt.is_none() {
+                    paged_stake_rows_delta -= 1;
+                }
+            }
+        }
+
         let db = self.take_db()?;
         let db = match db.apply_batch(qmdb_batch).await {
             Ok(d) => d,
@@ -679,8 +711,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             cbor2::to_canonical_vec(&anchor).map_err(|e| format!("encode CommitAnchor: {e}"))?;
         let mut compacted_paged_pos: Option<u64> = None;
         if let Some(mut idx) = self.paged_core_index.take() {
-            let delta_entry =
-                match Self::update_paged_core_index(&mut idx, height, state_root_arr, delta) {
+            let delta_entry = match Self::update_paged_core_index(
+                &mut idx,
+                height,
+                state_root_arr,
+                delta,
+                paged_app_rows_delta,
+                paged_stake_rows_delta,
+            ) {
                     Ok(d) => d,
                     Err(e) => {
                         self.paged_core_index = Some(idx);

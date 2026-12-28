@@ -1988,7 +1988,6 @@ pub const DEFAULT_COLD_AUTH_SEED_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 struct ColdAuthCache {
-    height: u64,
     rows: paged_cache::BoundedRowCache<AccountId, Option<Arc<PasskeyAccountState>>>,
 }
 
@@ -2044,7 +2043,6 @@ impl ChainAuthSnapshot {
                 }
             }
             Some(Arc::new(std::sync::RwLock::new(ColdAuthCache {
-                height: chain.height,
                 rows: seeded,
             })))
         } else {
@@ -2133,19 +2131,11 @@ impl ChainAuthSnapshot {
                 None => { next.remove_mut(id); }
             }
         }
-        if let Some(mut cold) = self
-            .cold_seeded_accounts
-            .as_ref()
-            .and_then(|c| c.write().ok())
-        {
-            if cold.height != self.height {
-                cold.rows.clear();
-            }
-            for id in delta.accounts.keys() {
-                cold.rows.remove(id);
-            }
-            cold.height = delta.global_economics.height;
-        }
+        let cold_seeded_accounts = self.is_paged.then(|| {
+            Arc::new(std::sync::RwLock::new(ColdAuthCache {
+                rows: paged_cache::BoundedRowCache::new(DEFAULT_COLD_AUTH_SEED_CACHE_BYTES),
+            }))
+        });
         let mut live_certs = self.live_certs.clone();
         for (smt_key, st) in &delta.cert_states {
             if st.record.status == crate::mtc_plants::CertLifecycleStatus::Active {
@@ -2194,7 +2184,7 @@ impl ChainAuthSnapshot {
             is_paged: self.is_paged,
             accounts: next,
             hot_paged_order,
-            cold_seeded_accounts: self.cold_seeded_accounts.clone(),
+            cold_seeded_accounts,
             dacme_attestor_pks: match &delta.governed_dacme {
                 Some(Some(d)) => Arc::new(crate::qvsp::dacme_map(d)),
                 _ => Arc::clone(&self.dacme_attestor_pks),
@@ -2214,9 +2204,6 @@ impl ChainAuthSnapshot {
         }
         let cold = self.cold_seeded_accounts.as_ref()?;
         let guard = cold.read().ok()?;
-        if guard.height != self.height {
-            return None;
-        }
         guard.rows.peek(id).and_then(|opt| opt.as_ref().cloned())
     }
 
@@ -2252,7 +2239,7 @@ impl ChainAuthSnapshot {
         let Some(cache) = &self.cold_seeded_accounts else {
             return Vec::new();
         };
-        let cold = cache.read().ok().filter(|c| c.height == self.height);
+        let cold = cache.read().ok();
         let mut needed = BTreeSet::new();
         let mut visit = |id| {
             if !self.accounts.contains_key(&id)
@@ -2280,7 +2267,8 @@ impl ChainAuthSnapshot {
         needed.into_iter().collect()
     }
 
-    /// Inserts cold accounts fetched from QMDB into the bounded admission seed cache (`64 MiB`).
+    /// Inserts cold accounts fetched from QMDB at `self.height` into this snapshot's own
+    /// bounded admission seed cache (`64 MiB`).
     pub fn seed_cold_accounts(&self, fetched: &[(AccountId, Option<PasskeyAccountState>)]) -> bool {
         let Some(ref cold) = self.cold_seeded_accounts else {
             return false;
@@ -2288,10 +2276,6 @@ impl ChainAuthSnapshot {
         let Ok(mut guard) = cold.write() else {
             return false;
         };
-        // A reader may finish its disk fetch after finalization invalidated these rows.
-        if guard.height != self.height {
-            return false;
-        }
         for (id, opt) in fetched {
             if self.accounts.contains_key(id) || guard.rows.peek(id).is_some() {
                 continue;

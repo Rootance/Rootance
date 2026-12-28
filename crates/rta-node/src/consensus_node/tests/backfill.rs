@@ -789,3 +789,135 @@ fn landmark_anchored_rejects_non_boundary_quorum_certs_and_unsettled_stripped_be
         assert_eq!(victim.canonical_chain.height, 30);
     });
 }
+
+#[test]
+fn committer_auth_accounts_at_serves_read_queue_and_preempting_commits() {
+    let runner = deterministic::Runner::seeded(0x51AB_0099);
+    runner.start(|context| async move {
+        let (mut template, schemes) = four_validator_setup(0x74);
+        let cold_sk = MlDsa65PrivateKey::from_seed_bytes([0xE7; 32]);
+        let cold_pk = *cold_sk.raw_pk_bytes();
+        let cold_kp =
+            fips204::ml_dsa_65::PrivateKey::try_from_bytes(*cold_sk.raw_sk_bytes()).unwrap();
+        let cold_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &cold_pk, 0);
+        let cold_cred = PasskeyCredential {
+            webauthn_rp_id_sha256: None,
+            cred_id: "cold-1".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: ByteBuf::from(cold_pk.to_vec()),
+        };
+
+        // Seed `cold_acct` at genesis (`tx_nonce == 0`, `10` Gas, `0` bond -> non-resident paged account).
+        let mut gen_chain = template
+            .instantiate_chain(&template.genesis_snapshot)
+            .unwrap();
+        gen_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: cold_acct,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 0,
+                credential: cold_cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+        gen_chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: cold_acct,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 0,
+                add_gas: 10,
+            })
+            .unwrap();
+        template.set_genesis_state_from_chain(&mut gen_chain);
+
+        let (mut src_state, mut src_store) =
+            open_node(context.child("src"), "auth-at-src", &template, schemes[0].clone()).await;
+
+        // Block 1: `cold_acct` spends 1 Gas (`tx_nonce: 0 -> 1`).
+        let spend_tx1 = sign_passkey_tx(
+            cold_acct,
+            "cold-1",
+            1,
+            SystemPrimitivePayload::AnchorTimestampDigest {
+                digest: ByteArray::new([0xA1; 32]),
+            },
+            Some(&cold_kp),
+            None,
+        );
+        assert!(src_state.submit_tx(spend_tx1));
+        let (mut entry1, delta1) =
+            finalize_next(&mut src_state, &mut src_store, &schemes, 0, 1).await;
+        assert_eq!(entry1.ledger_block.txs.len(), 1);
+        src_store.commit_entry(&mut entry1, &delta1).await.unwrap();
+
+        // Block 2: `cold_acct` spends 1 Gas (`tx_nonce: 1 -> 2`).
+        let spend_tx2 = sign_passkey_tx(
+            cold_acct,
+            "cold-1",
+            2,
+            SystemPrimitivePayload::AnchorTimestampDigest {
+                digest: ByteArray::new([0xA2; 32]),
+            },
+            Some(&cold_kp),
+            None,
+        );
+        assert!(src_state.submit_tx(spend_tx2));
+        let (entry2, delta2) =
+            finalize_next(&mut src_state, &mut src_store, &schemes, 0, 2).await;
+        assert_eq!(entry2.ledger_block.txs.len(), 1);
+
+        // Spawn a real `spawn_qmdb_committer` on a separate store and exercise `AuthAccountsAt`
+        // both at exact tip height and when preempted in `priority_queue` by `Commit(#2)`!
+        let (rx_state, rx_store) =
+            open_node(context.child("rx"), "auth-at-rx", &template, schemes[1].clone()).await;
+        let rx_state = Arc::new(Mutex::new(rx_state));
+        let (arch_tx, arch_rx) = futures::channel::mpsc::unbounded();
+        spawn_qmdb_committer(context.child("rx_committer"), rx_store, rx_state, arch_rx);
+
+        arch_tx
+            .unbounded_send(ArchiveRequest::Commit(
+                Box::new(entry1.clone()),
+                Box::new(delta1.clone()),
+            ))
+            .unwrap();
+        let missing_acct = AccountId::from_u128(1u128 << 109);
+        let rows_h1 = query_archive(Some(&arch_tx), |reply| {
+            ArchiveRequest::AuthAccountsAt(1, vec![cold_acct, missing_acct], reply)
+        })
+        .await
+        .expect("AuthAccountsAt at exact height 1 must succeed in read_queue");
+        assert_eq!(rows_h1[0].0, cold_acct);
+        assert_eq!(rows_h1[0].1.as_ref().unwrap().tx_nonce, 1);
+        assert_eq!(rows_h1[1], (missing_acct, None));
+
+        // Enqueue `AuthAccountsAt(1)` and `Commit(#2)` back-to-back in one synchronous burst:
+        // `committer` drains both via `try_recv()`, runs `Commit(#2)` in `priority_queue` first,
+        // and MUST still answer `AuthAccountsAt(1)` with `cold_acct`'s exact pre-commit height-1
+        // state (`tx_nonce == 1`) instead of `None`!
+        let (preempt_tx, preempt_rx) = oneshot::channel();
+        arch_tx
+            .unbounded_send(ArchiveRequest::AuthAccountsAt(
+                1,
+                vec![cold_acct],
+                preempt_tx,
+            ))
+            .unwrap();
+        arch_tx
+            .unbounded_send(ArchiveRequest::Commit(Box::new(entry2), Box::new(delta2)))
+            .unwrap();
+        let preempted_rows = preempt_rx
+            .await
+            .unwrap()
+            .expect("preempted AuthAccountsAt(1) must resolve from pre-commit undo window");
+        assert_eq!(preempted_rows[0].1.as_ref().unwrap().tx_nonce, 1);
+
+        let rows_h2 = query_archive(Some(&arch_tx), |reply| {
+            ArchiveRequest::AuthAccountsAt(2, vec![cold_acct], reply)
+        })
+        .await
+        .expect("AuthAccountsAt at height 2 must return updated account");
+        assert_eq!(rows_h2[0].1.as_ref().unwrap().tx_nonce, 2);
+    });
+}

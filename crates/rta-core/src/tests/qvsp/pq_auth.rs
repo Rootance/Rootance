@@ -1934,3 +1934,265 @@ fn rfc005_wave_s4_parallel_sample_g_perturbation_pool_and_wan_shard_affinity() {
         .unwrap();
     assert_eq!(q_fallback, vec![2, 3, 4]);
 }
+
+#[test]
+fn rfc005_asymmetric_and_interleaved_tkd_shard_split_transitions_covered_parents() {
+    use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
+    use crate::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose, IDENTITY_CAP};
+    use crate::pq_tkd::{protocol::epoch_pair_commitment, run_pq_tkd_dkg_with_rho};
+    use crate::shamir::setup_pairwise_prf_network;
+    use crate::state_delta::TkdMasterRecord;
+    use crate::system_ops::SystemOp;
+    use fips204::ml_dsa_65;
+    use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+    use rand::RngExt;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+    use std::collections::BTreeMap;
+
+    let (mut c, _) = boot_headless_test_chain();
+    c.pending_system_ops.clear();
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x55AA_7788);
+    let mpk_cbor = cbor2::to_canonical_vec(&c.tkd_mpk).unwrap();
+    let mut l2_sks = BTreeMap::new();
+    let mut members = BTreeMap::new();
+    let mut share_commitments = BTreeMap::new();
+    for nid in [1u32, 2, 3, 4] {
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed);
+        let (auth_pk, auth_sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+        let pk_bytes = auth_pk.into_bytes();
+        let acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+        c.apply_system_op(SystemOp::RegisterAccount {
+            account: acct,
+            add_bond_uqtn: 5_000 * MICRO_QTN,
+            add_liquid_uqtn: 0,
+            credential: PasskeyCredential {
+                webauthn_rp_id_sha256: None,
+                cred_id: format!("l2-asym-{nid}"),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
+            },
+            derivation_nonce: 0,
+            pq_lock: true,
+        })
+        .unwrap();
+        c.accounts.get_mut(&acct).unwrap().is_l2_signer = true;
+        let ek =
+            rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([nid as u8; 32], [nid as u8; 32]).0;
+        c.l2_signers.insert(
+            acct,
+            L2SignerRegistration {
+                account: acct,
+                auth_pk: ByteArray::new(pk_bytes),
+                kem_ek: ByteBuf::from(ek.to_vec()),
+                endpoint_hint: format!("127.0.0.1:{}", 19200 + nid),
+                registered_height: 0,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+        members.insert(nid, acct);
+        share_commitments.insert(nid, ByteArray::new([nid as u8; 32]));
+        l2_sks.insert(nid, auth_sk);
+    }
+    c.bootstrap_committee_epoch(CommitteeEpochState {
+        key_slot: ThresholdKeySlot::Tkd,
+        epoch: 1,
+        threshold: 3,
+        public_key_bytes: ByteBuf::from(mpk_cbor),
+        members,
+        share_commitments,
+        pending_reshare: None,
+        transport_keys: BTreeMap::new(),
+        pair_versions: BTreeMap::new(),
+        pairwise_seed_commitments: BTreeMap::new(),
+        active_signing_disputes: BTreeMap::new(),
+    })
+    .unwrap();
+    c.pending_system_ops.clear();
+
+    let rho = *c.tkd_mpk.rho_a;
+    let prf = setup_pairwise_prf_network(4, &mut rng);
+    let mut register_master =
+        |c: &mut Chain, generation: u64, purpose: Purpose, tag: u8| -> [u8; 32] {
+            let (mpk, shares) =
+                run_pq_tkd_dkg_with_rho(1, 3, &[1, 2, 3, 4], 32, &prf, rho, &mut rng).unwrap();
+            let kid = mpk.master_key_id().unwrap();
+            let anchors: BTreeMap<u32, ByteArray<32>> = shares
+                .iter()
+                .map(|(&nid, sh)| {
+                    (
+                        nid,
+                        ByteArray::new(sh.public_anchor.anchor_commitment(1, nid).unwrap()),
+                    )
+                })
+                .collect();
+            let pair_roots: BTreeMap<_, _> = [(1, 2), (1, 3), (2, 3), (1, 4), (2, 4), (3, 4)]
+                .into_iter()
+                .map(|(i, j)| {
+                    (
+                        (i, j),
+                        epoch_pair_commitment(
+                            &c.chain_id,
+                            &kid,
+                            1,
+                            (i, j),
+                            1,
+                            prf[&i].peer_seed(j).unwrap(),
+                        )
+                        .unwrap()
+                        .into(),
+                    )
+                })
+                .collect();
+            let rec = TkdMasterRecord {
+                master_key_id: ByteArray::new(kid),
+                generation,
+                purpose,
+                status: MasterLifecycleStatus::Active,
+                mpk,
+                budget: MasterBudget::prepare(kid.into(), purpose).unwrap(),
+                activated_epoch: 1,
+                activated_height: c.height + 1,
+                anchor_commitments: anchors,
+                epoch_slots_used: BTreeMap::new(),
+                epoch_pool_capacity: [(1, 32)].into(),
+                pair_commitments: pair_roots,
+                prior_anchor_generations: BTreeMap::new(),
+                retired_effective_height: None,
+                authority: None,
+                plan_id: ByteArray::new([tag; 32]),
+            };
+            let digest = Chain::tkd_master_readiness_digest(&c.chain_id, &rec).unwrap();
+            let sigs: BTreeMap<u32, ByteBuf> = l2_sks
+                .iter()
+                .map(|(&nid, sk)| {
+                    (
+                        nid,
+                        ByteBuf::from(
+                            sk.try_sign(&digest, b"QTN-TKD-MASTER-READY-SIG-V1")
+                                .unwrap()
+                                .to_vec(),
+                        ),
+                    )
+                })
+                .collect();
+            let op = SystemOp::RegisterTkdMaster {
+                master_record: rec,
+                readiness_signatures: sigs,
+            };
+            c.capture_beacon_op_preflight(&op)
+                .unwrap()
+                .verify(&op)
+                .unwrap();
+            c.apply_system_op(op).unwrap();
+            c.pending_system_ops.clear();
+            kid
+        };
+
+    // 1. Register global `Purpose::Identity` (gen 1) and drive its budget to the switch threshold:
+    let k_global = register_master(&mut c, 1, Purpose::Identity, 1);
+    {
+        let m = c.tkd_masters.get_mut(&k_global).unwrap();
+        m.budget.used_new = IDENTITY_CAP;
+        m.budget.used = IDENTITY_CAP;
+    }
+
+    // 2. Register left half `(1, 0)` (gen 2): global `Identity` still covers `[128..256)` -> stays Active!
+    let k_1_0 = register_master(
+        &mut c,
+        2,
+        Purpose::IdentitySharded {
+            shard_prefix_bits: 1,
+            shard_id: 0,
+        },
+        2,
+    );
+    assert_eq!(c.tkd_masters[&k_global].status, MasterLifecycleStatus::Active);
+    assert_eq!(c.active_tkd_shard_count(), 1);
+
+    // 3. Before the right half is registered, `(1, 0)` hits its switch threshold and splits into
+    //    `(2, 0)` and `(2, 1)` (gen 3):
+    {
+        let m = c.tkd_masters.get_mut(&k_1_0).unwrap();
+        m.budget.used_new = IDENTITY_CAP;
+        m.budget.used = IDENTITY_CAP;
+    }
+    let _k_2_0 = register_master(
+        &mut c,
+        3,
+        Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: 0,
+        },
+        3,
+    );
+    assert_eq!(c.tkd_masters[&k_1_0].status, MasterLifecycleStatus::Active);
+    let _k_2_1 = register_master(
+        &mut c,
+        3,
+        Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: 1,
+        },
+        4,
+    );
+    // `(1, 0)` is now 100% covered by `(2, 0) + (2, 1)` and transitions to `ExtractOnly`, while
+    // global `Identity` still serves `[128..256)` (`Active`)!
+    assert!(matches!(
+        c.tkd_masters[&k_1_0].status,
+        MasterLifecycleStatus::ExtractOnly { .. }
+    ));
+    assert!(
+        !c.tkd_directory
+            .as_ref()
+            .unwrap()
+            .active_sharded_identity_keys
+            .contains_key(&(1, 0))
+    );
+    assert_eq!(c.tkd_masters[&k_global].status, MasterLifecycleStatus::Active);
+    assert_eq!(c.active_tkd_shard_count(), 2);
+
+    // 4. Cover the right half `[128..256)` asymmetrically via `(2, 2)` (`[128..192)`),
+    //    `(3, 6)` (`[192..224)`), and `(3, 7)` (`[224..256)`):
+    let _k_2_2 = register_master(
+        &mut c,
+        3,
+        Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: 2,
+        },
+        5,
+    );
+    let _k_3_6 = register_master(
+        &mut c,
+        4,
+        Purpose::IdentitySharded {
+            shard_prefix_bits: 3,
+            shard_id: 6,
+        },
+        6,
+    );
+    assert_eq!(c.tkd_masters[&k_global].status, MasterLifecycleStatus::Active);
+    let _k_3_7 = register_master(
+        &mut c,
+        4,
+        Purpose::IdentitySharded {
+            shard_prefix_bits: 3,
+            shard_id: 7,
+        },
+        7,
+    );
+    // All 256 8-bit prefix buckets are now covered across depths {2, 3}; `k_global` transitions
+    // cleanly to `ExtractOnly` with zero stale active parent shards!
+    assert!(matches!(
+        c.tkd_masters[&k_global].status,
+        MasterLifecycleStatus::ExtractOnly { .. }
+    ));
+    let dir = c.tkd_directory.as_ref().unwrap();
+    assert_eq!(dir.active_identity_key, None);
+    assert_eq!(dir.planned_identity_generation, None);
+    assert_eq!(c.active_tkd_shard_count(), 5);
+}

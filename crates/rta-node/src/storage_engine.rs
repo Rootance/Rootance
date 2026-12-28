@@ -200,6 +200,12 @@ struct PagedIndexDeltaEntry {
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     paged_accounts_delta: i64,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    app_rows_delta: i64,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    stake_rows_delta: i64,
 }
 
 #[inline]

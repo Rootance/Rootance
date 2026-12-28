@@ -1198,6 +1198,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         height: u64,
         state_root_arr: [u8; 32],
         delta: &StateDelta,
+        app_rows_delta: i64,
+        stake_rows_delta: i64,
     ) -> Result<PagedIndexDeltaEntry, String> {
         use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::StakeKey;
@@ -1213,6 +1215,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let mut entry = PagedIndexDeltaEntry {
             height,
             state_root: ByteArray::new(state_root_arr),
+            app_rows_delta,
+            stake_rows_delta,
             ..Default::default()
         };
         for (k, opt_v) in delta.to_kv_writes()? {
@@ -1289,6 +1293,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 }
             }
         }
+        if app_rows_delta >= 0 {
+            idx.total_app_rows = idx.total_app_rows.saturating_add(app_rows_delta as u64);
+        } else {
+            idx.total_app_rows = idx.total_app_rows.saturating_sub(app_rows_delta.unsigned_abs());
+        }
+        if stake_rows_delta >= 0 {
+            idx.total_stake_rows = idx.total_stake_rows.saturating_add(stake_rows_delta as u64);
+        } else {
+            idx.total_stake_rows = idx
+                .total_stake_rows
+                .saturating_sub(stake_rows_delta.unsigned_abs());
+        }
         idx.height = height;
         idx.state_root = ByteArray::new(state_root_arr);
         Ok(entry)
@@ -1322,8 +1338,68 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 .total_paged_accounts
                 .saturating_sub(d.paged_accounts_delta.unsigned_abs());
         }
+        if d.app_rows_delta >= 0 {
+            idx.total_app_rows = idx.total_app_rows.saturating_add(d.app_rows_delta as u64);
+        } else {
+            idx.total_app_rows = idx
+                .total_app_rows
+                .saturating_sub(d.app_rows_delta.unsigned_abs());
+        }
+        if d.stake_rows_delta >= 0 {
+            idx.total_stake_rows = idx
+                .total_stake_rows
+                .saturating_add(d.stake_rows_delta as u64);
+        } else {
+            idx.total_stake_rows = idx
+                .total_stake_rows
+                .saturating_sub(d.stake_rows_delta.unsigned_abs());
+        }
         idx.height = d.height;
         idx.state_root = d.state_root;
+    }
+
+    fn build_paged_core_index_from_full_chain(
+        chain: &Chain,
+        height: u64,
+        state_root: ByteArray<32>,
+    ) -> Result<PersistedPagedCoreIndex, String> {
+        use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
+        use rta_core::stake::StakeKey;
+        let mut built_idx = PersistedPagedCoreIndex {
+            height,
+            state_root,
+            ..Default::default()
+        };
+        for (key_arr, v) in chain.build_standalone_v8_kv_map()? {
+            match decode_state_db_entry(&key_arr, &v)? {
+                DecodedStateEntry::App(val) => {
+                    let ak = val.key()?;
+                    built_idx.total_app_rows += 1;
+                    if matches!(&val, AppValue::Record(r)
+                        if r.record.module_role == Some(ModuleRole::Proposals)
+                            && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()))
+                    {
+                        built_idx.active_sealed_proposal_keys.insert(ByteArray::new(ak));
+                    }
+                }
+                DecodedStateEntry::Stake(row) => {
+                    let sk = row.key();
+                    built_idx.total_stake_rows += 1;
+                    if let StakeKey::Checkpoint(w, obj) = sk {
+                        built_idx.checkpoint_keys.insert((w.instance, w.proposal, obj));
+                    }
+                }
+                DecodedStateEntry::Account(acct)
+                    if !rta_core::chain_kernel::is_resident_core_account(&acct) =>
+                {
+                    built_idx.total_paged_accounts += 1;
+                }
+                _ => {
+                    built_idx.core_keys.insert(ByteArray::new(key_arr));
+                }
+            }
+        }
+        Ok(built_idx)
     }
 
     /// Restores validator state in QMDB-backed paged mode (`cache_budget_bytes > 0`) while
@@ -1484,9 +1560,36 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if static_anchor
             .g0_cutover
             .as_ref()
-            .is_some_and(|cutover| anchor.height.checked_add(1) == Some(cutover.height))
+            .is_some_and(|cutover| anchor.height < cutover.height)
         {
             let restored = self.restore_with_plan(chain, plan).await?;
+            let built_idx = Self::build_paged_core_index_from_full_chain(
+                chain,
+                anchor.height,
+                anchor.state_root,
+            )?;
+            let frame = PagedIndexJournalFrame::Snapshot {
+                snapshot: built_idx.clone(),
+            };
+            let frame_bytes = cbor2::to_canonical_vec(&frame)
+                .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
+            let journal = self.take_paged_index_journal()?;
+            let (journal, snap_pos) = journal.append(&frame_bytes).await.map_err(|e| {
+                self.poisoned = true;
+                format!("PagedIndex pre-G0 snapshot append failed: {e}")
+            })?;
+            let (journal, _) = journal.prune(snap_pos).await.map_err(|e| {
+                self.poisoned = true;
+                format!("PagedIndex pre-G0 snapshot prune failed: {e}")
+            })?;
+            self.paged_index_journal = Some(journal);
+            self.paged_index_dirty = true;
+            let mut meta = self.take_head_meta()?;
+            meta.put(meta_paged_index_key(), snap_pos.to_be_bytes().to_vec());
+            self.head_meta = Some(meta);
+            self.head_dirty = true;
+            self.flush_head().await?;
+            self.paged_core_index = Some(built_idx);
             chain.enable_paged_row_cache(cache_budget_bytes, strict_audit, panic_on_miss);
             return Ok((restored, false));
         }

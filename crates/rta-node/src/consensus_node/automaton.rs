@@ -281,12 +281,9 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
         true
     }
 
-    pub(super) fn push_commits(&self, committed: Vec<(FinalizedSimplexEntry, StateDelta)>) {
-        if let Some(ref tx) = self.archive {
-            for (entry, delta) in committed {
-                let _ = tx.unbounded_send(ArchiveRequest::Commit(Box::new(entry), Box::new(delta)));
-            }
-        }
+    pub(super) fn push_commits(&self, _committed: Vec<(FinalizedSimplexEntry, StateDelta)>) {
+        // `ConsensusState::try_commit_finalization_inner` already enqueued `ArchiveRequest::Commit`
+        // onto `self.archive_sender` strictly before publishing the new `auth_snapshot` height.
     }
 
     pub(super) fn push_landmarks(&self, landmarks: Vec<L1LandmarkRecord>) {

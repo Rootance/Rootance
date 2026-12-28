@@ -789,7 +789,6 @@ impl ConsensusState {
             let next_auth = self
                 .current_auth_snapshot()
                 .updated_with_delta(&cached.state_delta);
-            *self.auth_snapshot.write().unwrap() = Arc::new(next_auth);
             let entry = FinalizedSimplexEntry {
                 epoch: if d == digest {
                     epoch
@@ -809,10 +808,21 @@ impl ConsensusState {
                 certificate: certificate.clone(),
                 encoded_certificate: encoded_cert.clone(),
             };
+            let delta_clone = cached.state_delta.clone();
+            // Enqueue `ArchiveRequest::Commit` strictly BEFORE publishing the new `auth_snapshot`
+            // height so any lock-free RPC / micro-batch reader observing `height == H + 1` sends
+            // `AuthAccountsAt(H + 1)` after `Commit(H + 1)` in FIFO channel order.
+            if let Some(ref tx) = self.archive_sender {
+                let _ = tx.unbounded_send(ArchiveRequest::Commit(
+                    Box::new(entry.clone()),
+                    Box::new(delta_clone.clone()),
+                ));
+            }
+            *self.auth_snapshot.write().unwrap() = Arc::new(next_auth);
             self.finalized_digests.insert(d);
             self.finalized_log.push(entry.clone());
             self.finalized_total += 1;
-            committed.push((entry, cached.state_delta.clone()));
+            committed.push((entry, delta_clone));
         }
 
         if let Some((last_entry, _)) = committed.last() {

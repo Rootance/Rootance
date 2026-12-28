@@ -1910,7 +1910,17 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
         assert_eq!(paged_out2.accepted_txs.len(), 2);
         let ref_out2 = ref_chain
             .prepare_simplex_block_filtered_with_randao(
-                proposer, 2, 4_000, 2, [0x22; 32], None, vec![], vec![], vec![], b2_txs, false,
+                proposer,
+                2,
+                4_000,
+                2,
+                [0x22; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                b2_txs.clone(),
+                false,
             )
             .unwrap();
         assert_eq!(
@@ -1926,8 +1936,12 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
             .seal_standalone(&paged_chain.chain_id, Some(comm2))
             .unwrap();
         let newer = auth_snap.updated_with_delta(&delta2);
+        for tx in &b2_txs {
+            auth_snap.verify_mempool_tx_admission(tx).unwrap();
+        }
         let late = users[40].0;
-        assert!(!auth_snap.seed_cold_accounts(&[(late, Some(ref_chain.accounts[&late].clone()))]));
+        assert!(auth_snap.seed_cold_accounts(&[(late, Some(ref_chain.accounts[&late].clone()))]));
+        assert!(auth_snap.get_account_arc(&late).is_some());
         assert!(newer.get_account_arc(&late).is_none());
         let sd2 = [0x23; 32];
         store

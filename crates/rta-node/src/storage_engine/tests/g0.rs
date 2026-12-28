@@ -696,5 +696,284 @@ fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h
             2
         );
         store.check_genesis(&genesis, &original).unwrap();
+
+        // 1. After an abrupt crash (`drop(store)` without `flush_head` at non-multiple-of-16 height 2),
+        //    `restore_validator_state_paged` safely rebuilds and flushes `PersistedPagedCoreIndex`.
+        let mut restored_paged = Box::new(make_small_chain(40));
+        let (paged_anchor, _) = store
+            .restore_validator_state_paged(
+                &mut restored_paged,
+                genesis,
+                &validators,
+                None,
+                None,
+                2048,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            paged_anchor.unwrap().state_root.as_slice(),
+            &<[u8; 32]>::from(store.state_root())
+        );
+        assert_eq!(restored_paged.resident_non_staker_account_count(), 0);
+        assert_eq!(
+            restored_paged.paged_cache_ref().unwrap().total_paged_accounts,
+            1
+        );
+        assert_eq!(
+            restored_paged.paged_cache_ref().unwrap().total_stake_rows,
+            restored.resident_unpaged_row_counts().1
+        );
     });
+}
+
+#[test]
+fn rfc005_paged_and_stateless_g0_cutover_live_from_genesis_without_restart() {
+    std::thread::Builder::new()
+        .name("g0-paged-stateless".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            use crate::mldsa_scheme::MlDsa65PrivateKey;
+            use crate::stateless_witness::StatelessWitnessValidator;
+            use rta_core::block::StoredCanonicalBlock;
+            deterministic::Runner::seeded(702).start(|context| async move {
+        let mut chain = make_small_chain(41);
+        let mut signers: Vec<_> = (1..=4)
+            .map(|i| MlDsa65PrivateKey::from_seed_bytes([i + 10; 32]))
+            .collect();
+        signers.sort_by_key(|k| *k.raw_pk_bytes());
+        let validators: Vec<_> = signers.iter().map(|k| *k.raw_pk_bytes()).collect();
+        let ordinary_sk = signers[0].clone();
+        let ordinary_pk = *ordinary_sk.raw_pk_bytes();
+        let ordinary = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &ordinary_pk, 1);
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: ordinary,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: MICRO_QTN,
+                credential: PasskeyCredential {
+                    cred_id: "ordinary".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: ordinary_pk.to_vec().into(),
+                    webauthn_rp_id_sha256: None,
+                },
+                derivation_nonce: 1,
+                pq_lock: true,
+            })
+            .unwrap();
+        chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: ordinary,
+                opening: None,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 0,
+                add_gas: 20,
+            })
+            .unwrap();
+        let mut mapping = StakeMapping::default();
+        for key in &validators {
+            let alg = CosePasskeyAlg::MlDsa65PostQuantum;
+            let account = derive_account_id(alg, key, 0);
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account,
+                    add_bond_uqtn: 20 * MICRO_QTN,
+                    add_liquid_uqtn: 0,
+                    credential: PasskeyCredential {
+                        cred_id: "validator".into(),
+                        alg,
+                        public_key_bytes: key.to_vec().into(),
+                        webauthn_rp_id_sha256: None,
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                })
+                .unwrap();
+            mapping.accounts.insert(
+                account,
+                StakeSources {
+                    l1_self: 20 * MICRO_QTN,
+                    ..Default::default()
+                },
+            );
+        }
+        chain.pending_system_ops.clear();
+        // Genesis-scheduled `G0` activates at `H = 1` (`0 + 1 == 1`).
+        let mut snap = chain.export_ledger_snapshot();
+        let audit = snap.review_g0(1, &mapping).unwrap();
+        snap.schedule_g0(1, mapping, *audit.digest).unwrap();
+        chain.restore_ledger_snapshot(snap.clone()).unwrap();
+
+        let genesis = [38; 32];
+        let mut store = StorageEngine::open_simulation(context.child("prover"), "g0-live")
+            .await
+            .unwrap();
+        let gen_anchor = store.seed_genesis_if_empty(&chain, genesis).await.unwrap();
+
+        // Boot BOTH a live paged validator (`restore_chain_paged` at height 0 < 1, which also
+        // persists the pre-G0 `PersistedPagedCoreIndex` snapshot!) AND a zero-index
+        // `StatelessWitnessValidator` at height 0, then drive BOTH live across block 1 (G0 cutover)
+        // and block 2 (post-G0 paged ordinary account transaction)!
+        let mut live_paged = Box::new(make_small_chain(41));
+        store
+            .restore_chain_paged(&mut live_paged, 2048, true, false)
+            .await
+            .unwrap();
+        assert!(live_paged.accounts.contains_key(&ordinary));
+        assert_eq!(live_paged.paged_cache_ref().unwrap().total_paged_accounts, 0);
+
+        let mut stateless_genesis = Box::new(make_small_chain(41));
+        stateless_genesis.restore_ledger_snapshot(snap).unwrap();
+        let mut stateless = StatelessWitnessValidator::open_simulation(
+            context.child("stateless"),
+            "g0-stateless",
+            stateless_genesis,
+            *gen_anchor.state_root,
+        )
+        .await
+        .unwrap();
+
+        let mut parent = genesis;
+        for h in [1u64, 2] {
+            let txs = if h == 2 {
+                let kp = fips204::ml_dsa_65::PrivateKey::try_from_bytes(*ordinary_sk.raw_sk_bytes())
+                    .unwrap();
+                vec![rta_core::chain_kernel::sign_passkey_tx_for_chain(
+                    &chain.chain_id,
+                    ordinary,
+                    "ordinary",
+                    1,
+                    rta_core::chain_kernel::SystemPrimitivePayload::AnchorTimestampDigest {
+                        digest: ByteArray::new([0x5A; 32]),
+                    },
+                    Some(&kp),
+                    None,
+                )]
+            } else {
+                vec![]
+            };
+            let ts = h * 2_000;
+            let pf = chain.build_in_memory_strict_prefetch_view(
+                AccountId::GATEWAY_PROPOSER,
+                ts,
+                &txs,
+                &[],
+                true,
+            );
+            let paged_prep = live_paged
+                .prepare_simplex_block_speculative_with_randao_mode_hints_and_prefetch(
+                    AccountId::GATEWAY_PROPOSER,
+                    h,
+                    ts,
+                    h,
+                    [h as u8; 32],
+                    None,
+                    vec![],
+                    txs.clone(),
+                    None,
+                    Some(&pf),
+                    false,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let (token, roots) = store
+                .prepare_speculative_block(parent, h, paged_prep.state_delta())
+                .await
+                .unwrap();
+            let (paged_blk, paged_delta) = paged_prep
+                .seal_standalone(&live_paged.chain_id, Some(roots))
+                .unwrap();
+            let mut header = paged_blk.to_standalone_simplex_header(parent, h - 1, None);
+            header.parent_header_log_root = ByteArray::new(store.header_log().root_hash());
+            let digest = header.simplex_digest();
+            let canonical =
+                StoredCanonicalBlock::from_finalized(header, &paged_blk, "g0");
+            let witness = store
+                .build_stateless_block_witness(&chain, &canonical)
+                .await
+                .unwrap();
+            let (verified_blk, _) = stateless
+                .verify_and_apply_block(&witness, &canonical, roots)
+                .await
+                .unwrap();
+            assert_eq!(verified_blk.header_hash(), paged_blk.header_hash());
+
+            let full_prep = chain
+                .prepare_simplex_block(
+                    AccountId::GATEWAY_PROPOSER,
+                    h,
+                    ts,
+                    h,
+                    [h as u8; 32],
+                    vec![],
+                    txs,
+                )
+                .unwrap();
+            assert_eq!(
+                paged_delta.to_kv_writes().unwrap(),
+                full_prep.state_delta().to_kv_writes().unwrap()
+            );
+            let (block, delta) = chain
+                .finalize_prepared_simplex_block(full_prep, Some(roots))
+                .unwrap();
+            assert_eq!(paged_blk.header_hash(), block.header_hash());
+            live_paged
+                .commit_finalized_state_delta(&paged_delta, block.header_hash(), block.to_summary("g0"))
+                .unwrap();
+            store
+                .register_speculative_block(token, digest, block.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &block,
+                        simplex_digest: digest,
+                        simplex_block: b"g0-live",
+                        certificate: b"cert",
+                        certified_digest: digest,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            parent = digest;
+
+            assert_eq!(live_paged.resident_non_staker_account_count(), 0);
+            assert_eq!(live_paged.paged_cache_ref().unwrap().total_paged_accounts, 1);
+            assert_eq!(stateless.chain().resident_non_staker_account_count(), 0);
+            assert_eq!(
+                stateless.chain().paged_cache_ref().unwrap().total_paged_accounts,
+                1
+            );
+        }
+
+        // Flush `paged_index_journal` + `HeadMeta` (just as idle `spawn_qmdb_committer` does) and
+        // prove cold paged reopen across `H - 1 -> H -> H + 1` hits `used_fast_index == true`
+        // with exact `total_paged_accounts` and `total_stake_rows`!
+        store.flush_head().await.unwrap();
+        store.sync().await.unwrap();
+        drop(store);
+        let mut reopened = StorageEngine::open_simulation(context.child("reopen"), "g0-live")
+            .await
+            .unwrap();
+        let mut cold_paged = Box::new(make_small_chain(41));
+        let (_, used_fast) = reopened
+            .restore_chain_paged(&mut cold_paged, 2048, true, false)
+            .await
+            .unwrap();
+        assert!(used_fast, "flushed post-G0 store must fast-restore from paged_index_journal");
+        assert_eq!(cold_paged.resident_non_staker_account_count(), 0);
+        assert_eq!(cold_paged.paged_cache_ref().unwrap().total_paged_accounts, 1);
+        assert_eq!(
+            cold_paged.paged_cache_ref().unwrap().total_stake_rows,
+            chain.resident_unpaged_row_counts().1
+        );
+            });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

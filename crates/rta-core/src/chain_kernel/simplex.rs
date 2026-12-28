@@ -1009,11 +1009,18 @@ impl Chain {
         let mut paged_account_delta = BTreeMap::new();
         let mut paged_count_delta: isize = 0;
         if self.paged_cache.is_some() {
+            let post_g0_pending = g.g0.is_none()
+                && self
+                    .g0_cutover
+                    .as_ref()
+                    .is_some_and(|p| g.height < p.height);
             for (id, opt) in &delta.accounts {
                 let was_resident = self.accounts.contains_key(id);
                 let is_created = delta.newly_created_accounts.contains(id);
                 let was_paged = !was_resident && !is_created;
-                let now_resident = opt.as_ref().is_some_and(is_resident_core_account);
+                let now_resident = opt
+                    .as_ref()
+                    .is_some_and(|a| post_g0_pending || is_resident_core_account(a));
                 let now_paged = opt.is_some() && !now_resident;
                 if !was_paged && now_paged {
                     paged_count_delta += 1;
@@ -1693,13 +1700,14 @@ impl Chain {
                 return Err(e);
             }
         };
-        if let (Some(pre_res), Some(pc)) = (pre_resident_accounts, self.paged_cache.as_deref_mut())
+        if let (Some(pre_res), Some(mut pc)) =
+            (pre_resident_accounts, self.paged_cache.take())
         {
             for (id, opt) in &delta.accounts {
                 let was_resident = pre_res.contains(id);
                 let is_created = delta.newly_created_accounts.contains(id);
                 let was_paged = !was_resident && !is_created;
-                let now_resident = opt.as_ref().is_some_and(is_resident_core_account);
+                let now_resident = opt.as_ref().is_some_and(|a| self.keep_account_resident(a));
                 let now_paged = opt.is_some() && !now_resident;
                 if !was_paged && now_paged {
                     pc.total_paged_accounts = pc.total_paged_accounts.saturating_add(1);
@@ -1774,6 +1782,7 @@ impl Chain {
                     None => pc.stake_cache.put(*sk, 0, None),
                 }
             }
+            self.paged_cache = Some(pc);
         }
         Ok((recorded, delta))
     }

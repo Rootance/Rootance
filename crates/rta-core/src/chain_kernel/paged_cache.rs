@@ -1150,14 +1150,15 @@ pub fn collect_recovery_execution_round2_keys<'a>(
 
 impl Chain {
     /// G0 reconciles every legacy account at the approved parent and writes its opening sheet.
-    /// After that single block, only accounts with consensus or staking duties stay resident.
+    /// Until that cutover executes, keep legacy accounts resident; afterwards only accounts with
+    /// consensus or staking duties stay resident.
     pub fn keep_account_resident(&self, acct: &PasskeyAccountState) -> bool {
         is_resident_core_account(acct)
             || (self.staking_rewards.g0.is_none()
                 && self
                     .g0_cutover
                     .as_ref()
-                    .is_some_and(|p| self.height.checked_add(1) == Some(p.height)))
+                    .is_some_and(|p| self.height < p.height))
     }
     /// Collects ambient accounts referenced by in-flight pending threshold syscalls, active
     /// dispute records, and queued/block `SystemOp`s so Stage 1–3 never miss an unpaged caller/payer.
@@ -1378,14 +1379,14 @@ impl Chain {
         for &id in &r1.account_ids {
             if !self.accounts.contains_key(&id) {
                 account_entries.insert(id, None);
-            } else if !is_resident_core_account(&self.accounts[&id]) {
+            } else if !self.keep_account_resident(&self.accounts[&id]) {
                 account_entries.insert(id, self.accounts.get(&id).cloned());
             }
         }
         let non_res_count = self
             .accounts
             .values()
-            .filter(|a| !is_resident_core_account(a))
+            .filter(|a| !self.keep_account_resident(a))
             .count();
 
         let mut stake_entries: BTreeMap<StakeKey, Option<StakeRow>> = BTreeMap::new();

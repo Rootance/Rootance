@@ -685,6 +685,11 @@ where
             .map_err(|e| format!("L1 landmark recovery: {e}"))?;
     let mut closed = false;
     const MAX_QUEUED_MTC_PUBLISH: usize = 16;
+    const MAX_RECENT_AUTH_PRE_COMMIT_BLOCKS: usize = 64;
+    let mut recent_pre_commit_accounts: VecDeque<(
+        u64,
+        BTreeMap<AccountId, Option<PasskeyAccountState>>,
+    )> = VecDeque::new();
 
     let route = |req: ArchiveRequest,
                  priority: &mut VecDeque<ArchiveRequest>,
@@ -787,23 +792,49 @@ where
                 ArchiveRequest::PrefetchRawStates(keys, reply) => {
                     reply.send_lossy(store.get_raw_states_batch(&keys).await.ok());
                 }
-                ArchiveRequest::AuthAccountsAt(height, ids, reply) => {
-                    if store.commit_anchor().is_some_and(|a| a.height == height) {
-                        let rows = futures::future::try_join_all(ids.into_iter().map(|id| {
-                            let store = &store;
-                            async move { Ok::<_, String>((id, store.get_account(id).await?)) }
-                        })).await;
-                        reply.send_lossy(rows.ok());
-                    } else {
-                        reply.send_lossy(None);
-                    }
-                }
                 ArchiveRequest::Commit(mut entry, delta) => {
+                    let pre_commit_accounts = if store
+                        .commit_anchor()
+                        .is_some_and(|a| a.height.checked_add(1) == Some(entry.height))
+                    {
+                        let mut pre = BTreeMap::new();
+                        for id in delta.accounts.keys() {
+                            if id.is_system_reserved() {
+                                continue;
+                            }
+                            let prev = if delta.newly_created_accounts.contains(id) {
+                                None
+                            } else {
+                                store
+                                    .get_account(*id)
+                                    .await
+                                    .map_err(|e| format!("pre-commit account #{}: {e}", entry.height))?
+                            };
+                            pre.insert(*id, prev);
+                        }
+                        Some(pre)
+                    } else {
+                        None
+                    };
                     let certified = !entry.encoded_certificate.is_empty();
                     let summary = store
                         .commit_entry(&mut entry, &delta)
                         .await
                         .map_err(|e| format!("commit block #{}: {e}", entry.height))?;
+                    if let Some(pre) = pre_commit_accounts {
+                        if recent_pre_commit_accounts
+                            .back()
+                            .is_some_and(|(h, _)| h.checked_add(1) != Some(entry.height))
+                        {
+                            recent_pre_commit_accounts.clear();
+                        }
+                        if recent_pre_commit_accounts.len() >= MAX_RECENT_AUTH_PRE_COMMIT_BLOCKS {
+                            recent_pre_commit_accounts.pop_front();
+                        }
+                        recent_pre_commit_accounts.push_back((entry.height, pre));
+                    } else {
+                        recent_pre_commit_accounts.clear();
+                    }
                     state.lock().unwrap().set_last_storage_commit(summary);
                     // A cold batch can end before its covering landmark, then
                     // switch to hot backfill. Count its boundaries just as on restart.
@@ -1006,6 +1037,48 @@ where
             }
         } else if let Some(req) = read_queue.pop_front() {
             match req {
+                ArchiveRequest::AuthAccountsAt(height, ids, reply) => {
+                    let Some(anchor_height) = store.commit_anchor().map(|a| a.height) else {
+                        reply.send_lossy(None);
+                        continue;
+                    };
+                    if anchor_height == height {
+                        let rows = futures::future::try_join_all(ids.into_iter().map(|id| {
+                            let store = &store;
+                            async move { Ok::<_, String>((id, store.get_account(id).await?)) }
+                        }))
+                        .await;
+                        reply.send_lossy(rows.ok());
+                    } else if anchor_height > height
+                        && recent_pre_commit_accounts
+                            .front()
+                            .is_some_and(|(first_h, _)| *first_h <= height.saturating_add(1))
+                        && recent_pre_commit_accounts
+                            .back()
+                            .is_some_and(|(last_h, _)| *last_h == anchor_height)
+                    {
+                        let recent_ref = &recent_pre_commit_accounts;
+                        let rows = futures::future::try_join_all(ids.into_iter().map(|id| {
+                            let store = &store;
+                            async move {
+                                if !id.is_system_reserved() {
+                                    if let Some(pre_val) = recent_ref
+                                        .iter()
+                                        .filter(|(h, _)| *h > height)
+                                        .find_map(|(_, m)| m.get(&id))
+                                    {
+                                        return Ok::<_, String>((id, pre_val.clone()));
+                                    }
+                                }
+                                Ok::<_, String>((id, store.get_account(id).await?))
+                            }
+                        }))
+                        .await;
+                        reply.send_lossy(rows.ok());
+                    } else {
+                        reply.send_lossy(None);
+                    }
+                }
                 ArchiveRequest::Block(digest, reply) => {
                     let block = store
                         .get_block_record_by_simplex_digest(&digest_bytes(&digest))
