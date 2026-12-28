@@ -137,8 +137,8 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         1_750_000_000_000,
         BTreeMap::from([(pk.clone(), val_acct)]),
     );
-    template.genesis_snapshot.schedule_qvsp(1).unwrap();
-    template.genesis_snapshot.schedule_qvsp_q1(1).unwrap();
+    template.genesis_snapshot.schedule_records(1).unwrap();
+    template.genesis_snapshot.schedule_records_q1(1).unwrap();
     let mut genesis_chain = template
         .instantiate_chain(&template.genesis_snapshot)
         .unwrap();
@@ -518,11 +518,11 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
         // Block #2 commits Block #1's header_hash into Block #2's `block_mmb_root`!
         let app_txs = {
             use fips204::traits::KeyGen;
-            use rta_core::qvsp::*;
+            use rta_core::records::*;
             let (_, key) = fips204::ml_dsa_65::KG::keygen_from_seed(&[0x55; 32]);
             let sign = |nonce, action| {
                 let id = u64::from(nonce != 1);
-                let request = QvspRequest {
+                let request = RecordRequest {
                     target: CollectionRef {
                         ns_owner: NamespaceOwner::Account { owner_account: val_acct },
                         collection_slug: "rpc".into(),
@@ -534,17 +534,17 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 };
                 rta_core::chain_kernel::sign_passkey_tx_for_chain(
                     &chain.chain_id, val_acct, "val-0", nonce,
-                    rta_core::chain_kernel::SystemPrimitivePayload::Qvsp { request: Box::new(request) },
+                    rta_core::chain_kernel::SystemPrimitivePayload::Records { request: Box::new(request) },
                     Some(&key), None,
                 )
             };
             vec![
-                sign(1, QvspAction::CreateAppCollection {
+                sign(1, RecordAction::CreateAppCollection {
                     org_template: None,
                     mutation_mode: MutationMode::RevocableClaim,
                     bond_mode: BondAccountingMode::CollectionVault, vault_bond_gas: 100,
                 }),
-                sign(2, QvspAction::PutAppRecord { value: RecordInput {
+                sign(2, RecordAction::PutAppRecord { value: RecordInput {
                     record_key: vec![42].into(), expected_seq_no: 0, schema_id: [9; 32].into(),
                     expires_at_unix_ms: 0, attrs: vec![], body: vec![7; 200].into(),
                 }}),
@@ -709,7 +709,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
             }
 
             {
-                use rta_core::qvsp::{AppProof, AppQuery, AppRecordState};
+                use rta_core::records::{AppProof, AppQuery, AppRecordState};
                 let query = AppQuery::parse(&format!("record/self:{val_acct}/rpc/2a/proof")).unwrap();
                 let mut batch = vec![query.clone()];
                 for i in 0u8..16 {

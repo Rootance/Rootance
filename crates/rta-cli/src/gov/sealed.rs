@@ -81,7 +81,7 @@ pub(super) fn vote(
         return Err("G3 voting unavailable".into());
     }
     required(args, "--out")?;
-    let projection: QvspTxProjection = read(args, "--projection")?;
+    let projection: RecordTxProjection = read(args, "--projection")?;
     let [a, b] = projection.co_signers.as_slice() else {
         return Err("provide two ordered mirror claims".into());
     };
@@ -107,7 +107,7 @@ fn prepared(args: &[String]) -> Result<SignedPasskeyTx, String> {
     let tx: SignedPasskeyTx = read(args, "--tx")?;
     if tx.chain_id != required(args, "--chain-id")?
         || tx.signing_digest() != digest(&required(args, "--expect-digest")?)?
-        || tx.qvsp_witness.is_some()
+        || tx.record_witness.is_some()
     {
         return Err("unreviewed G3 transaction".into());
     }
@@ -119,10 +119,10 @@ fn ticket(
     tx: &SignedPasskeyTx,
     live: bool,
 ) -> Result<(MirrorTicket, SealRequest), String> {
-    let SystemPrimitivePayload::Qvsp { request } = &tx.payload else {
-        return Err("not QVSP".into());
+    let SystemPrimitivePayload::Records { request } = &tx.payload else {
+        return Err("not record request".into());
     };
-    let QvspAction::GovernanceV1 { command } = &request.action else {
+    let RecordAction::GovernanceV1 { command } = &request.action else {
         return Err("not governance".into());
     };
     let Cmd::CastSealedGovernanceVote {
@@ -223,7 +223,7 @@ pub(super) fn finish(args: &[String], url: &str, sub: &str) -> Result<(), String
     if co_signatures.len() != 2 {
         return Err("two mirror approvals required".into());
     }
-    tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+    tx.record_witness = Some(RecordAuthWitnessBundle {
         co_signatures,
         ..Default::default()
     });
@@ -375,7 +375,7 @@ pub(super) fn reveal(
 mod tests {
     use super::*;
     #[test]
-    fn qvsp_g3_cli_bounds_the_window_and_rejects_ambiguous_inputs() {
+    fn records_g3_cli_bounds_the_window_and_rejects_ambiguous_inputs() {
         let cmd = Cmd::SubmitGovernanceProposal {
             proposal_id: 4,
             action: Box::new(GovernanceAction::Signaling {
@@ -415,7 +415,7 @@ mod tests {
         }
     }
     #[test]
-    fn qvsp_g3_cli_reads_the_archive_proof_the_gateway_serves() {
+    fn records_g3_cli_reads_the_archive_proof_the_gateway_serves() {
         use rta_core::light_client::{QmdbStateProof, SimplexProofAuthCbor};
         let proof = SimplexStateProof {
             state_key: [1; 32].into(),
@@ -443,7 +443,7 @@ mod tests {
         }
     }
     #[test]
-    fn qvsp_g3_cli_never_overwrites_a_stored_copy() {
+    fn records_g3_cli_never_overwrites_a_stored_copy() {
         let path = env::temp_dir().join(format!(
             "qtn-g3-mirror-{}-{}",
             std::process::id(),

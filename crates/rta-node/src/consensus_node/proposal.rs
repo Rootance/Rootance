@@ -107,7 +107,7 @@ impl ConsensusState {
                 .ok()?;
             }
         }
-        let q1 = self.canonical_chain.qvsp_economics().is_some_and(|q| q.q1_active(next_height));
+        let q1 = self.canonical_chain.records_economics().is_some_and(|q| q.q1_active(next_height));
         let selected_entries = {
             let batches = self.batch_store.lock().unwrap();
             let batch_of = |tx_id: &[u8; 32]| batches.batch_of(tx_id);
@@ -785,7 +785,7 @@ impl ConsensusState {
         u64,
         rta_core::chain_kernel::paged_cache::Round1PrefetchPlan,
         BTreeMap<AccountId, Option<PasskeyAccountState>>,
-        BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
+        BTreeMap<[u8; 32], Option<rta_core::records::AppValue>>,
         BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
         Vec<(AccountId, [u8; 32])>,
         Vec<[u8; 32]>,
@@ -921,7 +921,7 @@ impl ConsensusState {
         extra_app_keys: &BTreeSet<[u8; 32]>,
         extra_account_ids: &BTreeSet<AccountId>,
     ) -> Option<(
-        BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
+        BTreeMap<[u8; 32], Option<rta_core::records::AppValue>>,
         Vec<[u8; 32]>,
         BTreeMap<AccountId, Option<PasskeyAccountState>>,
         Vec<(AccountId, [u8; 32])>,
@@ -982,7 +982,7 @@ impl ConsensusState {
         &mut self,
         tip_height_at_plan: u64,
         fetched_accts: &[(AccountId, Option<PasskeyAccountState>)],
-        fetched_apps: &[([u8; 32], Option<rta_core::qvsp::AppValue>)],
+        fetched_apps: &[([u8; 32], Option<rta_core::records::AppValue>)],
         fetched_stakes: &[(rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>)],
     ) {
         if self.canonical_chain.height != tip_height_at_plan {

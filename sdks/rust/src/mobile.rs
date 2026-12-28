@@ -122,7 +122,7 @@ pub fn pq_auth_ctap_sync_respond(
 }
 
 #[test]
-fn qvsp_q4_uniffi_mobile_site() {
+fn records_q4_uniffi_mobile_site() {
     use sha2::{Digest, Sha256};
     let vectors: serde_json::Value = serde_json::from_str(&pq_auth_public_vectors()).unwrap();
     let input = || MobileSite {

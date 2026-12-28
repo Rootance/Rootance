@@ -390,7 +390,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
         },
         P::AnchorTimestampDigest { digest: hash },
         P::SetInlinePqAuthAnchor {
-            inline_anchor: crate::qvsp::InlinePqAuthAnchor::new(
+            inline_anchor: crate::records::InlinePqAuthAnchor::new(
                 1,
                 [7; 32],
                 [8; 32],
@@ -410,7 +410,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
                 initial_liquid_uqtn: 10,
                 initial_received_gas: 3,
                 inline_pq_auth_anchor: Some(
-                    crate::qvsp::InlinePqAuthAnchor::new(
+                    crate::records::InlinePqAuthAnchor::new(
                         1,
                         [7; 32],
                         [8; 32],
@@ -455,7 +455,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             cred_id: "cred".into(),
             nonce: 9,
             payload,
-            qvsp_witness: None,
+            record_witness: None,
             signature: vec![6; 3309].into(),
         };
         let (entry, _) = tx.split_witness();

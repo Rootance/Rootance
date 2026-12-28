@@ -413,7 +413,7 @@ impl VerifiedHead {
                 ));
             }
             if let Some(app) = call.app_derivation(&self.chain)? {
-                use rta_core::qvsp::{app_collection_state_key, AppValue, GuardNode};
+                use rta_core::records::{app_collection_state_key, AppValue, GuardNode};
                 let col_key = app.target.key()?;
                 keys.extend(app.deps.iter().map(|k| **k));
                 if let Some(entry) = self.lookup_optional(proofs, col_key)? {
@@ -456,12 +456,12 @@ impl VerifiedHead {
                 .and_then(|e| e.self_test.as_ref())
                 .is_some_and(|t| t.rotation.is_some())
             {
-                if let Some(g2) = g.qvsp.and_then(|q| q.g2_at(g.height)) {
-                    keys.extend(rta_core::qvsp::ActiveCommitteeMandate::keys(g2, slot)?);
+                if let Some(g2) = g.records.and_then(|q| q.g2_at(g.height)) {
+                    keys.extend(rta_core::records::ActiveCommitteeMandate::keys(g2, slot)?);
                 }
             }
             if let Some(spec) = call.execution().and_then(|e| e.spec.as_ref()) {
-                if g.qvsp.and_then(|q| q.protocol?.dacme_digest).is_some() {
+                if g.records.and_then(|q| q.protocol?.dacme_digest).is_some() {
                     keys.push(rta_core::state_delta::dacme_roster_state_key());
                 }
                 if let Some(org) = &spec.org_claim_ref {
@@ -494,7 +494,7 @@ impl VerifiedHead {
     #[cfg(test)]
     pub(crate) fn for_app_proof_test(
         anchor: GenesisStaticAnchor,
-        q3: Option<rta_core::qvsp::OrgTestSchedule>,
+        q3: Option<rta_core::records::OrgTestSchedule>,
         height: u64,
         state_root: Hash,
     ) -> Self {
@@ -533,7 +533,7 @@ impl VerifiedHead {
         }
         if self.height != global.height
             || !global
-                .qvsp
+                .records
                 .is_some_and(|q| q.q3_active(e.context.enqueued_height) && q.q3 == self.trust.q3)
             || spec.issuer_country != self.trust.anchor.ica_country
             || spec.issuer_org != self.trust.anchor.ica_organization
@@ -564,7 +564,7 @@ impl VerifiedHead {
     ) -> Result<(), String> {
         if matches!(call, QueuedThresholdSyscall::TkdDerive { .. })
             && global
-                .qvsp
+                .records
                 .is_some_and(|q| q.derivations_paused(self.height))
         {
             return Err("G2_DERIVATIONS_PAUSED".into());
@@ -574,13 +574,13 @@ impl VerifiedHead {
             return Err("wrong application proof height".into());
         }
         app.check_route(
-            global.qvsp,
+            global.records,
             self.height,
             registered,
             global.threshold_accounting.tkd_active(),
         )?;
         app.authorize_at(
-            global.qvsp,
+            global.records,
             self.height,
             registered.is_some(),
             global.last_block_timestamp_ms,
@@ -608,7 +608,7 @@ impl VerifiedHead {
                 else {
                     return Err("missing identity certificate".into());
                 };
-                Ok(rta_core::qvsp::active_identity_owner(
+                Ok(rta_core::records::active_identity_owner(
                     &registration,
                     &state.record,
                     global.height,
@@ -817,7 +817,7 @@ impl VerifiedHead {
                 }
                 self.check_org_order(&call, &global, proofs)?;
                 let governed_dacme_map = if global
-                    .qvsp
+                    .records
                     .and_then(|q| q.protocol?.dacme_digest)
                     .is_some()
                 {
@@ -829,10 +829,10 @@ impl VerifiedHead {
                         return Err("missing governed dACME roster proof".into());
                     };
                     global
-                        .qvsp
-                        .ok_or("missing QVSP state")?
+                        .records
+                        .ok_or("missing record state")?
                         .validate_dacme(Some(&roster))?;
-                    Some(rta_core::qvsp::dacme_map(&roster))
+                    Some(rta_core::records::dacme_map(&roster))
                 } else {
                     None
                 };
@@ -1037,7 +1037,7 @@ impl VerifiedHead {
         current: &rta_core::committee::CommitteeEpochState,
         rotation: Id,
     ) -> Result<(), String> {
-        let Some(schedule) = g.qvsp.and_then(|q| q.g2_at(g.height)) else {
+        let Some(schedule) = g.records.and_then(|q| q.g2_at(g.height)) else {
             return Ok(());
         };
         let session = current
@@ -1048,14 +1048,14 @@ impl VerifiedHead {
             return Err("wrong mandate rotation".into());
         }
         let [descriptor, record] =
-            rta_core::qvsp::ActiveCommitteeMandate::keys(schedule, current.key_slot)?;
+            rta_core::records::ActiveCommitteeMandate::keys(schedule, current.key_slot)?;
         let DecodedStateEntry::App(spec) = self.lookup(proofs, descriptor)? else {
             return Err("missing mandate descriptor".into());
         };
         let DecodedStateEntry::App(row) = self.lookup(proofs, record)? else {
             return Err("missing mandate".into());
         };
-        rta_core::qvsp::ActiveCommitteeMandate::verify(
+        rta_core::records::ActiveCommitteeMandate::verify(
             schedule,
             current.key_slot,
             current.epoch,

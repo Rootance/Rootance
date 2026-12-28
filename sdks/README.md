@@ -6,9 +6,9 @@ Protocol 21 clients should follow the [current wire contract](../docs/api-refere
 
 ## Rust
 
-Start with [Build an application on Rootance](../docs/qvsp.md) or [中文开发指南](../docs/qvsp.zh-CN.md). The [release digest example](rust/examples/release_digest.rs) runs a local publisher and verifies a download.
+Start with [Build an application on Rootance](../docs/verifiable-records.md) or [中文开发指南](../docs/verifiable-records.zh-CN.md). The [release digest example](rust/examples/release_digest.rs) runs a local publisher and verifies a download.
 
-The [QVSP Rust client](rust/README.md) builds requests, submits signed transactions to a local gateway and verifies proofs against local trust settings. It also includes dMsg registration, PQ-Auth vaults, delegations and an optional mobile bridge.
+The [`rta-records` Rust client](rust/README.md) builds requests, submits signed transactions to a local gateway and verifies proofs against local trust settings. It also includes dMsg registration, PQ-Auth vaults, delegations and an optional mobile bridge.
 
 ## PQ-Auth clients
 

@@ -10,7 +10,7 @@ Built strictly on top of `rta-core`'s public Rust APIs with **zero `commonware-*
 - **Chain & Operator Inspection**: `status`, `reserve-votes`, `faucet` (devnet only: the node must run with `--enable-faucet` or `--dev`), `account` (incl. pending staking rewards), `blocks` (incl. system-op kinds), `audit-smt`.
 - **Signed `COSE_Sign1` Transactions (`tx <subcmd> [--cbor]`)**:
   - Transfers & staking: `transfer`, `bond`, `unbond` (`14d` L1 / `28d` L2 signer cooldown), `claim` (unbonded stake), `claim-rewards` (validator / L2 signer staking rewards), `delegate`, `undelegate`.
-  - After [stake accounting activation](../../docs/qvsp-reference.md#stake-accounting), `bond` and `unbond` select L1. Use `bond-l2` and `unbond-l2` for signer principal, or `redelegate --validator <from> --to-validator <to> --amount <QTN>` to move a delegation.
+  - After [stake accounting activation](../../docs/verifiable-records-reference.md#stake-accounting), `bond` and `unbond` select L1. Use `bond-l2` and `unbond-l2` for signer principal, or `redelegate --validator <from> --to-validator <to> --amount <QTN>` to move a delegation.
   - Passkey lifecycle & onboarding: `add-key` (with optional `--enable-pq-lock`), `revoke-key`, `set-guardian`, `register-account` (automatically attaches mandatory `COSE_Sign1` PoP).
 - **IETF PLANTS MTC, PQ Randomness Beacon, PQ TSA & Offline Module-MP12 `PQ-TKD`**:
   - `mtc` (`tree-head`, `ca`, `cosigners`, `checkpoint`, `landmarks` across `--track track-a|track-b`).
@@ -28,7 +28,7 @@ For a verified parent at height 1000, run `rta-cli stake-audit --snapshot ledger
 
 ## Organization test orders
 
-These commands use an isolated Simplex chain with an explicit [organization registry at genesis](../../docs/qvsp-reference.md#organization-claims-and-issuance). The example uses the registered slug `test-ra`, an empty new collection and one OV claim. Set `CHAIN` and `URL` to the intended chain and gateway. Read `INSTANCE` from the finalized descriptor after creation. Use the expected subscriber credential ID in place of `pq`. `DN` is canonical `VerifiedOrgSubjectDn` CBOR, `DOSSIER` is the SHA3-256 digest of the encrypted dossier envelope in hex, and `EXPIRES_MS` is an absolute expiry within 397 days.
+These commands use an isolated Simplex chain with an explicit [organization registry at genesis](../../docs/verifiable-records-reference.md#organization-claims-and-issuance). The example uses the registered slug `test-ra`, an empty new collection and one OV claim. Set `CHAIN` and `URL` to the intended chain and gateway. Read `INSTANCE` from the finalized descriptor after creation. Use the expected subscriber credential ID in place of `pq`. `DN` is canonical `VerifiedOrgSubjectDn` CBOR, `DOSSIER` is the SHA3-256 digest of the encrypted dossier envelope in hex, and `EXPIRES_MS` is an absolute expiry within 397 days.
 
 ```bash
 rta-cli ov-ev create-claims --url "$URL" --chain-id "$CHAIN" --key ra.json --ra-slug test-ra --vault-gas 100 --max-gas 150
@@ -43,7 +43,7 @@ rta-cli ov-ev claim-cosign --chain-id "$CHAIN" --key subscriber.json --tx reques
 rta-cli ov-ev claim-submit --url "$URL" --chain-id "$CHAIN" --tx signed.cbor
 ```
 
-After finality, save matching CBOR [record responses](../../docs/api-reference.md#qvsp) for `sys:ra/accreditations/746573742d7261` and `self:<RA>/org-claims/<claim_hex>`. Use the same certified header for both and pin your own minimum height. Supply the DER ML-DSA-65 CSR and a canonical CBOR array of bound dACME attestations for the actual subscriber and SPKI.
+After finality, save matching CBOR [record responses](../../docs/api-reference.md#verifiable-records) for `sys:ra/accreditations/746573742d7261` and `self:<RA>/org-claims/<claim_hex>`. Use the same certified header for both and pin your own minimum height. Supply the DER ML-DSA-65 CSR and a canonical CBOR array of bound dACME attestations for the actual subscriber and SPKI.
 
 ```bash
 rta-cli ov-ev claim-verify --chain-id "$CHAIN" --trusted-pk validators.json --min-height "$HEIGHT" --ra-account "$RA" --subscriber "$CORP" --claim-key "$CLAIM_HEX" --proof-cbor claim.cbor --ra-proof-cbor ra.cbor --out reference.cbor
@@ -54,7 +54,7 @@ Use `threshold status` to check the resulting call. The RA or subscriber can rev
 
 ## Guarded application orders
 
-For [QVSP](../../docs/qvsp-reference.md#guarded-key-extraction), select the original master from a pinned directory proof. Supply a trusted validator set and a minimum height. The two local files must come from the same verification. Keep the private transport key off the gateway.
+For [Verifiable Records](../../docs/verifiable-records-reference.md#guarded-key-extraction), select the original master from a pinned directory proof. Supply a trusted validator set and a minimum height. The two local files must come from the same verification. Keep the private transport key off the gateway.
 
 ```bash
 rta-cli tkd verify-key --app-use encrypt --key-id "$K" --chain-id "$CHAIN" --min-height "$HEIGHT" --trusted-pk validators.json --out mpk.cbor --record-out master.cbor

@@ -1011,7 +1011,7 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
             0x5A;
             crate::consensus_node::MAX_MEMPOOL_BYTES_PER_SENDER - 1_024
         ]),
-        qvsp_witness: None,
+        record_witness: None,
     };
     for &idx in &[p_up, b_up] {
         assert_eq!(
@@ -1105,7 +1105,7 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
                     amount: 1,
                 },
                 signature: serde_bytes::ByteBuf::from(vec![0x5A; 1_000_000]),
-                qvsp_witness: None,
+                record_witness: None,
             };
             if g.try_submit_tx(big) == Err("MEMPOOL_FULL") {
                 break;
@@ -1124,7 +1124,7 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
                     amount: 1,
                 },
                 signature: serde_bytes::ByteBuf::from(vec![0x5A; 2_000]),
-                qvsp_witness: None,
+                record_witness: None,
             };
             if g.try_submit_tx(top_off) == Err("MEMPOOL_FULL") {
                 hit_full = true;

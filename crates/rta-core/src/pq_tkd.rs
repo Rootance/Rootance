@@ -764,7 +764,7 @@ pub enum TkdIdentityScope {
     /// Policy-bound application data on this chain and collection generation.
     AppStateGuarded {
         #[cbor(key = 6)]
-        ns_owner: crate::qvsp::NamespaceOwner,
+        ns_owner: crate::records::NamespaceOwner,
         #[cbor(key = 7)]
         collection_slug: String,
         #[cbor(key = 8)]
@@ -799,7 +799,7 @@ impl core::fmt::Display for ScopeTag<'_> {
                 expected_instance_id,
                 expected_policy_seq,
             } => {
-                use crate::qvsp::NamespaceOwner;
+                use crate::records::NamespaceOwner;
                 match ns_owner {
                     NamespaceOwner::Account { owner_account } => write!(f, "app:self:{owner_account}")?,
                     NamespaceOwner::SystemAuthority { authority_slug } => write!(f, "app:sys:{authority_slug}")?,

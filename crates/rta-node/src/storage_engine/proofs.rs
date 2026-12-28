@@ -216,7 +216,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 if self
                     .get_global_economics()
                     .await?
-                    .and_then(|g| g.qvsp?.protocol?.dacme_digest)
+                    .and_then(|g| g.records?.protocol?.dacme_digest)
                     .is_some()
                 {
                     keys.push(rta_core::state_delta::dacme_roster_state_key());
@@ -236,9 +236,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             if let Some(g) = self
                 .get_global_economics()
                 .await?
-                .and_then(|v| v.qvsp.and_then(|q| q.g2_at(v.height)))
+                .and_then(|v| v.records.and_then(|q| q.g2_at(v.height)))
             {
-                keys.extend(rta_core::qvsp::ActiveCommitteeMandate::keys(g, slot)?);
+                keys.extend(rta_core::records::ActiveCommitteeMandate::keys(g, slot)?);
             }
         }
         keys.sort_unstable();
@@ -256,10 +256,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
     pub(super) async fn extend_app_proof_keys(
         &self,
-        app: &rta_core::qvsp::AppDerivation<'_>,
+        app: &rta_core::records::AppDerivation<'_>,
         keys: &mut Vec<[u8; 32]>,
     ) -> Result<(), String> {
-        use rta_core::qvsp::{app_collection_state_key, AppValue, GuardNode};
+        use rta_core::records::{app_collection_state_key, AppValue, GuardNode};
         let collection = app.target.key()?;
         keys.push(collection);
         keys.extend(app.deps.iter().map(|k| **k));

@@ -911,16 +911,16 @@ impl Chain {
         summary: Option<FinalizedBlockSummary>,
     ) -> Result<SimplexStateUndo, String> {
         let g = &delta.global_economics;
-        if let Some(q) = g.qvsp {
+        if let Some(q) = g.records {
             q.validate(g.height, g.total_gas_supply)?;
         }
-        if g.qvsp
-            .map(crate::qvsp::QvspEconomics::schedule)
+        if g.records
+            .map(crate::records::RecordsEconomics::schedule)
             != self
-                .qvsp
-                .map(crate::qvsp::QvspEconomics::schedule)
+                .records
+                .map(crate::records::RecordsEconomics::schedule)
         {
-            return Err("QVSP schedule mismatch".into());
+            return Err("records schedule mismatch".into());
         }
         let expected = if let Some(h) = &self.staking_rewards.g0 {
             Some((h.activation_height, h.migration_digest))
@@ -936,8 +936,8 @@ impl Chain {
         {
             return Err("G0 cutover mismatch".into());
         }
-        let old_dacme_digest = self.qvsp.and_then(|q| q.protocol?.dacme_digest);
-        let new_dacme_digest = g.qvsp.and_then(|q| q.protocol?.dacme_digest);
+        let old_dacme_digest = self.records.and_then(|q| q.protocol?.dacme_digest);
+        let new_dacme_digest = g.records.and_then(|q| q.protocol?.dacme_digest);
         if old_dacme_digest != new_dacme_digest && delta.governed_dacme.is_none() {
             return Err("missing governed dACME roster in StateDelta".into());
         }
@@ -1233,10 +1233,10 @@ impl Chain {
             None
         };
         let prev_dacme_roster = match &delta.governed_dacme {
-            Some(Some(d)) => Some(self.install_dacme_roster(crate::qvsp::dacme_map(d))),
+            Some(Some(d)) => Some(self.install_dacme_roster(crate::records::dacme_map(d))),
             Some(None) | None => None,
         };
-        let prev_qvsp = std::mem::replace(&mut self.qvsp, g.qvsp);
+        let prev_records = std::mem::replace(&mut self.records, g.records);
         let mut prev_tkd_masters = BTreeMap::new();
         for (k, opt) in &delta.tkd_masters {
             let old = match opt {
@@ -1318,7 +1318,7 @@ impl Chain {
             prev_app_rows,
             prev_paged_cache,
             prev_dacme_roster,
-            prev_qvsp,
+            prev_records,
             prev_tkd_masters,
             pushed_summary,
         })

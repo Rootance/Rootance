@@ -143,7 +143,7 @@ def main():
     print("==========================================================================================")
 
 
-def verify_qvsp(directory):
+def verify_records(directory):
     """Check only the isolated Q3 fixture, without changing the usual CA export."""
     from cryptography.x509.oid import NameOID
 
@@ -176,7 +176,7 @@ def verify_qvsp(directory):
         attrs = [next(iter(rdn)) for rdn in cert.subject.rdns]
         assert all(len(rdn) == 1 for rdn in cert.subject.rdns)
         assert [a.value for a in attrs[:5]] == [
-            "US", "California", "Oakland", "QVSP Research", "TEST-123",
+            "US", "California", "Oakland", "Rootance Labs", "TEST-123",
         ]
         oids = ["2.5.4.6", "2.5.4.8", "2.5.4.7", "2.5.4.10", "2.5.4.5"]
         if name == "ev-tls-45d":
@@ -204,9 +204,9 @@ def verify_qvsp(directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--qvsp-dir", type=Path, help="verify the isolated organization test chain")
+    parser.add_argument("--records-dir", type=Path, help="verify the isolated organization test chain")
     args = parser.parse_args()
-    if args.qvsp_dir is None:
+    if args.records_dir is None:
         main()
     else:
-        verify_qvsp(args.qvsp_dir)
+        verify_records(args.records_dir)

@@ -49,7 +49,7 @@ pub fn validate_tkd_shard_coordinate(shard_prefix_bits: u8, shard_id: u16) -> Re
     Ok(())
 }
 
-/// Deterministically maps an [`AccountId`] onto its `PQ-TKD` shard `[0, 2^shard_prefix_bits)` using
+/// Deterministically maps an [`crate::account_id::AccountId`] onto its `PQ-TKD` shard `[0, 2^shard_prefix_bits)` using
 /// the most-significant `shard_prefix_bits` bits of its 128-bit `SHA-256`-derived `AccountId` (`RFC-005` §6.2).
 #[inline]
 pub fn tkd_shard_for_account(
@@ -68,10 +68,10 @@ pub fn tkd_shard_for_account(
     Ok(u16::from_be_bytes([raw[0], raw[1]]) >> (16 - shard_prefix_bits))
 }
 
-/// Deterministically maps a QVSP [`crate::qvsp::NamespaceOwner`] onto its `PQ-TKD` shard `[0, 2^b)`.
+/// Deterministically maps a verifiable-record [`crate::records::NamespaceOwner`] onto its `PQ-TKD` shard `[0, 2^b)`.
 #[inline]
 pub fn tkd_shard_for_ns_owner(
-    ns_owner: &crate::qvsp::NamespaceOwner,
+    ns_owner: &crate::records::NamespaceOwner,
     shard_prefix_bits: u8,
 ) -> Result<u16, String> {
     if shard_prefix_bits > MAX_TKD_SHARD_PREFIX_BITS {
@@ -83,10 +83,10 @@ pub fn tkd_shard_for_ns_owner(
         return Ok(0);
     }
     match ns_owner {
-        crate::qvsp::NamespaceOwner::Account { owner_account } => {
+        crate::records::NamespaceOwner::Account { owner_account } => {
             tkd_shard_for_account(owner_account, shard_prefix_bits)
         }
-        crate::qvsp::NamespaceOwner::SystemAuthority { authority_slug } => {
+        crate::records::NamespaceOwner::SystemAuthority { authority_slug } => {
             use sha2::{Digest, Sha256};
             let d = Sha256::digest(authority_slug.as_bytes());
             Ok(u16::from_be_bytes([d[0], d[1]]) >> (16 - shard_prefix_bits))

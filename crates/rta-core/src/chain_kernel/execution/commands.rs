@@ -243,20 +243,20 @@ impl Chain {
                                 crate::threshold::Action::AuthorizeTkdAttempt { .. }
                             ) {
                                 if staged
-                                    .qvsp
+                                    .records
                                     .is_some_and(|q| q.derivations_paused(new_height))
                                 {
                                     return Err("G2_DERIVATIONS_PAUSED".into());
                                 }
                                 if let Some(app) = call.app_derivation(&self.chain_id)? {
                                     app.check_route(
-                                        staged.qvsp,
+                                        staged.records,
                                         new_height,
                                         record,
                                         accounting.tkd_active(),
                                     )?;
                                     app.check_overlay(
-                                        staged.qvsp,
+                                        staged.records,
                                         record.is_some(),
                                         new_height,
                                         timestamp_unix_ms,

@@ -35,7 +35,7 @@ ledger_maps! {
     rewards: RewardLedgerOverlay<'a>,
     masters: OverlayMap<'a, Hash256, TkdMasterRecord>,
     stake: OverlayMap<'a, StakeKey, StakeRow>,
-    apps: OverlayMap<'a, Hash256, crate::qvsp::AppValue>,
+    apps: OverlayMap<'a, Hash256, crate::records::AppValue>,
     reserve_votes: OverlayMap<'a, AccountId, u64>,
 }
 
@@ -248,8 +248,8 @@ pub(super) struct ExecutionOverlay<'a> {
     pub(super) accounting: crate::threshold::Accounting,
     pub(super) gas_rate: GasRateState,
     pub(super) total_gas_supply: u64,
-    pub(super) qvsp: Option<crate::qvsp::QvspEconomics>,
-    pub(super) next_dacme: Option<Arc<crate::qvsp::DacmeMap>>,
+    pub(super) records: Option<crate::records::RecordsEconomics>,
+    pub(super) next_dacme: Option<Arc<crate::records::DacmeMap>>,
     pub(super) next_beacon: Option<Arc<BTreeSet<AccountId>>>,
     pub(super) next_window: u64,
     pub(super) queued: Vec<QueuedThresholdSyscall>,
@@ -268,8 +268,8 @@ struct Savepoint {
     accounting: Option<crate::threshold::Accounting>,
     gas_rate: GasRateState,
     total_gas_supply: u64,
-    qvsp: Option<crate::qvsp::QvspEconomics>,
-    next_dacme: Option<Arc<crate::qvsp::DacmeMap>>,
+    records: Option<crate::records::RecordsEconomics>,
+    next_dacme: Option<Arc<crate::records::DacmeMap>>,
     next_beacon: Option<Arc<BTreeSet<AccountId>>>,
     next_window: u64,
     queued: usize,
@@ -323,7 +323,7 @@ impl ExecutionOverlay<'_> {
             accounting: changes_accounting.then(|| self.accounting.clone()),
             gas_rate: self.gas_rate,
             total_gas_supply: self.total_gas_supply,
-            qvsp: self.qvsp,
+            records: self.records,
             next_dacme: self.next_dacme.clone(),
             next_beacon: self.next_beacon.clone(),
             next_window: self.next_window,
@@ -343,7 +343,7 @@ impl ExecutionOverlay<'_> {
         }
         self.gas_rate = saved.gas_rate;
         self.total_gas_supply = saved.total_gas_supply;
-        self.qvsp = saved.qvsp;
+        self.records = saved.records;
         self.next_dacme = saved.next_dacme;
         self.next_beacon = saved.next_beacon;
         self.next_window = saved.next_window;

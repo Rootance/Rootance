@@ -323,7 +323,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
 
 pub(crate) fn build_leaf_or_ca(
     params: &TbsCertParams,
-    org: Option<&crate::qvsp::OrgClaimOrderRef>,
+    org: Option<&crate::records::OrgClaimOrderRef>,
 ) -> Vec<u8> {
     let version = der_tlv(0xA0, &der_uint_u64(2));
     let serial = der_uint_bytes(&params.serial_be);
@@ -486,7 +486,7 @@ pub(crate) fn build_leaf_or_ca(
     }
 
     if let Some(r) = org {
-        use crate::qvsp::*;
+        use crate::records::*;
         let oid = match r.tier_code {
             TIER_OV_TLS => OID_POLICY_CAB_OV,
             TIER_EV_TLS => OID_POLICY_CAB_EV,
@@ -715,7 +715,7 @@ pub fn validate_iso17442_lei(lei: &[u8; 20]) -> Result<(), String> {
     Ok(())
 }
 
-fn org_subject_der(d: &crate::qvsp::VerifiedOrgSubjectDn, cn: &str) -> Vec<u8> {
+fn org_subject_der(d: &crate::records::VerifiedOrgSubjectDn, cn: &str) -> Vec<u8> {
     let mut rdns = Vec::new();
     let mut add =
         |oid: &[u8], value: Vec<u8>| rdns.push(der_set(&[der_seq(&[der_oid(oid), value])]));

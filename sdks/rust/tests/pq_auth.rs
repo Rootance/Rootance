@@ -2,8 +2,8 @@ use fips204::{
     ml_dsa_65,
     traits::{KeyGen, SerDes},
 };
-use rta_core::{chain_kernel::AccountId, pq_tkd::*, qvsp::*, ring::os_seeded_rng};
-use rta_qvsp_client::pq_auth::*;
+use rta_core::{chain_kernel::AccountId, pq_tkd::*, records::*, ring::os_seeded_rng};
+use rta_records::pq_auth::*;
 use serde_bytes::ByteBuf;
 use std::collections::BTreeMap;
 
@@ -49,7 +49,7 @@ fn delegation(keys: &SiteKeys, sub: &str, g: u64, nonce: ByteBuf) -> PqAuthSessi
     }
 }
 #[test]
-fn qvsp_q4_vectors_delegation_rotation_and_lost_device_review() {
+fn records_q4_vectors_delegation_rotation_and_lost_device_review() {
     let root = std::array::from_fn(|i| i as u8);
     let ctx = site();
     let old = ctx.keys(SiteMaterial::Level1(&root)).unwrap();
@@ -228,7 +228,7 @@ fn view(rows: &[RecordInput], k: ByteBuf) -> Result<VerifiedAppView, String> {
 }
 
 #[test]
-fn qvsp_q4_first_sync_real_extraction_mirrors_migration_chunks_and_100_sites() {
+fn records_q4_first_sync_real_extraction_mirrors_migration_chunks_and_100_sites() {
     let mut rng = os_seeded_rng();
     let (mpk, reps) =
         run_pq_tkd_dkg_with_rho(1, 2, &[1, 2, 3], 1, &BTreeMap::new(), [81; 32], &mut rng)

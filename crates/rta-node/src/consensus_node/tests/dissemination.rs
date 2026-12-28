@@ -26,7 +26,7 @@ fn unsigned_tx(template: &GenesisTemplate, id: u128, signature_bytes: usize) -> 
             amount: 1,
         },
         signature: ByteBuf::from(vec![0x5A; signature_bytes]),
-        qvsp_witness: None,
+        record_witness: None,
     }
 }
 

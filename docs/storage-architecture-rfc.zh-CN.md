@@ -79,7 +79,7 @@ flowchart TB
 | 逻辑域标签 (`<NS>`) | 键原像 (`canonical_id`) | 值结构 | 轻客户端证明语义 |
 | :--- | :--- | :--- | :--- |
 | `GLOBAL` | 空串 `b""` | 大小有界的 `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
-| `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额、质押、Gas 和凭证。`ExclusionProof` 证明账户未注册。[PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 4 绑定 RP，账户键 28–30 承诺守护策略、未决恢复和冻结截止时间，账户键 33 承诺可选的紧凑 `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
+| `ACCT` | `AccountId`（`16 B`） | `PasskeyAccountState` | `KeyValueProof` 证明账户余额、质押、Gas 和凭证。`ExclusionProof` 证明账户未注册。[PQ-Auth](verifiable-records-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 4 绑定 RP，账户键 28–30 承诺守护策略、未决恢复和冻结截止时间，账户键 33 承诺可选的紧凑 `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
 | `DELEG` | 委托人 16 字节 ‖ 验证者 16 字节 | 旧金额或 G0 `0x17` 委托边 | H 前后键不变。逐份保存本金、日期与原验证者责任，归零删除。 |
 | `STKCP` | 规范 CBOR `[window_id, object]` | `0x18` 检查点 | 证明旧本金和成熟权重，含零值。活动窗口未写入检查点时还需验证当前对象的证明。 |
 | `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |
@@ -89,7 +89,7 @@ flowchart TB
 | `SIGNER` | `AccountId`（`16 B`） | `L2SignerRegistration` | 证明 L2 门限签名者认证公钥与 `ML-KEM-768` 公钥 |
 | `COMM` | `[slot_tag]`（`1 B`：`Root` / `Ica` / `Tkd`） | `CommitteeEpochState` | 证明三大门限委员会当前 Epoch 成员与 Poseidon2 份额承诺 |
 | `TKD` | `0x01 ‖ K`、`0x02 ‖ K`、`0x00` | `0x12` 预算、`0x13` 主密钥记录、`0x14` 目录 | 同一命名空间使用三个值标签（`K` 为 32 字节主钥 ID，目录上限 `2,048` 把主钥），同时支持全局 `Purpose::Identity` 与一致性前缀水平分片 `Purpose::IdentitySharded`（`1..=10` 位前缀、即 `2..=1,024` 个独立分片，活跃分片表承诺于 `TkdDirectorySummary` 键 6）。 |
-| `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [QVSP](qvsp.zh-CN.md) 的实例、策略序号、行数、托管池和可选派生守卫（键 12）及固定组织模板摘要（键 21）。 |
+| `APPC` | 所有者 ‖ 带长度的集合名 | `0x15` 集合 | [可验证记录](verifiable-records.zh-CN.md)的实例、策略序号、行数、托管池和可选派生守卫（键 12）及固定组织模板摘要（键 21）。 |
 | `APPR` | APPC 前像 ‖ 槽号 ‖ 带长度的记录键 | `0x16` 记录 | 正式槽 `0x00` 与暂存槽 `0x01` 分别证明，恢复时核对键前像和所属实例。 |
 | `SLASH` | `tag (1B) \|\| bundle_id (8B) \|\| slot_idx (4B) \|\| culprit (16B)` | `[1u8]` | 防同一欺诈证据重复裁决罚没 |
 | `REWARD` | `AccountId`（16 字节） | 旧验证者与签名者待领额 | 均为零时删除。G0 起还须读取同根的 `ACCT` 与 `GLOBAL` 来计算指数应计额。 |
@@ -103,13 +103,13 @@ flowchart TB
 
 在 `BEACON` 命名空间下，TKD 预留记录的键原像为 `"TKR|" ‖ K ‖ account_16B`，主钥计划的键原像为 `"TKP|" ‖ purpose_tag ‖ generation_be8`。用途标签占 1 字节，代号按大端序编码。
 
-[分源质押](qvsp-reference.zh-CN.md#分源质押)连同 `NS_TPK` 将键表扩至 **22 个命名空间和 25 个值标签**（`0x01..=0x19`；`TPK` 共用 `0x11`）。`ACCT` 键 31 存放分源余额和分红游标，`GLOBAL` 键 41 承诺计划摘要、全网历史、两池指数和窗口目录。迁移时全量重写用户质押表，在原键替换旧委托边。后续增量只包含触及的键，包括检查点删除。恢复前核验静态计划、账户投影、分源总额、检查点计数和精确缩放后的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。 已有账本在 HeadMeta 前缀 5、索引 0 保存法定人数联署的批准文件。恢复时用固定验证者集合重验，原创世锚点保持不变。
+[分源质押](verifiable-records-reference.zh-CN.md#分源质押)连同 `NS_TPK` 将键表扩至 **22 个命名空间和 25 个值标签**（`0x01..=0x19`；`TPK` 共用 `0x11`）。`ACCT` 键 31 存放分源余额和分红游标，`GLOBAL` 键 41 承诺计划摘要、全网历史、两池指数和窗口目录。迁移时全量重写用户质押表，在原键替换旧委托边。后续增量只包含触及的键，包括检查点删除。恢复前核验静态计划、账户投影、分源总额、检查点计数和精确缩放后的池内储备。带标签的质押行和编码后的头部各自上限为 4,096 字节。 已有账本在 HeadMeta 前缀 5、索引 0 保存法定人数联署的批准文件。恢复时用固定验证者集合重验，原创世锚点保持不变。
 
-[团队投票](qvsp-reference.zh-CN.md#团队透明投票)复用 `APPC` 键 15–17 记录模块绑定、成员权重槽和活跃总权重。`APPR` 以可选键 13 区分配置、提案、不可改写的选票及可更新的代理槽。账户键 32 和 `GLOBAL` 40/9 承诺提案押金。恢复时检查表实例、名册总额、未结计票、选票行数、在途押金和原生窗口。开发期存储封装已更新，请使用新数据目录并成套保留旧快照、日志和密钥。
+[团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)复用 `APPC` 键 15–17 记录模块绑定、成员权重槽和活跃总权重。`APPR` 以可选键 13 区分配置、提案、不可改写的选票及可更新的代理槽。账户键 32 和 `GLOBAL` 40/9 承诺提案押金。恢复时检查表实例、名册总额、未结计票、选票行数、在途押金和原生窗口。开发期存储封装已更新，请使用新数据目录并成套保留旧快照、日志和密钥。
 
-[协议治理](qvsp-reference.zh-CN.md#协议治理)预留六个连续的系统表。交割后，完整 dACME 名录存放在独立的 `DACME` 键下（空原像，值标签 `0x19`），账本快照字段 54 也保留一份。`GLOBAL` 只在 QVSP 字段 11 的运行状态中承诺其摘要，恢复时据此核对名录。APPC 键 22 和正式记录、候选记录的键 14、12 固定存储单价。旧单价的零值省略。启用前重建不兼容的原型快照。 dACME 检查点可选键 5 记录区间内名录变更的生效高度与编号列表。解密授权提案键 20 保存原否决守卫。
+[协议治理](verifiable-records-reference.zh-CN.md#协议治理)预留六个连续的系统表。交割后，完整 dACME 名录存放在独立的 `DACME` 键下（空原像，值标签 `0x19`），账本快照字段 54 也保留一份。`GLOBAL` 只在可验证记录经济状态字段 11 的运行状态中承诺其摘要，恢复时据此核对名录。APPC 键 22 和正式记录、候选记录的键 14、12 固定存储单价。旧单价的零值省略。启用前重建不兼容的原型快照。 dACME 检查点可选键 5 记录区间内名录变更的生效高度与编号列表。解密授权提案键 20 保存原否决守卫。
 
-[密封投票](qvsp-reference.zh-CN.md#密封投票)在 QVSP 键 12、13 记录启用计划和揭晓预算。APPR 保存预约与镜像票据，密封选票只允许一次序号为 2 的揭晓。恢复时核对托管余额、席位、归档坐标、承诺及计票。完整密文由镜像保管。 容量账本按键 5、6 分别保存最近和更早的 64 个半日结果，高位字为零时省略。
+[密封投票](verifiable-records-reference.zh-CN.md#密封投票)在可验证记录经济状态键 12、13 记录启用计划和揭晓预算。APPR 保存预约与镜像票据，密封选票只允许一次序号为 2 的揭晓。恢复时核对托管余额、席位、归档坐标、承诺及计票。完整密文由镜像保管。 容量账本按键 5、6 分别保存最近和更早的 64 个半日结果，高位字为零时省略。
 
 在线验证者校验分离的种子见证，并保留密文至结算。重启时从热归档恢复未结算密文，逐项核对 QMDB 承诺。裁剪边界避开进行中的轮次。经认证的冷回放从最终化结算块头读取输出及有序罚没名单，并复核冻结种子根、密钥摘要、贡献者数量和账本根。公共 UTC 密钥永久保存在 `BEACON`。dACME 每 32 个高度在 `BEACON` 下独立保存一个抽样检查点，记录区间首个已最终化块的高度、两层信标和候选节点编号。所有见证池都保留覆盖 14,400 块有效期的检查点，最多 451 个。最后一个可用签发高度过期后，通过 `StateDelta` 删除整个区间的检查点。
 
@@ -157,7 +157,7 @@ flowchart TB
 
 ## 7. 可验证 RPC 路由与生产调优参数
 
-`rta-validator` 暴露 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--app-cache-mb <MB>`（默认 `128`；`0` 表示不分页全内存的 QVSP/G0 热行缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 线程池与 `StateDb` `init_concurrency`），并在 `validator_rpc.rs` 提供同构 JSON / CBOR **自验证锚定证明载荷**与三层终局证明（`Landmark` / `Stark` / `Mldsa65`；账户、证书和状态条目使用 `StateProofEnvelope`，区块头与 MTC 响应携带 `anchor_height`、`block_summary`、`certified_digest`、`certificate` 与 `simplex_block`；无状态 `rta-gateway` 经 `/chain/*` 自动故障转移代理）：
+`rta-validator` 暴露 `--page-cache-mb <MB>`（默认 `256`，即 `16 KiB × 16,384` 页 SLRU 共享缓存）、`--app-cache-mb <MB>`（默认 `128`；`0` 表示不分页全内存的可验证记录/G0 热行缓存）、`--archive-mode`（永久保留全历史 `ImmutableArchive`）与 `--threads <N>`（`commonware_parallel::Rayon` 线程池与 `StateDb` `init_concurrency`），并在 `validator_rpc.rs` 提供同构 JSON / CBOR **自验证锚定证明载荷**与三层终局证明（`Landmark` / `Stark` / `Mldsa65`；账户、证书和状态条目使用 `StateProofEnvelope`，区块头与 MTC 响应携带 `anchor_height`、`block_summary`、`certified_digest`、`certificate` 与 `simplex_block`；无状态 `rta-gateway` 经 `/chain/*` 自动故障转移代理）：
 
 - `GET /rpc/account/{id}/proof`（网关：`/chain/account/{id}/proof`）：返回自验证账户 `StateDb` `KeyValueProof`（存在时附解码账户状态）或 `ExclusionProof`（未注册）。
 - `GET /rpc/cert/{smt_key_hex}/proof`（网关：`/chain/cert/{smt_key_hex}/proof`）：返回自验证证书 `KeyValueProof`（直接证明当前为 `active` 或 `revoked`）或 `ExclusionProof`（证明 `never_issued`）。

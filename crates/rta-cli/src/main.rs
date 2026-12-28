@@ -2002,7 +2002,7 @@ fn run() -> Result<(), String> {
         "genesis" => run_genesis_cli(&args)?,
         "stake-audit" => println!("{}", stake::audit(&args)?),
         "pq-auth" if args.len() == 2 && args[1] == "vectors" => {
-            println!("{}", rta_core::qvsp::pq_auth_vectors()?);
+            println!("{}", rta_core::records::pq_auth_vectors()?);
         }
         "gov" => gov::run(&args, &base_url)?,
         "ov-ev" => ov_ev::run(&args, &base_url)?,
@@ -2038,10 +2038,10 @@ fn main() {
 }
 
 #[test]
-fn qvsp_q4_cli_interop_vectors() {
+fn records_q4_cli_interop_vectors() {
     let expected: serde_json::Value =
         serde_json::from_str(include_str!("../../../sdks/pq-auth-vectors.json")).unwrap();
-    assert_eq!(rta_core::qvsp::pq_auth_vectors().unwrap(), expected);
+    assert_eq!(rta_core::records::pq_auth_vectors().unwrap(), expected);
 }
 
 #[test]

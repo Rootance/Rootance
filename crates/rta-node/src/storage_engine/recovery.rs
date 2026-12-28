@@ -1201,7 +1201,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         app_rows_delta: i64,
         stake_rows_delta: i64,
     ) -> Result<PagedIndexDeltaEntry, String> {
-        use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
+        use rta_core::records::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::StakeKey;
         let app_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
             delta.app_rows.keys().copied().collect();
@@ -1363,7 +1363,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         height: u64,
         state_root: ByteArray<32>,
     ) -> Result<PersistedPagedCoreIndex, String> {
-        use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
+        use rta_core::records::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::StakeKey;
         let mut built_idx = PersistedPagedCoreIndex {
             height,
@@ -1538,7 +1538,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         panic_on_miss: bool,
     ) -> Result<(Option<CommitAnchor>, bool), String> {
         use rta_core::chain_kernel::paged_cache::PagedChainCache;
-        use rta_core::qvsp::{AppValue, GovernanceProposal, ModuleRole};
+        use rta_core::records::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::{StakeKey, WindowId};
 
         let Some(anchor) = self.commit_anchor.clone() else {
@@ -1736,7 +1736,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 // GLOBAL can occur after ACCT in key order. Read it first so streamed rows
                 // are checked against the committed clock and portal schedule.
                 let global = self.get_global_economics().await?.ok_or("corrupt StateDb: missing GLOBAL")?;
-                let q4 = global.qvsp.and_then(|q| q.q4_at(global.height));
+                let q4 = global.records.and_then(|q| q.q4_at(global.height));
                 let stream = db.stream_range(..);
                 pin_mut!(stream);
                 while let Some(item) = stream.next().await {
@@ -1806,7 +1806,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         }
                     }
                 }
-                let bonds = global.qvsp.map(|q| q.locked_gas_supply()).transpose()?.unwrap_or(0);
+                let bonds = global.records.map(|q| q.locked_gas_supply()).transpose()?.unwrap_or(0);
                 if account_gas.checked_add(bonds) != Some(global.total_gas_supply) {
                     return Err(format!(
                         "corrupt StateDb: account gas {account_gas} + locked {bonds} != total_gas_supply {}",

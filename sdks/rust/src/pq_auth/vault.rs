@@ -145,10 +145,10 @@ impl Vault<'_> {
     fn reference(self) -> CollectionRef {
         reference(self.owner, VAULT, self.instance, 1)
     }
-    pub fn create(self, max_debit: u64) -> QvspRequest {
+    pub fn create(self, max_debit: u64) -> RecordRequest {
         request(
             reference(self.owner, VAULT, 0, 0),
-            QvspAction::CreateAppCollection {
+            RecordAction::CreateAppCollection {
                 mutation_mode: MutationMode::MonotonicSeq,
                 bond_mode: BondAccountingMode::RecordCreatorPayer,
                 vault_bond_gas: 0,
@@ -157,10 +157,10 @@ impl Vault<'_> {
             max_debit,
         )
     }
-    pub fn put(self, value: RecordInput, max_debit: u64) -> QvspRequest {
+    pub fn put(self, value: RecordInput, max_debit: u64) -> RecordRequest {
         request(
             self.reference(),
-            QvspAction::PutAppRecord { value },
+            RecordAction::PutAppRecord { value },
             max_debit,
         )
     }

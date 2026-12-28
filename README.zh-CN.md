@@ -72,8 +72,8 @@ curl -fsS http://127.0.0.1:18880/chain/status -o "$demo/devnet.json"
 
 | Rust 包 | 职责 | 相关文档 |
 | --- | --- | --- |
-| [`rta-core`](crates/rta-core/README.md) | 账本、账户规则、证书服务与本地模拟器 | [协议与密码学蓝图](docs/blueprint.zh-CN.md) · [治理与权责](docs/governance-and-roles.zh-CN.md) · [团队投票](docs/qvsp-reference.zh-CN.md#团队透明投票) · [协议治理](docs/qvsp-reference.zh-CN.md#协议治理) · [密封投票](docs/qvsp-reference.zh-CN.md#密封投票) |
-| [`rta-qvsp-client`](sdks/rust/README.md) | 发布并验证应用记录 | [在 Rootance 上开发应用](docs/qvsp.zh-CN.md) · [可运行的示例](sdks/rust/examples/release_digest.rs) · [协议参考](docs/qvsp-reference.zh-CN.md) |
+| [`rta-core`](crates/rta-core/README.md) | 账本、账户规则、证书服务与本地模拟器 | [协议与密码学蓝图](docs/blueprint.zh-CN.md) · [治理与权责](docs/governance-and-roles.zh-CN.md) · [团队投票](docs/verifiable-records-reference.zh-CN.md#团队透明投票) · [协议治理](docs/verifiable-records-reference.zh-CN.md#协议治理) · [密封投票](docs/verifiable-records-reference.zh-CN.md#密封投票) |
+| [`rta-records`](sdks/rust/README.md) | 发布并验证应用记录 | [在 Rootance 上开发应用](docs/verifiable-records.zh-CN.md) · [可运行的示例](sdks/rust/examples/release_digest.rs) · [协议参考](docs/verifiable-records-reference.zh-CN.md) |
 | [`rta-cli`](crates/rta-cli/README.md) | 密钥管理、请求提交与离线验证 | [账户标识](docs/account-id-design.zh-CN.md) · [命令行手册](docs/user-guide.zh-CN.md#6-rta-cli-命令行与-passkey-账户手册) |
 | [`rta-node`](crates/rta-node/README.md) | 验证者 `rta-validator`、签名者 `rta-signer` 和网关 `rta-gateway` | [存储与恢复](docs/storage-architecture-rfc.zh-CN.md) |
 | [`rta-mpc`](crates/rta-mpc/README.md) | 分布式密钥生成、签名和份额重分配 | [门限协议](docs/threshold-protocol-21.zh-CN.md) |

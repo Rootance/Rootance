@@ -395,7 +395,7 @@ pub struct Chain {
     pub dacme_attestor_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     /// The trust configuration predating the first handover. Older snapshots
     /// deliberately omit it, so a warm rewind needs the same input as cold boot.
-    genesis_dacme: Option<crate::qvsp::DacmeMap>,
+    genesis_dacme: Option<crate::records::DacmeMap>,
     /// Shared (`Arc`) so gateway handlers can run network-bound RPCs (challenge validation,
     /// TKD) WITHOUT holding the global gateway lock. All methods take `&self`.
     pub p2p_cluster: Arc<NetworkedP2pCluster>,
@@ -459,8 +459,8 @@ pub struct Chain {
     /// Bounded on-chain multi-master `PQ-TKD` registry (`NS_TKD_KEY`, `<= 16` live masters; Phase 5).
     pub tkd_masters: BTreeMap<Hash256, TkdMasterRecord>,
     /// Authenticated activation schedule, allocator and total storage bonds.
-    qvsp: Option<crate::qvsp::QvspEconomics>,
-    app_rows: TrackedMap<Hash256, crate::qvsp::AppValue>,
+    records: Option<crate::records::RecordsEconomics>,
+    app_rows: TrackedMap<Hash256, crate::records::AppValue>,
     pub(crate) g0_cutover: Option<Box<crate::stake::StakeCutover>>,
     pub(crate) stake_rows: TrackedMap<StakeKey, StakeRow>,
     /// Optional byte-bounded hot row cache when QMDB (`StateDb`) is the sole full state store (`Phase 5`).
@@ -616,7 +616,7 @@ impl Chain {
             tkd_master_reservations: BTreeSet::new(),
             active_beacon_batch_id: None,
             tkd_masters: BTreeMap::new(),
-            qvsp: None,
+            records: None,
             g0_cutover: None,
             stake_rows: TrackedMap::default(),
             app_rows: TrackedMap::default(),
@@ -1468,7 +1468,7 @@ pub const MAX_MEMPOOL_NONCE_AHEAD: u64 = 64;
 struct PreverifiedStage1Input {
     tx_digest: Hash256,
     tx_sig_ok: Option<(u64, CosePasskeyAlg)>,
-    qvsp_witness_ok: Option<Arc<crate::qvsp::PreverifiedQvspWitness>>,
+    record_witness_ok: Option<Arc<crate::records::PreverifiedRecordWitness>>,
     fee_preverified: Option<(Hash256, Option<(u64, CosePasskeyAlg)>)>,
     reg_pop_ok: bool,
     valid_dacme_digests: Option<BTreeSet<Hash256>>,
@@ -1651,9 +1651,9 @@ struct Stage4OverlayUndo {
     prev_beacon_roster: Option<BTreeSet<AccountId>>,
     prev_window: u64,
     stake_undo: crate::mtc_plants::OverlayMapDelta<StakeKey, StakeRow>,
-    apps_undo: crate::mtc_plants::OverlayMapDelta<Hash256, crate::qvsp::AppValue>,
-    prev_dacme_roster: Option<crate::qvsp::DacmeMap>,
-    prev_qvsp: Option<crate::qvsp::QvspEconomics>,
+    apps_undo: crate::mtc_plants::OverlayMapDelta<Hash256, crate::records::AppValue>,
+    prev_dacme_roster: Option<crate::records::DacmeMap>,
+    prev_records: Option<crate::records::RecordsEconomics>,
     prev_tkd_directory: Option<TkdDirectorySummary>,
     masters_undo: crate::mtc_plants::OverlayMapDelta<Hash256, TkdMasterRecord>,
     smt_undo: crate::mtc_plants::CertRegistryUndo,
@@ -1716,7 +1716,7 @@ impl Stage4OverlayUndo {
         if let Some(pks) = self.prev_dacme_roster {
             c.dacme_attestor_pks = pks;
         }
-        c.qvsp = self.prev_qvsp;
+        c.records = self.prev_records;
         c.tkd_directory = self.prev_tkd_directory;
         self.masters_undo.apply(&mut c.tkd_masters);
         self.committee_epochs_undo.apply(&mut c.committee_epochs);
@@ -1822,10 +1822,10 @@ pub struct SimplexStateUndo {
     prev_beacon_entries: BTreeMap<Hash256, Option<BeaconNamespaceEntry>>,
     prev_stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
     prev_g0: Option<Box<G0Header>>,
-    prev_app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
+    prev_app_rows: BTreeMap<Hash256, Option<crate::records::AppValue>>,
     prev_paged_cache: Option<paged_cache::PagedCacheUndo>,
-    prev_dacme_roster: Option<crate::qvsp::DacmeMap>,
-    prev_qvsp: Option<crate::qvsp::QvspEconomics>,
+    prev_dacme_roster: Option<crate::records::DacmeMap>,
+    prev_records: Option<crate::records::RecordsEconomics>,
     prev_tkd_masters: BTreeMap<Hash256, Option<TkdMasterRecord>>,
     pushed_summary: bool,
 }
@@ -1988,7 +1988,7 @@ impl SimplexStateUndo {
         if let Some(pks) = self.prev_dacme_roster {
             c.dacme_attestor_pks = pks;
         }
-        c.qvsp = self.prev_qvsp;
+        c.records = self.prev_records;
         c.staking_rewards.g0 = self.prev_g0;
         if let (Some(ref mut pc), Some(p_undo)) = (&mut c.paged_cache, self.prev_paged_cache) {
             pc.rollback_undo(p_undo);

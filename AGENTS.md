@@ -36,6 +36,7 @@ rootance/
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_tkd.rs / tkd_protocol.rs / mp12_mpc.rs # Module-MP12 true offline FO-IBE (see the warm 64 B measurements in `docs/research/pq-tkd`), active-secure oblivious `SampleG` (`sample_g_draws = 1`), dense RLWE-2048 tpk, optimistic 0-STARK derive & dispute-only 58-query Johnson-bound 112x4096 TkdExtractShareAir
 │   │       ├── mtc_plants/    # IETF PLANTS (`draft-ietf-plants-merkle-tree-certs-09`) TrustAnchorId (PEN 56555, Rootance Authority), C2SP `0x06` ML-DSA-44 signed-note cosigners, `SEQUENCE OF IA5String` prefix, 12-step clock-anchored O(log R) verifier, height-8 tiled log & O(Δ) zero-clone ledger overlays
+│   │       ├── records/       # RFC-003 Verifiable Records (`APPC` / `APPR` collections & dual-slot records, bounded `VerifyGuard` policies, guarded `PQ-TKD`, OV/EV RA claims, `PQ-Auth` & `G0–G3` governance)
 │   │       ├── x509.rs / csr.rs / pki_chain.rs / time_util.rs
 │   │       ├── lib.rs         # Public module exports & integration test suite
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
@@ -170,6 +171,8 @@ python3 -B scripts/verify_openssl.py
   - `docs/pq-tkd.md` & `docs/pq-tkd.zh-CN.md` (general-reader `PQ-TKD` guide)
   - `docs/merkle-tree-certificates.md` & `docs/merkle-tree-certificates.zh-CN.md` (general-reader IETF PLANTS `MTC` guide)
   - `docs/trusted-time-and-randomness-beacon.md` & `docs/trusted-time-and-randomness-beacon.zh-CN.md` (general-reader BFT trusted time, `FastBeacon` / `StrongBeacon`, UTC `tlock` & PQ TSA guide)
+  - `docs/verifiable-records.md` & `docs/verifiable-records.zh-CN.md` (developer guide for Verifiable Records & `rta-records`)
+  - `docs/verifiable-records-reference.md` & `docs/verifiable-records-reference.zh-CN.md` (Verifiable Records, `PQ-Auth`, OV/EV & governance protocol reference)
   - `docs/blueprint.md` & `docs/blueprint.zh-CN.md`
   - `docs/threshold-protocol-21.md` & `docs/threshold-protocol-21.zh-CN.md`
   - `docs/multi-node-architecture-rfc.md` & `docs/multi-node-architecture-rfc.zh-CN.md` (multi-host BFT, ZK-VSR resharing & Profile P2 MPC roadmap)

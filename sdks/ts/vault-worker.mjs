@@ -132,8 +132,8 @@ const roles = new Set([
   "QTN-WEBAUTHN-TX-V1",
   "QTN-WEBAUTHN-REGISTER-V1",
   "QTN-CREDENTIAL-POP-V1",
-  "QTN-QVSP-ACCOUNT-V1",
-  "QTN-QVSP-RAW-V1",
+  "QTN-RECORDS-ACCOUNT-V1",
+  "QTN-RECORDS-RAW-V1",
 ]);
 async function device(data) {
   const { action, rpId, credId, sec1, prf, wrapped, role, digest, index = 0 } = data;

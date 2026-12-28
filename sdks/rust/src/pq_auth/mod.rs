@@ -1,7 +1,7 @@
 //! PQ-Auth vault, site keys and relying-party verification.
 use super::*;
 use cbor2::Cbor;
-pub use rta_core::qvsp::{pq_auth_vectors, SiteContext, SiteKeys, SiteMaterial};
+pub use rta_core::records::{pq_auth_vectors, SiteContext, SiteKeys, SiteMaterial};
 use serde_bytes::{ByteArray, ByteBuf};
 use zeroize::Zeroizing;
 mod delegation;

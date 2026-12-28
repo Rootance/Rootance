@@ -11,14 +11,14 @@ fn registered_beacon_with_exhausted_k0_settles_and_replays() {
 }
 
 #[test]
-fn qvsp_guarded_identity_delivery_after_deletion_and_historical_challenge() {
+fn records_guarded_identity_delivery_after_deletion_and_historical_challenge() {
     exercise_registered_master(false, true);
 }
 
 fn exercise_registered_master(beacon: bool, app: bool) {
-    use rta_core::qvsp::{
+    use rta_core::records::{
         AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
-        GuardNode, MutationMode, NamespaceOwner, QvspAction, QvspRequest, SubjectRef, VerifyGuard,
+        GuardNode, MutationMode, NamespaceOwner, RecordAction, RecordRequest, SubjectRef, VerifyGuard,
     };
     use fips204::traits::Signer;
     use rta_core::{
@@ -40,9 +40,9 @@ fn exercise_registered_master(beacon: bool, app: bool) {
     };
     if app {
         let mut start = c.export_ledger_snapshot();
-        start.schedule_qvsp(1).unwrap();
-        start.schedule_qvsp_q1(1).unwrap();
-        start.schedule_qvsp_q2(1, false).unwrap();
+        start.schedule_records(1).unwrap();
+        start.schedule_records_q1(1).unwrap();
+        start.schedule_records_q2(1, false).unwrap();
         c.restore_ledger_snapshot(start).unwrap();
     }
     let purpose = if app {
@@ -268,7 +268,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         expected_policy_seq: 1,
     };
     let app_tx = |nonce, target, action| {
-        let request = QvspRequest {
+        let request = RecordRequest {
             target,
             action,
             projection: Default::default(),
@@ -279,7 +279,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             alice,
             "alice",
             nonce,
-            SystemPrimitivePayload::Qvsp {
+            SystemPrimitivePayload::Records {
                 request: Box::new(request),
             },
             Some(&sk),
@@ -387,7 +387,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
                     expected_policy_seq: 0,
                     ..target.clone()
                 },
-                QvspAction::ApplyAppBlueprint {
+                RecordAction::ApplyAppBlueprint {
                     blueprint: AppBlueprint {
                         collections: vec![doc],
                         initial_records: vec![],
@@ -402,7 +402,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
             SystemPrimitivePayload::DeriveTkdByKey {
                 app_read_deps: if app {
                     vec![target
-                        .record_key(rta_core::qvsp::FORMAL_SLOT, b"disabled")
+                        .record_key(rta_core::records::FORMAL_SLOT, b"disabled")
                         .unwrap()
                         .into()]
                 } else {
@@ -501,7 +501,7 @@ fn exercise_registered_master(beacon: bool, app: bool) {
         signers: ids.clone(),
         votes: votes("AuthorizeTkdAttempt", &auth.authorization_id),
     });
-    let delete = || app_tx(3, target.clone(), QvspAction::DeleteAppCollection);
+    let delete = || app_tx(3, target.clone(), RecordAction::DeleteAppCollection);
     if app {
         let before = c.export_ledger_snapshot();
         next(&mut c, vec![], vec![delete()]);

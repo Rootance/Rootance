@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn qvsp_cli_binds_the_app_namespace_and_preserves_dependency_order() {
+    fn records_cli_binds_the_app_namespace_and_preserves_dependency_order() {
         let id = rta_core::chain_kernel::AccountId::from_u128(1 << 64);
         let mut args: Vec<String> =
             "--envelope --chain-id dev --mpk key --master-record record --scope-app"

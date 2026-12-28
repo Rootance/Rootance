@@ -64,7 +64,7 @@ impl Chain {
     /// Deletions are bounded by the previous window even after a large height jump.
     pub(super) fn stage_dacme_checkpoints(
         &self,
-        pks: &crate::qvsp::DacmeMap,
+        pks: &crate::records::DacmeMap,
         entries: &mut OverlayMap<'_, Hash256, BeaconNamespaceEntry>,
         new_height: u64,
         fast: Hash256,
@@ -87,7 +87,7 @@ impl Chain {
         // Persist the same parent inputs used by dacme_subset_at on that tip.
         let save_parent = self.height / STEP >= oldest
             && !entries.contains_key(&dacme_anchor_state_key(self.height));
-        let mut write = |height, fast, strong, roster: &crate::qvsp::DacmeMap| {
+        let mut write = |height, fast, strong, roster: &crate::records::DacmeMap| {
             let key = dacme_anchor_state_key(height);
             let anchor = DacmeAnchor {
                 height,
@@ -128,7 +128,7 @@ impl Chain {
         &self,
         height: u64,
         domain: &str,
-        pks: &crate::qvsp::DacmeMap,
+        pks: &crate::records::DacmeMap,
     ) -> Result<Vec<NodeId>, String> {
         use crate::pki_chain::DACME_ATTESTATION_MAX_TTL_BLOCKS;
         use crate::state_delta::dacme_anchor_state_key;
@@ -196,7 +196,7 @@ impl Chain {
     fn enforce_dacme_subset(
         &self,
         attestations: &[DAcmeReplicaAttestation],
-        pks: &crate::qvsp::DacmeMap,
+        pks: &crate::records::DacmeMap,
     ) -> Result<(), String> {
         if pks.len() <= Self::dacme_subset_cap(pks.len()) {
             return Ok(());
@@ -220,7 +220,7 @@ impl Chain {
 
     pub(super) fn enforce_active_dacme_signatures_valid(
         &self,
-        pks: &crate::qvsp::DacmeMap,
+        pks: &crate::records::DacmeMap,
         attestations: &[DAcmeReplicaAttestation],
         pv: Option<&PreverifiedStage1Input>,
         witness_free_replay: bool,
@@ -256,7 +256,7 @@ impl Chain {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn collect_valid_dacme_attestations_preverified<U: MapRead<Hash256, u64>>(
         &self,
-        pks: &crate::qvsp::DacmeMap,
+        pks: &crate::records::DacmeMap,
         used: &U,
         domain: &str,
         spki_sha256: &Hash256,
@@ -327,7 +327,7 @@ impl Chain {
         bft_quorum(self.dacme_attestor_pks.len())
     }
 
-    pub(super) fn install_dacme_roster(&mut self, roster: crate::qvsp::DacmeMap) -> crate::qvsp::DacmeMap {
+    pub(super) fn install_dacme_roster(&mut self, roster: crate::records::DacmeMap) -> crate::records::DacmeMap {
         let previous = std::mem::replace(&mut self.dacme_attestor_pks, roster);
         self.genesis_dacme.get_or_insert_with(|| previous.clone());
         previous

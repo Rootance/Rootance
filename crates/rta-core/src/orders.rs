@@ -126,7 +126,7 @@ pub struct AuthorizedOrderSpec {
     pub previous_identities: Vec<Option<crate::identity::IdentityRegistration>>,
     #[cbor(key = 23)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub org_claim_ref: Option<crate::qvsp::OrgClaimOrderRef>,
+    pub org_claim_ref: Option<crate::records::OrgClaimOrderRef>,
 }
 
 /// Resolve only against canonical SANs. URI identifiers (including
@@ -193,7 +193,7 @@ pub fn required_order_domains(
 
 pub fn leaf_subject(
     common_name: String,
-    org: Option<&crate::qvsp::OrgClaimOrderRef>,
+    org: Option<&crate::records::OrgClaimOrderRef>,
 ) -> DistinguishedName {
     DistinguishedName {
         country: org
@@ -212,7 +212,7 @@ impl AuthorizedOrderSpec {
         caller: crate::account_id::AccountId,
         height: u64,
         now: u64,
-        lookup: impl FnMut(&Hash) -> Result<crate::qvsp::AppValue, String>,
+        lookup: impl FnMut(&Hash) -> Result<crate::records::AppValue, String>,
     ) -> Result<(), String> {
         if let Some(org) = &self.org_claim_ref {
             org.recheck(caller, height, now, lookup)?;

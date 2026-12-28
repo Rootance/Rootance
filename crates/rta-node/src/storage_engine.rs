@@ -130,7 +130,7 @@ pub const AUTH_HOT_RETENTION_BLOCKS: u64 = 43_200;
 /// Default production page-cache budget (`256 MiB` = `16,384` × `16 KiB` pages, `RFC-002 §7.1`).
 pub const DEFAULT_PRODUCTION_PAGE_CACHE_MB: usize = 256;
 
-/// Default production QVSP / G0 hot row cache budget (`128 MiB`; `0` disables paged mode).
+/// Default production verifiable-records / G0 hot row cache budget (`128 MiB`; `0` disables paged mode).
 pub const DEFAULT_PRODUCTION_APP_CACHE_MB: usize = 128;
 
 const META_PREFIX_GENESIS: u8 = 0;

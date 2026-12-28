@@ -41,7 +41,7 @@ pub const MAX_SHORTLIVED_VALIDITY_DAYS: u64 = 7;
 /// Verified issuance authorization inputs reconstructed from a finalized L1 block.
 #[derive(Clone, Debug)]
 pub struct LocalIssuanceOrder {
-    pub org_claim_ref: Option<rta_core::qvsp::OrgClaimOrderRef>,
+    pub org_claim_ref: Option<rta_core::records::OrgClaimOrderRef>,
     pub requester_account: AccountId,
     pub call_id: u64,
     pub issuer_dn: DistinguishedName,
@@ -213,7 +213,7 @@ pub(crate) fn verify_order_policy(
         else {
             return Err("wrong order kind".into());
         };
-        if *paid_gas != rta_core::qvsp::certificate_gas(spec.validity_days)?
+        if *paid_gas != rta_core::records::certificate_gas(spec.validity_days)?
             || rta_core::orders::build_canonical_order_tbs_v2(&e.context, spec)? != **tbs_der
         {
             return Err("NO_BLIND_SIGN: organization fee or TBS mismatch".into());

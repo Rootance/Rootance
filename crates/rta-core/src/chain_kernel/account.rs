@@ -195,12 +195,12 @@ pub struct AccountState {
     pub guardian_account: Option<AccountId>,
     #[cbor(key = 28)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+    pub guardian_policy_ref: Option<crate::records::GuardianPolicyRef>,
     #[cbor(key = 29)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
+    pub pending_recovery: Option<Box<crate::records::PendingAccountRecovery>>,
     #[cbor(key = 30)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub recovery_frozen_until_unix_ms: u64,
     /// When `true`, this account serves in the L2 threshold `ML-DSA-65` / HSM signer tier and is
     /// subject to the longer **28-day** unbonding cooldown (`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS`).
@@ -221,18 +221,18 @@ pub struct AccountState {
     pub unbond_unlock_unix_ms: u64,
     /// Escrowed storage bonds. Only liquid Gas can pay fees or transfers.
     #[cbor(key = 27)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub locked_storage_gas: u64,
     #[cbor(key = 31)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stake_sheet: Option<Box<crate::stake::StakeSheet>>,
     #[cbor(key = 32)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub locked_governance_gas: u64,
     /// Optional inline PQ-Auth root ciphertext anchor (`RFC-005` §5.2, zero extra `StateDb` keys).
     #[cbor(key = 33)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_pq_auth_anchor: Option<crate::qvsp::InlinePqAuthAnchor>,
+    pub inline_pq_auth_anchor: Option<crate::records::InlinePqAuthAnchor>,
 }
 
 /// Compatibility alias for [`AccountState`].
@@ -243,7 +243,7 @@ impl AccountState {
     pub fn validate_restored_credentials(
         &self,
         now: u64,
-        q4: Option<crate::qvsp::Q4Schedule>,
+        q4: Option<crate::records::Q4Schedule>,
     ) -> Result<(), String> {
         self.validate_recovery(now, q4)?;
         if let Some(anchor) = &self.inline_pq_auth_anchor {
@@ -443,7 +443,7 @@ pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
 /// Returns `true` iff `acct` holds consensus/staking/system-pool state that must remain permanently
 /// resident in `Chain.accounts` in QMDB paged mode (`RFC-005` §4.2).
 ///
-/// Ordinary `PQ-Auth` / `ACME` / `QVSP` user accounts (`99.99%+` of billion-user populations) have
+/// Ordinary `PQ-Auth` / `ACME` / `record` user accounts (`99.99%+` of billion-user populations) have
 /// `is_resident_core_account == false` and are served on demand from `StateDb` + `PagedChainCache`.
 pub fn is_resident_core_account(acct: &AccountState) -> bool {
     acct.account_id.is_system_reserved()

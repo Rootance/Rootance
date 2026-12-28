@@ -22,7 +22,7 @@ export type DocSlug =
 	| 'merkle-tree-certificates'
 	| 'pq-tkd'
 	| 'trusted-time-and-randomness-beacon'
-	| 'qvsp'
+	| 'verifiable-records'
 
 /**
  * Resolve a repository documentation URL for the active locale.

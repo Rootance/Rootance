@@ -54,8 +54,8 @@ pub(in crate::acme_server) fn status(
         "overhangBrakeActive": c.liquid_gas_supply() > projected.overhang_buffer_gas(),
         "totalGasSupply": c.total_gas_supply,
         "liquidGasSupply": c.liquid_gas_supply(),
-        "lockedGovernanceGasSupply": c.qvsp_economics().map_or(0, |q| q.locked_governance_gas_supply),
-        "lockedStorageGasSupply": c.qvsp_economics().map_or(0, |q| q.locked_storage_gas_supply),
+        "lockedGovernanceGasSupply": c.records_economics().map_or(0, |q| q.locked_governance_gas_supply),
+        "lockedStorageGasSupply": c.records_economics().map_or(0, |q| q.locked_storage_gas_supply),
         "cumulativeGasMinted": c.cumulative_gas_minted,
         "cumulativeGasConsumed": c.cumulative_gas_consumed,
         "maxBlockGas": MAX_BLOCK_GAS,
@@ -208,7 +208,7 @@ pub(in crate::acme_server) fn app(
     req: &HttpRequest,
     shared_state: &Arc<Mutex<AcmeGatewayState>>,
 ) {
-    use crate::qvsp::{AppAnchor, AppProof, AppProofPath, AppQuery};
+    use crate::records::{AppAnchor, AppProof, AppProofPath, AppQuery};
     let Some(fmt) = negotiate_or_406(stream, req) else {
         return;
     };

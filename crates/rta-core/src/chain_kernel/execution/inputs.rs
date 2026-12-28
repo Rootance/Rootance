@@ -2,7 +2,7 @@
 use super::*;
 
 enum ActionPlan {
-    Qvsp(crate::qvsp::ExecutionPlan),
+    Records(crate::records::ExecutionPlan),
     Fraud(crate::threshold_history::Verdict),
     Credentials(credentials::Plan),
     Transfers(transfers::Plan),
@@ -90,11 +90,11 @@ impl Chain {
             );
         }
 
-        let q4 = staged.qvsp.and_then(|q| q.q4_at(new_height));
+        let q4 = staged.records.and_then(|q| q.q4_at(new_height));
         let preverified_inputs = (!witness_free_replay
             && (inputs.len() >= 2
                 || tx_auth_hints.is_some()
-                || inputs.iter().any(|(tx, _)| tx.qvsp_witness.is_some())))
+                || inputs.iter().any(|(tx, _)| tx.record_witness.is_some())))
         .then(|| {
             self.preverify_stage1_inputs_parallel(
                 &inputs,
@@ -108,7 +108,7 @@ impl Chain {
         let mut background_count = 0usize;
         let mut reveal_count = 0usize;
         let mut threshold_admissions = BlockThresholdAdmissions::default();
-        let q1_active = self.qvsp.is_some_and(|q| q.q1_active(new_height));
+        let q1_active = self.records.is_some_and(|q| q.q1_active(new_height));
         let mut stage1_new_tkd_count: u64 = 0;
         let (mut filter_active_user_syscalls, mut filter_active_tkd_callers) =
             if filter_ctx.is_some() {
@@ -171,14 +171,14 @@ impl Chain {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. } => vec![tx.sender],
-                SystemPrimitivePayload::Qvsp { request }
+                SystemPrimitivePayload::Records { request }
                     if request.rotation_keys().is_some()
                         || matches!(
                             &request.action,
-                            crate::qvsp::QvspAction::GovernanceV1 { command }
+                            crate::records::RecordAction::GovernanceV1 { command }
                                 if matches!(
                                     command.as_ref(),
-                                    crate::qvsp::GovernanceCommand::ExecuteGovernanceProposal { .. }
+                                    crate::records::GovernanceCommand::ExecuteGovernanceProposal { .. }
                                 )
                         ) =>
                 {
@@ -224,7 +224,7 @@ impl Chain {
                     // A parent signature cache is not evidence under a newly delivered roster.
                     if syscall_kind == Some(true)
                         && staged
-                            .qvsp
+                            .records
                             .is_some_and(|q| q.derivations_paused(new_height))
                     {
                         return Err("G2_DERIVATIONS_PAUSED".into());
@@ -284,14 +284,14 @@ impl Chain {
                         }
                     }
                     if reveal
-                        && (reveal_count >= crate::qvsp::MAX_REVEALS_PER_BLOCK
+                        && (reveal_count >= crate::records::MAX_REVEALS_PER_BLOCK
                             || cbor2::serialized_size(&tx).map_err(|e| e.to_string())? as u64
-                                > crate::qvsp::MAX_REVEAL_BYTES)
+                                > crate::records::MAX_REVEAL_BYTES)
                     {
                         return Err("G3_REVEAL_LIMIT".into());
                     }
-                    if background && background_count >= crate::qvsp::MAX_BACKGROUND_TXS {
-                        return Err("QVSP_BACKGROUND_LIMIT".into());
+                    if background && background_count >= crate::records::MAX_BACKGROUND_TXS {
+                        return Err("RECORDS_BACKGROUND_LIMIT".into());
                     }
                     let sender_alg = Self::verify_passkey_auth_stage1(
                         &self.chain_id,
@@ -300,30 +300,30 @@ impl Chain {
                         &tx,
                         &tx_digest_cached,
                         pv.and_then(|p| p.tx_sig_ok),
-                        pv.and_then(|p| p.qvsp_witness_ok.as_deref()),
+                        pv.and_then(|p| p.record_witness_ok.as_deref()),
                         q4,
                         witness_free_replay,
                     )?;
 
                     let co_is_pq =
                         |accounts: &OverlayMap<'_, AccountId, PasskeyAccountState>,
-                         claim: &crate::qvsp::AccountCoSignerClaim| {
+                         claim: &crate::records::AccountCoSignerClaim| {
                             accounts
                                 .get(&claim.account)
                                 .and_then(|a| a.credentials.get(&claim.cred_id))
                                 .is_some_and(|c| c.alg.is_pq())
                         };
 
-                    let mut qvsp_plan =
-                        if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
-                            let position = crate::qvsp::Position {
+                    let mut record_plan =
+                        if let SystemPrimitivePayload::Records { request } = &tx.payload {
+                            let position = crate::records::Position {
                                 height: new_height,
                                 ordinal: u32::try_from(tx_index)
-                                    .map_err(|_| "QVSP ordinal overflow")?,
+                                    .map_err(|_| "record ordinal overflow")?,
                                 timestamp_ms: timestamp_unix_ms,
                             };
                             use crate::state_delta as db;
-                            let mut budget = crate::qvsp::Budget::default();
+                            let mut budget = crate::records::Budget::default();
                             if let Some(pulse) = pulse {
                                 budget.reserve_pulse(
                                     pulse,
@@ -371,7 +371,7 @@ impl Chain {
                                         })
                                     });
                                     let cert = cert?;
-                                    crate::qvsp::active_identity_owner(
+                                    crate::records::active_identity_owner(
                                         reg,
                                         cert,
                                         new_height,
@@ -384,11 +384,11 @@ impl Chain {
                                 sender_alg,
                                 &staged.maps.apps,
                                 &budget,
-                                staged.qvsp,
+                                staged.records,
                                 position,
                                 &|c| co_is_pq(&staged.maps.accounts, c),
                                 &owns_identity,
-                                Some(crate::qvsp::GovernanceContext {
+                                Some(crate::records::GovernanceContext {
                                     chain: &self.chain_id,
                                     directory: self.tkd_directory.as_ref(),
                                     masters: budget.map(
@@ -435,7 +435,7 @@ impl Chain {
                             global.height = new_height;
                             global.last_block_timestamp_ms = timestamp_unix_ms;
                             global.total_gas_supply = staged.total_gas_supply;
-                            global.qvsp = staged.qvsp;
+                            global.records = staged.records;
                             if let Some(roster) = &staged.next_beacon {
                                 global.beacon_l1_validators = roster.iter().copied().collect();
                             }
@@ -452,11 +452,11 @@ impl Chain {
                         {
                             return Err("G3 requires an ordinary named public order".into());
                         }
-                        qvsp_plan.take().ok_or("missing G3 funding plan")?.settle(
+                        record_plan.take().ok_or("missing G3 funding plan")?.settle(
                             &mut staged.maps.accounts,
                             &mut tx_dirty.accounts,
                             &mut staged.maps.apps,
-                            &mut staged.qvsp,
+                            &mut staged.records,
                         )?;
                         tx.payload = SystemPrimitivePayload::DeriveTkdByKey {
                             master_key_id: r.master,
@@ -602,7 +602,7 @@ impl Chain {
                     }
                     let gas_cost = fees::FeePlan::quote(
                         &tx.payload,
-                        qvsp_plan.as_ref().map(|p| p.gas),
+                        record_plan.as_ref().map(|p| p.gas),
                         staged,
                         block,
                     )?;
@@ -734,7 +734,7 @@ impl Chain {
                         gas_cost,
                     };
 
-                    let plan = self.plan_action(&ctx, &tx, staged, &mut tx_dirty, qvsp_plan)?;
+                    let plan = self.plan_action(&ctx, &tx, staged, &mut tx_dirty, record_plan)?;
                     fees::FeePlan {
                         payer,
                         gas_cost,
@@ -984,12 +984,12 @@ impl Chain {
         tx: &SignedPasskeyTx,
         staged: &mut ExecutionOverlay<'_>,
         tx_dirty: &mut DirtyStateTracker,
-        qvsp_plan: Option<crate::qvsp::ExecutionPlan>,
+        record_plan: Option<crate::records::ExecutionPlan>,
     ) -> Result<ActionPlan, String> {
         let new_height = ctx.block.new_height;
         let plan = match &tx.payload {
-            SystemPrimitivePayload::Qvsp { .. } => {
-                ActionPlan::Qvsp(qvsp_plan.ok_or("missing QVSP plan")?)
+            SystemPrimitivePayload::Records { .. } => {
+                ActionPlan::Records(record_plan.ok_or("missing record plan")?)
             }
             SystemPrimitivePayload::DeriveTkdByKey { .. } => {
                 return Err("unresolved TKD input".into())
@@ -1130,7 +1130,7 @@ impl Chain {
         tx_dirty.accounts.insert(tx.sender);
         // Apply state transition onto staged snapshot
         match plan {
-            ActionPlan::Qvsp(mut plan) => {
+            ActionPlan::Records(mut plan) => {
                 let changes = plan.take_protocol();
                 if let Some(target) = changes.target_gas {
                     staged.gas_rate.target_gas_per_window = target;
@@ -1168,7 +1168,7 @@ impl Chain {
                     &mut staged.maps.accounts,
                     &mut tx_dirty.accounts,
                     &mut staged.maps.apps,
-                    &mut staged.qvsp,
+                    &mut staged.records,
                 )?;
             }
             ActionPlan::Fraud(v) => {

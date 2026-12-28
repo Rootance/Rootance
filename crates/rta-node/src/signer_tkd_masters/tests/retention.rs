@@ -6,7 +6,7 @@ fn retired_legacy_k0_signer_serves_archived_dispute_proof_after_cold_restart() {
 }
 
 #[test]
-fn qvsp_app_witness_requires_reloaded_binding_and_preserves_response_window() {
+fn records_app_witness_requires_reloaded_binding_and_preserves_response_window() {
     exercise_retained_k0(true);
 }
 
@@ -71,7 +71,7 @@ fn exercise_retained_k0(app: bool) {
         };
         let frame = crate::signer_worker::derivation_frame(&d).unwrap();
         let app_scope = rta_core::pq_tkd::TkdIdentityScope::AppStateGuarded {
-            ns_owner: rta_core::qvsp::NamespaceOwner::Account {
+            ns_owner: rta_core::records::NamespaceOwner::Account {
                 owner_account: rta_core::account_id::AccountId::from_u128(1 << 64),
             },
             collection_slug: "docs".into(),

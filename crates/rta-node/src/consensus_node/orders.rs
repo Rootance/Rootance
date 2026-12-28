@@ -470,7 +470,7 @@ impl ConsensusState {
                 st.canonical_chain.chain_id.clone(),
                 sender_accts,
                 st.canonical_chain
-                    .qvsp_economics()
+                    .records_economics()
                     .and_then(|q| q.q4_at(st.canonical_chain.height.saturating_add(1))),
                 st.proposer_account_for(&pk),
                 view,

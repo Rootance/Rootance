@@ -43,7 +43,7 @@ fn draft(
     }
 }
 
-pub fn blueprint(app: AccountId, handle_gas: u64, device_gas: u64, limit: u64) -> QvspRequest {
+pub fn blueprint(app: AccountId, handle_gas: u64, device_gas: u64, limit: u64) -> RecordRequest {
     use GuardNode::*;
     use RecordSource::*;
     let team = account(SubjectRef::PinnedAccount { account: app });
@@ -112,7 +112,7 @@ pub fn blueprint(app: AccountId, handle_gas: u64, device_gas: u64, limit: u64) -
     );
     request(
         reference(app, "handles", 0, 0),
-        QvspAction::ApplyAppBlueprint {
+        RecordAction::ApplyAppBlueprint {
             blueprint: AppBlueprint {
                 collections: vec![handles, devices],
                 initial_records: vec![],
@@ -260,14 +260,14 @@ pub fn validate(slug: &str, input: &RecordInput) -> Result<Entry, String> {
     Ok(value)
 }
 
-pub fn check_for_cosign(expected: &CollectionRef, r: &QvspRequest) -> Result<Entry, String> {
+pub fn check_for_cosign(expected: &CollectionRef, r: &RecordRequest) -> Result<Entry, String> {
     if &r.target != expected
         || expected.expected_instance_id == 0
         || expected.expected_policy_seq == 0
     {
         return Err("wrong dMsg reference".into());
     }
-    let QvspAction::PutAppRecord { value } = &r.action else {
+    let RecordAction::PutAppRecord { value } = &r.action else {
         return Err("expected dMsg write".into());
     };
     let entry = validate(&expected.collection_slug, value)?;

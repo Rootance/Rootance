@@ -29,7 +29,7 @@ use rta_core::{
         Chain,
     },
     mtc_plants::PrefetchedBacking,
-    qvsp::AppValue,
+    records::AppValue,
     stake::{StakeKey, StakeRow},
     state_delta::{
         acct_state_key, decode_acct_value, decode_state_db_entry, global_state_key,
@@ -785,7 +785,7 @@ mod tests {
         MAX_BATCH_REGISTER_ACCOUNTS, MICRO_QTN,
     };
     use rta_core::pq_tkd::{ENVELOPE_FORMAT, EXACT_SUITE};
-    use rta_core::qvsp::InlinePqAuthAnchor;
+    use rta_core::records::InlinePqAuthAnchor;
     use rta_core::system_ops::SystemOp;
     use serde_bytes::ByteBuf;
 

@@ -1463,7 +1463,7 @@ mod tests {
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
             g0: None,
-            qvsp: None,
+            records: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,

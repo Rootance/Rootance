@@ -2,7 +2,7 @@
 //! action digest. All supplied state proofs must describe the same anchor.
 use super::*;
 mod sealed;
-use rta_core::qvsp::*;
+use rta_core::records::*;
 use GovernanceCommand as Cmd;
 
 fn required(args: &[String], name: &str) -> Result<String, String> {
@@ -376,7 +376,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                         url,
                         &chain,
                         ref_for(&descriptor),
-                        QvspAction::ManageCollectionBond { amount, withdraw },
+                        RecordAction::ManageCollectionBond { amount, withdraw },
                         None,
                     );
                 }
@@ -636,14 +636,14 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         url,
         &chain,
         target,
-        QvspAction::GovernanceV1 {
+        RecordAction::GovernanceV1 {
             command: Box::new(command),
         },
         guard.as_ref(),
     )
 }
 
-fn check_read_slots(request: &QvspRequest, guard: &VerifyGuard) -> Result<(), String> {
+fn check_read_slots(request: &RecordRequest, guard: &VerifyGuard) -> Result<(), String> {
     for node in &guard.nodes {
         let GuardNode::DepRecordActive {
             dep_idx,
@@ -691,7 +691,7 @@ fn submit(
     url: &str,
     chain: &str,
     target: CollectionRef,
-    action: QvspAction,
+    action: RecordAction,
     guard: Option<&VerifyGuard>,
 ) -> Result<(), String> {
     let key = KeyFile::load(&required(args, "--key")?)?;
@@ -706,7 +706,7 @@ fn submit(
         }
         n
     };
-    let request = QvspRequest {
+    let request = RecordRequest {
         target,
         action,
         projection: if get_opt_checked(args, "--projection")?.is_some() {
@@ -728,7 +728,7 @@ fn submit(
     let mut tx = key.sign_passkey_tx_payload(
         chain,
         nonce,
-        SystemPrimitivePayload::Qvsp {
+        SystemPrimitivePayload::Records {
             request: Box::new(request),
         },
     )?;
@@ -738,7 +738,7 @@ fn submit(
         return Ok(());
     }
     if get_opt_checked(args, "--witness")?.is_some() {
-        tx.qvsp_witness = Some(read(args, "--witness")?);
+        tx.record_witness = Some(read(args, "--witness")?);
     } else {
         let files = |flag| -> Result<Vec<_>, String> {
             let Some(list) = get_opt_checked(args, flag)? else {
@@ -751,7 +751,7 @@ fn submit(
         let co_signatures = files("--approvals")?;
         let recovery_pops = files("--pops")?;
         if !co_signatures.is_empty() || !recovery_pops.is_empty() {
-            tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+            tx.record_witness = Some(RecordAuthWitnessBundle {
                 co_signatures,
                 raw_witnesses: vec![],
                 recovery_pops,
@@ -783,14 +783,14 @@ fn sign_detached(args: &[String], sub: &str) -> Result<(), String> {
     let d = tx.signing_digest();
     if tx.chain_id != required(args, "--chain-id")?
         || digest(&required(args, "--expect-digest")?)? != d
-        || tx.qvsp_witness.is_some()
+        || tx.record_witness.is_some()
     {
         return Err("wrong chain or unreviewed transaction".into());
     }
-    let SystemPrimitivePayload::Qvsp { request } = &tx.payload else {
-        return Err("not QVSP".into());
+    let SystemPrimitivePayload::Records { request } = &tx.payload else {
+        return Err("not record request".into());
     };
-    let QvspAction::GovernanceV1 { command } = &request.action else {
+    let RecordAction::GovernanceV1 { command } = &request.action else {
         return Err("not governance".into());
     };
     request.access_set(tx.sender)?;
@@ -826,7 +826,7 @@ fn sign_detached(args: &[String], sub: &str) -> Result<(), String> {
 }
 
 #[test]
-fn qvsp_g2_cli_separates_system_commands_and_pins_approvals() {
+fn records_g2_cli_separates_system_commands_and_pins_approvals() {
     assert_eq!(
         vote_role(&["--role".into(), "l2".into()]).unwrap(),
         VoteRole::L2Seat
@@ -858,7 +858,7 @@ fn qvsp_g2_cli_separates_system_commands_and_pins_approvals() {
 }
 
 #[test]
-fn qvsp_g1_cli_pins_roles_and_rejects_unavailable_modes() {
+fn records_g1_cli_pins_roles_and_rejects_unavailable_modes() {
     let a = AccountId::from_u128(4 << 64);
     let args = vec![
         "--role".into(),
@@ -908,7 +908,7 @@ fn qvsp_g1_cli_pins_roles_and_rejects_unavailable_modes() {
 }
 
 #[test]
-fn qvsp_g1_cli_propose_and_veto_pin_read_slots() {
+fn records_g1_cli_propose_and_veto_pin_read_slots() {
     let sender = AccountId::from_u128(1 << 72);
     let target = CollectionRef {
         ns_owner: NamespaceOwner::Account {
@@ -947,12 +947,12 @@ fn qvsp_g1_cli_propose_and_veto_pin_read_slots() {
         },
         Cmd::VetoOrCancelGovernanceProposal { proposal },
     ] {
-        let mut req = QvspRequest {
+        let mut req = RecordRequest {
             target: target.clone(),
-            action: QvspAction::GovernanceV1 {
+            action: RecordAction::GovernanceV1 {
                 command: Box::new(command),
             },
-            projection: QvspTxProjection {
+            projection: RecordTxProjection {
                 read_deps: vec![members.record_key(0, sender.as_bytes()).unwrap().into()],
                 ..Default::default()
             },

@@ -22,7 +22,7 @@ pub(in crate::acme_server) fn create(
         .unwrap_or("tls-server")
         .to_string();
     if body_val.get("orgClaim").is_some()
-        || crate::qvsp::organization_profile(&profile_name).is_ok()
+        || crate::records::organization_profile(&profile_name).is_ok()
     {
         send_acme_problem(
             stream,

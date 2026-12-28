@@ -70,7 +70,7 @@
 							</a>
 						</li>
 						<li>
-							<a href={docUrl('qvsp', locale)} class="rta-link">
+							<a href={docUrl('verifiable-records', locale)} class="rta-link">
 								<span>{m.arch.agent}</span>
 								<ArrowUpRight class="rta-arrow-ne text-slate" />
 							</a>

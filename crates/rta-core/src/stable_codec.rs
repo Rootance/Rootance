@@ -290,10 +290,10 @@ pub struct AccountStateRepr {
     pub locked_storage_gas: u64,
     #[cbor(key = 28)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+    pub guardian_policy_ref: Option<crate::records::GuardianPolicyRef>,
     #[cbor(key = 29)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
+    pub pending_recovery: Option<Box<crate::records::PendingAccountRecovery>>,
     #[cbor(key = 30)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub recovery_frozen_until_unix_ms: u64,
@@ -301,11 +301,11 @@ pub struct AccountStateRepr {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stake_sheet: Option<Box<crate::stake::StakeSheet>>,
     #[cbor(key = 32)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub locked_governance_gas: u64,
     #[cbor(key = 33)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_pq_auth_anchor: Option<crate::qvsp::InlinePqAuthAnchor>,
+    pub inline_pq_auth_anchor: Option<crate::records::InlinePqAuthAnchor>,
 }
 
 impl AccountStateRepr {
@@ -1437,7 +1437,7 @@ pub struct ChainLedgerSnapshotRepr {
     pub tkd_directory: Option<crate::state_delta::TkdDirectorySummary>,
     #[cbor(key = 50)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qvsp: Option<crate::qvsp::QvspEconomics>,
+    pub records: Option<crate::records::RecordsEconomics>,
     #[cbor(key = 51)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_rows: Vec<ByteBuf>,
@@ -1449,7 +1449,7 @@ pub struct ChainLedgerSnapshotRepr {
     pub stake_rows: Vec<ByteBuf>,
     #[cbor(key = 54)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
+    pub governed_dacme: Option<crate::records::DacmeRoster>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1522,7 +1522,7 @@ impl StableCodec for ChainLedgerSnapshot {
             active_beacon_batch_id: self.active_beacon_batch_id,
             tkd_masters: self.tkd_masters.clone(),
             tkd_directory: self.tkd_directory.clone(),
-            qvsp: self.qvsp,
+            records: self.records,
             g0_cutover: self.g0_cutover.clone(),
             stake_rows: self.stake_rows.clone(),
             governed_dacme: self.governed_dacme.clone(),
@@ -1597,7 +1597,7 @@ impl StableCodec for ChainLedgerSnapshot {
             active_beacon_batch_id: repr.active_beacon_batch_id,
             tkd_masters: repr.tkd_masters,
             tkd_directory: repr.tkd_directory,
-            qvsp: repr.qvsp,
+            records: repr.records,
             g0_cutover: repr.g0_cutover,
             stake_rows: repr.stake_rows,
             governed_dacme: repr.governed_dacme,

@@ -72,8 +72,8 @@ The ephemeral beacon driver uses joint custody. Dealing requires local pipes to 
 
 | Crate | Responsibility | Further reading |
 | --- | --- | --- |
-| [`rta-core`](crates/rta-core/README.md) | Ledger, account rules, certificate services, and local simulator | [Protocol and cryptographic blueprint](docs/blueprint.md) · [Governance](docs/governance-and-roles.md) · [Team voting](docs/qvsp-reference.md#transparent-team-governance) · [Protocol governance](docs/qvsp-reference.md#protocol-governance) · [Sealed voting](docs/qvsp-reference.md#sealed-voting) |
-| [`rta-qvsp-client`](sdks/rust/README.md) | Publish and verify application records | [Build an application on Rootance](docs/qvsp.md) · [Runnable example](sdks/rust/examples/release_digest.rs) · [Protocol reference](docs/qvsp-reference.md) |
+| [`rta-core`](crates/rta-core/README.md) | Ledger, account rules, certificate services, and local simulator | [Protocol and cryptographic blueprint](docs/blueprint.md) · [Governance](docs/governance-and-roles.md) · [Team voting](docs/verifiable-records-reference.md#transparent-team-governance) · [Protocol governance](docs/verifiable-records-reference.md#protocol-governance) · [Sealed voting](docs/verifiable-records-reference.md#sealed-voting) |
+| [`rta-records`](sdks/rust/README.md) | Publish and verify application records | [Build an application on Rootance](docs/verifiable-records.md) · [Runnable example](sdks/rust/examples/release_digest.rs) · [Protocol reference](docs/verifiable-records-reference.md) |
 | [`rta-cli`](crates/rta-cli/README.md) | Keys, requests, and offline proof verification | [Account IDs](docs/account-id-design.md) · [CLI commands](docs/user-guide.md#6-rta-cli--passkey-account-reference) |
 | [`rta-node`](crates/rta-node/README.md) | `rta-validator`, `rta-signer`, and `rta-gateway` | [Storage and recovery](docs/storage-architecture-rfc.md) |
 | [`rta-mpc`](crates/rta-mpc/README.md) | Distributed key generation, signing, and resharing | [Threshold protocol](docs/threshold-protocol-21.md) |

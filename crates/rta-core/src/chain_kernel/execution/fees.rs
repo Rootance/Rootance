@@ -12,7 +12,7 @@ pub(super) struct FeePlan {
 impl FeePlan {
     pub(super) fn quote(
         payload: &SystemPrimitivePayload,
-        qvsp_gas: Option<u64>,
+        record_gas: Option<u64>,
         staged: &ExecutionOverlay<'_>,
         block: &BlockContext<'_>,
     ) -> Result<u64, String> {
@@ -22,7 +22,7 @@ impl FeePlan {
             ..
         } = *block;
         let gas_cost = match payload {
-            SystemPrimitivePayload::Qvsp { .. } => qvsp_gas.ok_or("missing QVSP plan")?,
+            SystemPrimitivePayload::Records { .. } => record_gas.ok_or("missing record plan")?,
             SystemPrimitivePayload::DeriveTkdByKey { .. } => {
                 return Err("unresolved TKD input".into())
             }
@@ -111,7 +111,7 @@ impl FeePlan {
                 profile,
                 ..
             } => {
-                let days = crate::qvsp::certificate_days(
+                let days = crate::records::certificate_days(
                     *shortlived,
                     *validity_days_override,
                     org_claim_ref.as_ref(),
@@ -120,11 +120,11 @@ impl FeePlan {
                 if org_claim_ref.is_some()
                     && (!simplex
                         || !staged.accounting.signed_genesis
-                        || !staged.qvsp.is_some_and(|q| q.q3_active(new_height)))
+                        || !staged.records.is_some_and(|q| q.q3_active(new_height)))
                 {
                     return Err("organization issuance requires Q3 signed Simplex genesis".into());
                 }
-                crate::qvsp::certificate_gas(days)?
+                crate::records::certificate_gas(days)?
             }
         };
         Ok(gas_cost)

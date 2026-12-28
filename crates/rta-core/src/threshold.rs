@@ -1661,7 +1661,7 @@ impl Call {
                     || *c.key_id != hash("IssuerKey", &Bytes::new(ica))?
                     || e.next_attempt > 12
                     || e.derivation.is_some()
-                    || self.paid_gas() != crate::qvsp::certificate_gas(spec.validity_days)?
+                    || self.paid_gas() != crate::records::certificate_gas(spec.validity_days)?
                     || (spec.org_claim_ref.is_some() && !usage.signed_genesis)
                     || (usage.signed_genesis
                         && !crate::orders::required_order_domains(

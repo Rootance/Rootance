@@ -33,19 +33,19 @@ pub struct AccountRegistrationItem {
     #[cbor(key = 4)]
     pub pq_lock: bool,
     #[cbor(key = 5)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub initial_bond_uqtn: u64,
     #[cbor(key = 6)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub initial_liquid_uqtn: u64,
     /// Strict 1-hop `Gas` transfer (`tx.sender.minted_gas -> new_account.received_gas`, consume-only).
     #[cbor(key = 7)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub initial_received_gas: u64,
     /// Optional inline PQ-Auth root ciphertext anchor bound into this item's `initial_pop` digest.
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_pq_auth_anchor: Option<crate::qvsp::InlinePqAuthAnchor>,
+    pub inline_pq_auth_anchor: Option<crate::records::InlinePqAuthAnchor>,
 }
 
 /// First-class On-Chain System Primitives (`sys::qtn`).
@@ -53,9 +53,9 @@ pub struct AccountRegistrationItem {
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum SystemPrimitivePayload {
     /// RFC-003 permanent inputs. The optional auxiliary signatures live on the outer tx.
-    Qvsp {
+    Records {
         #[cbor(key = 100)]
-        request: Box<crate::qvsp::QvspRequest>,
+        request: Box<crate::records::RecordRequest>,
     },
     /// Adds/rotates a Passkey credential or irreversibly enables `pq_lock`.
     RotateOrAddPasskey {
@@ -76,11 +76,11 @@ pub enum SystemPrimitivePayload {
         guardian_account: Option<AccountId>,
         #[cbor(key = 101)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+        guardian_policy_ref: Option<crate::records::GuardianPolicyRef>,
     },
     StageAccountRecovery {
         #[cbor(key = 102)]
-        recovery: Box<crate::qvsp::RecoveryRequest>,
+        recovery: Box<crate::records::RecoveryRequest>,
     },
     VetoAccountRecovery {
         #[cbor(key = 103)]
@@ -282,7 +282,7 @@ pub enum SystemPrimitivePayload {
     RequestThresholdX509Cert {
         #[cbor(key = 148)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        org_claim_ref: Option<crate::qvsp::OrgClaimInputRef>,
+        org_claim_ref: Option<crate::records::OrgClaimInputRef>,
         #[cbor(key = 149)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         validity_days_override: Option<u16>,
@@ -573,7 +573,7 @@ pub enum SystemPrimitivePayload {
     /// monotonic `active_gen` or same-gen `master_key_id` re-seal, zero extra `StateDb` keys; `RFC-005` §5.2).
     SetInlinePqAuthAnchor {
         #[cbor(key = 152)]
-        inline_anchor: crate::qvsp::InlinePqAuthAnchor,
+        inline_anchor: crate::records::InlinePqAuthAnchor,
     },
     /// Atomically opens `1..=32` new accounts funded from `sender` (optional 1-hop `initial_received_gas`
     /// from `sender.minted_gas -> new_account.received_gas` and optional inline PQ-Auth anchor;
@@ -630,7 +630,7 @@ pub struct SignedPasskeyTx {
     pub signature: ByteBuf,
     #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qvsp_witness: Option<crate::qvsp::QvspAuthWitnessBundle>,
+    pub record_witness: Option<crate::records::RecordAuthWitnessBundle>,
 }
 
 impl SignedPasskeyTx {
@@ -876,7 +876,7 @@ fn hash_mtc_registration(
 #[allow(clippy::too_many_arguments)]
 fn hash_x509_request(
     h: &mut Sha3_256,
-    org_claim_ref: &Option<crate::qvsp::OrgClaimInputRef>,
+    org_claim_ref: &Option<crate::records::OrgClaimInputRef>,
     validity_days_override: &Option<u16>,
     profile: &crate::x509::CertProfile,
     uri_sans: &[String],
@@ -914,9 +914,9 @@ fn signed_payload_digest(
     payload: &SystemPrimitivePayload,
 ) -> Hash256 {
     match payload {
-        SystemPrimitivePayload::Qvsp { request } => {
+        SystemPrimitivePayload::Records { request } => {
             sha3::Digest::update(&mut h, [0x2b]);
-            let bytes = cbor2::to_canonical_vec(request).expect("QVSP request CBOR");
+            let bytes = cbor2::to_canonical_vec(request).expect("record request CBOR");
             hash_bytes(&mut h, &bytes);
         }
         SystemPrimitivePayload::ReportThresholdFraud { header_evidence } => {
@@ -1584,7 +1584,7 @@ pub fn account_registration_item_pop_digest(
     cred_id: &str,
     pq_lock: bool,
     initial_received_gas: u64,
-    inline_pq_auth_anchor: Option<&crate::qvsp::InlinePqAuthAnchor>,
+    inline_pq_auth_anchor: Option<&crate::records::InlinePqAuthAnchor>,
 ) -> [u8; 32] {
     let mut h = <Sha3_256 as sha3::Digest>::new();
     sha3::Digest::update(&mut h, b"QTN-ACCOUNT-POP-V5|");
@@ -1726,7 +1726,7 @@ pub(super) fn verify_registration_at(
     cred: &PasskeyCredential,
     pq_lock: bool,
     pop_sig: &[u8],
-    q4: Option<crate::qvsp::Q4Schedule>,
+    q4: Option<crate::records::Q4Schedule>,
 ) -> Result<(), String> {
     verify_registration_item_at(
         chain_id,
@@ -1749,9 +1749,9 @@ pub(super) fn verify_registration_item_at(
     cred: &PasskeyCredential,
     pq_lock: bool,
     initial_received_gas: u64,
-    inline_pq_auth_anchor: Option<&crate::qvsp::InlinePqAuthAnchor>,
+    inline_pq_auth_anchor: Option<&crate::records::InlinePqAuthAnchor>,
     pop_sig: &[u8],
-    q4: Option<crate::qvsp::Q4Schedule>,
+    q4: Option<crate::records::Q4Schedule>,
 ) -> Result<(), String> {
     if pop_sig.is_empty() {
         return Err("INVALID_ACCOUNT_POP: missing mandatory COSE_Sign1 Proof-of-Possession".into());
@@ -1766,7 +1766,7 @@ pub(super) fn verify_registration_item_at(
         inline_pq_auth_anchor,
     );
     if cred.webauthn_rp_id_sha256.is_some() {
-        return cred.verify_assertion(q4, crate::qvsp::REGISTER_CONTEXT, &digest, 0, pop_sig);
+        return cred.verify_assertion(q4, crate::records::REGISTER_CONTEXT, &digest, 0, pop_sig);
     }
     let aad = account_pop_cose_aad(chain_id, new_account_id, derivation_nonce);
     let verified_msg = match cred.alg {
@@ -1814,7 +1814,7 @@ pub fn sign_passkey_tx_deterministic(
         cred_id: cred_id.to_string(),
         nonce,
         payload,
-        qvsp_witness: None,
+        record_witness: None,
         signature: ByteBuf::new(),
     };
     let digest = tx.signing_digest();
@@ -1869,7 +1869,7 @@ pub fn sign_passkey_tx_for_chain(
         cred_id: cred_id.to_string(),
         nonce,
         payload,
-        qvsp_witness: None,
+        record_witness: None,
         signature: ByteBuf::new(),
     };
     let digest = tx.signing_digest();
@@ -1910,8 +1910,8 @@ pub struct PreverifiedTxAuth {
     credential_digest: [u8; 32],
     key_epoch: u64,
     alg: CosePasskeyAlg,
-    q4: Option<crate::qvsp::Q4Schedule>,
-    qvsp_witness: Option<Arc<crate::qvsp::PreverifiedQvspWitness>>,
+    q4: Option<crate::records::Q4Schedule>,
+    record_witness: Option<Arc<crate::records::PreverifiedRecordWitness>>,
 }
 
 impl PreverifiedTxAuth {
@@ -1999,7 +1999,7 @@ struct ColdAuthCache {
 /// replica attestations completely outside `Mutex<ConsensusState>`.
 #[derive(Clone, Debug)]
 pub struct ChainAuthSnapshot {
-    reveals: crate::qvsp::RevealIndex,
+    reveals: crate::records::RevealIndex,
     ica_ski: [u8; 20],
     live_certs: rpds::RedBlackTreeMapSync<Hash256, AccountId>,
     /// Present only in full-RAM mode; `None` in paged QMDB mode so `ChainAuthSnapshot` never holds
@@ -2008,7 +2008,7 @@ pub struct ChainAuthSnapshot {
     g0_height: Option<u64>,
     pub chain_id: String,
     pub height: u64,
-    qvsp: Option<crate::qvsp::QvspEconomics>,
+    records: Option<crate::records::RecordsEconomics>,
     is_paged: bool,
     accounts: rpds::RedBlackTreeMapSync<AccountId, Arc<PasskeyAccountState>>,
     hot_paged_order: Arc<VecDeque<AccountId>>,
@@ -2064,9 +2064,9 @@ impl ChainAuthSnapshot {
                 live_certs.insert_mut(smt_key, *owner);
             }
         }
-        let mut reveals = crate::qvsp::RevealIndex::default();
+        let mut reveals = crate::records::RevealIndex::default();
         let live_app_keys = if let Some(ref pc) = chain.paged_cache {
-            if chain.qvsp.is_some_and(|q| q.g3.is_some()) {
+            if chain.records.is_some_and(|q| q.g3.is_some()) {
                 reveals.apply(
                     chain.last_block_timestamp_ms,
                     pc.active_sealed_proposals.iter().map(|(k, v)| (k, Some(v))),
@@ -2079,7 +2079,7 @@ impl ChainAuthSnapshot {
             for k in chain.app_rows.keys() {
                 set.insert_mut(*k);
             }
-            if chain.qvsp.is_some_and(|q| q.g3.is_some()) {
+            if chain.records.is_some_and(|q| q.g3.is_some()) {
                 reveals.apply(
                     chain.last_block_timestamp_ms,
                     chain.app_rows.iter().map(|(k, v)| (k, Some(v))),
@@ -2096,7 +2096,7 @@ impl ChainAuthSnapshot {
             chain_id: chain.chain_id.clone(),
             height: chain.height,
             g0_height: chain.g0_cutover.as_ref().map(|p| p.height),
-            qvsp: chain.qvsp,
+            records: chain.records,
             is_paged,
             accounts,
             hot_paged_order: Arc::new(hot_order),
@@ -2160,7 +2160,7 @@ impl ChainAuthSnapshot {
             set
         });
         let mut reveals = self.reveals.clone();
-        if self.qvsp.is_some_and(|q| q.g3.is_some()) {
+        if self.records.is_some_and(|q| q.g3.is_some()) {
             reveals.apply(
                 delta.global_economics.last_block_timestamp_ms,
                 delta.app_rows.iter().map(|(k, v)| (k, v.as_ref())),
@@ -2180,13 +2180,13 @@ impl ChainAuthSnapshot {
             chain_id: self.chain_id.clone(),
             height: delta.global_economics.height,
             g0_height: self.g0_height,
-            qvsp: delta.global_economics.qvsp,
+            records: delta.global_economics.records,
             is_paged: self.is_paged,
             accounts: next,
             hot_paged_order,
             cold_seeded_accounts,
             dacme_attestor_pks: match &delta.governed_dacme {
-                Some(Some(d)) => Arc::new(crate::qvsp::dacme_map(d)),
+                Some(Some(d)) => Arc::new(crate::records::dacme_map(d)),
                 _ => Arc::clone(&self.dacme_attestor_pks),
             },
         }
@@ -2215,7 +2215,7 @@ impl ChainAuthSnapshot {
     fn visit_auth_accounts(tx: &SignedPasskeyTx, mut visit: impl FnMut(AccountId)) {
         visit(tx.sender);
         let signers = match &tx.payload {
-            SystemPrimitivePayload::Qvsp { request } => {
+            SystemPrimitivePayload::Records { request } => {
                 if request.rotation_keys().is_some() {
                     if let Ok(owner) = request.target.ns_owner.account() {
                         visit(owner);
@@ -2307,7 +2307,7 @@ impl ChainAuthSnapshot {
         (
             CosePasskeyAlg,
             Hash256,
-            Arc<crate::qvsp::PreverifiedQvspWitness>,
+            Arc<crate::records::PreverifiedRecordWitness>,
         ),
         String,
     > {
@@ -2344,7 +2344,7 @@ impl ChainAuthSnapshot {
         }
         let digest = tx.signing_digest();
         let q4 = self
-            .qvsp
+            .records
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
         let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
         if let SystemPrimitivePayload::DeriveTkdByKey {
@@ -2361,9 +2361,9 @@ impl ChainAuthSnapshot {
             scope.validate_app_deps(app_read_deps)?;
             if matches!(scope, TkdIdentityScope::AppStateGuarded { .. }) {
                 let q = self
-                    .qvsp
+                    .records
                     .filter(|q| q.q2_active(self.height.saturating_add(1)))
-                    .ok_or("QVSP Q2 inactive")?;
+                    .ok_or("records Q2 inactive")?;
                 match &tx.payload {
                     SystemPrimitivePayload::DeriveTkdByKey {
                         transport:
@@ -2386,7 +2386,7 @@ impl ChainAuthSnapshot {
             ..
         } = &tx.payload
         {
-            crate::qvsp::certificate_days(
+            crate::records::certificate_days(
                 *shortlived,
                 *validity_days_override,
                 org_claim_ref.as_ref(),
@@ -2394,42 +2394,42 @@ impl ChainAuthSnapshot {
             )?;
             if org_claim_ref.is_some()
                 && !self
-                    .qvsp
+                    .records
                     .is_some_and(|q| q.q3_active(self.height.saturating_add(1)))
             {
-                return Err("QVSP Q3 inactive".into());
+                return Err("records Q3 inactive".into());
             }
         }
-        if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
+        if let SystemPrimitivePayload::Records { request } = &tx.payload {
             let height = self.height.saturating_add(1);
             if (request.action.requires_q3() || request.target.ns_owner.is_ra())
-                && !self.qvsp.is_some_and(|q| q.q3_active(height))
+                && !self.records.is_some_and(|q| q.q3_active(height))
             {
-                return Err("QVSP Q3 inactive".into());
+                return Err("records Q3 inactive".into());
             }
-            if request.action.requires_q2() && !self.qvsp.is_some_and(|q| q.q2_active(height)) {
-                return Err("QVSP Q2 inactive".into());
+            if request.action.requires_q2() && !self.records.is_some_and(|q| q.q2_active(height)) {
+                return Err("records Q2 inactive".into());
             }
-            let q = self.qvsp.filter(|q| height >= q.activation_height).ok_or("QVSP inactive")?;
+            let q = self.records.filter(|q| height >= q.activation_height).ok_or("records inactive")?;
             if request.requires_g3() && q.g3_at(height).is_none() {
                 return Err("G3 inactive".into());
             }
             self.reveals.check(request, &self.chain_id)?;
             if request.requires_g2() && q.g2_at(height).is_none() {
-                return Err("QVSP G2 inactive".into());
+                return Err("records G2 inactive".into());
             }
-            if matches!(request.action, crate::qvsp::QvspAction::GovernanceV1 { .. })
+            if matches!(request.action, crate::records::RecordAction::GovernanceV1 { .. })
                 && !q.g1_active(height)
             {
-                return Err("QVSP G1 inactive".into());
+                return Err("records G1 inactive".into());
             }
             if !q.q1_active(height)
                 && (request.action.requires_q1() || request.target.ns_owner.account()? != tx.sender)
             {
-                return Err("QVSP Q1 inactive".into());
+                return Err("records Q1 inactive".into());
             }
         }
-        let qvsp_tok = Arc::new(self.verify_qvsp_auth(tx, &digest, q4, acct)?);
+        let record_tok = Arc::new(self.verify_record_auth(tx, &digest, q4, acct)?);
         match &tx.payload {
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id,
@@ -2543,7 +2543,7 @@ impl ChainAuthSnapshot {
             }
             _ => {}
         }
-        Ok((alg, digest, qvsp_tok))
+        Ok((alg, digest, record_tok))
     }
 
     fn check_zero_gas_target_exists(
@@ -2551,9 +2551,9 @@ impl ChainAuthSnapshot {
         acct: &PasskeyAccountState,
         tx: &SignedPasskeyTx,
     ) -> Result<(), String> {
-        use crate::qvsp::{
+        use crate::records::{
             accreditation_ref, app_record_state_key, GovernanceCommand as Gov, ModuleRole,
-            QvspAction, SecurityAction, FORMAL_SLOT, STAGED_SLOT,
+            RecordAction, SecurityAction, FORMAL_SLOT, STAGED_SLOT,
         };
         match &tx.payload {
             SystemPrimitivePayload::VetoAccountRecovery { recovery_id } => {
@@ -2592,38 +2592,38 @@ impl ChainAuthSnapshot {
                     );
                 }
             }
-            SystemPrimitivePayload::Qvsp { request } => {
+            SystemPrimitivePayload::Records { request } => {
                 let Some(ref live_app_keys) = self.live_app_keys else {
                     return Ok(());
                 };
                 let target_col = request.target.key()?;
                 match &request.action {
-                    QvspAction::RevokeAppRecord { record_key, .. }
-                    | QvspAction::DeleteOrSweepAppRecord { record_key, .. } => {
+                    RecordAction::RevokeAppRecord { record_key, .. }
+                    | RecordAction::DeleteOrSweepAppRecord { record_key, .. } => {
                         let k = request.target.record_key(FORMAL_SLOT, record_key)?;
                         if !live_app_keys.contains(&target_col)
                             || !live_app_keys.contains(&k)
                         {
-                            return Err("ZERO_GAS_TARGET_MISSING: absent QVSP formal record".into());
+                            return Err("ZERO_GAS_TARGET_MISSING: absent record formal record".into());
                         }
                     }
-                    QvspAction::VetoStagedAppRecord { record_key, .. }
-                    | QvspAction::SweepStagedAppRecord { record_key, .. } => {
+                    RecordAction::VetoStagedAppRecord { record_key, .. }
+                    | RecordAction::SweepStagedAppRecord { record_key, .. } => {
                         let k = request.target.record_key(STAGED_SLOT, record_key)?;
                         if !live_app_keys.contains(&target_col)
                             || !live_app_keys.contains(&k)
                         {
                             return Err(
-                                "ZERO_GAS_TARGET_MISSING: absent QVSP staged candidate".into(),
+                                "ZERO_GAS_TARGET_MISSING: absent record staged candidate".into(),
                             );
                         }
                     }
-                    QvspAction::DeleteAppCollection => {
+                    RecordAction::DeleteAppCollection => {
                         if !live_app_keys.contains(&target_col) {
-                            return Err("ZERO_GAS_TARGET_MISSING: absent QVSP collection".into());
+                            return Err("ZERO_GAS_TARGET_MISSING: absent record collection".into());
                         }
                     }
-                    QvspAction::GovernanceV1 { command } => match command.as_ref() {
+                    RecordAction::GovernanceV1 { command } => match command.as_ref() {
                         Gov::UninstallAppModule => {
                             if !live_app_keys.contains(&target_col) {
                                 return Err(
@@ -2703,13 +2703,13 @@ impl ChainAuthSnapshot {
         Ok(())
     }
 
-    fn verify_qvsp_auth(
+    fn verify_record_auth(
         &self,
         tx: &SignedPasskeyTx,
         digest: &Hash256,
-        q4: Option<crate::qvsp::Q4Schedule>,
+        q4: Option<crate::records::Q4Schedule>,
         sender: &AccountState,
-    ) -> Result<crate::qvsp::PreverifiedQvspWitness, String> {
+    ) -> Result<crate::records::PreverifiedRecordWitness, String> {
         let mut cold = BTreeMap::new();
         if self.is_paged {
             Self::visit_auth_accounts(tx, |id| {
@@ -2720,7 +2720,7 @@ impl ChainAuthSnapshot {
                 }
             });
         }
-        crate::qvsp::verify_authorization_with_token(tx, digest, q4, |id| {
+        crate::records::verify_authorization_with_token(tx, digest, q4, |id| {
             if *id == tx.sender {
                 Some(sender)
             } else {
@@ -2731,7 +2731,7 @@ impl ChainAuthSnapshot {
     }
 
     /// Cryptographically verifies a transaction's `chain_id`, Passkey `COSE_Sign1` signature,
-    /// `pq_lock`, and QVSP co-signer authorization against `self` without enforcing a future
+    /// `pq_lock`, and record co-signer authorization against `self` without enforcing a future
     /// nonce window (used to authenticate recently finalized in-flight duplicates inside a
     /// `MicroBatch` without opening an unsigned stale-nonce bypass).
     pub fn verify_tx_signature_only(&self, tx: &SignedPasskeyTx) -> Result<CosePasskeyAlg, String> {
@@ -2741,10 +2741,10 @@ impl ChainAuthSnapshot {
         let acct = acct_arc.as_ref();
         let digest = tx.signing_digest();
         let q4 = self
-            .qvsp
+            .records
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
         let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
-        self.verify_qvsp_auth(tx, &digest, q4, acct)?;
+        self.verify_record_auth(tx, &digest, q4, acct)?;
         Ok(alg)
     }
 
@@ -2770,13 +2770,13 @@ impl ChainAuthSnapshot {
         &self,
         tx: &SignedPasskeyTx,
     ) -> Result<PreverifiedTxAuth, String> {
-        let (alg, tx_digest, qvsp_tok) = self.verify_admission(tx)?;
+        let (alg, tx_digest, record_tok) = self.verify_admission(tx)?;
         let acct_arc = self
             .get_account_arc(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
         let acct = acct_arc.as_ref();
         let q4 = self
-            .qvsp
+            .records
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
         Ok(PreverifiedTxAuth {
             tx_digest,
@@ -2785,7 +2785,7 @@ impl ChainAuthSnapshot {
             key_epoch: acct.key_epoch,
             alg,
             q4,
-            qvsp_witness: Some(qvsp_tok),
+            record_witness: Some(record_tok),
         })
     }
 
@@ -2824,7 +2824,7 @@ impl Chain {
         acct: &PasskeyAccountState,
         tx: &SignedPasskeyTx,
         precomputed_digest: &[u8; 32],
-        q4: Option<crate::qvsp::Q4Schedule>,
+        q4: Option<crate::records::Q4Schedule>,
     ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
             return Err(format!(
@@ -2851,7 +2851,7 @@ impl Chain {
         if cred.webauthn_rp_id_sha256.is_some() {
             cred.verify_assertion(
                 q4,
-                crate::qvsp::PRIMARY_CONTEXT,
+                crate::records::PRIMARY_CONTEXT,
                 precomputed_digest,
                 0,
                 &tx.signature,
@@ -2890,8 +2890,8 @@ impl Chain {
         tx: &SignedPasskeyTx,
         precomputed_digest: &Hash256,
         preverified_sig: Option<(u64, CosePasskeyAlg)>,
-        preverified_qvsp: Option<&crate::qvsp::PreverifiedQvspWitness>,
-        q4: Option<crate::qvsp::Q4Schedule>,
+        preverified_records: Option<&crate::records::PreverifiedRecordWitness>,
+        q4: Option<crate::records::Q4Schedule>,
         witness_free_replay: bool,
     ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
@@ -2921,7 +2921,7 @@ impl Chain {
         }
         if matches!(
             tx.payload,
-            SystemPrimitivePayload::Qvsp { .. }
+            SystemPrimitivePayload::Records { .. }
                 | SystemPrimitivePayload::StageAccountRecovery { .. }
                 | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
                 | SystemPrimitivePayload::VetoAccountRecovery { .. }
@@ -2929,12 +2929,12 @@ impl Chain {
                 | SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::RegisterAccount { .. }
                 | SystemPrimitivePayload::BatchRegisterAccounts { .. }
-        ) || tx.qvsp_witness.is_some()
+        ) || tx.record_witness.is_some()
         {
-            let fast_qvsp_ok = !witness_free_replay
-                && preverified_qvsp.is_some_and(|qw| {
+            let fast_record_ok = !witness_free_replay
+                && preverified_records.is_some_and(|qw| {
                     qw.witness_digest
-                        == crate::qvsp::compute_qvsp_witness_digest(tx.qvsp_witness.as_ref())
+                        == crate::records::compute_record_witness_digest(tx.record_witness.as_ref())
                         && qw.watched_accounts.iter().all(|&(id, ep, pq)| {
                             !mutated_cred_accounts.contains(&id)
                                 && accounts
@@ -2942,8 +2942,8 @@ impl Chain {
                                     .is_some_and(|a| a.key_epoch == ep && a.pq_lock == pq)
                         })
                 });
-            if !fast_qvsp_ok {
-                crate::qvsp::verify_authorization(
+            if !fast_record_ok {
+                crate::records::verify_authorization(
                     tx,
                     precomputed_digest,
                     witness_free_replay,
@@ -2984,7 +2984,7 @@ impl Chain {
         inputs: &[(SignedPasskeyTx, Option<SignedPasskeyTx>)],
         base_accounts: &A,
         tx_hints: Option<&[Option<PreverifiedTxAuth>]>,
-        q4: Option<crate::qvsp::Q4Schedule>,
+        q4: Option<crate::records::Q4Schedule>,
     ) -> Vec<PreverifiedStage1Input>
     where
         A: MapRead<AccountId, PasskeyAccountState> + Sync,
@@ -3018,9 +3018,9 @@ impl Chain {
                     };
                     Some((acct.key_epoch, alg))
                 });
-                let needs_qvsp = matches!(
+                let needs_records = matches!(
                     tx.payload,
-                    SystemPrimitivePayload::Qvsp { .. }
+                    SystemPrimitivePayload::Records { .. }
                         | SystemPrimitivePayload::StageAccountRecovery { .. }
                         | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
                         | SystemPrimitivePayload::VetoAccountRecovery { .. }
@@ -3028,14 +3028,14 @@ impl Chain {
                         | SystemPrimitivePayload::RotateOrAddPasskey { .. }
                         | SystemPrimitivePayload::RegisterAccount { .. }
                         | SystemPrimitivePayload::BatchRegisterAccounts { .. }
-                ) || tx.qvsp_witness.is_some();
-                let qvsp_witness_ok = if needs_qvsp {
+                ) || tx.record_witness.is_some();
+                let record_witness_ok = if needs_records {
                     let from_hint = matched_hint
-                        .and_then(|pv| pv.qvsp_witness.as_ref())
+                        .and_then(|pv| pv.record_witness.as_ref())
                         .filter(|qw| {
                             qw.witness_digest
-                                == crate::qvsp::compute_qvsp_witness_digest(
-                                    tx.qvsp_witness.as_ref(),
+                                == crate::records::compute_record_witness_digest(
+                                    tx.record_witness.as_ref(),
                                 )
                                 && qw.watched_accounts.iter().all(|&(id, ep, pq)| {
                                     base_accounts
@@ -3045,7 +3045,7 @@ impl Chain {
                         })
                         .cloned();
                     from_hint.or_else(|| {
-                        crate::qvsp::verify_authorization_with_token(tx, &tx_digest, q4, |id| {
+                        crate::records::verify_authorization_with_token(tx, &tx_digest, q4, |id| {
                             base_accounts.map_get(id)
                         })
                         .ok()
@@ -3138,7 +3138,7 @@ impl Chain {
                 PreverifiedStage1Input {
                     tx_digest,
                     tx_sig_ok,
-                    qvsp_witness_ok,
+                    record_witness_ok,
                     fee_preverified,
                     reg_pop_ok,
                     valid_dacme_digests,
@@ -3162,7 +3162,7 @@ impl Chain {
         chain_id: &str,
         accounts: &A,
         tx: &SignedPasskeyTx,
-        q4: Option<crate::qvsp::Q4Schedule>,
+        q4: Option<crate::records::Q4Schedule>,
     ) -> Result<CosePasskeyAlg, String> {
         if tx.chain_id != chain_id {
             return Err(format!(
@@ -3191,7 +3191,7 @@ impl Chain {
         }
         let digest = tx.signing_digest();
         let alg = Self::verify_signature_at(chain_id, acct, tx, &digest, q4)?;
-        crate::qvsp::verify_authorization(tx, &digest, false, q4, |id| accounts.map_get(id))?;
+        crate::records::verify_authorization(tx, &digest, false, q4, |id| accounts.map_get(id))?;
         Ok(alg)
     }
 }

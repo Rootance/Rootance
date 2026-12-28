@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) struct Plan {
-    pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
+    pending_recovery: Option<Box<crate::records::PendingAccountRecovery>>,
 }
 
 impl Chain {
@@ -21,13 +21,13 @@ impl Chain {
         } = *ctx;
 
         let co_is_pq = |accounts: &OverlayMap<'_, AccountId, PasskeyAccountState>,
-                        claim: &crate::qvsp::AccountCoSignerClaim| {
+                        claim: &crate::records::AccountCoSignerClaim| {
             accounts
                 .get(&claim.account)
                 .and_then(|a| a.credentials.get(&claim.cred_id))
                 .is_some_and(|c| c.alg.is_pq())
         };
-        let mut pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>> = None;
+        let mut pending_recovery: Option<Box<crate::records::PendingAccountRecovery>> = None;
         match &tx.payload {
             SystemPrimitivePayload::RotateOrAddPasskey {
                 new_cred,
@@ -194,7 +194,7 @@ impl Chain {
                 inline_anchor.validate_transition_from(acct.inline_pq_auth_anchor.as_ref())?;
                 // Setting the first anchor must leave any staged recovery restorable.
                 if let Some(pending) = &acct.pending_recovery {
-                    crate::qvsp::replacement(
+                    crate::records::replacement(
                         &pending.proposed_credentials,
                         acct.pq_lock || pending.enable_pq_lock,
                         true,
@@ -359,7 +359,7 @@ impl Chain {
                 let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
                 acct.pending_recovery = None;
                 acct.recovery_frozen_until_unix_ms = timestamp_unix_ms
-                    .checked_add(crate::qvsp::RECOVERY_FREEZE_MS)
+                    .checked_add(crate::records::RECOVERY_FREEZE_MS)
                     .ok_or("recovery freeze overflow")?;
             }
             SystemPrimitivePayload::ExecuteAccountRecovery {

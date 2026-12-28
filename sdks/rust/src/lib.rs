@@ -1,10 +1,10 @@
-//! Small QVSP client for isolated deployments. Keep application data validation
+//! Small record client for isolated deployments. Keep application data validation
 //! separate from consensus and authenticate every read against local pins.
 use rta_core::{
     chain_kernel::{AccountId, SignedPasskeyTx, SystemPrimitivePayload},
     light_client::{verify_app_master_wire, AppMasterUse, SimplexVerifierTrust},
     pq_tkd::{PqTransportPublicKey, TransportKeyRef, TkdEnvelope, TkdIdentityScope},
-    qvsp::*,
+    records::*,
     wire_codec::{to_json_value, AdmissionResponse, ApiError, WireFormat},
 };
 use serde_json::Value;
@@ -350,7 +350,7 @@ impl LocalClient<'_> {
 
     fn exchange(&self, path: &str, payload: Option<&[u8]>, cbor: bool) -> Result<Vec<u8>, String> {
         if !self.addr.ip().is_loopback() {
-            return Err("local QVSP client requires loopback".into());
+            return Err("local records client requires loopback".into());
         }
         let timeout = Duration::from_secs(20);
         let io = |e: std::io::Error| e.to_string();
@@ -384,7 +384,7 @@ impl LocalClient<'_> {
     }
     pub fn submit(&self, tx: &SignedPasskeyTx) -> Result<Value, String> {
         let supported = match &tx.payload {
-            SystemPrimitivePayload::Qvsp { .. }
+            SystemPrimitivePayload::Records { .. }
             | SystemPrimitivePayload::RegisterAccount { .. }
             | SystemPrimitivePayload::RotateOrAddPasskey { .. }
             | SystemPrimitivePayload::RevokePasskey { .. }
@@ -574,7 +574,7 @@ impl LocalClient<'_> {
         let (proofs, attempts) = self.proofs_at(queries, min_height)?;
         let views = self.verify_proof_batch_cached(&proofs, queries)?;
         if views.iter().any(|view| view.height < min_height) {
-            return Err("stale QVSP batch".into());
+            return Err("stale record batch".into());
         }
         Ok((views, attempts))
     }
@@ -608,9 +608,9 @@ impl LocalClient<'_> {
         let view = self
             .verify_proof_batch_cached(&proof, std::slice::from_ref(query))?
             .pop()
-            .ok_or_else(|| "missing QVSP view".to_string())?;
+            .ok_or_else(|| "missing record view".to_string())?;
         if view.height < min_height {
-            return Err("stale QVSP proof".into());
+            return Err("stale record proof".into());
         }
         Ok(view)
     }
@@ -627,8 +627,8 @@ pub fn reference(owner: AccountId, slug: &str, instance: u64, policy: u64) -> Co
     }
 }
 
-pub fn request(target: CollectionRef, action: QvspAction, max_debit_gas: u64) -> QvspRequest {
-    QvspRequest {
+pub fn request(target: CollectionRef, action: RecordAction, max_debit_gas: u64) -> RecordRequest {
+    RecordRequest {
         target,
         action,
         max_debit_gas,
@@ -649,7 +649,7 @@ mod tests {
     };
 
     #[test]
-    fn qvsp_phase4_sdk_rejects_truncated_body_reuses_keepalive_and_decorates_queries() {
+    fn records_phase4_sdk_rejects_truncated_body_reuses_keepalive_and_decorates_queries() {
         // 1. Verify query parameter decoration (`?omit_pks=1` + `known_landmark=<max_id>`).
         let dummy_pks = [[0x11u8; PK_BYTES]];
         let mut lms = BTreeMap::new();

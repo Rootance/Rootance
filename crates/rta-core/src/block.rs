@@ -994,7 +994,7 @@ pub enum CanonicalTxPayload {
         #[cbor(key = 84)]
         ciphertext_digest: ByteArray<32>,
     },
-    /// Payloads without internal transient witness bytes, including the QVSP projection.
+    /// Payloads without internal transient witness bytes, including the record projection.
     Standard {
         #[cbor(key = 1)]
         payload: SystemPrimitivePayload,
@@ -1052,7 +1052,7 @@ pub enum CanonicalTxPayload {
     RequestThresholdX509Cert {
         #[cbor(key = 148)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        org_claim_ref: Option<crate::qvsp::OrgClaimInputRef>,
+        org_claim_ref: Option<crate::records::OrgClaimInputRef>,
         #[cbor(key = 149)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         validity_days_override: Option<u16>,
@@ -1087,7 +1087,7 @@ impl CanonicalTxPayload {
             ..
         } = self
         {
-            crate::qvsp::certificate_days(
+            crate::records::certificate_days(
                 *shortlived,
                 *validity_days_override,
                 org_claim_ref.as_ref(),
@@ -1174,10 +1174,10 @@ pub struct TxWitnessEntry {
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dacme_signatures: Vec<ByteBuf>,
-    /// Canonical auxiliary signatures for QVSP only. The projection remains in the payload.
+    /// Canonical auxiliary signatures for Verifiable Records only. The projection remains in the payload.
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qvsp_auth_bundle: Option<ByteBuf>,
+    pub record_auth_bundle: Option<ByteBuf>,
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beacon_seed: Option<crate::pq_tkd::PqTkdCiphertext>,
@@ -1369,8 +1369,8 @@ impl SignedPasskeyTx {
                 signature: self.signature.clone(),
                 initial_pop,
                 dacme_signatures,
-                qvsp_auth_bundle: self.qvsp_witness.as_ref().map(|bundle| {
-                    cbor2::to_canonical_vec(bundle).expect("QVSP witness CBOR").into()
+                record_auth_bundle: self.record_witness.as_ref().map(|bundle| {
+                    cbor2::to_canonical_vec(bundle).expect("record witness CBOR").into()
                 }),
                 beacon_seed: match &self.payload {
                     SystemPrimitivePayload::SubmitBeaconSeed { ciphertext, .. } => {
@@ -1403,7 +1403,7 @@ impl CanonicalTxEntry {
     fn validate_inputs(&self) -> Result<(), String> {
         self.payload.validate_canonical()?;
         if let CanonicalTxPayload::Standard {
-            payload: SystemPrimitivePayload::Qvsp { request },
+            payload: SystemPrimitivePayload::Records { request },
         } = &self.payload
         {
             request.access_set(self.sender)?;
@@ -1419,10 +1419,10 @@ impl CanonicalTxEntry {
         {
             return Err("TX_WITNESS_MISMATCH: beacon seed presence".into());
         }
-        let qvsp_witness = w
-            .qvsp_auth_bundle
+        let record_witness = w
+            .record_auth_bundle
             .as_ref()
-            .map(|bytes| crate::qvsp::QvspAuthWitnessBundle::decode(bytes))
+            .map(|bytes| crate::records::RecordAuthWitnessBundle::decode(bytes))
             .transpose()?;
         if !w.batch_initial_pops.is_empty()
             != matches!(self.payload, CanonicalTxPayload::BatchRegisterAccounts { .. })
@@ -1558,7 +1558,7 @@ impl CanonicalTxEntry {
                 }
             }
         };
-        crate::qvsp::check_bundle(&payload, qvsp_witness.as_ref())?;
+        crate::records::check_bundle(&payload, record_witness.as_ref())?;
         Ok(SignedPasskeyTx {
             chain_id: self.chain_id.clone(),
             sender: self.sender,
@@ -1566,7 +1566,7 @@ impl CanonicalTxEntry {
             nonce: self.nonce,
             payload,
             signature: w.signature.clone(),
-            qvsp_witness,
+            record_witness,
         })
     }
 
@@ -1675,7 +1675,7 @@ impl CanonicalTxEntry {
             nonce: self.nonce,
             payload,
             signature: ByteBuf::new(),
-            qvsp_witness: None,
+            record_witness: None,
         })
     }
 
@@ -2257,7 +2257,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
             signature: ByteBuf::from(vec![0xAA; 128]),
             initial_pop: None,
             dacme_signatures: Vec::new(),
-            qvsp_auth_bundle: None,
+            record_auth_bundle: None,
             beacon_seed: None,
             batch_initial_pops: Vec::new(),
         },
@@ -2265,7 +2265,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
             signature: ByteBuf::from(vec![0xBB; 64]),
             initial_pop: Some(ByteBuf::from(vec![0xCC; 96])),
             dacme_signatures: vec![ByteBuf::from(vec![0xDD; 48])],
-            qvsp_auth_bundle: Some(ByteBuf::from(vec![0xEE; 72])),
+            record_auth_bundle: Some(ByteBuf::from(vec![0xEE; 72])),
             beacon_seed: None,
             batch_initial_pops: vec![ByteBuf::from(vec![0x55; 64]), ByteBuf::from(vec![0x66; 64])],
         },
@@ -2273,7 +2273,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
             signature: ByteBuf::from(vec![0x11; 64]),
             initial_pop: None,
             dacme_signatures: Vec::new(),
-            qvsp_auth_bundle: None,
+            record_auth_bundle: None,
             beacon_seed: Some(crate::pq_tkd::PqTkdCiphertext::pruned_seed(
                 ByteArray::new([0x77; 32]),
             )),

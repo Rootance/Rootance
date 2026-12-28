@@ -4,10 +4,10 @@
 use super::*;
 use crate::mtc_plants::PrefetchedBacking;
 use crate::pq_tkd::TkdIdentityScope;
-use crate::qvsp::{
+use crate::records::{
     accreditation_ref, app_collection_state_key, app_record_state_key, governance_proxy_key,
     AppValue, GovernanceAction, GovernanceCommand, GovernanceProposal, GovernanceState, GuardNode,
-    ModuleRole, NamespaceOwner, QvspAction, SecurityAction, SystemGovAction, VoteRole,
+    ModuleRole, NamespaceOwner, RecordAction, SecurityAction, SystemGovAction, VoteRole,
     VoteWeightSource, BULLETINS, CONFIG_KEY, COUNCIL, FORMAL_SLOT, G2_TABLES, MANDATES,
     STAGED_SLOT, UPGRADE,
 };
@@ -594,7 +594,7 @@ fn collect_single_tx_round1(
     add_open_window_stake_checkpoints(g0, &mut plan.stake_keys, tx.sender, None);
 
     match &tx.payload {
-        SystemPrimitivePayload::Qvsp { request } => {
+        SystemPrimitivePayload::Records { request } => {
             for co in &request.projection.co_signers {
                 plan.account_ids.insert(co.account);
             }
@@ -602,11 +602,11 @@ fn collect_single_tx_round1(
                 plan.account_ids.insert(owner);
             }
             if let Ok(mut access) = request.access_set(tx.sender) {
-                // QVSP access sets mix namespaces. Account proofs are fetched separately.
+                // Record access sets mix namespaces. Account proofs are fetched separately.
                 for co in &request.projection.co_signers {
                     access.reads.remove(&crate::state_delta::acct_state_key(&co.account));
                 }
-                if let QvspAction::ReplaceSponsor { current_sponsor, new_sponsor, .. } = &request.action {
+                if let RecordAction::ReplaceSponsor { current_sponsor, new_sponsor, .. } = &request.action {
                     access.writes.remove(&crate::state_delta::acct_state_key(current_sponsor));
                     access.writes.remove(&crate::state_delta::acct_state_key(new_sponsor));
                 }
@@ -622,7 +622,7 @@ fn collect_single_tx_round1(
                 }
             }
             match &request.action {
-                QvspAction::DeleteAppCollection => {
+                RecordAction::DeleteAppCollection => {
                     for suffix in ["-ballots", "-config", "-proposals"] {
                         if let Some(prefix) = request.target.collection_slug.strip_suffix(suffix) {
                             if let Ok(cfg_slug) = ModuleRole::Config.slug(prefix) {
@@ -659,14 +659,14 @@ fn collect_single_tx_round1(
                         }
                     }
                 }
-                QvspAction::ReplaceSponsor {
+                RecordAction::ReplaceSponsor {
                     current_sponsor,
                     new_sponsor,
                     ..
                 } => {
                     plan.account_ids.extend([*current_sponsor, *new_sponsor]);
                 }
-                QvspAction::GovernanceV1 { command } => {
+                RecordAction::GovernanceV1 { command } => {
                     let gov_ns = NamespaceOwner::gov();
                     for slug in G2_TABLES.iter().copied().chain([BULLETINS]) {
                         if let Ok(ck) = app_collection_state_key(&gov_ns, slug) {
@@ -978,8 +978,8 @@ pub fn collect_block_prefetch_round2<'a>(
         .chain(candidate_orders.iter().map(|o| &o.request))
     {
         member_participants.push(tx.sender);
-        if let SystemPrimitivePayload::Qvsp { request } = &tx.payload {
-            if let QvspAction::GovernanceV1 { command } = &request.action {
+        if let SystemPrimitivePayload::Records { request } = &tx.payload {
+            if let RecordAction::GovernanceV1 { command } = &request.action {
                 match command.as_ref() {
                     GovernanceCommand::SetGovernanceMember { member, .. } => {
                         member_participants.push(*member);

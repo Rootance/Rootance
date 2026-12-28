@@ -1,6 +1,6 @@
-# QVSP Rust client
+# Verifiable Records Rust client (`rta-records`)
 
-[Build an application](../../docs/qvsp.md) · [中文开发指南](../../docs/qvsp.zh-CN.md) · [Wire format](../../docs/api-reference.md#qvsp)
+[Build an application](../../docs/verifiable-records.md) · [中文开发指南](../../docs/verifiable-records.zh-CN.md) · [Wire format](../../docs/api-reference.md#verifiable-records)
 
 Use this crate to build requests and verify application records. `LocalClient` uses loopback HTTP. For remote deployments use an authenticated transport and the same `AppQuery`, `AppProof` and pinned `SimplexVerifierTrust` types from `rta-core`. Keep keys and user authorization outside the transport.
 
@@ -9,14 +9,14 @@ Use this crate to build requests and verify application records. `LocalClient` u
 Run the [example](examples/release_digest.rs) from the Rootance workspace root. It creates a disposable local publisher, writes two versions of a digest and verifies the download. It also checks that a stale write fails and an old file no longer matches the latest verified record.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-qvsp-client --example release_digest
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-records --example release_digest
 ```
 
 ## Register handles and devices with dMsg
 
 1. Install `dmsg::blueprint(app, handle_gas, device_gas, max_debit_gas)` from a PQ-locked application account. Obtain and pin the two collection references from finalized collection proofs.
 2. Build a `Handle` or `Device` input. For registration, run `dmsg::check_for_cosign` against the expected reference and perform application-specific eligibility checks before signing. A device registration must declare its `raw_claim()`.
-3. Sign the request with `sign_passkey_tx_for_chain`. Each extra signer signs the same transaction ID using the appropriate QVSP signature context. Attach signatures in projection order. See the [complete signing example](tests/dmsg.rs).
+3. Sign the request with `sign_passkey_tx_for_chain`. Each extra signer signs the same transaction ID using the appropriate record signature context. Attach signatures in projection order. See the [complete signing example](tests/dmsg.rs).
 4. Use `LocalClient::submit`. Treat a queued transaction as pending until a finalized proof confirms the expected write. Read using `dmsg::read` with the expected collection and a minimum height, then compare the returned identity with the intended user.
 
 During shadow reads, pass an independently authenticated legacy reader to `dmsg::compare_with_legacy`. The adapter compares normalized entries and returns an error on mismatch or either backend failing. The test supplies local fixtures for the legacy side and keeps both matching and diverging cases.
@@ -26,18 +26,18 @@ The example uses ASCII alphanumerics, hyphens and underscores in handles. It low
 Run the isolated exercise from the repository root.
 
 ```bash
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --test dmsg --success-output=immediate
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-records --test dmsg --success-output=immediate
 ```
 
 It provisions test accounts on a local development gateway and checks signed writes, both proof encodings, rejected updates, revocation, expiry, witness-free replay and state reconstruction. The fixture prints actual response-body lengths and timings. It does not contact ICP or migrate users.
 
 ## Guarded encryption and extraction
 
-On a Simplex network with guarded extraction enabled, configure pinned trust and a minimum finalized height. `LocalClient::seal_app` verifies a candidate identity key against the same-root directory and seals a typed envelope. Keep its canonical CBOR. `LocalClient::app_order` verifies the envelope’s original master for extraction and builds a payload with an inline transport public key and up to four formal APPR keys in guard order. Sign it for the same chain, then use `submit`. Keep the transport secret for local recovery after finality. See [guarded extraction](../../docs/qvsp-reference.md#guarded-key-extraction).
+On a Simplex network with guarded extraction enabled, configure pinned trust and a minimum finalized height. `LocalClient::seal_app` verifies a candidate identity key against the same-root directory and seals a typed envelope. Keep its canonical CBOR. `LocalClient::app_order` verifies the envelope’s original master for extraction and builds a payload with an inline transport public key and up to four formal APPR keys in guard order. Sign it for the same chain, then use `submit`. Keep the transport secret for local recovery after finality. See [guarded extraction](../../docs/verifiable-records-reference.md#guarded-key-extraction).
 
 ## Organization test orders
 
-Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. The pair uses a single archive request. `read_many` accepts up to 17 queries and `read_many_with_attempts` also reports complete HTTP attempts, capped at three for HTTP 503. Mode 1 re-reads the manifest in the batch with all 16 chunks. It verifies CSR proof of possession and the requested [profile](../../docs/qvsp-reference.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
+Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. The pair uses a single archive request. `read_many` accepts up to 17 queries and `read_many_with_attempts` also reports complete HTTP attempts, capped at three for HTTP 503. Mode 1 re-reads the manifest in the batch with all 16 chunks. It verifies CSR proof of possession and the requested [profile](../../docs/verifiable-records-reference.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
 
 ## PQ-Auth
 
@@ -57,5 +57,5 @@ The optional `mobile` feature enables [UniFFI](src/mobile.rs). `pq_auth_site_ide
 Run from the workspace root.
 
 ```sh
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-qvsp-client --features mobile --lib --test pq_auth --test-threads=1 -E 'test(qvsp_q4)'
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run --locked -p rta-records --features mobile --lib --test pq_auth --test-threads=1 -E 'test(records_q4)'
 ```

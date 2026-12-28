@@ -80,14 +80,14 @@ impl Chain {
 
     /// Spendable Gas, excluding storage escrow, used by the window rate controller.
     pub fn liquid_gas_supply(&self) -> u64 {
-        crate::qvsp::liquid_gas_supply(self.total_gas_supply, self.qvsp)
+        crate::records::liquid_gas_supply(self.total_gas_supply, self.records)
     }
 
-    pub fn qvsp_economics(&self) -> Option<crate::qvsp::QvspEconomics> {
-        self.qvsp
+    pub fn records_economics(&self) -> Option<crate::records::RecordsEconomics> {
+        self.records
     }
 
-    pub fn app_row(&self, key: &Hash256) -> Option<&crate::qvsp::AppValue> {
+    pub fn app_row(&self, key: &Hash256) -> Option<&crate::records::AppValue> {
         self.app_rows.get(key)
     }
 
@@ -95,7 +95,7 @@ impl Chain {
     pub fn export_global_economics_state(&self) -> GlobalEconomicsState {
         GlobalEconomicsState {
             g0: self.staking_rewards.g0.clone(),
-            qvsp: self.qvsp,
+            records: self.records,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
@@ -198,9 +198,9 @@ impl Chain {
         StateDelta {
             global_economics: self.export_global_economics_state(),
             governed_dacme: self
-                .qvsp
+                .records
                 .and_then(|q| q.protocol?.dacme_digest)
-                .map(|_| Some(crate::qvsp::dacme_wire(&self.dacme_attestor_pks))),
+                .map(|_| Some(crate::records::dacme_wire(&self.dacme_attestor_pks))),
             stake_rows: BTreeMap::new(),
             app_rows: BTreeMap::new(),
             accounts: BTreeMap::new(),
@@ -597,9 +597,9 @@ impl Chain {
         let mut beacon_entries: Vec<BeaconNamespaceEntry> = Vec::new();
         let mut tkd_masters: Vec<TkdMasterRecord> = Vec::new();
         let mut tkd_directory: Option<TkdDirectorySummary> = None;
-        let mut governed_dacme: Option<crate::qvsp::DacmeRoster> = None;
+        let mut governed_dacme: Option<crate::records::DacmeRoster> = None;
         let mut predecoded_stake: Vec<StakeRow> = Vec::new();
-        let mut predecoded_apps: Vec<crate::qvsp::AppValue> = Vec::new();
+        let mut predecoded_apps: Vec<crate::records::AppValue> = Vec::new();
 
         let mut extra_budgets: BTreeMap<Hash256, crate::pq_tkd::lifecycle::MasterBudget> =
             BTreeMap::new();
@@ -758,7 +758,7 @@ impl Chain {
             g0_cutover: anchor.g0_cutover.clone(),
             stake_rows: Vec::new(),
             governed_dacme,
-            qvsp: g.qvsp,
+            records: g.records,
             app_rows: Vec::new(),
             chain_id: anchor.chain_id.clone(),
             height: g.height,
@@ -992,9 +992,9 @@ impl Chain {
             .flatten();
 
         let governed_dacme = dirty.governed_dacme_dirty.then(|| {
-            self.qvsp
+            self.records
                 .and_then(|q| q.protocol?.dacme_digest)
-                .map(|_| crate::qvsp::dacme_wire(&self.dacme_attestor_pks))
+                .map(|_| crate::records::dacme_wire(&self.dacme_attestor_pks))
         });
 
         StateDelta {

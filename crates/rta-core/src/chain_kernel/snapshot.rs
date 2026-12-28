@@ -143,7 +143,7 @@ pub struct ChainLedgerSnapshot {
     pub tkd_directory: Option<TkdDirectorySummary>,
     #[cbor(key = 50)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub qvsp: Option<crate::qvsp::QvspEconomics>,
+    pub records: Option<crate::records::RecordsEconomics>,
     #[cbor(key = 51)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_rows: Vec<ByteBuf>,
@@ -155,7 +155,7 @@ pub struct ChainLedgerSnapshot {
     pub stake_rows: Vec<ByteBuf>,
     #[cbor(key = 54)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub governed_dacme: Option<crate::qvsp::DacmeRoster>,
+    pub governed_dacme: Option<crate::records::DacmeRoster>,
 }
 
 impl ChainLedgerSnapshot {
@@ -248,7 +248,7 @@ impl ChainLedgerSnapshot {
             active_beacon_batch_id: None,
             tkd_masters: Vec::new(),
             tkd_directory: None,
-            qvsp: None,
+            records: None,
             app_rows: Vec::new(),
             g0_cutover: None,
             stake_rows: Vec::new(),
@@ -283,10 +283,10 @@ impl Chain {
                 .map(|r| r.encode().map(ByteBuf::from))
                 .collect::<Result<_, _>>()?,
             governed_dacme: self
-                .qvsp
+                .records
                 .and_then(|q| q.protocol?.dacme_digest)
-                .map(|_| crate::qvsp::dacme_wire(&self.dacme_attestor_pks)),
-            qvsp: self.qvsp,
+                .map(|_| crate::records::dacme_wire(&self.dacme_attestor_pks)),
+            records: self.records,
             app_rows: self
                 .app_rows
                 .values()
@@ -419,7 +419,7 @@ impl Chain {
         snap: ChainLedgerSnapshot,
         prebuilt_smt: Option<CertRegistryLedger>,
         predecoded_stake: Option<Vec<StakeRow>>,
-        predecoded_apps: Option<Vec<crate::qvsp::AppValue>>,
+        predecoded_apps: Option<Vec<crate::records::AppValue>>,
     ) -> Result<(), String> {
         self.restore_ledger_snapshot_inner_full_or_paged(
             snap,
@@ -435,7 +435,7 @@ impl Chain {
         snap: ChainLedgerSnapshot,
         prebuilt_smt: Option<CertRegistryLedger>,
         predecoded_stake: Option<Vec<StakeRow>>,
-        predecoded_apps: Option<Vec<crate::qvsp::AppValue>>,
+        predecoded_apps: Option<Vec<crate::records::AppValue>>,
         skip_paged_rows_validation: bool,
     ) -> Result<(), String> {
         snap.threshold_accounting
@@ -701,7 +701,7 @@ impl Chain {
             if let Some(e) = call.execution() {
                 if let Some(spec) = e.spec.as_ref().filter(|s| s.org_claim_ref.is_some()) {
                     if !snap
-                        .qvsp
+                        .records
                         .is_some_and(|q| q.q3_active(e.context.enqueued_height))
                     {
                         return Err("premature organization order".into());
@@ -720,7 +720,7 @@ impl Chain {
                         .registered_hold
                         .and_then(|_| records.get(&e.context.key_id));
                     app.check_route(
-                        snap.qvsp,
+                        snap.records,
                         e.context.enqueued_height,
                         master.copied(),
                         snap.threshold_accounting.tkd_active(),
@@ -873,31 +873,31 @@ impl Chain {
                     .and_then(|t| acc.checked_add(t))
             })
             .ok_or("corrupt snapshot: gas balance sum overflow")?;
-        crate::qvsp::check_roster(snap.qvsp, snap.governed_dacme.as_ref())?;
+        crate::records::check_roster(snap.records, snap.governed_dacme.as_ref())?;
         let (stake_rows, app_rows) = if skip_paged_rows_validation {
             if let Some(ref h) = snap.staking_rewards.g0 {
                 h.validate(snap.height, snap.last_block_timestamp_ms)?;
             }
-            if let Some(q) = snap.qvsp {
+            if let Some(q) = snap.records {
                 q.validate(snap.height, snap.total_gas_supply)?;
             }
             (BTreeMap::new(), BTreeMap::new())
         } else {
             let sr = snap.validate_g0_with_predecoded(predecoded_stake)?;
-            let ar = crate::qvsp::restore_rows_with_predecoded(
+            let ar = crate::records::restore_rows_with_predecoded(
                 &snap.app_rows,
                 predecoded_apps,
                 &snap.accounts,
-                snap.qvsp,
+                snap.records,
                 snap.height,
                 snap.last_block_timestamp_ms,
                 snap.total_gas_supply,
             )?;
-            crate::qvsp::governance_restore(&snap, &ar, &sr)?;
+            crate::records::governance_restore(&snap, &ar, &sr)?;
             (sr, ar)
         };
         let storage_bonds = snap
-            .qvsp
+            .records
             .map(|q| q.locked_gas_supply())
             .transpose()?
             .unwrap_or(0);
@@ -921,7 +921,7 @@ impl Chain {
         for a in snap.accounts.iter().filter(|a| !a.account_id.is_system_reserved()) {
             a.validate_restored_credentials(
                 snap.last_block_timestamp_ms,
-                snap.qvsp.and_then(|q| q.q4_at(snap.height)),
+                snap.records.and_then(|q| q.q4_at(snap.height)),
             )
             .map_err(|e| format!("corrupt snapshot: account {}: {}", a.account_id, e))?;
         }
@@ -982,11 +982,11 @@ impl Chain {
         self.cumulative_slashed_uqtn = snap.cumulative_slashed_uqtn;
         self.total_gas_supply = snap.total_gas_supply;
         if let Some(d) = snap.governed_dacme {
-            self.install_dacme_roster(crate::qvsp::dacme_map(&d));
+            self.install_dacme_roster(crate::records::dacme_map(&d));
         } else if let Some(initial) = self.genesis_dacme.take() {
             self.dacme_attestor_pks = initial;
         }
-        self.qvsp = snap.qvsp;
+        self.records = snap.records;
         self.g0_cutover = snap.g0_cutover;
         self.stake_rows = stake_rows.into();
         self.app_rows = app_rows.into();
@@ -1072,7 +1072,7 @@ impl Chain {
         self.tkd_slot_expiries = rebuilt_slot_expiries;
         self.tkd_master_reservations = rebuilt_master_reservations;
         self.beacon_l1_validators = snap.beacon_l1_validators.into_iter().collect();
-        if snap.beacon_window_slots != 0 || snap.qvsp.is_some_and(|q| q.g2.is_some()) {
+        if snap.beacon_window_slots != 0 || snap.records.is_some_and(|q| q.g2.is_some()) {
             self.beacon_window_slots = snap.beacon_window_slots;
         }
         self.active_beacon_round_start_height = snap.active_beacon_round_start_height;

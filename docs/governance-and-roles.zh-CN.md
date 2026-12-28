@@ -99,7 +99,7 @@ flowchart TB
 
 ### 3.6 账户恢复守护人（`Guardians`）与独立瞭望节点
 
-- **可选社交恢复与外部监督**：账户可通过 `SetGuardianRecovery` 指定单一守护人 `AccountId`，或启用多方/策略保护的恢复机制（48 小时时间锁及高风险 7 天冻结期，详见 [QVSP 参考规范](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)），且不授予日常单方签名权；独立瞭望节点持续校验 `C2SP mtc-tlog` 一致性证明与双层 CRL 刷新状态。
+- **可选社交恢复与外部监督**：账户可通过 `SetGuardianRecovery` 指定单一守护人 `AccountId`，或启用多方/策略保护的恢复机制（48 小时时间锁及高风险 7 天冻结期，详见 [可验证记录参考规范](verifiable-records-reference.zh-CN.md#pq-auth-设备登录与恢复)），且不授予日常单方签名权；独立瞭望节点持续校验 `C2SP mtc-tlog` 一致性证明与双层 CRL 刷新状态。
 
 ### 3.7 证书订户与机密原语调用方
 

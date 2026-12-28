@@ -1,7 +1,7 @@
 //! Prepare, inspect and co-sign at separate machines. Only submit sends a
 //! completed claim. Proof verification and CSR processing use rta-core.
 use super::*;
-use rta_core::{chain_kernel::SignedPasskeyTx, qvsp::*};
+use rta_core::{chain_kernel::SignedPasskeyTx, records::*};
 
 fn required(args: &[String], flag: &str) -> Result<String, String> {
     get_opt_checked(args, flag)?.ok_or_else(|| format!("missing {flag}"))
@@ -52,11 +52,11 @@ fn table(ra: AccountId, instance: u64) -> CollectionRef {
 }
 
 fn inspect(tx: &SignedPasskeyTx) -> Result<(AccountCoSignerClaim, Value), String> {
-    let SystemPrimitivePayload::Qvsp { request: r } = &tx.payload else {
+    let SystemPrimitivePayload::Records { request: r } = &tx.payload else {
         return Err("expected a claim transaction".into());
     };
     r.access_set(tx.sender)?;
-    let QvspAction::PutAppRecord { value: v } = &r.action else {
+    let RecordAction::PutAppRecord { value: v } = &r.action else {
         return Err("expected a claim write".into());
     };
     let [signer] = r.projection.co_signers.as_slice() else {
@@ -157,7 +157,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         let (signer, _) = inspect(&tx)?;
         if sub == "claim-submit" {
             if !tx
-                .qvsp_witness
+                .record_witness
                 .as_ref()
                 .is_some_and(|w| w.co_signatures.len() == 1 && w.raw_witnesses.is_empty())
             {
@@ -170,13 +170,13 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         if key.account_id()? != signer.account
             || key.cred_id != signer.cred_id
             || key.alg != "ML-DSA-65"
-            || tx.qvsp_witness.is_some()
+            || tx.record_witness.is_some()
             || required(args, "--expect-id")? != hex::encode(digest)
         {
             return Err("claim or subscriber credential mismatch".into());
         }
         let signature = key.sign_ml_dsa_bytes(&digest, ACCOUNT_SIGNATURE_CONTEXT)?;
-        tx.qvsp_witness = Some(QvspAuthWitnessBundle {
+        tx.record_witness = Some(RecordAuthWitnessBundle {
             recovery_pops: vec![],
             co_signatures: vec![signature.into()],
             raw_witnesses: vec![],
@@ -218,7 +218,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         )?;
         return submit_signed_tx_with_format(url, &chain, nonce, &key, payload, cli_wire_format(args)?);
     }
-    let mut projection = QvspTxProjection::default();
+    let mut projection = RecordTxProjection::default();
     let mut read_collections = vec![];
     let claim_key = || hex::decode(required(args, "--claim-key")?).map_err(|e| e.to_string());
     let (target, action, max_debit_gas) = if sub == "revoke-claim" {
@@ -227,7 +227,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
                 parse_account_id(&required(args, "--ra-account")?)?,
                 number(args, "--instance")?,
             ),
-            QvspAction::RevokeAppRecord {
+            RecordAction::RevokeAppRecord {
                 record_key: claim_key()?.into(),
                 expected_seq_no: number(args, "--seq")?,
                 reason_code: required(args, "--reason")?
@@ -244,7 +244,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         if sub == "create-claims" {
             (
                 table(sender, 0),
-                QvspAction::CreateAppCollection {
+                RecordAction::CreateAppCollection {
                     org_template: Some(template),
                     mutation_mode: MutationMode::RevocableClaim,
                     bond_mode: BondAccountingMode::CollectionVault,
@@ -297,12 +297,12 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
             )?;
             (
                 table(sender, number(args, "--instance")?),
-                QvspAction::PutAppRecord { value },
+                RecordAction::PutAppRecord { value },
                 max,
             )
         }
     };
-    let request = QvspRequest {
+    let request = RecordRequest {
         target,
         action,
         read_collections,
@@ -313,7 +313,7 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
     let tx = key.sign_passkey_tx_payload(
         &chain,
         nonce,
-        SystemPrimitivePayload::Qvsp {
+        SystemPrimitivePayload::Records {
             request: Box::new(request),
         },
     )?;
@@ -326,9 +326,9 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
 }
 
 #[test]
-fn qvsp_q3_cli_separate_prepare_inspect_and_cosign() {
+fn records_q3_cli_separate_prepare_inspect_and_cosign() {
     use fips204::traits::Verifier;
-    let dir = std::env::temp_dir().join(format!("qvsp-org-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("records-org-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let path = |s: &str| dir.join(s).to_string_lossy().into_owned();
     let fixture = |seed, file: &str| {
@@ -413,7 +413,7 @@ fn qvsp_q3_cli_separate_prepare_inspect_and_cosign() {
     run(&args, "").unwrap();
     let signed: SignedPasskeyTx = read(&args, "--out").unwrap();
     assert_eq!(signed.signing_digest(), digest);
-    let sig: &[u8; ml_dsa_65::SIG_LEN] = signed.qvsp_witness.as_ref().unwrap().co_signatures[0]
+    let sig: &[u8; ml_dsa_65::SIG_LEN] = signed.record_witness.as_ref().unwrap().co_signatures[0]
         .as_slice()
         .try_into()
         .unwrap();

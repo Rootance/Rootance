@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
-    use rta_core::qvsp::{
-        BondAccountingMode, CollectionRef, MutationMode, NamespaceOwner, QvspAction,
-        CollectionPolicy, GuardNode, QvspRequest, RecordInput, SubjectRef, VerifyGuard,
+fn records_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
+    use rta_core::records::{
+        BondAccountingMode, CollectionRef, MutationMode, NamespaceOwner, RecordAction,
+        CollectionPolicy, GuardNode, RecordRequest, RecordInput, SubjectRef, VerifyGuard,
         FORMAL_SLOT, STAGED_SLOT,
     };
     use rta_core::state_delta::{tkd_budget_state_key, TAG_APP_COLLECTION, TAG_APP_RECORD};
@@ -13,9 +13,9 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
     deterministic::Runner::seeded(0x90DB_C001).start(|context| async move {
         let mut chain = make_small_chain(46);
         let mut snap = chain.export_ledger_snapshot();
-        snap.schedule_qvsp(1).unwrap();
-        snap.schedule_qvsp_q1(1).unwrap();
-        snap.schedule_qvsp_q2(1, true).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
+        snap.schedule_records_q2(1, true).unwrap();
         snap.threshold_accounting.tkd_policy = Some(TkdPolicy::at_height(1).unwrap());
         let budget = tkd_budget_state_key(&snap.threshold_accounting.master.master_key_id);
         chain.restore_ledger_snapshot(snap).unwrap();
@@ -83,7 +83,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 active_signing_disputes: Default::default(),
             },
         );
-        let mut store = StorageEngine::open_simulation(context.child("q0"), "qvsp")
+        let mut store = StorageEngine::open_simulation(context.child("q0"), "records")
             .await
             .unwrap();
         let genesis = [0x35; 32];
@@ -109,8 +109,8 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
         let request = |nonce, slug, id, action| {
             sign(
                 nonce,
-                SystemPrimitivePayload::Qvsp {
-                    request: Box::new(QvspRequest {
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
                         target: reference(slug, id),
                         action,
                         projection: Default::default(),
@@ -120,7 +120,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 },
             )
         };
-        let create = |mutation_mode| QvspAction::CreateAppCollection {
+        let create = |mutation_mode| RecordAction::CreateAppCollection {
             org_template: None,
             mutation_mode,
             bond_mode: BondAccountingMode::RecordCreatorPayer,
@@ -139,7 +139,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             .unwrap();
         // A proof that predates this block cannot satisfy a current guard.
         let (_, old_proof) = store.prove_state_key(&dep).await.unwrap();
-        let uri = "urn:qvsp:reader";
+        let uri = "urn:records:reader";
         let read = VerifyGuard::new(vec![
             GuardNode::DepRecordActive {
                 dep_idx: 0,
@@ -178,7 +178,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 3,
                 "a",
                 1,
-                QvspAction::PutAppRecord {
+                RecordAction::PutAppRecord {
                     value: value.clone(),
                 },
             ),
@@ -188,9 +188,9 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
                 0,
                 create(MutationMode::TimelockStaged { delay_ms: 10_000 }),
             ),
-            request(5, "b", 2, QvspAction::StageAppRecord { value }),
+            request(5, "b", 2, RecordAction::StageAppRecord { value }),
             request(6, "docs", 0, create(MutationMode::MonotonicSeq)),
-            request(7, "docs", 3, QvspAction::UpdateAppPolicy {
+            request(7, "docs", 3, RecordAction::UpdateAppPolicy {
                 policy: CollectionPolicy {
                     write: VerifyGuard::owner(owner),
                     revoke_or_delete: None,
@@ -244,7 +244,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             .await
             .unwrap();
         drop(store);
-        let reopened = StorageEngine::open_simulation(context.child("q0_reopen"), "qvsp")
+        let reopened = StorageEngine::open_simulation(context.child("q0_reopen"), "records")
             .await
             .unwrap();
         for (key, tag) in [
@@ -276,7 +276,7 @@ fn qvsp_qmdb_commits_mixed_vk_slots_and_cold_restarts() {
             .unwrap()
             .unwrap();
         assert_eq!(restored.v8_state_root(), chain.v8_state_root());
-        assert_eq!(restored.qvsp_economics(), chain.qvsp_economics());
+        assert_eq!(restored.records_economics(), chain.records_economics());
         assert!(restored.accounts[&owner].locked_storage_gas > 0);
         assert_eq!(restored.accounts[&owner], chain.accounts[&owner]);
         let call = &restored.pending_syscalls[0];
@@ -699,15 +699,15 @@ fn four_pillar_storage_engine_speculative_pipeline_proofs_and_cold_restart() {
 }
 
 #[test]
-fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
+fn records_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
     use fips204::{ml_dsa_65, traits::KeyGen};
     use rta_core::chain_kernel::{
         derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg, PasskeyCredential,
         SystemPrimitivePayload,
     };
-    use rta_core::qvsp::{
+    use rta_core::records::{
         AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
-        MAX_APP_RECORD_WIRE_BYTES, MutationMode, NamespaceOwner, QvspAction, QvspRequest,
+        MAX_APP_RECORD_WIRE_BYTES, MutationMode, NamespaceOwner, RecordAction, RecordRequest,
         RecordInput, ScalarAttr, VerifyGuard,
     };
 
@@ -742,8 +742,8 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
         ref_chain.pending_system_ops.clear();
         let mut snap = ref_chain.export_ledger_snapshot();
         snap.set_target_gas_per_window(100_000).unwrap();
-        snap.schedule_qvsp(1).unwrap();
-        snap.schedule_qvsp_q1(1).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
         ref_chain.restore_ledger_snapshot(snap).unwrap();
 
         let mut store = StorageEngine::open_simulation(context.child("paged_run1"), "val-p5")
@@ -786,8 +786,8 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                 owner,
                 "k",
                 nonce,
-                SystemPrimitivePayload::Qvsp {
-                    request: Box::new(QvspRequest {
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
                         target: CollectionRef {
                             ns_owner: NamespaceOwner::Account {
                                 owner_account: owner,
@@ -796,7 +796,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                             expected_instance_id: 0,
                             expected_policy_seq: 0,
                         },
-                        action: QvspAction::ApplyAppBlueprint {
+                        action: RecordAction::ApplyAppBlueprint {
                             blueprint: AppBlueprint {
                                 collections: vec![CollectionDraft {
                                     slug: slug.into(),
@@ -853,7 +853,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             .unwrap();
         parent_digest = sd1;
 
-        // Blocks 2..=6: Write 250 ~1 KB records (~250 KiB raw QVSP state >> 16 KiB cache budget!).
+        // Blocks 2..=6: Write 250 ~1 KB records (~250 KiB raw record state >> 16 KiB cache budget!).
         let mut next_nonce = 4u64;
         for batch_idx in 0..5u64 {
             let mut batch_txs = Vec::with_capacity(50);
@@ -871,8 +871,8 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                     owner,
                     "k",
                     next_nonce,
-                    SystemPrimitivePayload::Qvsp {
-                        request: Box::new(QvspRequest {
+                    SystemPrimitivePayload::Records {
+                        request: Box::new(RecordRequest {
                             target: CollectionRef {
                                 ns_owner: NamespaceOwner::Account {
                                     owner_account: owner,
@@ -881,7 +881,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                                 expected_instance_id: inst,
                                 expected_policy_seq: 1,
                             },
-                            action: QvspAction::PutAppRecord {
+                            action: RecordAction::PutAppRecord {
                                 value: RecordInput {
                                     record_key: key_bytes.into(),
                                     expected_seq_no: 0,
@@ -977,8 +977,8 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             owner,
             "k",
             next_nonce,
-            SystemPrimitivePayload::Qvsp {
-                request: Box::new(QvspRequest {
+            SystemPrimitivePayload::Records {
+                request: Box::new(RecordRequest {
                     target: CollectionRef {
                         ns_owner: NamespaceOwner::Account {
                             owner_account: owner,
@@ -987,7 +987,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                         expected_instance_id: 1,
                         expected_policy_seq: 1,
                     },
-                    action: QvspAction::PutAppRecord {
+                    action: RecordAction::PutAppRecord {
                         value: RecordInput {
                             record_key: b"rec-0000".to_vec().into(),
                             expected_seq_no: 1,
@@ -1010,8 +1010,8 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             owner,
             "k",
             next_nonce + 1,
-            SystemPrimitivePayload::Qvsp {
-                request: Box::new(QvspRequest {
+            SystemPrimitivePayload::Records {
+                request: Box::new(RecordRequest {
                     target: CollectionRef {
                         ns_owner: NamespaceOwner::Account {
                             owner_account: owner,
@@ -1020,7 +1020,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
                         expected_instance_id: 1,
                         expected_policy_seq: 1,
                     },
-                    action: QvspAction::DeleteOrSweepAppRecord {
+                    action: RecordAction::DeleteOrSweepAppRecord {
                         record_key: b"rec-0050".to_vec().into(),
                         expected_seq_no: 1,
                     },
@@ -1268,7 +1268,7 @@ fn qvsp_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
 }
 
 #[test]
-fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
+fn records_paged_unfinalized_ancestor_write_survives_cache_eviction() {
     use crate::consensus_node::{
         spawn_qmdb_committer, ConsensusState, GenesisTemplate, SimplexAutomaton,
     };
@@ -1279,9 +1279,9 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
     use commonware_p2p::simulated::{Config as SimNetCfg, Network as SimNet};
     use commonware_runtime::Quota;
     use commonware_utils::{ordered::Set, TryCollect, NZU32};
-    use rta_core::qvsp::{
+    use rta_core::records::{
         AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
-        MAX_APP_RECORD_WIRE_BYTES, MutationMode, NamespaceOwner, QvspAction, QvspRequest,
+        MAX_APP_RECORD_WIRE_BYTES, MutationMode, NamespaceOwner, RecordAction, RecordRequest,
         RecordInput, ScalarAttr, VerifyGuard,
     };
 
@@ -1300,8 +1300,8 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
             .genesis_snapshot
             .set_target_gas_per_window(100_000)
             .unwrap();
-        template.genesis_snapshot.schedule_qvsp(1).unwrap();
-        template.genesis_snapshot.schedule_qvsp_q1(1).unwrap();
+        template.genesis_snapshot.schedule_records(1).unwrap();
+        template.genesis_snapshot.schedule_records_q1(1).unwrap();
         let mut gchain = template
             .instantiate_chain(&template.genesis_snapshot)
             .unwrap();
@@ -1388,8 +1388,8 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
         let put_rec = |nonce: u64, key: &[u8], expected_seq: u64, val: u64| {
             sign_v(
                 nonce,
-                SystemPrimitivePayload::Qvsp {
-                    request: Box::new(QvspRequest {
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
                         target: CollectionRef {
                             ns_owner: NamespaceOwner::Account {
                                 owner_account: val_acct,
@@ -1398,7 +1398,7 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
                             expected_instance_id: 1,
                             expected_policy_seq: 1,
                         },
-                        action: QvspAction::PutAppRecord {
+                        action: RecordAction::PutAppRecord {
                             value: RecordInput {
                                 record_key: key.to_vec().into(),
                                 expected_seq_no: expected_seq,
@@ -1430,8 +1430,8 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
             ),
             sign_v(
                 2,
-                SystemPrimitivePayload::Qvsp {
-                    request: Box::new(QvspRequest {
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
                         target: CollectionRef {
                             ns_owner: NamespaceOwner::Account {
                                 owner_account: val_acct,
@@ -1440,7 +1440,7 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
                             expected_instance_id: 0,
                             expected_policy_seq: 0,
                         },
-                        action: QvspAction::ApplyAppBlueprint {
+                        action: RecordAction::ApplyAppBlueprint {
                             blueprint: AppBlueprint {
                                 collections: vec![CollectionDraft {
                                     slug: "hot".into(),
@@ -1524,18 +1524,18 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
             .build_paged_block_prefetch(d1, val_acct, ts2, &b2_txs, &[], &[])
             .await
             .unwrap();
-        let target_key = rta_core::qvsp::app_record_state_key(
+        let target_key = rta_core::records::app_record_state_key(
             &NamespaceOwner::Account {
                 owner_account: val_acct,
             },
             "hot",
-            rta_core::qvsp::FORMAL_SLOT,
+            rta_core::records::FORMAL_SLOT,
             b"rec-target",
         )
         .unwrap();
         let resolved = pf2.apps.get(&target_key).expect("unfinalized rec-target must resolve");
         match resolved {
-            rta_core::qvsp::AppValue::Record(r) => {
+            rta_core::records::AppValue::Record(r) => {
                 assert_eq!(r.record.seq_no, 1);
                 assert_eq!(r.record.attrs, vec![ScalarAttr::Uint64 { val: 11 }]);
             }
@@ -1561,7 +1561,7 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
         sign_account_registration_item_pop, sign_passkey_tx_for_chain, AccountRegistrationItem,
         ChainAuthSnapshot, MAX_BATCH_REGISTER_ACCOUNTS,
     };
-    use rta_core::qvsp::InlinePqAuthAnchor;
+    use rta_core::records::InlinePqAuthAnchor;
 
     deterministic::Runner::seeded(20261227).start(|context| async move {
         let mut gchain = make_small_chain(88);
@@ -2145,7 +2145,7 @@ fn rfc005_wave_s3_p16m_fourcap_ten_billion_index_root_and_proof_parity() {
         MAX_BATCH_REGISTER_ACCOUNTS,
     };
     use rta_core::pq_tkd::{ENVELOPE_FORMAT, EXACT_SUITE};
-    use rta_core::qvsp::InlinePqAuthAnchor;
+    use rta_core::records::InlinePqAuthAnchor;
 
     deterministic::Runner::seeded(20261228).start(|context| async move {
         let proposer = AccountId::GATEWAY_PROPOSER;

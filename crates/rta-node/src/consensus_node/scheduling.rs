@@ -3,7 +3,7 @@ use super::{AccountId, MempoolTxEntry, SignedPasskeyTx, MAX_PROPOSAL_USER_TXS};
 use rta_core::chain_kernel::{
     BlockThresholdAdmissions, SystemPrimitivePayload, ThresholdAdmissionBucket,
 };
-use rta_core::qvsp::{EMERGENCY_RESERVE, MAX_BACKGROUND_TXS, MAX_REVEALS_PER_BLOCK};
+use rta_core::records::{EMERGENCY_RESERVE, MAX_BACKGROUND_TXS, MAX_REVEALS_PER_BLOCK};
 use std::collections::{BTreeMap, VecDeque};
 
 pub(crate) fn tx_wire_cost(tx: &SignedPasskeyTx) -> Option<usize> {
@@ -277,7 +277,7 @@ pub(super) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rta_core::{chain_kernel::SystemPrimitivePayload as P, qvsp::*};
+    use rta_core::{chain_kernel::SystemPrimitivePayload as P, records::*};
 
     fn tx(id: u128, nonce: u64, emergency: bool) -> SignedPasskeyTx {
         let sender = AccountId::from_u128((1 << 64) + id);
@@ -299,11 +299,11 @@ mod tests {
                 }
             },
             signature: vec![1; 64].into(),
-            qvsp_witness: None,
+            record_witness: None,
         }
     }
     #[test]
-    fn qvsp_reserves_bytes_and_reachable_nonce_prefixes_before_truncation() {
+    fn records_reserves_bytes_and_reachable_nonce_prefixes_before_truncation() {
         let mut pool: VecDeque<_> = (1..=MAX_PROPOSAL_USER_TXS)
             .map(|i| tx(i as u128, 1, false))
             .collect();
@@ -332,12 +332,12 @@ mod tests {
     }
 
     #[test]
-    fn qvsp_background_ceiling_does_not_cap_emergencies() {
+    fn records_background_ceiling_does_not_cap_emergencies() {
         let mut pool = VecDeque::new();
         for i in 1..=40 {
             let mut t = tx(i, 1, false);
-            t.payload = P::Qvsp {
-                request: Box::new(QvspRequest {
+            t.payload = P::Records {
+                request: Box::new(RecordRequest {
                     target: CollectionRef {
                         ns_owner: NamespaceOwner::Account {
                             owner_account: t.sender,
@@ -346,7 +346,7 @@ mod tests {
                         expected_instance_id: 1,
                         expected_policy_seq: 1,
                     },
-                    action: QvspAction::DeleteAppCollection,
+                    action: RecordAction::DeleteAppCollection,
                     projection: Default::default(),
                     read_collections: vec![],
                     max_debit_gas: 0,
@@ -374,15 +374,15 @@ mod tests {
     }
 
     #[test]
-    fn qvsp_g3_reveals_share_the_budget_with_sweeps_and_cannot_displace_revocations() {
+    fn records_g3_reveals_share_the_budget_with_sweeps_and_cannot_displace_revocations() {
         let mut pool = VecDeque::new();
         let mut next = BTreeMap::new();
         for i in 1..=100 {
             let mut t = tx(i, 1, false);
             let action = if i <= 40 {
-                QvspAction::DeleteAppCollection
+                RecordAction::DeleteAppCollection
             } else {
-                QvspAction::GovernanceV1 {
+                RecordAction::GovernanceV1 {
                     command: Box::new(GovernanceCommand::RevealGovernanceVote {
                         proposal: ProposalRef {
                             proposal_id: 1,
@@ -397,8 +397,8 @@ mod tests {
                     }),
                 }
             };
-            t.payload = P::Qvsp {
-                request: Box::new(QvspRequest {
+            t.payload = P::Records {
+                request: Box::new(RecordRequest {
                     target: CollectionRef {
                         ns_owner: NamespaceOwner::gov(),
                         collection_slug: "config".into(),
@@ -438,7 +438,7 @@ mod tests {
     }
 
     #[test]
-    fn qvsp_g3_duplicate_ballot_reveals_cannot_starve_distinct_voters() {
+    fn records_g3_duplicate_ballot_reveals_cannot_starve_distinct_voters() {
         let mut pool = VecDeque::new();
         let mut next = BTreeMap::new();
         let spammer = AccountId::from_u128((1 << 64) + 1);
@@ -446,15 +446,15 @@ mod tests {
         // Spammer queues 24 duplicate reveals for their OWN single ballot with consecutive nonces 1..=24.
         for n in 1..=24 {
             let mut t = tx(1, n, false);
-            t.payload = P::Qvsp {
-                request: Box::new(QvspRequest {
+            t.payload = P::Records {
+                request: Box::new(RecordRequest {
                     target: CollectionRef {
                         ns_owner: NamespaceOwner::gov(),
                         collection_slug: "config".into(),
                         expected_instance_id: 1,
                         expected_policy_seq: 1,
                     },
-                    action: QvspAction::GovernanceV1 {
+                    action: RecordAction::GovernanceV1 {
                         command: Box::new(GovernanceCommand::RevealGovernanceVote {
                             proposal: ProposalRef {
                                 proposal_id: 1,
@@ -478,15 +478,15 @@ mod tests {
         // 23 distinct honest voters each queue 1 reveal for their own ballot.
         for i in 2..=24 {
             let mut t = tx(i, 1, false);
-            t.payload = P::Qvsp {
-                request: Box::new(QvspRequest {
+            t.payload = P::Records {
+                request: Box::new(RecordRequest {
                     target: CollectionRef {
                         ns_owner: NamespaceOwner::gov(),
                         collection_slug: "config".into(),
                         expected_instance_id: 1,
                         expected_policy_seq: 1,
                     },
-                    action: QvspAction::GovernanceV1 {
+                    action: RecordAction::GovernanceV1 {
                         command: Box::new(GovernanceCommand::RevealGovernanceVote {
                             proposal: ProposalRef {
                                 proposal_id: 1,

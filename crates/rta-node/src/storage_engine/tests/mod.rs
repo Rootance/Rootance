@@ -22,7 +22,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
 mod g0;
-mod qvsp_org;
+mod records_org;
 
 pub(crate) fn make_small_chain_for_stateless_test(seed: u64) -> Box<Chain> {
     Box::new(make_small_chain(seed))

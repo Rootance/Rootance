@@ -600,10 +600,10 @@ pub struct ChainAccountView {
     pub guardian_account: Option<crate::account_id::AccountId>,
     #[cbor(key = 22)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guardian_policy_ref: Option<crate::qvsp::GuardianPolicyRef>,
+    pub guardian_policy_ref: Option<crate::records::GuardianPolicyRef>,
     #[cbor(key = 23)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_recovery: Option<Box<crate::qvsp::PendingAccountRecovery>>,
+    pub pending_recovery: Option<Box<crate::records::PendingAccountRecovery>>,
     #[cbor(key = 24)]
     pub recovery_frozen_until_unix_ms: u64,
     #[cbor(key = 25)]

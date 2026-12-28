@@ -23,7 +23,7 @@ mod settlement;
 struct TxContext<'a> {
     block: &'a BlockContext<'a>,
     beacon: &'a BeaconProgress,
-    q4: Option<crate::qvsp::Q4Schedule>,
+    q4: Option<crate::records::Q4Schedule>,
     pv: Option<&'a PreverifiedStage1Input>,
     sender_alg: CosePasskeyAlg,
     tx_index: usize,
@@ -206,7 +206,7 @@ impl Chain {
             accounting: self.threshold_accounting.clone(),
             gas_rate: self.gas_rate,
             total_gas_supply: self.total_gas_supply,
-            qvsp: self.qvsp,
+            records: self.records,
             next_dacme: None,
             next_beacon: None,
             next_window: self.beacon_window_slots,
@@ -244,7 +244,7 @@ impl Chain {
         staged
             .maps
             .expire_tkd_limits_at_block_start(now_limit_coord, &mut tx_dirty)?;
-        crate::qvsp::advance_protocol(&mut staged.qvsp, new_height, timestamp_unix_ms)?;
+        crate::records::advance_protocol(&mut staged.records, new_height, timestamp_unix_ms)?;
         let simplex = dirty_out.is_some();
         if self.threshold_accounting.signed_genesis && !simplex {
             return Err("signed genesis requires Simplex".into());
@@ -488,7 +488,7 @@ impl Chain {
             .advance_to_slot_at_height_with_reserve_for_shards(
                 effective_slot,
                 new_height,
-                crate::qvsp::liquid_gas_supply(staged.total_gas_supply, self.qvsp),
+                crate::records::liquid_gas_supply(staged.total_gas_supply, self.records),
                 vote_median,
                 active_tkd_shards,
             );
@@ -869,7 +869,7 @@ impl Chain {
             next_call_id,
             gas_rate,
             total_gas_supply,
-            qvsp,
+            records,
             next_dacme,
             next_beacon,
             next_window,
@@ -1002,7 +1002,7 @@ impl Chain {
                     std::mem::replace(&mut self.beacon_l1_validators, Arc::unwrap_or_clone(v))
                 }),
                 prev_window: std::mem::replace(&mut self.beacon_window_slots, next_window),
-                prev_qvsp: std::mem::replace(&mut self.qvsp, qvsp),
+                prev_records: std::mem::replace(&mut self.records, records),
                 prev_tkd_directory: self.tkd_directory.clone(),
                 masters_undo: masters_delta.apply_reversible(&mut self.tkd_masters),
                 smt_undo,
@@ -1057,7 +1057,7 @@ impl Chain {
             self.threshold_history = history;
             stake_delta.apply(&mut self.stake_rows);
             apps_delta.apply(&mut self.app_rows);
-            self.qvsp = qvsp;
+            self.records = records;
             if let Some(k) = next_dacme {
                 self.install_dacme_roster(Arc::unwrap_or_clone(k));
             }

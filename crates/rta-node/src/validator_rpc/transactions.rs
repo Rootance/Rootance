@@ -271,7 +271,7 @@ fn tx_batch_decoding_checks_each_transaction_before_admission() {
         cred_id: "key".into(),
         nonce: 1,
         payload: rta_core::chain_kernel::SystemPrimitivePayload::ClaimStakingRewards,
-        qvsp_witness: None,
+        record_witness: None,
         signature: vec![0; 64].into(),
     };
     let cbor = WireFormat::Cbor.encode(&vec![tx.clone()]).unwrap();

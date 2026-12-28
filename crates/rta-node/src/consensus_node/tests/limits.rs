@@ -2,7 +2,7 @@
 
 use super::*;
 use commonware_runtime::deterministic::{FaultConfig, PartialWriteMode, WriteConfig};
-use rta_core::qvsp::*;
+use rta_core::records::*;
 
 /// A transaction with a signature of `bytes`. Its signature is not checked by the pool itself.
 fn tx(template: &GenesisTemplate, id: u128, nonce: u64, bytes: usize) -> SignedPasskeyTx {
@@ -17,7 +17,7 @@ fn tx(template: &GenesisTemplate, id: u128, nonce: u64, bytes: usize) -> SignedP
             amount: 1,
         },
         signature: ByteBuf::from(vec![0x5A; bytes]),
-        qvsp_witness: None,
+        record_witness: None,
     }
 }
 
@@ -81,11 +81,11 @@ fn zero_gas_tx(
     id: u128,
     nonce: u64,
     collection: &str,
-    action: QvspAction,
+    action: RecordAction,
 ) -> SignedPasskeyTx {
     let mut tx = tx(template, id, nonce, 64);
-    tx.payload = SystemPrimitivePayload::Qvsp {
-        request: Box::new(QvspRequest {
+    tx.payload = SystemPrimitivePayload::Records {
+        request: Box::new(RecordRequest {
             target: CollectionRef {
                 ns_owner: NamespaceOwner::gov(),
                 collection_slug: collection.into(),
@@ -122,7 +122,7 @@ fn reveal(template: &GenesisTemplate, id: u128, nonce: u64, voter: u128) -> Sign
         id,
         nonce,
         "config",
-        QvspAction::GovernanceV1 { command },
+        RecordAction::GovernanceV1 { command },
     )
 }
 
@@ -175,7 +175,7 @@ fn zero_gas_cooldown_does_not_hold_back_revocations_and_reveals() {
         };
         tx
     };
-    let delete = |nonce| zero_gas_tx(&template, 1, nonce, "a", QvspAction::DeleteAppCollection);
+    let delete = |nonce| zero_gas_tx(&template, 1, nonce, "a", RecordAction::DeleteAppCollection);
     // Losing a race against the same revocation or reveal is not an offense.
     for lost in [revoke(1), reveal(&template, 1, 1, 2)] {
         assert_eq!(state.try_submit_tx(lost.clone()), Ok(true));

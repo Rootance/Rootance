@@ -319,7 +319,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
 
     // This is the last head at which the next block can extract under the old master.
     let app_scope = TkdIdentityScope::AppStateGuarded {
-        ns_owner: rta_core::qvsp::NamespaceOwner::Account {
+        ns_owner: rta_core::records::NamespaceOwner::Account {
             owner_account: AccountId::from_bytes([7; 16]),
         },
         collection_slug: "docs".into(),

@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) struct Plan {
     x509_valid_through: u64,
-    verified_org: Option<crate::qvsp::OrgClaimOrderRef>,
+    verified_org: Option<crate::records::OrgClaimOrderRef>,
     caa_valid_through_secs: u64,
     x509_signer_quorum: Vec<NodeId>,
 }
@@ -34,7 +34,7 @@ impl Chain {
             pv
         };
         let mut x509_valid_through: u64 = u64::MAX;
-        let mut verified_org: Option<crate::qvsp::OrgClaimOrderRef> = None;
+        let mut verified_org: Option<crate::records::OrgClaimOrderRef> = None;
         let mut caa_valid_through_secs: u64 = u64::MAX;
         let mut x509_signer_quorum: Vec<NodeId> = Vec::new();
         match &tx.payload {
@@ -489,7 +489,7 @@ impl Chain {
                 shortlived,
                 dacme_attestations,
             } => {
-                let validity_days = crate::qvsp::certificate_days(
+                let validity_days = crate::records::certificate_days(
                     shortlived,
                     validity_days_override,
                     org_claim_ref.as_ref(),

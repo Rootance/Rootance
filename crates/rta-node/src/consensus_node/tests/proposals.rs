@@ -1047,7 +1047,7 @@ fn wave_locality_64_batches_and_hoisted_inline_emergency_produce_compact_proposa
                 }
             },
             signature: ByteBuf::from(vec![0x5A; 64]),
-            qvsp_witness: None,
+            record_witness: None,
         }
     };
 

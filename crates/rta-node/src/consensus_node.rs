@@ -1201,7 +1201,7 @@ pub struct ConsensusState {
     pub(super) inflight_paged_commits: VecDeque<(
         u64,
         BTreeMap<AccountId, Option<PasskeyAccountState>>,
-        BTreeMap<[u8; 32], Option<rta_core::qvsp::AppValue>>,
+        BTreeMap<[u8; 32], Option<rta_core::records::AppValue>>,
         BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
     )>,
     pub(super) archive_sender: Option<ArchiveSender>,
@@ -1269,7 +1269,7 @@ pub(crate) struct PrebuiltNextProposal {
 
 fn transient_proposal_error(err: &str) -> bool {
     [
-        "QVSP_BACKGROUND_LIMIT",
+        "RECORDS_BACKGROUND_LIMIT",
         "BLOCK_GAS_LIMIT_EXCEEDED",
         "BLOCK_THRESHOLD_BUCKET_EXCEEDED",
         "GAS_WINDOW_MINT_CAP_EXCEEDED",

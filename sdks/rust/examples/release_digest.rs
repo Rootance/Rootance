@@ -1,5 +1,5 @@
 //! Publish a release digest and verify the downloaded file against a pinned proof.
-//! Run from the workspace root with the command in docs/qvsp.md.
+//! Run from the workspace root with the command in docs/verifiable-records.md.
 use fips204::{
     ml_dsa_65,
     traits::{KeyGen, SerDes},
@@ -12,13 +12,13 @@ use rta_core::{
     },
     clock::ChainClock,
     light_client::SimplexVerifierTrust,
-    qvsp::{
+    records::{
         AppCollectionSpec, AppQuery, AppRecordState, BondAccountingMode, CollectionRef,
-        MutationMode, QvspAction, QvspRequest, RecordInput, VerifyGuard,
+        MutationMode, RecordAction, RecordRequest, RecordInput, VerifyGuard,
     },
     system_ops::SystemOp,
 };
-use rta_qvsp_client::{reference, request, LocalClient};
+use rta_records::{reference, request, LocalClient};
 use sha2::{Digest, Sha256};
 
 const CREDENTIAL: &str = "publisher";
@@ -31,10 +31,10 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn create(owner: AccountId) -> QvspRequest {
+fn create(owner: AccountId) -> RecordRequest {
     request(
         reference(owner, TABLE, 0, 0),
-        QvspAction::CreateAppCollection {
+        RecordAction::CreateAppCollection {
             mutation_mode: MutationMode::MonotonicSeq,
             bond_mode: BondAccountingMode::RecordCreatorPayer,
             vault_bond_gas: 0,
@@ -44,7 +44,7 @@ fn create(owner: AccountId) -> QvspRequest {
     )
 }
 
-fn publish(target: &CollectionRef, seq: u64, file: &[u8]) -> QvspRequest {
+fn publish(target: &CollectionRef, seq: u64, file: &[u8]) -> RecordRequest {
     let value = RecordInput {
         record_key: KEY.to_vec().into(),
         expected_seq_no: seq,
@@ -53,7 +53,7 @@ fn publish(target: &CollectionRef, seq: u64, file: &[u8]) -> QvspRequest {
         attrs: vec![],
         body: digest(file).to_vec().into(),
     };
-    request(target.clone(), QvspAction::PutAppRecord { value }, 20)
+    request(target.clone(), RecordAction::PutAppRecord { value }, 20)
 }
 
 // Accept only the publisher's original, owner-written release collection.
@@ -120,7 +120,7 @@ fn main() -> Result<(), String> {
         // Only the disposable simulator uses this bootstrap path.
         let chain = &mut state.chain;
         let mut snapshot = chain.export_ledger_snapshot();
-        snapshot.schedule_qvsp(snapshot.height + 1)?;
+        snapshot.schedule_records(snapshot.height + 1)?;
         chain.restore_ledger_snapshot(snapshot)?;
         chain.clock = ChainClock::Manual;
         let pop = sign_account_registration_pop(
@@ -166,14 +166,14 @@ fn main() -> Result<(), String> {
         },
     };
     // This isolated account starts at nonce zero and has a single writer.
-    let submit = |nonce, request: QvspRequest| -> Result<(), String> {
+    let submit = |nonce, request: RecordRequest| -> Result<(), String> {
         request.access_set(owner)?;
         let tx = sign_passkey_tx_for_chain(
             &chain_id,
             owner,
             CREDENTIAL,
             nonce,
-            SystemPrimitivePayload::Qvsp {
+            SystemPrimitivePayload::Records {
                 request: Box::new(request),
             },
             Some(&sk),
@@ -208,7 +208,7 @@ fn main() -> Result<(), String> {
 
     // The rejected transaction leaves the next nonce available.
     let error = submit(3, publish(&target, 0, second)).expect_err("stale write accepted");
-    if !error.contains("QVSP write conflict") {
+    if !error.contains("record write conflict") {
         return Err(error);
     }
     println!("Rejected stale write");

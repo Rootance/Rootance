@@ -152,7 +152,7 @@ impl Chain {
                     rotation_id =
                         Some(c.verify(&self.chain_id, seq, &r, target_members, *new_threshold)?);
                 } else if staged.accounting.signed_genesis
-                    || staged.qvsp.and_then(|q| q.g2_at(new_height)).is_some()
+                    || staged.records.and_then(|q| q.g2_at(new_height)).is_some()
                     || (*key_slot == ThresholdKeySlot::Tkd
                         && (simplex || !state.pairwise_seed_commitments.is_empty()))
                 {
@@ -681,11 +681,11 @@ impl Chain {
             } => {
                 tx_dirty.committee_epochs.insert(key_slot);
                 let state = staged.maps.committee_epochs.get_mut(&key_slot).unwrap();
-                if let Some(g) = staged.qvsp.and_then(|q| q.g2_at(new_height)) {
-                    crate::qvsp::transition_mandate(
+                if let Some(g) = staged.records.and_then(|q| q.g2_at(new_height)) {
+                    crate::records::transition_mandate(
                         g,
                         &mut staged.maps.apps,
-                        crate::qvsp::Position {
+                        crate::records::Position {
                             height: new_height,
                             ordinal: tx_index.try_into().map_err(|_| "ordinal overflow")?,
                             timestamp_ms: timestamp_unix_ms,
@@ -811,13 +811,13 @@ impl Chain {
                 // ejecting the slashed party (preserving zero-leakage mobile-adversary secrecy).
                 let aborted = state.pending_reshare.take();
                 if let (Some(g), Some(rotation)) = (
-                    staged.qvsp.and_then(|q| q.g2_at(new_height)),
+                    staged.records.and_then(|q| q.g2_at(new_height)),
                     aborted.and_then(|s| s.rotation_id),
                 ) {
-                    crate::qvsp::abort_mandate(
+                    crate::records::abort_mandate(
                         g,
                         &mut staged.maps.apps,
-                        crate::qvsp::Position {
+                        crate::records::Position {
                             height: new_height,
                             ordinal: tx_index.try_into().map_err(|_| "ordinal overflow")?,
                             timestamp_ms: timestamp_unix_ms,
@@ -847,13 +847,13 @@ impl Chain {
                 } else {
                     let aborted = state.pending_reshare.take();
                     if let (Some(g), Some(rotation)) = (
-                        staged.qvsp.and_then(|q| q.g2_at(new_height)),
+                        staged.records.and_then(|q| q.g2_at(new_height)),
                         aborted.and_then(|s| s.rotation_id),
                     ) {
-                        crate::qvsp::abort_mandate(
+                        crate::records::abort_mandate(
                             g,
                             &mut staged.maps.apps,
-                            crate::qvsp::Position {
+                            crate::records::Position {
                                 height: new_height,
                                 ordinal: tx_index.try_into().map_err(|_| "ordinal overflow")?,
                                 timestamp_ms: timestamp_unix_ms,
@@ -912,11 +912,11 @@ impl Chain {
                 tx_dirty.threshold_history.insert(archived.id);
                 staged.history.put(archived);
                 let session = state.pending_reshare.take().unwrap();
-                if let Some(g) = staged.qvsp.and_then(|q| q.g2_at(new_height)) {
-                    crate::qvsp::transition_mandate(
+                if let Some(g) = staged.records.and_then(|q| q.g2_at(new_height)) {
+                    crate::records::transition_mandate(
                         g,
                         &mut staged.maps.apps,
-                        crate::qvsp::Position {
+                        crate::records::Position {
                             height: new_height,
                             ordinal: tx_index.try_into().map_err(|_| "ordinal overflow")?,
                             timestamp_ms: timestamp_unix_ms,

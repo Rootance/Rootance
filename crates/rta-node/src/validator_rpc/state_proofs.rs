@@ -263,11 +263,11 @@ struct AppAnchorCacheKey {
 /// without acquiring `Mutex<ConsensusState>`, querying `ArchiveRequest`, or decoding `MlDsa65Certificate`.
 #[derive(Default)]
 pub(super) struct TipAppAnchorCache {
-    entries: Mutex<std::collections::VecDeque<(AppAnchorCacheKey, Arc<rta_core::qvsp::AppAnchor>)>>,
+    entries: Mutex<std::collections::VecDeque<(AppAnchorCacheKey, Arc<rta_core::records::AppAnchor>)>>,
 }
 
 impl TipAppAnchorCache {
-    fn get(&self, key: &AppAnchorCacheKey) -> Option<Arc<rta_core::qvsp::AppAnchor>> {
+    fn get(&self, key: &AppAnchorCacheKey) -> Option<Arc<rta_core::records::AppAnchor>> {
         let guard = self.entries.lock().unwrap();
         guard
             .iter()
@@ -276,7 +276,7 @@ impl TipAppAnchorCache {
             .map(|(_, v)| Arc::clone(v))
     }
 
-    fn insert(&self, key: AppAnchorCacheKey, anchor: Arc<rta_core::qvsp::AppAnchor>) {
+    fn insert(&self, key: AppAnchorCacheKey, anchor: Arc<rta_core::records::AppAnchor>) {
         const MAX_ENTRIES: usize = 16;
         const MAX_HEIGHT_SPAN: u64 = 4;
         let mut guard = self.entries.lock().unwrap();
@@ -309,7 +309,7 @@ pub(super) fn app(
     app_anchors: &TipAppAnchorCache,
     p: &str,
 ) {
-    use rta_core::qvsp::{AppAnchor, AppProof, AppProofPath, AppQuery};
+    use rta_core::records::{AppAnchor, AppProof, AppProofPath, AppQuery};
     let Some(fmt) = negotiate_or_406(stream, req) else {
         return;
     };
@@ -330,12 +330,12 @@ pub(super) fn app(
         })
         .ok_or("state proof unavailable")?;
         if rows.len() != keys.len() {
-            return Err("incomplete QVSP batch".into());
+            return Err("incomplete record batch".into());
         }
         let mut paths = Vec::with_capacity(keys.len());
         for (key, (rk, proof)) in keys.into_iter().zip(rows) {
             if rk != key {
-                return Err("QVSP commit changed during proof assembly".into());
+                return Err("record commit changed during proof assembly".into());
             }
             paths.push(AppProofPath::Qmdb(proof.to_qmdb_proof()));
         }
@@ -363,7 +363,7 @@ pub(super) fn app(
                     && h.state_root == a.state_root
                     && h.simplex_digest() == *a.simplex_digest
             })
-            .ok_or("QVSP finality unavailable")?;
+            .ok_or("records finality unavailable")?;
             let built = AppAnchor::Simplex {
                 header: Box::new(header),
                 auth: Box::new(auth),

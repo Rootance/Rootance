@@ -279,7 +279,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn qvsp_q4_rp_challenge_table_evicts_oldest_at_capacity() {
+    fn records_q4_rp_challenge_table_evicts_oldest_at_capacity() {
         let mut rp = RelyingParty::new("qtn-test", "https://app.example.test")
             .unwrap()
             .with_max_challenges(2);

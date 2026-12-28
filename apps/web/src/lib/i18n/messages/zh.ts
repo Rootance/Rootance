@@ -115,7 +115,7 @@ export const zh: Messages = {
 			'例如：服务器上线前，先为它的域名加密一份初始化凭据。运维方证明域名控制权后，服务器才能解密。',
 		keys: '门限密钥派生 (PQ-TKD)',
 		time: '可信时间',
-		agent: '可验证应用状态 (QVSP)',
+		agent: '可验证记录',
 		aTag: 'Track A',
 		aStatus: '浏览器尚未信任',
 		a: '公共 HTTPS',

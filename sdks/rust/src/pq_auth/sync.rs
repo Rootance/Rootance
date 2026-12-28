@@ -5,7 +5,7 @@
 //! client-to-client transfer, optionally followed by a 1-Gas `RotateOrAddPasskey` enrollment.
 
 use rta_core::chain_kernel::{PasskeyCredential, SystemPrimitivePayload};
-pub use rta_core::qvsp::{
+pub use rta_core::records::{
     derive_pq_ctap_sync_key_and_nonce, encapsulate_pq_ctap_sync_response, open_pq_ctap_sync_aead,
     pq_ctap_sync_aad, pq_ctap_sync_vectors, seal_pq_ctap_sync_aead, PqCtapSyncBundle,
     PqCtapSyncInitiatorSession, PqCtapSyncLevel2Entry, PqCtapSyncQrPayload,

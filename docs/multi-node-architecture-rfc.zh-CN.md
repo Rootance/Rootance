@@ -177,15 +177,15 @@ Profile P2 **不依赖任何 TEE 证明硬件、芯片厂商或未冻结外部�
 
 ## 4. 基于 Commonware 的多主机拜占庭容错组网改造
 
-启用[分源质押](qvsp-reference.zh-CN.md#分源质押)时，各副本须固定相同的分源映射、H−1 区块头和核对摘要。签名创世还会校验各角色分源后的质押。H 需一次性重写用户账户和委托值。后续区块通过同一可回滚增量更新变动账户、委托边、检查点和全局分红指数。冷启动副本也需匹配的静态锚点。 既有账本使用[已批准的迁移包](user-guide.zh-CN.md#既有账本的-g0-迁移)，节点在 H−1 核对法定人数签名，单独保存批准文件，每次重启重新核验。
+启用[分源质押](verifiable-records-reference.zh-CN.md#分源质押)时，各副本须固定相同的分源映射、H−1 区块头和核对摘要。签名创世还会校验各角色分源后的质押。H 需一次性重写用户账户和委托值。后续区块通过同一可回滚增量更新变动账户、委托边、检查点和全局分红指数。冷启动副本也需匹配的静态锚点。 既有账本使用[已批准的迁移包](user-guide.zh-CN.md#既有账本的-g0-迁移)，节点在 H−1 核对法定人数签名，单独保存批准文件，每次重启重新核验。
 
-开启[团队投票](qvsp-reference.zh-CN.md#团队透明投票)后，各副本按最终接受顺序核对成员和原生快照。过滤无效提案时，观察窗口、Gas 和 Q1 记录一起回滚。团队否决共享紧急调度容量，清理和卸载使用后台预算。重放按规范交易重新计算票数、动作和一次性押金结算。
+开启[团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)后，各副本按最终接受顺序核对成员和原生快照。过滤无效提案时，观察窗口、Gas 和 Q1 记录一起回滚。团队否决共享紧急调度容量，清理和卸载使用后台预算。重放按规范交易重新计算票数、动作和一次性押金结算。
 
-[协议治理](qvsp-reference.zh-CN.md#协议治理)协调停机边界拒绝不兼容的块。仅当已持久化的父块确定子块必须停机时，验证节点才在同步 HeadMeta 后以 75 退出。启动时先检查恢复状态再参与共识。单个候选时间戳不会触发退出。
+[协议治理](verifiable-records-reference.zh-CN.md#协议治理)协调停机边界拒绝不兼容的块。仅当已持久化的父块确定子块必须停机时，验证节点才在同步 HeadMeta 后以 75 退出。启动时先检查恢复状态再参与共识。单个候选时间戳不会触发退出。
 
 存储出错，或存储、网络、区块交换、微批、共识任一任务结束时，验证节点也会停止。此时退出码为 1；如果是共识无法写入自己的日志（例如磁盘已满），则为 101。它不会带着未落盘的状态继续运行，也不会因存储错误而否决区块。重启后从磁盘上的状态继续，因此可以交给进程管理器自动重启。如果反复停止，请先检查磁盘。
 
-[密封投票](qvsp-reference.zh-CN.md#密封投票)用持久化数据结构构成的入池索引核对提案、待揭晓票据和具名归档坐标。顺序执行时再次核验。紧急交易及其前序优先于揭晓。每块至多 24 笔揭晓，后台交易合计至多 32 笔，仍受字节上限约束。
+[密封投票](verifiable-records-reference.zh-CN.md#密封投票)用持久化数据结构构成的入池索引核对提案、待揭晓票据和具名归档坐标。顺序执行时再次核验。紧急交易及其前序优先于揭晓。每块至多 24 笔揭晓，后台交易合计至多 32 笔，仍受字节上限约束。
 
 引入 **Commonware** 后，Rootance 彻底告别单机仿真循环、本机星型 TCP 与单文件快照存储，构建模块化的生产级 Rust 节点架构。
 
@@ -240,7 +240,7 @@ flowchart TB
 
 1. **`rta-validator`（L1 共识）**
    - 如果乱序到达的交易占满单个发送者的额度，验证者会在该账户补交下一笔可执行交易时，优先移除该账户 nonce 最高的待处理交易。账户和全局上限保持不变。
-   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`（通过 `--page-cache-mb 256` 与 `--app-cache-mb 128` 调优；设 `0` 可禁用分页并使用全内存 QVSP/G0 热行缓存）；
+   - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`RoundRobin` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`）+ `chain_kernel` + 四支柱 `StorageEngine`（通过 `--page-cache-mb 256` 与 `--app-cache-mb 128` 调优；设 `0` 可禁用分页并使用全内存可验证记录/G0 热行缓存）；
    - 内存仅保留最近的终局块（最多 `512` 个且不超过 `256 MiB`）、最多 `16,384` 笔的交易池（总计不超过 `64 MiB`，每个发送者约 `1 MiB`）、`<= 64 MiB` 的 `VerifiedBatchStore`，以及地标记录的小型索引；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
    - 启用可选的 WOTS 聚合时，每个验证者通过 `QTN_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
    - 纪元 0 从创世开始。使用 `--epoch N`（`N > 0`）时，`PublicGenesis` 必须包含 CBOR 键 11，格式为 `{1: 纪元, 2: 高度, 3: 摘要}`，指明新纪元接续哪个终局区块。先停止全部验证者，再让每个节点在旧纪元下单独运行（此时无法终局新区块），比较各自已提交的高度。取其中最高的区块，从 `/rpc/block/{height}` 读取它的 `digest`。验证者以 BFT 法定人数签署 `PublicGenesis::validator_vote_digest()`，它覆盖创世摘要和键 11。创世摘要本身不变，因此委员会投票和验证者数据目录继续有效。若 `--epoch` 与签名的纪元不同、本地在该高度的区块不同，或本地已在其他纪元提交了更高的区块，验证者会拒绝启动。尚未到达该高度的验证者可以启动，并从对端补齐缺少的区块。

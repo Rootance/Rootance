@@ -116,7 +116,7 @@ export const en = {
 			'Example: encrypt a bootstrap secret for a server before it goes online. The server can decrypt it only after its operator proves control of the domain.',
 		keys: 'Threshold key derivation',
 		time: 'Trusted time',
-		agent: 'Verifiable app state',
+		agent: 'Verifiable records',
 		aTag: 'Track A',
 		aStatus: 'Not trusted by browsers yet',
 		a: 'Public HTTPS',

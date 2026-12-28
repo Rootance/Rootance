@@ -915,7 +915,7 @@ where
                     }
                     let global = &delta.global_economics;
                     if let Some(id) = global
-                        .qvsp
+                        .records
                         .and_then(|q| q.required_halt(entry.height, global.last_block_timestamp_ms))
                     {
                         let hook = state.lock().unwrap().upgrade_halt;

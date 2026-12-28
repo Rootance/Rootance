@@ -197,7 +197,7 @@ Rootance 基于 **Module-MP12 格陷门**（参数 $k = 6, m_0 = 12, b = 64, \el
 
 Rootance 将 IETF PLANTS 的瓦片化默克尔树与地标思想进一步下沉至 L1 账本底座（详见 [协议蓝图](blueprint.zh-CN.md)、[L1 默克尔树区块指南](merkle-tree-blocks.zh-CN.md) 与 [RFC-002](storage-architecture-rfc.zh-CN.md)），严守**“账本是唯一事实来源、严禁块外静默改账”**的工程铁律：
 
-- **统一 22 命名空间可验证状态根**：将账户、委托、证书、身份、域名见证、门限委员会、奖励、随机信标、已登记传输公钥、可验证应用集合与记录（`QVSP`）及分源质押检查点统一纳入单一可验证状态根，同时支持包含与排除证明；
+- **统一 22 命名空间可验证状态根**：将账户、委托、证书、身份、域名见证、门限委员会、奖励、随机信标、已登记传输公钥、可验证应用集合与记录及分源质押检查点统一纳入单一可验证状态根，同时支持包含与排除证明；
 - **统一区块头与证书透明日志根**：每个终局块头追加至高度-8 RFC 9162 瓦片树（使子孙证书与每 30 槽地标天然背书全部祖先历史，导出 `< 1 KB` 0 签名证明与静态 CDN 瓦片），并与双轨 IETF PLANTS 证书透明日志根并行锚定；
 - **外科手术式后量子分离见证**：将 `3,309 B` 一次性鉴权大签名剥离至分离见证包（实时投票全量核验，地标覆盖满 24 小时后可安全裁剪，冷归档体积缩减 `92%–96%`），配合无锁快照并行预验签、单遍回滚过滤、去重微批与 `~1.35 KB` 紧凑提案，支撑单块最高 **`1,024` 笔后量子交易**；
 - **强类型系统操作（`29` 种）与门限协议**：将全部网关签发、吊销、身份绑定、MTC 代际轮换与清理、信标结算、多主密钥 `PQ-TKD` 交接与争议证明作为确定性系统操作封入终局区块（完整目录详见 [协议蓝图](blueprint.zh-CN.md) 与 [API 参考](api-reference.md)）；
@@ -248,7 +248,7 @@ $$
 
 Rootance 支持 ACME v2 和 ACME 续期信息（ARI）。客户端可以用 `ES256` 或 `ML-DSA-65` 签署账户请求。最终签发时必须提交由 `ML-DSA-65` 密钥签署的 PKCS#10 证书签名请求（CSR）。
 
-- **十种精细化 ACME 证书 Profile（并支持组织认证签发）**：Track A 提供纯 `serverAuth` 的 `tls-server`（90 天）、`shortlived`（7 天短期 + 动态 ARI），以及 IETF PLANTS MTC 配置 `mtc` / `mtcShortlived` / `mtc-track-a`（7 天）与 `mtcServer`（45 天）；Track B 提供纯 `clientAuth` 的 `tls-client`（90 天）、支持 URI SAN 的双向认证 `mtls`（90 天）、纯 `clientAuth` 的 `mtcClient`（90 天）以及双 EKU 的 `mtc-track-b`（90 天）。此外，通过签名 Simplex 订单还支持由注册机构（RA）审核的组织验证（`OV`/`EV`）X.509 证书签发（详见 [QVSP 参考规范](qvsp-reference.zh-CN.md)）。
+- **十种精细化 ACME 证书 Profile（并支持组织认证签发）**：Track A 提供纯 `serverAuth` 的 `tls-server`（90 天）、`shortlived`（7 天短期 + 动态 ARI），以及 IETF PLANTS MTC 配置 `mtc` / `mtcShortlived` / `mtc-track-a`（7 天）与 `mtcServer`（45 天）；Track B 提供纯 `clientAuth` 的 `tls-client`（90 天）、支持 URI SAN 的双向认证 `mtls`（90 天）、纯 `clientAuth` 的 `mtcClient`（90 天）以及双 EKU 的 `mtc-track-b`（90 天）。此外，通过签名 Simplex 订单还支持由注册机构（RA）审核的组织验证（`OV`/`EV`）X.509 证书签发（详见 [可验证记录参考规范](verifiable-records-reference.zh-CN.md)）。
 - **多节点并发挑战与 MPIC 演进**：网关先执行带 CNAME 链追踪的 RFC 8659 `CAA` 授权核验与私网 IP SSRF 阻断，再由 dACME 证明者并发校验 `HTTP-01` 或纯 Rust RFC 1035 `DNS-01`（支持 `*.example.com` 通配符域名）。每个目标 DNS SAN 都须各自取得不同证明者的 BFT 法定数见证（`dacme_quorum()` 为 $n - \lfloor (n - 1) / 3 \rfloor$ ，开发网为 13 个证明者中的 9 个；不足则返回 `DACME_QUORUM_REQUIRED`），该法定数独立于 `9-of-13` ICA 签名委员会，签名组也不从证明者中选取。开发网上由副本守护进程兼任证明者；主网将改由跨自治系统（Multi-ASN）分布的 L1 验证者执行多视角交叉核验（MPIC）。
 
 ### 7.2 链上主权身份注册表与 `PQ-ICCSA` 跨网智能体凭证
@@ -329,7 +329,7 @@ Rootance 通过**有界单调 BFT 物理墙钟（`2.0 s` 墙钟槽）**将物理
 
 ### 10.2 三级成熟度分层与主网前置门槛（未经外部审计严禁直接用于生产）
 
-当前代码库明确区分**三级部署与信任边界**：*（1）* 单机 ACME 联调模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`，未显式传入 `--dev` 时严格失败关闭，其开发密钥由 `genesis_seed` 确定性派生，运行于独立隔离密钥库 `vaults/{root,ica,mirrors}/` 与外部独立 HTTP 镜像共签守护进程）；*（2）* 多进程分布式 BFT 与门限节点栈（基于 Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合传输、L1 默克尔树区块 `MTB` 与四支柱 `StorageEngine` 的 `rta-validator`、RFC 9106 `Argon2id` `rta-signer --passphrase-file`、`rta-gateway`，以及统一主动安全 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 位切片 MPC + 58 查询 Proven Johnson-Bound 争议与终局 STARK、Module-MP12 真正离线 FO-IBE + 乐观 `PQ-TKD`、可选启用的 `QVSP` 可验证应用状态 / WebAuthn / 时间锁恢复 / 组织 RA 认证 / `G0–G3` 治理分级，以及双轨高度-8 瓦片 IETF PLANTS MTC 日志——注：开发期内部协议/存储/密钥库格式号在公开测试网创世时将统一重置为 `1`）；*（3）* 上线主网前必须跨越的四道认证门控：
+当前代码库明确区分**三级部署与信任边界**：*（1）* 单机 ACME 联调模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`，未显式传入 `--dev` 时严格失败关闭，其开发密钥由 `genesis_seed` 确定性派生，运行于独立隔离密钥库 `vaults/{root,ica,mirrors}/` 与外部独立 HTTP 镜像共签守护进程）；*（2）* 多进程分布式 BFT 与门限节点栈（基于 Commonware `simplex` + `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合传输、L1 默克尔树区块 `MTB` 与四支柱 `StorageEngine` 的 `rta-validator`、RFC 9106 `Argon2id` `rta-signer --passphrase-file`、`rta-gateway`，以及统一主动安全 $\mathrm{GF}(2^4) \subset \mathrm{GF}(2^{128})$ 位切片 MPC + 58 查询 Proven Johnson-Bound 争议与终局 STARK、Module-MP12 真正离线 FO-IBE + 乐观 `PQ-TKD`、可选启用的可验证记录 / WebAuthn / 时间锁恢复 / 组织 RA 认证 / `G0–G3` 治理分级，以及双轨高度-8 瓦片 IETF PLANTS MTC 日志——注：开发期内部协议/存储/密钥库格式号在公开测试网创世时将统一重置为 `1`）；*（3）* 上线主网前必须跨越的四道认证门控：
 
 1. **外部独立第三方密码学审计**：对统一诚实多数恶意安全位切片 MPC 引擎、分布式私有 `SampleG` `pq_tkd`（含当前 27 位确定性舍入的形式化解码界）及 `KoalaBear` 5 次扩域 Plonky3 AIR 约束取得正式独立第三方审计签字。
 2. **运维方授权 `SystemOp` → 全量去中心化用户/验证者签名交易**：单机 ACME 模拟器侧生成的 `SystemOp` 由网关运维方授权封入区块（水龙头与欢迎赠送默认关闭，仅 `--dev` 开启）；主网须在全部入口消除运维方特权操作并配套多运营商归档镜像。
@@ -344,7 +344,7 @@ Rootance 拒绝以营销日历倒推安全发布，严格按**可公开复核的
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：全栈核心子系统、L1 默克尔树区块（`MTB`）、可验证应用状态与多节点 BFT 原型**<br>*（仓库当前已落地）* | 开源 `rta-zk`（`KoalaBear` 5 次扩域 + 58 查询 Proven Johnson-Bound STARK）、`rta-core`、`rta-mpc`、`rta-node`（Commonware `simplex` BFT、L1 `MTB` 分离见证与 `1,024` 笔/块紧凑提案、高度-8 RFC 9162 `L1HeaderTiledLog`、`< 1 KB` 零签名地标证明、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `StorageEngine`）与零依赖 `rta-cli`；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-TKD`、按轮次终局确认的 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；可选启用的 `QVSP` 可验证应用状态、条件多主密钥 `PQ-TKD`、组织 RA 认证、共识 WebAuthn 断言与 48h 时间锁恢复以及 `G0–G3` 治理分级；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与确定性资源准入内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
+| **Phase 0：全栈核心子系统、L1 默克尔树区块（`MTB`）、可验证记录与多节点 BFT 原型**<br>*（仓库当前已落地）* | 开源 `rta-zk`（`KoalaBear` 5 次扩域 + 58 查询 Proven Johnson-Bound STARK）、`rta-core`、`rta-mpc`、`rta-node`（Commonware `simplex` BFT、L1 `MTB` 分离见证与 `1,024` 笔/块紧凑提案、高度-8 RFC 9162 `L1HeaderTiledLog`、`< 1 KB` 零签名地标证明、有界单调时钟 + `RANDAO`、混合后量子 P2P、四支柱 `StorageEngine`）与零依赖 `rta-cli`；统一 16B `AccountId`；Module-MP12 离线 FO-IBE `PQ-TKD`、按轮次终局确认的 `StrongBeacon`、公共 UTC 时间锁与后量子 TSA；可选启用的可验证记录、条件多主密钥 `PQ-TKD`、组织 RA 认证、共识 WebAuthn 断言与 48h 时间锁恢复以及 `G0–G3` 治理分级；双轨 IETF PLANTS 高度-8 瓦片 MTC；动态 ARI、双层 CRL 与确定性资源准入内核 | 可复现格密码/STARK 安全核算脚本、门限轻量验收、OpenSSL 4.1+ 独立 X.509v3/CRL 核验、16 阶段实机 ACME E2E 与拜占庭 + `storage::faulty` 混沌测试全绿通过 |
 | **Phase 1：密码加固、默认启用与公开多机测试网**<br>*（公开测试网创世时版本号统一重置为 `1`）* | 单一诚实多数恶意安全位切片 MPC 引擎收敛、可验证应用状态与 WebAuthn/时间锁恢复的全网默认启用与互通联调、跨分布式 L1 验证者的多 ASN MPIC 域名校验网络及首轮独立第三方密码学审计 | 跨云独立验证者与门限签名集群经广域网混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线**<br>*（Track B Sovereign Mainnet）* | Rootance 主网创世启动；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台、离线 `PQ-TKD` 与多云零信任 `mTLS`；发布多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，多运营方 L1 验证者与 L2 门限签名委员会全链路稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `Rootance Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，完成浏览器 MTC 互通验收与 WebTrust / ETSI 年度审计，向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |

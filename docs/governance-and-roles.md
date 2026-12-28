@@ -99,7 +99,7 @@ The `64` consensus validators running `rta-validator` (`43-of-64` Simplex quorum
 
 ### 3.6 Account Recovery Guardians & Independent Watchtowers
 
-- **Opt-In Social Recovery & Monitoring**: Accounts may designate either a single guardian `AccountId` (`SetGuardianRecovery`) or opt-in multi-party / policy-guarded recovery (48-hour time-lock with a 7-day high-risk freeze, see the [QVSP Reference](qvsp-reference.md#pq-auth-device-login-and-recovery)) without granting unilateral daily signing rights, while public watchtowers continuously audit `C2SP mtc-tlog` consistency proofs and CRL freshness.
+- **Opt-In Social Recovery & Monitoring**: Accounts may designate either a single guardian `AccountId` (`SetGuardianRecovery`) or opt-in multi-party / policy-guarded recovery (48-hour time-lock with a 7-day high-risk freeze, see the [Verifiable Records Reference](verifiable-records-reference.md#pq-auth-device-login-and-recovery)) without granting unilateral daily signing rights, while public watchtowers continuously audit `C2SP mtc-tlog` consistency proofs and CRL freshness.
 
 ### 3.7 Certificate Subscribers & Confidential Primitive Callers
 

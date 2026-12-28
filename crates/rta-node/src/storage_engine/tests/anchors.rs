@@ -129,7 +129,7 @@ fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or
         cumulative_slashed_uqtn: 0,
         total_gas_supply: 0,
         g0: None,
-        qvsp: None,
+        records: None,
         cumulative_gas_minted: 0,
         cumulative_gas_consumed: 0,
         cumulative_gas_refunded: 0,

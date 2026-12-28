@@ -426,7 +426,7 @@ pub struct GlobalEconomicsState {
     pub cumulative_burned_uqtn: u64,
     pub cumulative_slashed_uqtn: u64,
     pub total_gas_supply: u64,
-    pub qvsp: Option<crate::qvsp::QvspEconomics>,
+    pub records: Option<crate::records::RecordsEconomics>,
     pub cumulative_gas_minted: u64,
     pub cumulative_gas_consumed: u64,
     pub cumulative_gas_refunded: u64,
@@ -991,7 +991,7 @@ struct GlobalEconomicsStateWire {
     seeded_beacon_round: Option<(u64, u64)>,
     #[cbor(key = 40)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    qvsp: Option<crate::qvsp::QvspEconomics>,
+    records: Option<crate::records::RecordsEconomics>,
     #[cbor(key = 41)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     g0: Option<Box<G0Header>>,
@@ -999,7 +999,7 @@ struct GlobalEconomicsStateWire {
 
 impl GlobalEconomicsState {
     pub fn liquid_gas_supply(&self) -> u64 {
-        crate::qvsp::liquid_gas_supply(self.total_gas_supply, self.qvsp)
+        crate::records::liquid_gas_supply(self.total_gas_supply, self.records)
     }
 
     pub fn require_frozen_beacon(
@@ -1026,7 +1026,7 @@ impl GlobalEconomicsState {
     }
 
     pub fn to_canonical_bytes_into(&self, out: &mut Vec<u8>) -> Result<(), String> {
-        if let Some(q) = self.qvsp {
+        if let Some(q) = self.records {
             q.validate(self.height, self.total_gas_supply)?;
         }
         if let Some(h) = &self.g0 {
@@ -1047,7 +1047,7 @@ impl GlobalEconomicsState {
     fn wire(&self) -> Result<GlobalEconomicsStateWire, String> {
         Ok(GlobalEconomicsStateWire {
             g0: self.g0.clone(),
-            qvsp: self.qvsp,
+            records: self.records,
             height: self.height,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
@@ -1086,12 +1086,12 @@ impl GlobalEconomicsState {
         if let Some(h) = &wire.g0 {
             h.validate(wire.height, wire.last_block_timestamp_ms)?;
         }
-        if let Some(q) = wire.qvsp {
+        if let Some(q) = wire.records {
             q.validate(wire.height, wire.total_gas_supply)?;
         }
         Ok(Self {
             g0: wire.g0,
-            qvsp: wire.qvsp,
+            records: wire.records,
             height: wire.height,
             last_block_timestamp_ms: wire.last_block_timestamp_ms,
             total_liquid_and_locked_supply_uqtn: wire.total_liquid_and_locked_supply_uqtn,
@@ -1167,7 +1167,7 @@ pub fn acct_wire_len(acct: &PasskeyAccountState) -> Result<usize, String> {
     Ok(1 + compact_serialized_size(acct)?)
 }
 
-pub fn encode_dacme_roster_value(roster: &crate::qvsp::DacmeRoster) -> Result<Vec<u8>, String> {
+pub fn encode_dacme_roster_value(roster: &crate::records::DacmeRoster) -> Result<Vec<u8>, String> {
     let mut out = vec![TAG_DACME_ROSTER];
     cbor2::to_canonical_vec_into(roster, &mut out)
         .map_err(|e| format!("encode DACME roster: {e}"))?;
@@ -1390,8 +1390,8 @@ pub fn tkd_directory_wire_len(dir: &TkdDirectorySummary) -> Result<usize, String
 pub enum DecodedStateEntry {
     Stake(StakeRow),
     Global(GlobalEconomicsState),
-    GovernedDacme(crate::qvsp::DacmeRoster),
-    App(crate::qvsp::AppValue),
+    GovernedDacme(crate::records::DacmeRoster),
+    App(crate::records::AppValue),
     TkdBudget(crate::pq_tkd::lifecycle::MasterBudget),
     TkdMaster(TkdMasterRecord),
     TkdDirectory(TkdDirectorySummary),
@@ -1457,9 +1457,9 @@ pub fn decode_state_db_entry(
             Ok(DecodedStateEntry::Stake(row))
         }
         TAG_APP_COLLECTION | TAG_APP_RECORD => {
-            let value = crate::qvsp::AppValue::decode(raw)?;
+            let value = crate::records::AppValue::decode(raw)?;
             if &value.key()? != expected_key {
-                return Err("QVSP preimage mismatch".into());
+                return Err("record preimage mismatch".into());
             }
             Ok(DecodedStateEntry::App(value))
         }
@@ -1727,14 +1727,14 @@ pub fn decode_state_db_entry(
             if &dacme_roster_state_key() != expected_key {
                 return Err("corrupt StateDb DACME roster key mismatch".into());
             }
-            let roster: crate::qvsp::DacmeRoster =
+            let roster: crate::records::DacmeRoster =
                 cbor2::from_slice(body).map_err(|e| format!("decode DACME roster: {e}"))?;
             if roster.is_empty()
                 || cbor2::to_canonical_vec(&roster).map_err(|e| e.to_string())? != body
             {
                 return Err("corrupt StateDb DACME roster".into());
             }
-            let _ = crate::qvsp::dacme_commitment(&roster)?;
+            let _ = crate::records::dacme_commitment(&roster)?;
             Ok(DecodedStateEntry::GovernedDacme(roster))
         }
         other => Err(format!("corrupt StateDb entry: unknown tag 0x{other:02x}")),
@@ -1763,8 +1763,8 @@ pub struct ExternalBlockCommitments {
 #[derive(Clone, Debug)]
 pub struct StateDelta {
     pub stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
-    pub app_rows: BTreeMap<Hash256, Option<crate::qvsp::AppValue>>,
-    pub governed_dacme: Option<Option<crate::qvsp::DacmeRoster>>,
+    pub app_rows: BTreeMap<Hash256, Option<crate::records::AppValue>>,
+    pub governed_dacme: Option<Option<crate::records::DacmeRoster>>,
     pub global_economics: GlobalEconomicsState,
     pub accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
     pub newly_created_accounts: BTreeSet<AccountId>,
@@ -1831,11 +1831,11 @@ impl StateDelta {
 
     pub(crate) fn validate_app_keys(&self) -> Result<(), String> {
         let g = &self.global_economics;
-        use crate::qvsp::AppValue;
+        use crate::records::AppValue;
         if let Some(ref roster_opt) = self.governed_dacme {
-            crate::qvsp::check_roster(g.qvsp, roster_opt.as_ref())?;
+            crate::records::check_roster(g.records, roster_opt.as_ref())?;
         }
-        let g1 = g.qvsp.is_some_and(|q| q.g1_active(g.height));
+        let g1 = g.records.is_some_and(|q| q.g1_active(g.height));
         if (g.g0.is_none() && self.stake_rows.values().any(Option::is_some))
             || (g.g0.is_some() && self.delegations.values().any(Option::is_some))
         {
@@ -1864,10 +1864,10 @@ impl StateDelta {
         }
         if self.app_rows.values().any(Option::is_some)
             && !g
-                .qvsp
+                .records
                 .is_some_and(|q| g.height >= q.activation_height || q.q3.is_some() || q.q4.is_some() || q.g2.is_some())
         {
-            return Err("QVSP delta before activation".into());
+            return Err("records delta before activation".into());
         }
         for (key, row) in &self.app_rows {
             if let Some(value) = row {
@@ -1884,7 +1884,7 @@ impl StateDelta {
                     AppValue::Staged(_) => false,
                 };
                 if scheduled_system {
-                    let schedule = g.qvsp.and_then(|q| q.g2).ok_or("system delta outside G2")?;
+                    let schedule = g.records.and_then(|q| q.g2).ok_or("system delta outside G2")?;
                     match value {
                         AppValue::Collection(c) => schedule.check_table(&c.spec, g.height)?,
                         AppValue::Record(r)
@@ -1903,7 +1903,7 @@ impl StateDelta {
                     return Err("governance row before G1".into());
                 }
                 if value.key()? != *key {
-                    return Err("QVSP delta key mismatch".into());
+                    return Err("record delta key mismatch".into());
                 }
             }
         }
@@ -2070,7 +2070,7 @@ impl StateDelta {
         for (key, row) in &self.app_rows {
             let value = row.as_ref().map(|v| v.trusted_wire_vec()).transpose()?;
             if writes.insert(*key, value).is_some() {
-                return Err("QVSP delta collision".into());
+                return Err("record delta collision".into());
             }
         }
         Ok(writes.into_iter().collect())
@@ -2099,7 +2099,7 @@ pub fn fold_standalone_append_root(domain: &[u8], prev_root: &Hash256, count: u6
 }
 
 #[test]
-fn qvsp_state_registry_has_unique_namespaces_and_tags() {
+fn records_state_registry_has_unique_namespaces_and_tags() {
     let namespaces = [
         NS_GLOBAL,
         NS_ACCT,

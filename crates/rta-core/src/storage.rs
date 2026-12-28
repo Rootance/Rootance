@@ -28,8 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for neutral `PQ-TKD` / `PQ-Auth` state namespaces (`NS_TKD_KEY`, `sys:auth-portal`) and domain tags.
-pub const STORAGE_SCHEMA_VERSION: u32 = 47;
+/// Bumped for Verifiable Records (`SystemPrimitivePayload::Records` and `QTN-RECORDS-*` domain tags).
+pub const STORAGE_SCHEMA_VERSION: u32 = 48;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

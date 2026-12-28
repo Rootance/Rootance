@@ -204,19 +204,19 @@ pub struct UnbondTranche {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct StakeSheet {
     #[cbor(key = 1)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub l1_self_bond_uqtn: u64,
     #[cbor(key = 2)]
     #[serde(default, skip_serializing_if = "WarmupRing16::is_empty")]
     pub l1_self_warmup: WarmupRing16,
     #[cbor(key = 3)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub l2_signer_bond_uqtn: u64,
     #[cbor(key = 4)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub outbound_delegated_uqtn: u64,
     #[cbor(key = 5)]
-    #[serde(default, skip_serializing_if = "crate::qvsp::zero")]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub inbound_delegated_uqtn: u64,
     #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "WarmupRing16::is_empty")]

@@ -12,10 +12,10 @@ use rta_core::{
         SignedPasskeyTx, SystemPrimitivePayload, MICRO_QTN,
     },
     light_client::SimplexVerifierTrust,
-    qvsp::*,
+    records::*,
     system_ops::SystemOp,
 };
-use rta_qvsp_client::{dmsg::*, *};
+use rta_records::{dmsg::*, *};
 use std::time::Instant;
 
 struct User(AccountId, ml_dsa_65::PrivateKey);
@@ -52,7 +52,7 @@ fn sign(
     chain: &str,
     who: &User,
     nonce: u64,
-    mut r: QvspRequest,
+    mut r: RecordRequest,
     co: Option<&User>,
     device: Option<(&Device, &ml_dsa_65::PrivateKey)>,
 ) -> SignedPasskeyTx {
@@ -70,14 +70,14 @@ fn sign(
         who.0,
         "k",
         nonce,
-        SystemPrimitivePayload::Qvsp {
+        SystemPrimitivePayload::Records {
             request: Box::new(r),
         },
         Some(&who.1),
         None,
     );
     let digest = tx.signing_digest();
-    let mut w = QvspAuthWitnessBundle::default();
+    let mut w = RecordAuthWitnessBundle::default();
     if let Some(other) = co {
         w.co_signatures.push(
             other
@@ -99,7 +99,7 @@ fn sign(
         });
     }
     if co.is_some() || device.is_some() {
-        tx.qvsp_witness = Some(w)
+        tx.record_witness = Some(w)
     }
     let (entry, w) = tx.split_witness();
     assert_eq!(entry.tx_id(), digest);
@@ -130,15 +130,15 @@ fn proof(client: &LocalClient, query: &AppQuery) -> AppProof {
 }
 
 #[test]
-fn qvsp_dmsg_http_two_tables_replay_and_restart() {
+fn records_dmsg_http_two_tables_replay_and_restart() {
     let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, alice, bob, chain, pin, before) = {
         let mut st = shared.lock().unwrap();
         let c = &mut st.chain;
         let mut snap = c.export_ledger_snapshot();
         let activation = snap.height + 1;
-        snap.schedule_qvsp(activation).unwrap();
-        snap.schedule_qvsp_q1(activation).unwrap();
+        snap.schedule_records(activation).unwrap();
+        snap.schedule_records_q1(activation).unwrap();
         c.restore_ledger_snapshot(snap).unwrap();
         c.clock = rta_core::clock::ChainClock::Manual;
         let (app, a, b) = (fund(c, 31), fund(c, 32), fund(c, 33));
@@ -211,7 +211,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
         owner: alice.0,
     };
     let put = |target: &CollectionRef, value| {
-        request(target.clone(), QvspAction::PutAppRecord { value }, 15)
+        request(target.clone(), RecordAction::PutAppRecord { value }, 15)
     };
     let register = put(&handles, handle.input(0).unwrap());
     check_for_cosign(&handles, &register).unwrap();
@@ -275,7 +275,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
     let mut mismatch = input.clone();
     mismatch.body = changed.input(0).unwrap().body;
     assert!(validate("devices", &mismatch).is_err());
-    if let QvspAction::PutAppRecord { value } = &mut review.action {
+    if let RecordAction::PutAppRecord { value } = &mut review.action {
         *value = mismatch;
     }
     assert!(check_for_cosign(&devices, &review).is_err());
@@ -331,7 +331,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
     let prior = client.read(&q, h + 5).unwrap().collection.unwrap();
     let revoke = request(
         devices.clone(),
-        QvspAction::RevokeAppRecord {
+        RecordAction::RevokeAppRecord {
             record_key: key.clone(),
             expected_seq_no: 1,
             reason_code: 1,
@@ -372,7 +372,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
         2,
         request(
             reference(app.0, "delayed", 0, 0),
-            QvspAction::CreateAppCollection {
+            RecordAction::CreateAppCollection {
                 org_template: None,
                 mutation_mode: MutationMode::TimelockStaged { delay_ms: 1 },
                 bond_mode: BondAccountingMode::CollectionVault,
@@ -386,7 +386,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
     let stage = |seq, expiry| {
         request(
             delayed.clone(),
-            QvspAction::StageAppRecord {
+            RecordAction::StageAppRecord {
                 value: RecordInput {
                     record_key: b"x".to_vec().into(),
                     expected_seq_no: seq,
@@ -418,7 +418,7 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
         4,
         request(
             delayed.clone(),
-            QvspAction::ActivateStagedAppRecord {
+            RecordAction::ActivateStagedAppRecord {
                 record_key: b"x".to_vec().into(),
                 candidate_id: candidate.candidate_id,
             },
@@ -507,15 +507,15 @@ fn qvsp_dmsg_http_two_tables_replay_and_restart() {
 }
 
 #[test]
-fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
+fn records_q4_atomic_first_sync_under_continuous_blocks() {
     use rta_core::pq_tkd::ValidatedTkdMpk;
-    use rta_qvsp_client::pq_auth::{Object, Vault, VAULT};
+    use rta_records::pq_auth::{Object, Vault, VAULT};
     let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, chain, pin, mpk) = {
         let mut st = shared.lock().unwrap();
         let c = &mut st.chain;
         let mut snap = c.export_ledger_snapshot();
-        snap.schedule_qvsp(snap.height + 1).unwrap();
+        snap.schedule_records(snap.height + 1).unwrap();
         c.restore_ledger_snapshot(snap).unwrap();
         c.clock = rta_core::clock::ChainClock::Manual;
         let app = fund(c, 44);
@@ -624,19 +624,19 @@ fn qvsp_q4_atomic_first_sync_under_continuous_blocks() {
         .unwrap();
     producer.join().unwrap();
     assert!(heights.len() > 1);
-    eprintln!("QVSP 17-row HTTP batches: completed=4/4 retries={retries} heights={heights:?}");
+    eprintln!("Verifiable Records 17-row HTTP batches: completed=4/4 retries={retries} heights={heights:?}");
 }
 
 #[test]
-fn qvsp_dmsg_device_renewal_and_nonempty_policy_upgrade() {
+fn records_dmsg_device_renewal_and_nonempty_policy_upgrade() {
     let (addr, shared) = start_cached_test_qtn_acme_cluster("127.0.0.1:0", 19999, 0, false);
     let (app, bob, chain, pin, h0) = {
         let mut st = shared.lock().unwrap();
         let c = &mut st.chain;
         let mut snap = c.export_ledger_snapshot();
         let activation = snap.height + 1;
-        snap.schedule_qvsp(activation).unwrap();
-        snap.schedule_qvsp_q1(activation).unwrap();
+        snap.schedule_records(activation).unwrap();
+        snap.schedule_records_q1(activation).unwrap();
         c.restore_ledger_snapshot(snap).unwrap();
         c.clock = rta_core::clock::ChainClock::Manual;
         let (app, bob) = (fund(c, 51), fund(c, 52));
@@ -690,7 +690,7 @@ fn qvsp_dmsg_device_renewal_and_nonempty_policy_upgrade() {
             &chain,
             &bob,
             1,
-            request(devices_v1.clone(), QvspAction::PutAppRecord { value: first }, 20),
+            request(devices_v1.clone(), RecordAction::PutAppRecord { value: first }, 20),
             Some(&app),
             Some((&device, &sk)),
         ))
@@ -734,7 +734,7 @@ fn qvsp_dmsg_device_renewal_and_nonempty_policy_upgrade() {
             2,
             request(
                 devices_v1,
-                QvspAction::UpdateAppPolicy {
+                RecordAction::UpdateAppPolicy {
                     policy: CollectionPolicy {
                         write: VerifyGuard::new(renewable_nodes),
                         revoke_or_delete: existing.revoke_or_delete_guard,
@@ -754,7 +754,7 @@ fn qvsp_dmsg_device_renewal_and_nonempty_policy_upgrade() {
     let renewed = device.input_with_seq(1, now_ms + 120_000).unwrap();
     let renew_req = request(
         devices_v2.clone(),
-        QvspAction::PutAppRecord { value: renewed },
+        RecordAction::PutAppRecord { value: renewed },
         20,
     );
     let mut review = renew_req.clone();

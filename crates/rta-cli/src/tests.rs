@@ -644,7 +644,7 @@ fn verify_tkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
             cumulative_slashed_uqtn: 0,
             total_gas_supply: 0,
             g0: None,
-            qvsp: None,
+            records: None,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,

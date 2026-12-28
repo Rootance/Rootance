@@ -95,7 +95,7 @@ impl FeeBlockUndo {
             chain.used_dacme_attestations.insert(id, height);
         }
         let g = self.global;
-        chain.qvsp = g.qvsp;
+        chain.records = g.records;
         chain.gas_rate = g.gas_rate;
         chain.emission_ema = g.emission_ema;
         chain.total_gas_supply = g.total_gas_supply;
@@ -614,8 +614,8 @@ impl Chain {
             None => OverlayMap::new(&self.stake_rows),
         };
         let mut legacy = OverlayMap::new(&self.delegations);
-        let mut fee_qvsp = self.qvsp;
-        crate::qvsp::advance_protocol(&mut fee_qvsp, new_height, timestamp_unix_ms)?;
+        let mut fee_records = self.records;
+        crate::records::advance_protocol(&mut fee_records, new_height, timestamp_unix_ms)?;
         let mut activation = DirtyStateTracker::default();
         self.activate_g0(
             new_height,
@@ -647,7 +647,7 @@ impl Chain {
         staged_gas_rate.advance_to_slot_at_height_with_reserve_for_shards(
             effective_slot,
             new_height,
-            crate::qvsp::liquid_gas_supply(staged_total_gas_supply, self.qvsp),
+            crate::records::liquid_gas_supply(staged_total_gas_supply, self.records),
             vote_median,
             shards,
         );
@@ -879,7 +879,7 @@ impl Chain {
         }
         self.active_beacon_round_start_height = round_height;
         self.active_beacon_round_start_slot = round_slot;
-        self.qvsp = fee_qvsp;
+        self.records = fee_records;
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
         self.total_gas_supply = staged_total_gas_supply;
