@@ -70,6 +70,7 @@ fn busy_block_refers_to_each_batch_once() {
         &mut { usize::MAX },
         BTreeMap::new(),
         true,
+        |_| None,
         |id| store.batch_of(id),
     )
     .into_iter()

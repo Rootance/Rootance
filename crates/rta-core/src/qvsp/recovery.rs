@@ -99,10 +99,14 @@ impl GuardianPolicyRef {
 pub(crate) fn replacement(
     keys: &[PasskeyCredential],
     pq: bool,
+    has_anchor: bool,
     q4: Option<Q4Schedule>,
 ) -> Result<(), String> {
     if !(1..=4).contains(&keys.len()) || q4.is_none() {
         return Err("invalid Q4 recovery size or schedule".into());
+    }
+    if has_anchor && !keys.iter().any(|c| c.alg.is_pq()) {
+        return Err("LOCKOUT_GUARD: an inline anchor requires a PQ credential".into());
     }
     let mut ids = BTreeSet::new();
     let mut components = BTreeSet::new();
@@ -143,7 +147,8 @@ impl RecoveryRequest {
         }
         replacement(
             &self.proposed_credentials,
-            target.pq_lock || self.enable_pq_lock || target.inline_pq_auth_anchor.is_some(),
+            target.pq_lock || self.enable_pq_lock,
+            target.inline_pq_auth_anchor.is_some(),
             q4,
         )?;
         match (self.guardian_account, self.policy_ref) {
@@ -223,7 +228,8 @@ impl AccountState {
             }
             replacement(
                 &p.proposed_credentials,
-                self.pq_lock || p.enable_pq_lock || self.inline_pq_auth_anchor.is_some(),
+                self.pq_lock || p.enable_pq_lock,
+                self.inline_pq_auth_anchor.is_some(),
                 q4,
             )?;
         }

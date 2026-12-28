@@ -146,40 +146,17 @@ pub(super) fn account(
         return;
     }
     if auth_snap.is_paged() {
-        let state_key = acct_state_key(&acct_id);
-        let Some(fetched) = query_archive_blocking(archive, |tx| {
-            ArchiveRequest::PrefetchRawStates(vec![state_key], tx)
+        let Some(rows) = query_archive_blocking(archive, |reply| {
+            ArchiveRequest::AuthAccountsAt(auth_snap.height, vec![acct_id], reply)
         }) else {
-            write_wire_error(
-                stream,
-                fmt,
-                503,
-                "Service Unavailable",
-                "storage proof engine unavailable",
-            );
+            write_wire_error(stream, fmt, 503, "Service Unavailable", "account state unavailable at finalized height");
             return;
         };
-        if let Some((_, Some(raw))) = fetched.into_iter().next() {
-            match decode_acct_value(&acct_id, raw.as_slice()) {
-                Ok(a) => {
-                    let view = account_state_to_view(&a);
-                    auth_snap.seed_cold_accounts(&[(acct_id, Some(a))]);
-                    write_wire(stream, fmt, 200, "OK", &view);
-                    return;
-                }
-                Err(e) => {
-                    write_wire_error(
-                        stream,
-                        fmt,
-                        500,
-                        "Internal Server Error",
-                        format!("corrupt AccountState entry: {e}"),
-                    );
-                    return;
-                }
-            }
+        auth_snap.seed_cold_accounts(&rows);
+        if let Some((_, Some(a))) = rows.first() {
+            write_wire(stream, fmt, 200, "OK", &account_state_to_view(a));
+            return;
         }
-        auth_snap.seed_cold_accounts(&[(acct_id, None)]);
     }
     write_wire_error(stream, fmt, 404, "Not Found", "account not found");
 }

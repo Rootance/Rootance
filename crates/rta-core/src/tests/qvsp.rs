@@ -1038,10 +1038,36 @@ fn qvsp_blueprint_local_refs_sponsor_transfer_sweep_and_pruning() {
     };
     let (bad, good) = (signed(total - 1), signed(total));
     assert!(step(&mut c, vec![bad]).is_err());
+    let plan = crate::chain_kernel::paged_cache::collect_block_prefetch_round1(
+        PROPOSER,
+        c.last_block_timestamp_ms,
+        None,
+        None,
+        None,
+        std::slice::from_ref(&good),
+        &[],
+    );
+    for id in [a.0, b.0] {
+        assert!(plan.account_ids.contains(&id));
+        assert!(!plan
+            .app_keys
+            .contains(&crate::state_delta::acct_state_key(&id)));
+    }
     let old_minted = c.accounts[&b.0].minted_gas;
     let old_received = c.accounts[&a.0].received_gas;
     replay(&mut c, &mut replica, vec![good]);
     assert_eq!(c.app_row(&f), rec.as_ref());
+    let key = first.key().unwrap();
+    let (_, accounts) = crate::chain_kernel::paged_cache::collect_block_prefetch_round2(
+        [(&key, c.app_row(&key).unwrap())],
+        &[],
+        &[],
+        &Default::default(),
+    );
+    assert!(
+        accounts.contains(&b.0),
+        "prefetch the new collection bond payer"
+    );
     assert_eq!(c.accounts[&b.0].minted_gas, old_minted - total);
     assert_eq!(c.accounts[&a.0].received_gas, old_received + total);
     let revoke = a.sign(

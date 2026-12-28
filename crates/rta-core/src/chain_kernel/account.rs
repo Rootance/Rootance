@@ -239,6 +239,22 @@ pub struct AccountState {
 pub type PasskeyAccountState = AccountState;
 
 impl AccountState {
+    /// Validate a non-system account against the same checkpoint in both restore modes.
+    pub fn validate_restored_credentials(
+        &self,
+        now: u64,
+        q4: Option<crate::qvsp::Q4Schedule>,
+    ) -> Result<(), String> {
+        self.validate_recovery(now, q4)?;
+        if let Some(anchor) = &self.inline_pq_auth_anchor {
+            anchor.validate()?;
+        }
+        for c in self.credentials.values() {
+            validate_passkey_credential(c)?;
+        }
+        check_credential_invariants(self)
+    }
+
     /// Total spendable `Gas` balance (`received_gas + minted_gas`).
     pub fn total_gas(&self) -> u64 {
         self.received_gas.saturating_add(self.minted_gas)
@@ -263,7 +279,7 @@ impl AccountState {
         Ok(())
     }
 
-    /// Canonical account hash (leaf input of the `V7` accounts Merkle tree).
+    /// Canonical account digest reported alongside the authenticated account row.
     pub fn canonical_hash(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         sha3::Digest::update(&mut h, b"QTN-ACCT-V6|");
@@ -328,6 +344,10 @@ impl AccountState {
                 ),
             );
         }
+        if let Some(anchor) = &self.inline_pq_auth_anchor {
+            sha3::Digest::update(&mut h, b"QTN-INLINE-PQ-AUTH-V1|");
+            hash_ordered_cbor(&mut h, anchor);
+        }
         sha3::Digest::finalize(h).into()
     }
 }
@@ -385,7 +405,7 @@ pub fn validate_credential_addition(
 }
 
 /// Credential invariants that must hold after EVERY account mutation: at least one credential,
-/// at most [`MAX_PASSKEY_CREDENTIALS`], map keys equal `cred_id`, and `pq_lock` implies at least
+/// at most [`MAX_PASSKEY_CREDENTIALS`], map keys equal `cred_id`, and `pq_lock` or an inline anchor requires
 /// one ML-DSA-65 or hybrid credential (otherwise the account would be permanently bricked).
 pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
     if acct.credentials.is_empty() {
@@ -407,14 +427,14 @@ pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
             return Err("duplicate credential subkey".into());
         }
     }
-    if acct.pq_lock
+    if (acct.pq_lock || acct.inline_pq_auth_anchor.is_some())
         && !acct
             .credentials
             .values()
             .any(|c| c.alg.is_pq())
     {
         return Err(
-            "LOCKOUT_GUARD: pq_lock requires at least one COSE -49 ML-DSA-65 credential".into(),
+            "LOCKOUT_GUARD: pq_lock or an inline anchor requires a PQ credential".into(),
         );
     }
     Ok(())
@@ -451,6 +471,10 @@ pub struct IndexedAccounts {
 pub(super) type AccountDelta = crate::mtc_plants::OverlayMapDelta<AccountId, AccountState>;
 
 impl IndexedAccounts {
+    pub(super) fn stop_tracking_changes(&mut self) {
+        self.entries.stop_tracking_changes();
+    }
+
     fn reindex(active: &mut BTreeSet<AccountId>, id: AccountId, account: Option<&AccountState>) {
         if account.is_some_and(|a| {
             crate::rewards::validator_weight(a) > 0 || crate::rewards::signer_weight(a) > 0

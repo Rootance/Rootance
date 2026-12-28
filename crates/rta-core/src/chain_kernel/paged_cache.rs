@@ -144,13 +144,9 @@ pub struct PagedCacheUndo {
     prev_total_stake_rows: usize,
 }
 
-pub(crate) fn approx_account_wire_bytes(acct: &PasskeyAccountState) -> usize {
-    let cred_bytes: usize = acct
-        .credentials
-        .values()
-        .map(|c| c.cred_id.len() + c.public_key_bytes.len() + 48)
-        .sum();
-    224usize.saturating_add(cred_bytes)
+pub fn account_cache_row_bytes(acct: &PasskeyAccountState) -> usize {
+    // Pending replacement credentials and mirror hints also occupy the row cache.
+    crate::state_delta::acct_wire_len(acct).unwrap_or(usize::MAX)
 }
 
 impl PagedChainCache {
@@ -194,7 +190,7 @@ impl PagedChainCache {
 
     pub fn seed_account_row(&mut self, id: AccountId, acct: PasskeyAccountState) {
         self.total_paged_accounts += 1;
-        let wlen = approx_account_wire_bytes(&acct);
+        let wlen = account_cache_row_bytes(&acct);
         self.account_cache.put(id, wlen, Some(acct));
     }
 
@@ -263,7 +259,7 @@ impl PagedChainCache {
             undo.prev_accounts.push((id, old_cached));
             match opt {
                 Some(acct) => {
-                    let wlen = approx_account_wire_bytes(acct);
+                    let wlen = account_cache_row_bytes(acct);
                     self.account_cache.put(id, wlen, Some(acct.clone()));
                 }
                 None => {
@@ -330,7 +326,7 @@ impl PagedChainCache {
         for (id, old_cached) in undo.prev_accounts.into_iter().rev() {
             match old_cached {
                 Some(Some(acct)) => {
-                    let wlen = approx_account_wire_bytes(&acct);
+                    let wlen = account_cache_row_bytes(&acct);
                     self.account_cache.put(id, wlen, Some(acct));
                 }
                 Some(None) => {
@@ -605,7 +601,15 @@ fn collect_single_tx_round1(
             if let Ok(owner) = request.target.ns_owner.account() {
                 plan.account_ids.insert(owner);
             }
-            if let Ok(access) = request.access_set(tx.sender) {
+            if let Ok(mut access) = request.access_set(tx.sender) {
+                // QVSP access sets mix namespaces. Account proofs are fetched separately.
+                for co in &request.projection.co_signers {
+                    access.reads.remove(&crate::state_delta::acct_state_key(&co.account));
+                }
+                if let QvspAction::ReplaceSponsor { current_sponsor, new_sponsor, .. } = &request.action {
+                    access.writes.remove(&crate::state_delta::acct_state_key(current_sponsor));
+                    access.writes.remove(&crate::state_delta::acct_state_key(new_sponsor));
+                }
                 for k in access.reads.into_iter().chain(access.writes) {
                     if k != global_k && k != sender_acct_k {
                         plan.app_keys.insert(k);
@@ -995,6 +999,7 @@ pub fn collect_block_prefetch_round2<'a>(
         match val {
             AppValue::Collection(col_wire) => {
                 let s = &col_wire.spec;
+                extra_accounts.insert(s.vault_sponsor);
                 if let Some(ref vg) = s.tkd_read_guard {
                     for node in &vg.nodes {
                         if let GuardNode::DepRecordActive {
@@ -1144,6 +1149,16 @@ pub fn collect_recovery_execution_round2_keys<'a>(
 }
 
 impl Chain {
+    /// G0 reconciles every legacy account at the approved parent and writes its opening sheet.
+    /// After that single block, only accounts with consensus or staking duties stay resident.
+    pub fn keep_account_resident(&self, acct: &PasskeyAccountState) -> bool {
+        is_resident_core_account(acct)
+            || (self.staking_rewards.g0.is_none()
+                && self
+                    .g0_cutover
+                    .as_ref()
+                    .is_some_and(|p| self.height.checked_add(1) == Some(p.height)))
+    }
     /// Collects ambient accounts referenced by in-flight pending threshold syscalls, active
     /// dispute records, and queued/block `SystemOp`s so Stage 1–3 never miss an unpaged caller/payer.
     pub fn collect_ambient_prefetch_accounts(
@@ -1204,11 +1219,13 @@ impl Chain {
         strict_audit: bool,
         panic_on_miss: bool,
     ) {
+        *self.state_tree.get_mut().unwrap() = Default::default();
+        self.accounts.stop_tracking_changes();
         let mut pc = PagedChainCache::new(total_budget_bytes, strict_audit, panic_on_miss);
         let non_resident_ids: Vec<AccountId> = self
             .accounts
             .iter()
-            .filter(|(_, a)| !is_resident_core_account(a))
+            .filter(|(_, a)| !self.keep_account_resident(a))
             .map(|(&id, _)| id)
             .collect();
         for id in non_resident_ids {
@@ -1264,7 +1281,7 @@ impl Chain {
             let non_resident_ids: Vec<AccountId> = self
                 .accounts
                 .iter()
-                .filter(|(_, a)| !is_resident_core_account(a))
+                .filter(|(_, a)| !self.keep_account_resident(a))
                 .map(|(&id, _)| id)
                 .collect();
             for id in non_resident_ids {

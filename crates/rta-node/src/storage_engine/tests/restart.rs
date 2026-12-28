@@ -1489,7 +1489,7 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
             parent: (View::new(0), gen_digest),
         };
         let pf1 = automaton
-            .build_paged_block_prefetch(gen_digest, val_acct, ts1, &b1_txs, &[])
+            .build_paged_block_prefetch(gen_digest, val_acct, ts1, &b1_txs, &[], &[])
             .await
             .unwrap();
         let pending1 = state
@@ -1521,7 +1521,7 @@ fn qvsp_paged_unfinalized_ancestor_write_survives_cache_eviction() {
         }
         let ts2 = ts1 + 2_000;
         let pf2 = automaton
-            .build_paged_block_prefetch(d1, val_acct, ts2, &b2_txs, &[])
+            .build_paged_block_prefetch(d1, val_acct, ts2, &b2_txs, &[], &[])
             .await
             .unwrap();
         let target_key = rta_core::qvsp::app_record_state_key(
@@ -1607,6 +1607,8 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
         const TINY_ACCT_CACHE_BUDGET: usize = 8 * 1024;
         paged_chain.enable_paged_row_cache(TINY_ACCT_CACHE_BUDGET, true, true);
         assert_eq!(paged_chain.resident_non_staker_account_count(), 0);
+        assert!(paged_chain.try_export_ledger_snapshot().is_err());
+        assert!(paged_chain.v8_state_tree().is_err());
 
         macro_rules! build_prefetch {
             ($st:expr, $pc_chain:expr, $ts:expr, $txs:expr) => {{
@@ -1923,6 +1925,10 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
             .prepared
             .seal_standalone(&paged_chain.chain_id, Some(comm2))
             .unwrap();
+        let newer = auth_snap.updated_with_delta(&delta2);
+        let late = users[40].0;
+        assert!(!auth_snap.seed_cold_accounts(&[(late, Some(ref_chain.accounts[&late].clone()))]));
+        assert!(newer.get_account_arc(&late).is_none());
         let sd2 = [0x23; 32];
         store
             .register_speculative_block(tok2, sd2, blk2.header_hash())

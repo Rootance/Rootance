@@ -58,6 +58,18 @@ fn micro_batch_admission_keeps_batches_with_finalized_duplicates() {
     let auth = ChainAuthSnapshot::from_chain(&chain);
     assert!(micro_batch_tx_admissible(&auth, &tx));
     assert!(!micro_batch_tx_admissible(&auth, &forged));
+
+    chain.accounts.get_mut(&user).unwrap().locked_bond_uqtn = 0;
+    let cold = chain.accounts[&user].clone();
+    chain.enable_paged_row_cache(0, true, false);
+    let auth = ChainAuthSnapshot::from_chain(&chain);
+    assert_eq!(
+        auth.missing_cold_accounts_for_txs(std::slice::from_ref(&tx)),
+        vec![user]
+    );
+    auth.seed_cold_accounts(&[(user, Some(cold))]);
+    assert!(micro_batch_tx_admissible(&auth, &tx));
+    assert!(!micro_batch_tx_admissible(&auth, &forged));
 }
 
 #[test]
@@ -1066,7 +1078,7 @@ fn wave_locality_64_batches_and_hoisted_inline_emergency_produce_compact_proposa
     let next_nonces = BTreeMap::from([(unbatched_emergency.sender, 1u64)]);
     let mut budget = usize::MAX;
     let selected: Vec<SignedPasskeyTx> =
-        super::super::scheduling::select_entries(&mempool, &mut budget, next_nonces, true, |id| {
+        super::super::scheduling::select_entries(&mempool, &mut budget, next_nonces, true, |_| None, |id| {
             store.batch_of(id)
         })
             .into_iter()

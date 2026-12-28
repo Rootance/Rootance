@@ -111,7 +111,14 @@ impl ConsensusState {
         let selected_entries = {
             let batches = self.batch_store.lock().unwrap();
             let batch_of = |tx_id: &[u8; 32]| batches.batch_of(tx_id);
-            scheduling::select_entries(&self.mempool, &mut budget, next, q1, batch_of)
+            scheduling::select_entries(
+                &self.mempool,
+                &mut budget,
+                next,
+                q1,
+                |p| self.canonical_chain.threshold_admission_bucket(p),
+                batch_of,
+            )
         };
         let mut candidate_batch = Vec::with_capacity(selected_entries.len());
         let mut candidate_hints = Vec::with_capacity(selected_entries.len());
@@ -773,6 +780,7 @@ impl ConsensusState {
         timestamp_unix_ms: u64,
         candidate_txs: &[SignedPasskeyTx],
         candidate_orders: &[rta_core::threshold::GatewayOrder],
+        extra_sys_ops: &[SystemOp],
     ) -> Option<(
         u64,
         rta_core::chain_kernel::paged_cache::Round1PrefetchPlan,
@@ -804,7 +812,7 @@ impl ConsensusState {
                     candidate_txs,
                     candidate_orders,
                 );
-                chain.collect_ambient_prefetch_accounts(&[], &mut plan.account_ids);
+                chain.collect_ambient_prefetch_accounts(extra_sys_ops, &mut plan.account_ids);
                 let (res_rec_apps, res_rec_accts) =
                     rta_core::chain_kernel::paged_cache::collect_recovery_execution_round2_keys(
                         chain.accounts.iter(),
@@ -992,13 +1000,7 @@ impl ConsensusState {
             if !resident_ids.contains(id) && pc.account_cache.peek(id).is_none() {
                 let wlen = opt
                     .as_ref()
-                    .map(|a| {
-                        224 + a
-                            .credentials
-                            .values()
-                            .map(|c| c.cred_id.len() + c.public_key_bytes.len() + 48)
-                            .sum::<usize>()
-                    })
+                    .map(rta_core::chain_kernel::paged_cache::account_cache_row_bytes)
                     .unwrap_or(0);
                 pc.account_cache.put(*id, wlen, opt.clone());
             }

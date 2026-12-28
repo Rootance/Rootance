@@ -521,7 +521,7 @@ fn verify_authorization_inner<'a>(
             if let Some(keys) = request.rotation_keys() {
                 let target = account(&request.target.ns_owner.account()?)
                     .ok_or("missing credential owner")?;
-                replacement(keys, target.pq_lock, q4)?;
+                replacement(keys, target.pq_lock, target.inline_pq_auth_anchor.is_some(), q4)?;
                 if let Some(w) = witness {
                     for (i, c) in keys.iter().enumerate() {
                         c.verify_pop(q4, digest, i as u8, &w.recovery_pops[i])?;
@@ -556,6 +556,7 @@ fn verify_authorization_inner<'a>(
             replacement(
                 &recovery.proposed_credentials,
                 target.pq_lock || recovery.enable_pq_lock,
+                target.inline_pq_auth_anchor.is_some(),
                 q4,
             )?;
             if let Some(w) = witness {

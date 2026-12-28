@@ -273,6 +273,7 @@ impl ChainLedgerSnapshot {
 impl Chain {
     /// Fallible canonical ledger snapshot export propagating `MtcDualTrackTiledStore` errors (`MT-01`).
     pub fn try_export_ledger_snapshot(&self) -> Result<ChainLedgerSnapshot, String> {
+        self.require_full_state()?;
         let smt_snapshot = self.cert_registry.try_to_snapshot()?;
         Ok(ChainLedgerSnapshot {
             g0_cutover: self.g0_cutover.clone(),
@@ -408,7 +409,9 @@ impl Chain {
         snap: ChainLedgerSnapshot,
         prebuilt_smt: Option<CertRegistryLedger>,
     ) -> Result<(), String> {
-        self.restore_ledger_snapshot_inner_with_predecoded(snap, prebuilt_smt, None, None)
+        self.restore_ledger_snapshot_inner_with_predecoded(snap, prebuilt_smt, None, None)?;
+        self.paged_cache = None;
+        Ok(())
     }
 
     pub(super) fn restore_ledger_snapshot_inner_with_predecoded(
@@ -916,24 +919,11 @@ impl Chain {
         }
         // System-reserved pool accounts hold no credentials by design.
         for a in snap.accounts.iter().filter(|a| !a.account_id.is_system_reserved()) {
-            a.validate_recovery(
+            a.validate_restored_credentials(
                 snap.last_block_timestamp_ms,
                 snap.qvsp.and_then(|q| q.q4_at(snap.height)),
-            )?;
-            if let Some(ref anchor) = a.inline_pq_auth_anchor {
-                anchor.validate()?;
-                if !a.pq_lock && !a.credentials.values().any(|c| c.alg.is_pq()) {
-                    return Err(format!(
-                        "corrupt snapshot: account {} holds inline_pq_auth_anchor without PQ credential",
-                        a.account_id
-                    ));
-                }
-            }
-            for c in a.credentials.values() {
-                validate_passkey_credential(c)?;
-            }
-            check_credential_invariants(a)
-                .map_err(|e| format!("corrupt snapshot: account {}: {}", a.account_id, e))?;
+            )
+            .map_err(|e| format!("corrupt snapshot: account {}: {}", a.account_id, e))?;
         }
         // Reward pools must hold exactly the pending rewards plus the undistributed carry
         // (validated BEFORE any field is overwritten, so a corrupt snapshot leaves `self` intact).

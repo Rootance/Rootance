@@ -765,6 +765,11 @@ impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
         self.entries.len()
     }
 
+    /// Distinguish a verified absence from a key outside the prefetch plan.
+    pub fn fetched_value(&self, key: &K) -> Option<Option<&V>> {
+        self.entries.get(key).map(Option::as_ref)
+    }
+
     #[inline]
     pub fn missed_count(&self) -> usize {
         self.missed_count.load(std::sync::atomic::Ordering::Relaxed)
@@ -982,10 +987,15 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
         resident: &'a BTreeMap<K, V>,
         paged: &'a PrefetchedBacking<K, V>,
     ) -> Self {
+        let shared = paged
+            .entries
+            .iter()
+            .filter(|(key, row)| row.is_some() && resident.contains_key(*key))
+            .count();
         Self {
             base: OverlayBacking::ResidentAndPrefetched { resident, paged },
             writes: BTreeMap::new(),
-            len: resident.len().saturating_add(paged.total_len),
+            len: resident.len().saturating_add(paged.total_len.saturating_sub(shared)),
             savepoint_prev_len: 0,
             savepoint_active: false,
             savepoint_buf: None,

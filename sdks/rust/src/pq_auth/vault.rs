@@ -274,12 +274,38 @@ impl Vault<'_> {
         on_chain: bool,
         expected_seq_no: u64,
     ) -> Result<Publication, String> {
-        if on_chain && !self.chain.contains("test") && !self.chain.contains("dev") {
+        if on_chain
+            && !matches!(
+                self.chain,
+                "qtn-test" | rta_core::chain_kernel::DEFAULT_CHAIN_ID
+            )
+        {
             return Err(
                 "PQ_AUTH_MODE1_DISABLED_ON_PUBLIC_NET: on-chain 16-chunk vault storage is disabled on public chains; use inline_anchor (Mode 0)"
                     .into(),
             );
         }
+        self.build_publication(obj, wire, mirror_hints, on_chain, expected_seq_no)
+    }
+
+    /// Explicit Mode 1 opt-in for callers using a custom isolated development network.
+    pub fn publish_local_chunks(
+        self,
+        wire: &[u8],
+        mirror_hints: Vec<String>,
+        expected_seq_no: u64,
+    ) -> Result<Publication, String> {
+        self.build_publication(Object::Root, wire, mirror_hints, true, expected_seq_no)
+    }
+
+    fn build_publication(
+        self,
+        obj: Object,
+        wire: &[u8],
+        mirror_hints: Vec<String>,
+        on_chain: bool,
+        expected_seq_no: u64,
+    ) -> Result<Publication, String> {
         hints(&mirror_hints)?;
         let e = TkdEnvelope::from_canonical_bytes(wire)?;
         let envelope = VaultEnvelopeRef::from(&e);

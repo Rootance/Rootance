@@ -1,26 +1,9 @@
 //! Zero-Index Stateless Witness Block Verification Mode (`RFC-005` §4.5 & §9.1).
 //!
-//! At `3B–10B+` active user accounts, an optional stateless validator role verifies finalized or
-//! proposed blocks with **`0 GB` of in-memory `StateDb` key index** (`0` `PartitionedDb` partitions
-//! and `0` permanently resident non-staker accounts / app rows / stake rows):
-//!
-//! 1. **Edge / Archive Prover ([`StorageEngine::build_stateless_block_witness`])**:
-//!    Runs the deterministic 2-round `BlockPrefetchContext` discovery algorithm against its
-//!    committed `StateDb` at `parent_state_root` and attaches authenticated `VerifiableStateProof`s
-//!    (`KeyValueProof` or `ExclusionProof`) for `GLOBAL` and every touched non-resident account,
-//!    QVSP app row, and G0 stake row.
-//! 2. **Stateless Verifier ([`StatelessWitnessValidator`])**:
-//!    - Cryptographically verifies every pre-state `VerifiableStateProof` against its pinned
-//!      `parent_state_root` (`0` unverified hints, `0` key-index probes),
-//!    - Re-computes `collect_block_prefetch_round1` + `collect_block_prefetch_round2` to reject any
-//!      witness that omits a required key or injects duplicate keys,
-//!    - Replays the witness-free [`StoredCanonicalBlock`] via
-//!      [`Chain::replay_canonical_block_with_prefetch`], checking every consensus, gas-conservation,
-//!      and supply-conservation invariant, and
-//!    - Commits the compact [`StatelessTransitionRecord`] into Commonware's peak-only
-//!      `qmdb::keyless::variable::CompactDb<mmb::Family, E, Vec<u8>, Sha256, S>`, retaining only
-//!      `O(log H)` Merkle peaks in RAM and advancing the inactivity floor so historical operations
-//!      are discarded automatically.
+//! The caller supplies a trusted checkpoint and an already certified block header. The prover
+//! supplies inclusion and exclusion proofs under the parent root. Replay verifies the required
+//! input rows and records the resulting writes alongside the certified post-state commitment.
+//! The local compact journal stores transition records without maintaining a StateDb key index.
 
 use crate::storage_engine::{StorageEngine, VerifiableStateProof, QTN_STATE_MAX_VALUE_BYTES};
 use cbor2::Cbor;
@@ -163,6 +146,17 @@ fn hash_state_delta_kv_writes(delta: &StateDelta) -> Result<[u8; 32], String> {
     Ok(h.finalize().into())
 }
 
+fn gateway_orders(block: &FinalizedPublicBlock) -> Vec<rta_core::threshold::GatewayOrder> {
+    block
+        .system_ops
+        .iter()
+        .filter_map(|op| match op {
+            rta_core::system_ops::SystemOp::EnqueueGatewayOrder { order } => Some(order.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     /// Produces a complete, cryptographically verifiable [`StatelessBlockWitness`] against this
     /// engine's currently committed `StateDb::root()` for `canonical` (`RFC-005` §4.5 & §9.1).
@@ -182,6 +176,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             ));
         }
         let recorded = canonical.to_witness_free_ledger_block()?;
+        let orders = gateway_orders(&recorded);
         let checkpoint_keys = parent_chain.paged_cache_ref().map(|pc| &pc.checkpoint_keys);
 
         let mut plan = collect_block_prefetch_round1(
@@ -191,9 +186,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             checkpoint_keys,
             parent_chain.unpaged_stake_rows_ref(),
             &recorded.txs,
-            &[],
+            &orders,
         );
         parent_chain.collect_ambient_prefetch_accounts(&recorded.system_ops, &mut plan.account_ids);
+        for fee in &recorded.gateway_fees {
+            plan.account_ids.insert(fee.payer_account);
+            plan.account_ids.extend(fee.sponsor_account);
+        }
 
         let parent_root = self.try_state_root()?;
         if <[u8; 32]>::from(parent_root) != *anchor.state_root {
@@ -233,7 +232,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             if parent_chain
                 .accounts
                 .get(&aid)
-                .is_some_and(rta_core::chain_kernel::is_resident_core_account)
+                .is_some_and(|a| parent_chain.keep_account_resident(a))
             {
                 continue;
             }
@@ -256,14 +255,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     .iter()
                     .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
                 &recorded.txs,
-                &[],
+                &orders,
                 &plan.app_keys,
             );
             let (rec_apps, rec_accts) = collect_recovery_execution_round2_keys(
                 parent_chain
                     .accounts
                     .iter()
-                    .filter(|(_, a)| rta_core::chain_kernel::is_resident_core_account(a))
+                    .filter(|(_, a)| parent_chain.keep_account_resident(a))
                     .chain(
                         acct_decoded
                             .iter()
@@ -287,7 +286,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 if parent_chain
                     .accounts
                     .get(&aid)
-                    .is_some_and(rta_core::chain_kernel::is_resident_core_account)
+                    .is_some_and(|a| parent_chain.keep_account_resident(a))
                 {
                     continue;
                 }
@@ -345,7 +344,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 let paged_accts = parent_chain
                     .accounts
                     .values()
-                    .filter(|a| !rta_core::chain_kernel::is_resident_core_account(a))
+                    .filter(|a| !parent_chain.keep_account_resident(a))
                     .count() as u64;
                 let (unpaged_apps, unpaged_stakes) = parent_chain.resident_unpaged_row_counts();
                 (paged_accts, unpaged_apps as u64, unpaged_stakes as u64)
@@ -436,10 +435,16 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                     last_rec.height, chain.height
                 ));
             }
-            if let Some(pc) = chain.paged_cache_mut() {
-                pc.total_paged_accounts = last_rec.total_paged_accounts as usize;
-                pc.total_app_rows = last_rec.total_app_rows as usize;
-                pc.total_stake_rows = last_rec.total_stake_rows as usize;
+            if *last_rec.header_hash != chain.last_block_header_hash {
+                return Err("STATELESS_REOPEN_HEADER_MISMATCH".into());
+            }
+            if let Some(pc) = chain.paged_cache_ref() {
+                if last_rec.total_paged_accounts != pc.total_paged_accounts as u64
+                    || last_rec.total_app_rows != pc.total_app_rows as u64
+                    || last_rec.total_stake_rows != pc.total_stake_rows as u64
+                {
+                    return Err("STATELESS_REOPEN_CARDINALITY_MISMATCH".into());
+                }
             }
             *last_rec.post_state_root
         } else {
@@ -481,15 +486,23 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         Ok((*db.inactivity_floor(), *db.size()))
     }
 
-    /// Verifies `canonical` using **only** `witness`'s cryptographic `StateDb` proofs against
-    /// `self.head_state_root`, advances `self.chain` with `0` resident non-staker accounts, and
-    /// journals the transition into `qmdb::keyless::variable::CompactDb`.
+    /// Replays a finalized block after the caller authenticates its header. The witness proves
+    /// parent rows. The externally certified commitments supply the post-state QMDB root.
     pub async fn verify_and_apply_block(
         &mut self,
         witness: &StatelessBlockWitness,
         canonical: &StoredCanonicalBlock,
         external_commitments: ExternalBlockCommitments,
     ) -> Result<(FinalizedPublicBlock, StatelessTransitionRecord), String> {
+        if self.compact_db.is_none() {
+            return Err("StatelessWitnessValidator poisoned".into());
+        }
+        if external_commitments.state_root != *canonical.header.state_root
+            || external_commitments.block_mmb_root != *canonical.header.parent_header_log_root
+            || external_commitments.ct_mmb_root != *canonical.header.ct_mmb_root
+        {
+            return Err("STATELESS_COMMITMENT_MISMATCH".into());
+        }
         if witness.parent_height != self.chain.height {
             return Err(format!(
                 "STATELESS_WITNESS_HEIGHT_MISMATCH: witness parent {} != validator height {}",
@@ -511,11 +524,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         else {
             return Err("STATELESS_WITNESS_INVALID_GLOBAL".into());
         };
-        if proven_global.height != self.chain.height
-            || proven_global.total_gas_supply != self.chain.total_gas_supply
-            || proven_global.total_liquid_and_locked_supply_uqtn
-                != self.chain.total_liquid_and_locked_supply_uqtn
-        {
+        if proven_global != self.chain.export_global_economics_state() {
             return Err("STATELESS_WITNESS_GLOBAL_DIVERGENCE".into());
         }
 
@@ -581,6 +590,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         // 3. Independently recompute the 2-round prefetch keyset and ensure the witness covers
         //    100% of required keys (so a malicious prover can never omit an existing key!).
         let recorded = canonical.to_witness_free_ledger_block()?;
+        let orders = gateway_orders(&recorded);
         let mut required = collect_block_prefetch_round1(
             recorded.pos_seal.proposer_account,
             recorded.timestamp_unix_ms,
@@ -588,17 +598,21 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
             self.chain.paged_cache_ref().map(|pc| &pc.checkpoint_keys),
             None,
             &recorded.txs,
-            &[],
+            &orders,
         );
         self.chain
             .collect_ambient_prefetch_accounts(&recorded.system_ops, &mut required.account_ids);
+        for fee in &recorded.gateway_fees {
+            required.account_ids.insert(fee.payer_account);
+            required.account_ids.extend(fee.sponsor_account);
+        }
         for _ in 0..2 {
             let (mut extra_apps, mut raw_extra_accts) = collect_block_prefetch_round2(
                 verified_apps
                     .iter()
                     .filter_map(|(k, opt)| opt.as_ref().map(|v| (k, v))),
                 &recorded.txs,
-                &[],
+                &orders,
                 &required.app_keys,
             );
             let (rec_apps, rec_accts) = collect_recovery_execution_round2_keys(
@@ -649,19 +663,19 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                 verified_accts,
                 witness.total_paged_accounts as usize,
                 true,
-                true,
+                false,
             ),
             apps: PrefetchedBacking::new(
                 verified_apps,
                 witness.total_app_rows as usize,
                 true,
-                true,
+                false,
             ),
             stake: PrefetchedBacking::new(
                 verified_stakes,
                 witness.total_stake_rows as usize,
                 true,
-                true,
+                false,
             ),
             expired_checkpoints: required.expired_checkpoints,
         };
@@ -971,7 +985,15 @@ mod tests {
                         h,
                         [h as u8; 32],
                         None,
-                        vec![],
+                        if h == 4 {
+                            vec![SystemOp::FaucetCredit {
+                                account: created_users[15].0,
+                                opening: None,
+                                add_bond_uqtn: 0,
+                                add_liquid_uqtn: 0,
+                                add_gas: 1,
+                            }]
+                        } else { vec![] },
                         vec![],
                         vec![],
                         txs,
@@ -1102,6 +1124,20 @@ mod tests {
             );
 
             // Reopen `StatelessWitnessValidator` from durable `CompactDb` witness journal!
+            let mut wrong_fork =
+                crate::storage_engine::tests::make_small_chain_for_stateless_test(404);
+            wrong_fork.restore_ledger_snapshot(checkpoint_snap.clone()).unwrap();
+            wrong_fork.last_block_header_hash[0] ^= 1;
+            let err = StatelessWitnessValidator::open_simulation(
+                context.child("stateless_wrong_fork"),
+                "stateless-s4",
+                wrong_fork,
+                [0u8; 32],
+            )
+            .await
+            .err()
+            .expect("a checkpoint at the same height must match the journal header");
+            assert!(err.contains("STATELESS_REOPEN_HEADER_MISMATCH"));
             let mut reopen_chain =
                 crate::storage_engine::tests::make_small_chain_for_stateless_test(404);
             reopen_chain.restore_ledger_snapshot(checkpoint_snap).unwrap();

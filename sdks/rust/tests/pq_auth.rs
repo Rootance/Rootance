@@ -457,6 +457,17 @@ fn rfc005_wave_s1_vault_inline_anchor_and_public_net_mode1_guard() {
         err.contains("PQ_AUTH_MODE1_DISABLED_ON_PUBLIC_NET"),
         "unexpected error: {err}"
     );
+    let public_testnet = Vault {
+        chain: "rootance-public-testnet",
+        instance: 1,
+        ..v
+    };
+    let testnet_wire = public_testnet
+        .seal(Object::Root, &active, &root[..])
+        .unwrap();
+    assert!(public_testnet
+        .publish(Object::Root, &testnet_wire, vec![], true, 0)
+        .is_err());
 
     // Zero-table inline anchor builds, validates, resolves with mirror failover, and decrypts:
     let anchor = v
@@ -607,13 +618,15 @@ fn rfc005_wave_s2_pq_ctap_sync_and_256_shard_onboarding_pool() {
 
     let mut pool = ShardedOnboardingPool::new(CHAIN, shards).unwrap();
     assert_eq!(pool.max_concurrent_inflight_registrations(), 524_288);
+    // The first two batches cost 129 and 33. Reserve both until each nonce finalizes.
+    pool.acknowledge_finalized(3, 0, 162, 0).unwrap();
 
     // Enqueue 40 registrations landing on the SAME shard (forcing a 32-item batch + an 8-item batch!):
     let (u_pk, u_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x77; 32]);
     let u_pk_b = u_pk.into_bytes();
     let mut target_shard_count = 0usize;
     let mut nonce_cursor = 0u128;
-    while target_shard_count < 40 {
+    while target_shard_count < 41 {
         let aid = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &u_pk_b, nonce_cursor);
         nonce_cursor += 1;
         if onboarding_shard_for_account(&aid, DEFAULT_ONBOARDING_POOL_SHARDS) != 3 {
@@ -665,6 +678,14 @@ fn rfc005_wave_s2_pq_ctap_sync_and_256_shard_onboarding_pool() {
         }
         other => panic!("unexpected payload: {other:?}"),
     }
+    pool.acknowledge_finalized(3, 1, 33, 0).unwrap();
+    assert!(pool.flush_ready_batches().unwrap().is_empty());
+    pool.acknowledge_finalized(3, 0, 162, 0).unwrap();
+    assert!(pool.flush_ready_batches().unwrap().is_empty());
+    pool.acknowledge_finalized(3, 2, 5, 0).unwrap();
+    let last = pool.flush_ready_batches().unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].1.nonce, 3);
 }
 
 #[test]
@@ -909,6 +930,13 @@ fn rfc005_wave_s3_sharded_tkd_directory_routing_and_silent_extract_only_reseal()
         split_dir
             .switch_sharded_identity(2 + sid as u64, 2, &drained_global, 2, sid, sub_kid, sub_mpk)
             .unwrap();
+        assert_eq!(
+            split_dir.select_for_account(accts[sid as usize]).unwrap().master_key_id(),
+            sub_kid
+        );
+        if sid < 3 {
+            assert_eq!(split_dir.select_for_account(accts[3]).unwrap().master_key_id(), global_kid);
+        }
     }
     for sid in 0..4usize {
         assert!(split_dir.select_for_account(accts[sid]).is_ok());

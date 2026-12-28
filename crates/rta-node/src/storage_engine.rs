@@ -166,8 +166,8 @@ struct PersistedPagedCoreIndex {
     #[cbor(key = 9)]
     #[serde(default)]
     total_stake_rows: u64,
+    // Pre-account-paging snapshots lack this field. Rebuild those from StateDb.
     #[cbor(key = 10)]
-    #[serde(default)]
     total_paged_accounts: u64,
 }
 
@@ -1751,7 +1751,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if let Some(existing) = &self.commit_anchor {
             return Ok(existing.clone());
         }
-
+        let full_delta = genesis_chain.try_export_full_state_delta()?;
         let static_anchor = genesis_chain.export_genesis_static_anchor();
         let static_bytes = cbor2::to_canonical_vec(&static_anchor)
             .map_err(|e| format!("encode GenesisStaticAnchor: {e}"))?;
@@ -1768,7 +1768,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         }
 
-        let full_delta = genesis_chain.export_full_state_delta();
         self.append_mtc_entries_durable(&full_delta.appended_mtc_entries)
             .await?;
 

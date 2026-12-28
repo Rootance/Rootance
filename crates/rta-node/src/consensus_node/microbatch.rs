@@ -1211,7 +1211,7 @@ pub(super) fn micro_batch_tx_admissible(auth: &ChainAuthSnapshot, tx: &SignedPas
     if auth.verify_mempool_tx_admission(tx).is_ok() {
         return true;
     }
-    auth.get_account(&tx.sender).is_some_and(|acct| {
+    auth.get_account_arc(&tx.sender).is_some_and(|acct| {
         tx.nonce > 0
             && tx.nonce <= acct.tx_nonce
             && tx.nonce
@@ -1617,32 +1617,10 @@ where
                             let auth_snap = auth_handle.read().unwrap().clone();
                             let cold_ids = auth_snap.missing_cold_accounts_for_txs(&txs);
                             if !cold_ids.is_empty() {
-                                if let Some(ref arch_tx) = archive_sender {
-                                    let keys: Vec<[u8; 32]> = cold_ids
-                                        .iter()
-                                        .map(rta_core::state_delta::acct_state_key)
-                                        .collect();
-                                    if let Some(fetched) =
-                                        committer::query_archive(Some(arch_tx), |reply| {
-                                            ArchiveRequest::PrefetchRawStates(keys, reply)
-                                        })
-                                        .await
-                                    {
-                                        let decoded: Vec<_> = cold_ids
-                                            .into_iter()
-                                            .zip(fetched)
-                                            .map(|(aid, (k, raw_opt))| {
-                                                let acct = raw_opt.and_then(|raw| {
-                                                    match rta_core::state_delta::decode_state_db_entry(&k, &raw).ok()? {
-                                                        rta_core::state_delta::DecodedStateEntry::Account(a) => Some(a),
-                                                        _ => None,
-                                                    }
-                                                });
-                                                (aid, acct)
-                                            })
-                                            .collect();
-                                        auth_snap.seed_cold_accounts(&decoded);
-                                    }
+                                if let Some(rows) = committer::query_archive(archive_sender.as_ref(), |reply| {
+                                    ArchiveRequest::AuthAccountsAt(auth_snap.height, cold_ids, reply)
+                                }).await {
+                                    auth_snap.seed_cold_accounts(&rows);
                                 }
                             }
                             let verified: Vec<Option<MempoolTxEntry>> = {

@@ -536,6 +536,19 @@ fn gateway_block_charges_every_payer_and_replays() {
     let pk = chain.fast_consensus.pk.clone();
     chain.replay_block(&blk, &pk).unwrap();
     assert_eq!(chain.v8_state_root(), blk.state_root);
+    let header = blk.to_standalone_simplex_header(
+        chain.latest_strong_beacon,
+        chain.latest_strong_beacon_round,
+        None,
+    );
+    let canonical = crate::block::StoredCanonicalBlock::from_finalized(header, &blk, "fee");
+    let mut wrong_beacon = canonical.clone();
+    wrong_beacon.header.latest_strong_beacon_round += 1;
+    restore(&mut chain);
+    assert!(chain.replay_canonical_block(&wrong_beacon, None).is_err());
+    assert_eq!(chain.v8_state_root(), before);
+    chain.replay_canonical_block(&canonical, None).unwrap();
+    assert_eq!(chain.v8_state_root(), blk.state_root);
     restore(&mut chain);
     let mut moved = blk.clone();
     moved.gateway_fees[1].gas_cost = 2;

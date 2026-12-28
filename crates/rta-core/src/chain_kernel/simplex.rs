@@ -2,7 +2,74 @@
 
 use super::*;
 
+struct CanonicalReplayUndo {
+    tx: Option<Stage4OverlayUndo>,
+    fees: Option<Box<gateway::FeeBlockUndo>>,
+    ops: Option<LedgerUndo>,
+    height: u64,
+    timestamp_ms: u64,
+    header_hash: Hash256,
+    pending_ops: Vec<SystemOp>,
+}
+
+impl CanonicalReplayUndo {
+    fn rollback(self, chain: &mut Chain) -> Result<(), String> {
+        let result = self.tx.map_or(Ok(()), |undo| undo.rollback(chain));
+        if let Some(undo) = self.fees {
+            undo.rollback(chain);
+        }
+        if let Some(undo) = self.ops {
+            undo.restore(chain);
+        }
+        chain.height = self.height;
+        chain.last_block_timestamp_ms = self.timestamp_ms;
+        chain.last_block_header_hash = self.header_hash;
+        chain.pending_system_ops = self.pending_ops;
+        result
+    }
+}
+
 impl Chain {
+    fn apply_prefetched_simplex_op(
+        &mut self,
+        op: SystemOp,
+        dirty: &mut DirtyStateTracker,
+        witness_free_replay: bool,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
+    ) -> Result<(), String> {
+        // These legacy operations mutate the base account map before the transaction overlay.
+        // The caller's LedgerUndo already covers both the loaded row and the operation.
+        if let Some(pf) = prefetch.filter(|_| self.is_paged_mode()) {
+            let mut load = |id: &AccountId| -> Result<(), String> {
+                if !self.accounts.contains_key(id) {
+                    if let Some(acct) = pf
+                        .accounts
+                        .fetched_value(id)
+                        .ok_or("PAGED_PREFETCH_KEY_MISS: system operation account")?
+                    {
+                        self.accounts.insert(*id, acct.clone());
+                    }
+                }
+                Ok(())
+            };
+            match &op {
+                SystemOp::FaucetCredit { account, .. }
+                | SystemOp::RegisterAccount { account, .. }
+                | SystemOp::SeedSponsorAccount { account, .. }
+                | SystemOp::RotateCredential { account, .. }
+                | SystemOp::SlashValidator { account, .. } => load(account)?,
+                SystemOp::MintGasByBurn {
+                    payer, recipient, ..
+                } => {
+                    load(payer)?;
+                    load(recipient)?;
+                }
+                _ => {}
+            }
+        }
+        self.apply_system_op_tracked(op, Some(dirty), witness_free_replay)
+    }
+
     /// Proposal and replay must share the same rollback boundary. Threshold
     /// commands and orders only append to the journal before stage 1.
     fn with_simplex_ops<T>(
@@ -10,6 +77,7 @@ impl Chain {
         ops: Vec<SystemOp>,
         dirty: &mut DirtyStateTracker,
         witness_free_replay: bool,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
         execute: impl FnOnce(&mut Self, &mut DirtyStateTracker) -> Result<T, String>,
     ) -> Result<T, String> {
         if self.threshold_accounting.signed_genesis
@@ -48,7 +116,7 @@ impl Chain {
             .then(|| LedgerUndo::capture(self, &ops));
         let result = ops
             .into_iter()
-            .try_for_each(|op| self.apply_system_op_tracked(op, Some(dirty), witness_free_replay))
+            .try_for_each(|op| self.apply_prefetched_simplex_op(op, dirty, witness_free_replay, prefetch))
             .and_then(|_| execute(self, dirty));
         if result.is_err() {
             if let Some(undo) = undo {
@@ -298,7 +366,7 @@ impl Chain {
         let pre_existing_sysops = self.pending_system_ops.len();
         let mut dirty = DirtyStateTracker::default();
         let seal_inputs =
-            self.with_simplex_ops(system_ops, &mut dirty, false, |chain, dirty| {
+            self.with_simplex_ops(system_ops, &mut dirty, false, None, |chain, dirty| {
                 chain.execute_tx_block_stage123_inner(
                     proposer_account,
                     candidate_txs,
@@ -507,6 +575,7 @@ impl Chain {
             system_ops,
             &mut dirty,
             witness_free_replay,
+            prefetch,
             |chain, dirty| {
                 chain.execute_tx_block_stage123_with_hints_and_prefetch(
                     proposer_account,
@@ -726,7 +795,7 @@ impl Chain {
             }
             let single_undo = LedgerUndo::capture(self, std::slice::from_ref(&op));
             let mut one_dirty = DirtyStateTracker::default();
-            match self.apply_system_op_tracked(op.clone(), Some(&mut one_dirty), false) {
+            match self.apply_prefetched_simplex_op(op.clone(), &mut one_dirty, false, prefetch) {
                 Ok(()) => dirty.extend(one_dirty),
                 Err(e) => {
                     single_undo.restore(self);
@@ -1322,6 +1391,7 @@ impl Chain {
             blk.system_ops[done..].to_vec(),
             &mut dirty,
             false,
+            None,
             |chain, dirty| {
                 chain.execute_tx_block_stage123(
                     blk.pos_seal.proposer_account,
@@ -1447,27 +1517,19 @@ impl Chain {
         prefetch: Option<&crate::chain_kernel::paged_cache::BlockPrefetchContext>,
     ) -> Result<(FinalizedPublicBlock, PreparedSimplexBlock), String> {
         let (recorded, prepared, _) =
-            self.prepare_replay_canonical_block_inner(canonical, prefetch, false)?;
+            self.prepare_replay_canonical_block_inner(canonical, prefetch)?;
         Ok((recorded, prepared))
     }
 
-    #[allow(clippy::type_complexity)]
     fn prepare_replay_canonical_block_inner(
         &mut self,
         canonical: &StoredCanonicalBlock,
-        prefetch: Option<&crate::chain_kernel::paged_cache::BlockPrefetchContext>,
-        capture_undo: bool,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
     ) -> Result<
         (
             FinalizedPublicBlock,
             PreparedSimplexBlock,
-            Option<(
-                Option<Stage4OverlayUndo>,
-                Option<LedgerUndo>,
-                u64,
-                u64,
-                Vec<SystemOp>,
-            )>,
+            CanonicalReplayUndo,
         ),
         String,
     > {
@@ -1504,27 +1566,31 @@ impl Chain {
             );
         }
         let new_ops = recorded.system_ops[done..].to_vec();
-        let prev_height = self.height;
-        let prev_ts = self.last_block_timestamp_ms;
-        let pre_existing_sysops = capture_undo
-            .then(|| self.pending_system_ops.clone())
-            .unwrap_or_default();
-        let pre_sysops_undo = (capture_undo
-            && new_ops.iter().any(|op| {
-                !matches!(
-                    op,
-                    SystemOp::Threshold { .. }
-                        | SystemOp::EnqueueGatewayOrder { .. }
-                        | SystemOp::SubmitTkdDisputeProof { .. }
-                )
-            }))
-        .then(|| LedgerUndo::capture(self, &new_ops));
-        let mut stage4_undo: Option<Stage4OverlayUndo> = None;
+        let mut undo = CanonicalReplayUndo {
+            tx: None,
+            fees: None,
+            ops: new_ops
+                .iter()
+                .any(|op| {
+                    !matches!(
+                        op,
+                        SystemOp::Threshold { .. }
+                            | SystemOp::EnqueueGatewayOrder { .. }
+                            | SystemOp::SubmitTkdDisputeProof { .. }
+                    )
+                })
+                .then(|| LedgerUndo::capture(self, &new_ops)),
+            height: self.height,
+            timestamp_ms: self.last_block_timestamp_ms,
+            header_hash: self.last_block_header_hash,
+            pending_ops: self.pending_system_ops.clone(),
+        };
         let mut dirty = DirtyStateTracker::default();
         let mut seal_inputs = self.with_simplex_ops(
             new_ops,
             &mut dirty,
             true,
+            prefetch,
             |chain, dirty| {
                 if !recorded.gateway_fees.is_empty() {
                     return chain
@@ -1534,6 +1600,8 @@ impl Chain {
                             None,
                             Some(&recorded),
                             Some(dirty),
+                            prefetch,
+                            Some(&mut undo.fees),
                         )
                         .map(|(inputs, _)| inputs);
                 }
@@ -1546,7 +1614,7 @@ impl Chain {
                     None,
                     None,
                     Some(dirty),
-                    capture_undo.then_some(&mut stage4_undo),
+                    Some(&mut undo.tx),
                     None,
                     true,
                     canonical.header.settled_strong_beacon.as_ref(),
@@ -1557,17 +1625,7 @@ impl Chain {
             || canonical.header.latest_strong_beacon_round != self.latest_strong_beacon_round
             || canonical.header.settled_strong_beacon.as_ref() != self.beacon_settlement_at(recorded.height)
         {
-            if capture_undo {
-                if let Some(u) = stage4_undo {
-                    let _ = u.rollback(self);
-                }
-                if let Some(u) = pre_sysops_undo {
-                    u.restore(self);
-                }
-                self.height = prev_height;
-                self.last_block_timestamp_ms = prev_ts;
-                self.pending_system_ops = pre_existing_sysops;
-            }
+            undo.rollback(self)?;
             return Err("REPLAY_DIVERGED: canonical beacon header mismatch".into());
         }
         seal_inputs.canonical_header_digest = Some(canonical.header.simplex_digest());
@@ -1598,14 +1656,7 @@ impl Chain {
             total_gas_supply,
             standalone_fallback_commitments: None,
         };
-        let undo_bundle = capture_undo.then_some((
-            stage4_undo,
-            pre_sysops_undo,
-            prev_height,
-            prev_ts,
-            pre_existing_sysops,
-        ));
-        Ok((recorded, prepared, undo_bundle))
+        Ok((recorded, prepared, undo))
     }
 
     /// Two-phase wrapper executing witness-free [`Self::prepare_replay_canonical_block`] followed by
@@ -1629,8 +1680,8 @@ impl Chain {
             .paged_cache
             .is_some()
             .then(|| self.accounts.keys().copied().collect());
-        let (recorded, prepared, undo_bundle) =
-            self.prepare_replay_canonical_block_inner(canonical, prefetch, true)?;
+        let (recorded, prepared, undo) =
+            self.prepare_replay_canonical_block_inner(canonical, prefetch)?;
         let delta = match self.finalize_replayed_simplex_block(
             prepared,
             &recorded,
@@ -1638,18 +1689,7 @@ impl Chain {
         ) {
             Ok(delta) => delta,
             Err(e) => {
-                if let Some((stage4_undo, pre_sysops_undo, prev_h, prev_ts, prev_ops)) = undo_bundle
-                {
-                    if let Some(u) = stage4_undo {
-                        let _ = u.rollback(self);
-                    }
-                    if let Some(u) = pre_sysops_undo {
-                        u.restore(self);
-                    }
-                    self.height = prev_h;
-                    self.last_block_timestamp_ms = prev_ts;
-                    self.pending_system_ops = prev_ops;
-                }
+                undo.rollback(self)?;
                 return Err(e);
             }
         };
@@ -1673,7 +1713,7 @@ impl Chain {
                     }
                     Some(acct) => {
                         let _ = self.accounts.remove(id);
-                        let wlen = paged_cache::approx_account_wire_bytes(acct);
+                        let wlen = paged_cache::account_cache_row_bytes(acct);
                         pc.account_cache.put(*id, wlen, Some(acct.clone()));
                     }
                     None => {

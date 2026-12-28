@@ -298,34 +298,15 @@ fn warm_cold_auth_accounts_blocking(
     auth_snap: &ChainAuthSnapshot,
     txs: &[SignedPasskeyTx],
     archive: Option<&ArchiveSender>,
-) {
+) -> Option<()> {
     let cold_ids = auth_snap.missing_cold_accounts_for_txs(txs);
-    if cold_ids.is_empty() {
-        return;
+    if !cold_ids.is_empty() {
+        let rows = query_archive_blocking(archive, |reply| {
+            ArchiveRequest::AuthAccountsAt(auth_snap.height, cold_ids, reply)
+        })?;
+        auth_snap.seed_cold_accounts(&rows).then_some(())?;
     }
-    let keys: Vec<[u8; 32]> = cold_ids
-        .iter()
-        .map(rta_core::state_delta::acct_state_key)
-        .collect();
-    let Some(fetched) = query_archive_blocking(archive, |reply| {
-        ArchiveRequest::PrefetchRawStates(keys, reply)
-    }) else {
-        return;
-    };
-    let decoded: Vec<_> = cold_ids
-        .into_iter()
-        .zip(fetched)
-        .map(|(aid, (k, raw_opt))| {
-            let acct = raw_opt.and_then(|raw| {
-                match rta_core::state_delta::decode_state_db_entry(&k, &raw).ok()? {
-                    rta_core::state_delta::DecodedStateEntry::Account(a) => Some(a),
-                    _ => None,
-                }
-            });
-            (aid, acct)
-        })
-        .collect();
-    auth_snap.seed_cold_accounts(&decoded);
+    Some(())
 }
 
 pub(super) fn batch(
@@ -344,7 +325,16 @@ pub(super) fn batch(
 
     // Parallel Rayon signature verification completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
-    warm_cold_auth_accounts_blocking(&auth_snap, &txs, archive);
+    if warm_cold_auth_accounts_blocking(&auth_snap, &txs, archive).is_none() {
+        write_wire_error(
+            stream,
+            resp_fmt,
+            503,
+            "Service Unavailable",
+            "account state unavailable at finalized height",
+        );
+        return;
+    }
     let verifications = auth_snap.preverify_tx_batch_tokens_parallel(&txs);
     let entries_with_ver: Vec<_> = txs
         .into_iter()
@@ -508,7 +498,16 @@ pub(super) fn submit(
 
     // Verify ML-DSA-65 / ES256 / PoP / dACME + wire cost completely OUTSIDE `Mutex<ConsensusState>`!
     let auth_snap = auth_handle.read().unwrap().clone();
-    warm_cold_auth_accounts_blocking(&auth_snap, std::slice::from_ref(&tx), archive);
+    if warm_cold_auth_accounts_blocking(&auth_snap, std::slice::from_ref(&tx), archive).is_none() {
+        write_wire_error(
+            stream,
+            resp_fmt,
+            503,
+            "Service Unavailable",
+            "account state unavailable at finalized height",
+        );
+        return;
+    }
     let token = match auth_snap.verify_mempool_tx_admission_with_token(&tx) {
         Ok(tok) => tok,
         Err(e) => {

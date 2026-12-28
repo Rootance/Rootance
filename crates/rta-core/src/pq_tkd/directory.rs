@@ -2,8 +2,8 @@
 //! verifier for a remote publication or for a DKG readiness certificate.
 use super::{
     lifecycle::{
-        tiered_public_pulse, tkd_shard_for_account, tkd_shard_for_scope, tkd_shards_overlap,
-        validate_tkd_shard_coordinate, MasterBudget, Purpose,
+        tiered_public_pulse, tkd_shard_for_scope, validate_tkd_shard_coordinate, MasterBudget,
+        Purpose,
     },
     *,
 };
@@ -57,6 +57,18 @@ impl PinnedDirectory {
         expected: Key,
         mpk: ValidatedTkdMpk,
     ) -> Result<(), String> {
+        self.publish_with_predecessor(version, generation, purpose, expected, mpk, None)
+    }
+
+    fn publish_with_predecessor(
+        &mut self,
+        version: u64,
+        generation: u64,
+        purpose: Purpose,
+        expected: Key,
+        mpk: ValidatedTkdMpk,
+        predecessor: Option<Key>,
+    ) -> Result<(), String> {
         if version <= self.version || generation == 0 {
             return Err("STALE_TKD_DIRECTORY".into());
         }
@@ -102,12 +114,14 @@ impl PinnedDirectory {
                 shard_id,
             } => {
                 validate_tkd_shard_coordinate(shard_prefix_bits, shard_id)?;
-                if self.identity.is_some()
-                    || self
-                        .sharded_identity
-                        .keys()
-                        .any(|&(b, s)| tkd_shards_overlap(shard_prefix_bits, shard_id, b, s))
-                {
+                let covering_key = (1..=shard_prefix_bits)
+                    .rev()
+                    .find_map(|bits| {
+                        let prefix = shard_id >> (shard_prefix_bits - bits);
+                        self.sharded_identity.get(&(bits, prefix)).copied()
+                    })
+                    .or(self.identity);
+                if covering_key != predecessor {
                     return Err("IDENTITY_SWITCH_REQUIRES_BUDGET".into());
                 }
                 for prev in self.entries.values() {
@@ -203,37 +217,16 @@ impl PinnedDirectory {
             return Err("PREMATURE_IDENTITY_SWITCH".into());
         }
         target_purpose.follows(generation, prev_entry.purpose, prev_entry.generation)?;
-        let saved_identity = self.identity;
-        let saved_shards = self.sharded_identity.clone();
-        match prev_entry.purpose {
-            Purpose::Identity => {
-                if self.identity != Some(prev_key) && self.identity.is_some() {
-                    return Err("PREMATURE_IDENTITY_SWITCH".into());
-                }
-                self.identity = None;
-            }
-            Purpose::IdentitySharded {
-                shard_prefix_bits: old_b,
-                shard_id: old_s,
-            } => {
-                if self.sharded_identity.get(&(old_b, old_s)) != Some(&prev_key)
-                    && !self
-                        .entries
-                        .get(&prev_key)
-                        .is_some_and(|e| shard_prefix_bits > old_b && e.purpose == prev_entry.purpose)
-                {
-                    return Err("PREMATURE_IDENTITY_SWITCH".into());
-                }
-                self.sharded_identity.remove(&(old_b, old_s));
-            }
-            _ => return Err("PREMATURE_IDENTITY_SWITCH".into()),
-        }
-        if let Err(e) = self.publish(version, generation, target_purpose, expected, successor) {
-            self.identity = saved_identity;
-            self.sharded_identity = saved_shards;
-            return Err(e);
-        }
-        Ok(())
+        // Selection prefers the longest prefix. A parent continues serving the
+        // sibling ranges until their own successors are published.
+        self.publish_with_predecessor(
+            version,
+            generation,
+            target_purpose,
+            expected,
+            successor,
+            Some(prev_key),
+        )
     }
 
     pub fn for_extraction(
@@ -248,18 +241,7 @@ impl PinnedDirectory {
 
     /// Selects the active `ValidatedTkdMpk` covering `acct`'s private namespace (`RFC-005` §6.2).
     pub fn select_for_account(&self, acct: AccountId) -> Result<&ValidatedTkdMpk, String> {
-        let scope = TkdIdentityScope::AccountPrivate { owner: acct };
-        if let Some((&(_, _), &key)) = self
-            .sharded_identity
-            .iter()
-            .rev()
-            .find(|&(&(bits, sid), _)| tkd_shard_for_account(&acct, bits) == Ok(sid))
-        {
-            return self
-                .for_extraction(key, &scope)
-                .map_err(|_| "MASTER_NOT_READY".into());
-        }
-        self.select(&scope)
+        self.select(&TkdIdentityScope::AccountPrivate { owner: acct })
     }
 
     pub fn select(&self, scope: &TkdIdentityScope) -> Result<&ValidatedTkdMpk, String> {

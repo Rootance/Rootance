@@ -1986,10 +1986,10 @@ pub const MAX_HOT_AUTH_PAGED_ACCOUNTS: usize = 16_384;
 /// lock-free admission.
 pub const DEFAULT_COLD_AUTH_SEED_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
-fn self_paged_hot_iter(
-    pc: &paged_cache::PagedChainCache,
-) -> impl Iterator<Item = (&AccountId, &Option<PasskeyAccountState>)> {
-    pc.account_cache.iter()
+#[derive(Debug)]
+struct ColdAuthCache {
+    height: u64,
+    rows: paged_cache::BoundedRowCache<AccountId, Option<Arc<PasskeyAccountState>>>,
 }
 
 /// Lock-free immutable account-credential & `dACME` snapshot backed by persistent
@@ -2013,13 +2013,7 @@ pub struct ChainAuthSnapshot {
     is_paged: bool,
     accounts: rpds::RedBlackTreeMapSync<AccountId, Arc<PasskeyAccountState>>,
     hot_paged_order: Arc<VecDeque<AccountId>>,
-    cold_seeded_accounts: Option<
-        Arc<
-            std::sync::RwLock<
-                paged_cache::BoundedRowCache<AccountId, Option<Arc<PasskeyAccountState>>>,
-            >,
-        >,
-    >,
+    cold_seeded_accounts: Option<Arc<std::sync::RwLock<ColdAuthCache>>>,
     dacme_attestor_pks: Arc<BTreeMap<NodeId, [u8; PK_BYTES]>>,
 }
 
@@ -2028,13 +2022,15 @@ impl ChainAuthSnapshot {
         let is_paged = chain.is_paged_mode();
         let mut accounts = rpds::RedBlackTreeMapSync::new_sync();
         for (id, acct) in chain.accounts.iter() {
-            accounts.insert_mut(*id, Arc::new(acct.clone()));
+            if !is_paged || is_resident_core_account(acct) {
+                accounts.insert_mut(*id, Arc::new(acct.clone()));
+            }
         }
         let mut hot_order = VecDeque::new();
         let cold_seeded_accounts = if let Some(ref pc) = chain.paged_cache {
             let mut seeded =
                 paged_cache::BoundedRowCache::new(DEFAULT_COLD_AUTH_SEED_CACHE_BYTES);
-            for (&id, acct_opt) in self_paged_hot_iter(pc) {
+            for (&id, acct_opt) in pc.account_cache.iter() {
                 if let Some(acct) = acct_opt {
                     if hot_order.len() < MAX_HOT_AUTH_PAGED_ACCOUNTS
                         && !accounts.contains_key(&id)
@@ -2042,12 +2038,15 @@ impl ChainAuthSnapshot {
                         accounts.insert_mut(id, Arc::new(acct.clone()));
                         hot_order.push_back(id);
                     } else {
-                        let wlen = paged_cache::approx_account_wire_bytes(acct);
+                        let wlen = paged_cache::account_cache_row_bytes(acct);
                         seeded.put(id, wlen, Some(Arc::new(acct.clone())));
                     }
                 }
             }
-            Some(Arc::new(std::sync::RwLock::new(seeded)))
+            Some(Arc::new(std::sync::RwLock::new(ColdAuthCache {
+                height: chain.height,
+                rows: seeded,
+            })))
         } else {
             None
         };
@@ -2118,42 +2117,34 @@ impl ChainAuthSnapshot {
             VecDeque::new()
         };
         for (id, opt) in &delta.accounts {
-            match opt {
-                Some(acct) => {
-                    next.insert_mut(*id, Arc::new(acct.clone()));
-                    if self.is_paged && !is_resident_core_account(acct) {
-                        if !next_hot_order.contains(id) {
-                            while next_hot_order.len() >= MAX_HOT_AUTH_PAGED_ACCOUNTS {
-                                if let Some(evicted) = next_hot_order.pop_front() {
-                                    if next
-                                        .get(&evicted)
-                                        .is_some_and(|a| !is_resident_core_account(a))
-                                    {
-                                        next.remove_mut(&evicted);
-                                    }
-                                }
-                            }
-                            next_hot_order.push_back(*id);
-                        }
-                    }
-                    if let Some(ref cold) = self.cold_seeded_accounts {
-                        if let Ok(mut guard) = cold.write() {
-                            let _ = guard.remove(id);
-                        }
-                    }
+            let was_hot = self.is_paged && next.get(id).is_some_and(|a| !is_resident_core_account(a));
+            let now_hot = self.is_paged && opt.as_ref().is_some_and(|a| !is_resident_core_account(a));
+            if now_hot && !was_hot {
+                if next_hot_order.len() == MAX_HOT_AUTH_PAGED_ACCOUNTS {
+                    let evicted = next_hot_order.pop_front().unwrap();
+                    next.remove_mut(&evicted);
                 }
-                None => {
-                    next.remove_mut(id);
-                    if self.is_paged {
-                        next_hot_order.retain(|x| x != id);
-                    }
-                    if let Some(ref cold) = self.cold_seeded_accounts {
-                        if let Ok(mut guard) = cold.write() {
-                            guard.put(*id, 0, None);
-                        }
-                    }
-                }
+                next_hot_order.push_back(*id);
+            } else if was_hot && !now_hot {
+                next_hot_order.retain(|x| x != id);
             }
+            match opt {
+                Some(acct) => next.insert_mut(*id, Arc::new(acct.clone())),
+                None => { next.remove_mut(id); }
+            }
+        }
+        if let Some(mut cold) = self
+            .cold_seeded_accounts
+            .as_ref()
+            .and_then(|c| c.write().ok())
+        {
+            if cold.height != self.height {
+                cold.rows.clear();
+            }
+            for id in delta.accounts.keys() {
+                cold.rows.remove(id);
+            }
+            cold.height = delta.global_economics.height;
         }
         let mut live_certs = self.live_certs.clone();
         for (smt_key, st) in &delta.cert_states {
@@ -2223,7 +2214,10 @@ impl ChainAuthSnapshot {
         }
         let cold = self.cold_seeded_accounts.as_ref()?;
         let guard = cold.read().ok()?;
-        guard.peek(id).and_then(|opt| opt.as_ref().cloned())
+        if guard.height != self.height {
+            return None;
+        }
+        guard.rows.peek(id).and_then(|opt| opt.as_ref().cloned())
     }
 
     #[inline]
@@ -2231,49 +2225,53 @@ impl ChainAuthSnapshot {
         self.accounts.get(id).map(Arc::as_ref)
     }
 
-    /// Returns any account IDs needed to preverify `txs` (`sender`, `co_signers`, `recovery.target`)
-    /// that are not currently resident in `self.accounts` or `cold_seeded_accounts` (`RFC-005` §4.4).
-    pub fn missing_cold_accounts_for_txs(&self, txs: &[SignedPasskeyTx]) -> Vec<AccountId> {
-        if !self.is_paged {
-            return Vec::new();
-        }
-        let mut needed = BTreeSet::new();
-        let is_known = |id: &AccountId| -> bool {
-            if self.accounts.contains_key(id) {
-                return true;
-            }
-            self.cold_seeded_accounts
-                .as_ref()
-                .and_then(|c| c.read().ok())
-                .is_some_and(|g| g.peek(id).is_some())
-        };
-        for tx in txs {
-            if !is_known(&tx.sender) {
-                needed.insert(tx.sender);
-            }
-            match &tx.payload {
-                SystemPrimitivePayload::Qvsp { request } => {
-                    for co in &request.projection.co_signers {
-                        if !is_known(&co.account) {
-                            needed.insert(co.account);
-                        }
-                    }
-                    if request.rotation_keys().is_some() {
-                        if let Ok(owner) = request.target.ns_owner.account() {
-                            if !is_known(&owner) {
-                                needed.insert(owner);
-                            }
-                        }
+    fn visit_auth_accounts(tx: &SignedPasskeyTx, mut visit: impl FnMut(AccountId)) {
+        visit(tx.sender);
+        let signers = match &tx.payload {
+            SystemPrimitivePayload::Qvsp { request } => {
+                if request.rotation_keys().is_some() {
+                    if let Ok(owner) = request.target.ns_owner.account() {
+                        visit(owner);
                     }
                 }
-                SystemPrimitivePayload::StageAccountRecovery { recovery } => {
-                    if !is_known(&recovery.target) {
-                        needed.insert(recovery.target);
-                    }
-                    for co in &recovery.projection.co_signers {
-                        if !is_known(&co.account) {
-                            needed.insert(co.account);
-                        }
+                &request.projection.co_signers
+            }
+            SystemPrimitivePayload::StageAccountRecovery { recovery } => {
+                visit(recovery.target);
+                &recovery.projection.co_signers
+            }
+            _ => return,
+        };
+        for signer in signers {
+            visit(signer.account);
+        }
+    }
+
+    /// Account rows to fetch from this snapshot's StateDb height before admission.
+    pub fn missing_cold_accounts_for_txs(&self, txs: &[SignedPasskeyTx]) -> Vec<AccountId> {
+        let Some(cache) = &self.cold_seeded_accounts else {
+            return Vec::new();
+        };
+        let cold = cache.read().ok().filter(|c| c.height == self.height);
+        let mut needed = BTreeSet::new();
+        let mut visit = |id| {
+            if !self.accounts.contains_key(&id)
+                && !cold.as_ref().is_some_and(|c| c.rows.peek(&id).is_some())
+            {
+                needed.insert(id);
+            }
+        };
+        for tx in txs {
+            Self::visit_auth_accounts(tx, &mut visit);
+            match &tx.payload {
+                SystemPrimitivePayload::RegisterAccount { new_account_id, .. } => {
+                    visit(*new_account_id);
+                }
+                SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. }
+                    if reg_items.len() <= MAX_BATCH_REGISTER_ACCOUNTS =>
+                {
+                    for item in reg_items {
+                        visit(item.new_account_id);
                     }
                 }
                 _ => {}
@@ -2283,27 +2281,32 @@ impl ChainAuthSnapshot {
     }
 
     /// Inserts cold accounts fetched from QMDB into the bounded admission seed cache (`64 MiB`).
-    pub fn seed_cold_accounts(&self, fetched: &[(AccountId, Option<PasskeyAccountState>)]) {
+    pub fn seed_cold_accounts(&self, fetched: &[(AccountId, Option<PasskeyAccountState>)]) -> bool {
         let Some(ref cold) = self.cold_seeded_accounts else {
-            return;
+            return false;
         };
         let Ok(mut guard) = cold.write() else {
-            return;
+            return false;
         };
+        // A reader may finish its disk fetch after finalization invalidated these rows.
+        if guard.height != self.height {
+            return false;
+        }
         for (id, opt) in fetched {
-            if self.accounts.contains_key(id) || guard.peek(id).is_some() {
+            if self.accounts.contains_key(id) || guard.rows.peek(id).is_some() {
                 continue;
             }
             match opt {
                 Some(acct) => {
-                    let wlen = paged_cache::approx_account_wire_bytes(acct);
-                    guard.put(*id, wlen, Some(Arc::new(acct.clone())));
+                    let wlen = paged_cache::account_cache_row_bytes(acct);
+                    guard.rows.put(*id, wlen, Some(Arc::new(acct.clone())));
                 }
                 None => {
-                    guard.put(*id, 0, None);
+                    guard.rows.put(*id, 0, None);
                 }
             }
         }
+        true
     }
 
     /// Verifies Passkey `COSE_Sign1` auth, `pq_lock`, bounded pipelined nonce
@@ -2442,44 +2445,7 @@ impl ChainAuthSnapshot {
                 return Err("QVSP Q1 inactive".into());
             }
         }
-        let mut local_extra_arcs: BTreeMap<AccountId, Arc<PasskeyAccountState>> = BTreeMap::new();
-        if self.is_paged {
-            match &tx.payload {
-                SystemPrimitivePayload::Qvsp { request } => {
-                    for co in &request.projection.co_signers {
-                        if let Some(a) = self.get_account_arc(&co.account) {
-                            local_extra_arcs.insert(co.account, a);
-                        }
-                    }
-                    if let Ok(owner) = request.target.ns_owner.account() {
-                        if let Some(a) = self.get_account_arc(&owner) {
-                            local_extra_arcs.insert(owner, a);
-                        }
-                    }
-                }
-                SystemPrimitivePayload::StageAccountRecovery { recovery } => {
-                    if let Some(a) = self.get_account_arc(&recovery.target) {
-                        local_extra_arcs.insert(recovery.target, a);
-                    }
-                    for co in &recovery.projection.co_signers {
-                        if let Some(a) = self.get_account_arc(&co.account) {
-                            local_extra_arcs.insert(co.account, a);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            local_extra_arcs.insert(tx.sender, Arc::clone(&acct_arc));
-        }
-        let qvsp_tok = Arc::new(crate::qvsp::verify_authorization_with_token(
-            tx,
-            &digest,
-            q4,
-            |id| {
-                self.get_account(id)
-                    .or_else(|| local_extra_arcs.get(id).map(Arc::as_ref))
-            },
-        )?);
+        let qvsp_tok = Arc::new(self.verify_qvsp_auth(tx, &digest, q4, acct)?);
         match &tx.payload {
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id,
@@ -2489,6 +2455,9 @@ impl ChainAuthSnapshot {
                 pq_lock,
                 ..
             } => {
+                if self.get_account_arc(new_account_id).is_some() {
+                    return Err("ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered".into());
+                }
                 validate_passkey_credential(initial_cred)?;
                 verify_user_account_derivation(
                     *new_account_id,
@@ -2523,6 +2492,9 @@ impl ChainAuthSnapshot {
                 for (item, pop) in reg_items.iter().zip(reg_initial_pops) {
                     if item.new_account_id == tx.sender || !seen_new.insert(item.new_account_id) {
                         return Err("INVALID_BATCH_REGISTER_ACCOUNTS: duplicate or self new_account_id".into());
+                    }
+                    if self.get_account_arc(&item.new_account_id).is_some() {
+                        return Err("ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered".into());
                     }
                     validate_passkey_credential(&item.initial_cred)?;
                     verify_user_account_derivation(
@@ -2747,6 +2719,33 @@ impl ChainAuthSnapshot {
         Ok(())
     }
 
+    fn verify_qvsp_auth(
+        &self,
+        tx: &SignedPasskeyTx,
+        digest: &Hash256,
+        q4: Option<crate::qvsp::Q4Schedule>,
+        sender: &AccountState,
+    ) -> Result<crate::qvsp::PreverifiedQvspWitness, String> {
+        let mut cold = BTreeMap::new();
+        if self.is_paged {
+            Self::visit_auth_accounts(tx, |id| {
+                if id != tx.sender && !self.accounts.contains_key(&id) {
+                    if let Some(row) = self.get_account_arc(&id) {
+                        cold.insert(id, row);
+                    }
+                }
+            });
+        }
+        crate::qvsp::verify_authorization_with_token(tx, digest, q4, |id| {
+            if *id == tx.sender {
+                Some(sender)
+            } else {
+                self.get_account(id)
+                    .or_else(|| cold.get(id).map(Arc::as_ref))
+            }
+        })
+    }
+
     /// Cryptographically verifies a transaction's `chain_id`, Passkey `COSE_Sign1` signature,
     /// `pq_lock`, and QVSP co-signer authorization against `self` without enforcing a future
     /// nonce window (used to authenticate recently finalized in-flight duplicates inside a
@@ -2761,7 +2760,7 @@ impl ChainAuthSnapshot {
             .qvsp
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
         let alg = Chain::verify_signature_at(&self.chain_id, acct, tx, &digest, q4)?;
-        crate::qvsp::verify_authorization(tx, &digest, false, q4, |id| self.get_account(id))?;
+        self.verify_qvsp_auth(tx, &digest, q4, acct)?;
         Ok(alg)
     }
 

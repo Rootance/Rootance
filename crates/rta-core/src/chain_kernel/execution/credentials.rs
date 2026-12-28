@@ -192,6 +192,15 @@ impl Chain {
                     );
                 }
                 inline_anchor.validate_transition_from(acct.inline_pq_auth_anchor.as_ref())?;
+                // Setting the first anchor must leave any staged recovery restorable.
+                if let Some(pending) = &acct.pending_recovery {
+                    crate::qvsp::replacement(
+                        &pending.proposed_credentials,
+                        acct.pq_lock || pending.enable_pq_lock,
+                        true,
+                        q4,
+                    )?;
+                }
             }
             SystemPrimitivePayload::BatchRegisterAccounts {
                 reg_items,

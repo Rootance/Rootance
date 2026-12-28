@@ -1,5 +1,7 @@
 import { delegation, signedDelegation, hybridCredential } from "./delegation.mjs";
-import { createSyncInitiator, respondSyncBundle, finishSyncInitiator } from "./sync.mjs";
+import {
+  createSyncInitiator, respondSyncBundle, finishSyncInitiator, encodeSyncBundle, decodeSyncBundle,
+} from "./sync.mjs";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 const utf8 = (v) => new TextEncoder().encode(v);
@@ -60,13 +62,18 @@ async function derive(input, salt, info) {
     await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-512", salt, info }, key, 256),
   );
 }
-async function material(root, c, independent) {
+async function material(root, c, independent, level2Sites = []) {
   if (root.byteLength !== 96 || (independent && independent.byteLength !== 32))
     throw new Error("wrong material length");
   const site = checked(c);
   const short = bytes(c.origin, "|", be(c.persona, 4));
   const long = bytes(short, "|", be(c.siteEpoch, 8));
   const blind = await hmac(root.subarray(32, 64), bytes("QTN-PQAUTH-BLIND-V1|", long));
+  if (c.level === 2 && !independent) {
+    const tag = hex(blind);
+    independent = level2Sites.find((s) => hex(s.blindTag) === tag)?.siteSeed;
+    if (!independent) throw new Error("missing required site material");
+  }
   const sub = await hmac(root.subarray(64), bytes("QTN-PQAUTH-SUB-V2|", short));
   const seed = independent
     ? await derive(
@@ -178,54 +185,72 @@ async function device(data) {
   }
 }
 
+function clearBundle(bundle) {
+  bundle?.rootSecret?.fill(0);
+  for (const s of bundle?.level2Sites ?? []) s.siteSeed.fill(0);
+}
+
+// Legacy caches hold the 96-byte root. A sync with independent sites keeps the
+// complete bundle under the new device PRF so no site seed leaves the worker.
+async function openCache(wrapped, key, additionalData) {
+  const raw = new Uint8Array(await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: wrapped.iv, additionalData }, key, wrapped.ciphertext,
+  ));
+  if (raw.length === 96) return { rootSecret: raw, level2Sites: [] };
+  try {
+    return decodeSyncBundle(raw);
+  } finally {
+    raw.fill(0);
+  }
+}
+
+let pendingSync;
+
 async function handle(data) {
   if (data.action === "vectors") return vectors();
   if (data.action === "ctap-sync-init") {
     const s = await createSyncInitiator();
+    pendingSync?.decapsulationKey.fill(0);
+    pendingSync?.qrSecret.fill(0);
+    pendingSync = s;
     return {
       qrUri: s.qrUri,
       encapsulationKey: s.encapsulationKey,
-      sessionState: {
-        sessionId: s.sessionId,
-        ekSha256: s.ekSha256,
-        decapsulationKey: s.decapsulationKey,
-        qrSecret: s.qrSecret,
-      },
+      sessionState: { sessionId: s.sessionId },
     };
   }
   if (data.action === "ctap-sync-respond") {
-    const { ctx, prf, wrapped, qrUri, encapsulationKey, level2Sites = [] } = data;
-    const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(ctx));
-    const key = await wrappingKey(prf, additionalData);
-    let root;
+    const { ctx, prf, wrapped, qrUri, encapsulationKey, level2Sites } = data;
+    let cached;
     try {
-      root = new Uint8Array(
-        await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: wrapped.iv, additionalData },
-          key,
-          wrapped.ciphertext,
-        ),
-      );
+      const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(ctx));
+      const key = await wrappingKey(prf, additionalData);
+      cached = await openCache(wrapped, key, additionalData);
       return {
         wireResponse: await respondSyncBundle(qrUri, encapsulationKey, {
           chain: ctx.chain,
           account: ctx.account,
           activeGen: ctx.generation,
-          rootSecret: root,
-          level2Sites,
+          rootSecret: cached.rootSecret,
+          level2Sites: level2Sites ?? cached.level2Sites,
         }),
       };
     } finally {
       prf?.fill?.(0);
-      root?.fill(0);
-      for (const s of level2Sites) s?.siteSeed?.fill?.(0);
+      clearBundle(cached);
+      for (const s of level2Sites ?? []) s?.siteSeed?.fill?.(0);
     }
   }
   if (data.action === "ctap-sync-finish") {
     const { ctx, prf, sessionState, wireResponse } = data;
-    let opened;
+    let opened, plaintext;
     try {
-      opened = await finishSyncInitiator(sessionState, wireResponse);
+      if (!pendingSync || !(sessionState?.sessionId instanceof Uint8Array) ||
+          hex(sessionState.sessionId) !== hex(pendingSync.sessionId))
+        throw new Error("unknown sync session");
+      const session = pendingSync;
+      pendingSync = undefined;
+      opened = await finishSyncInitiator(session, wireResponse);
       const syncedCtx = {
         ...ctx,
         chain: opened.chain,
@@ -235,10 +260,11 @@ async function handle(data) {
       const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(syncedCtx));
       const key = await wrappingKey(prf, additionalData);
       const iv = crypto.getRandomValues(new Uint8Array(12));
+      plaintext = opened.level2Sites.length ? encodeSyncBundle(opened) : opened.rootSecret;
       const ciphertext = await crypto.subtle.encrypt(
         { name: "AES-GCM", iv, additionalData },
         key,
-        opened.rootSecret,
+        plaintext,
       );
       return {
         chain: opened.chain,
@@ -249,12 +275,12 @@ async function handle(data) {
       };
     } finally {
       prf?.fill?.(0);
-      opened?.rootSecret?.fill(0);
-      for (const s of opened?.level2Sites ?? []) s?.siteSeed?.fill?.(0);
+      plaintext?.fill(0);
+      clearBundle(opened);
     }
   }
   const { action, ctx, prf, secret, wrapped, independent } = data;
-  let root, seed, keys;
+  let cached, seed, keys;
   try {
     if (action === "device-new" || action === "device-sign") return await device(data);
     const additionalData = bytes("QTN-PQAUTH-CACHE-V1|", checked(ctx));
@@ -272,17 +298,11 @@ async function handle(data) {
     if (
       action !== "site" ||
       (ctx.level !== 1 && ctx.level !== 2) ||
-      (ctx.level === 2) !== !!independent
+      (ctx.level === 1 && independent)
     )
       throw new Error("missing required site material");
-    root = new Uint8Array(
-      await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: wrapped.iv, additionalData },
-        key,
-        wrapped.ciphertext,
-      ),
-    );
-    const m = await material(root, ctx, independent);
+    cached = await openCache(wrapped, key, additionalData);
+    const m = await material(cached.rootSecret, ctx, independent, cached.level2Sites);
     seed = m.seed;
     keys = ml_dsa65.keygen(seed);
     const result = { blind: m.blind, sub: m.sub, publicKey: keys.publicKey };
@@ -295,7 +315,8 @@ async function handle(data) {
     }
     return result;
   } finally {
-    for (const buf of [prf, secret, root, independent, seed, keys?.secretKey])
+    clearBundle(cached);
+    for (const buf of [prf, secret, independent, seed, keys?.secretKey])
       if (buf instanceof Uint8Array) buf.fill(0);
   }
 }

@@ -38,6 +38,12 @@ pub enum ArchiveRequest {
         Vec<[u8; 32]>,
         oneshot::Sender<Option<Vec<([u8; 32], Option<Vec<u8>>)>>>,
     ),
+    /// Read authentication rows only if StateDb is at the snapshot used for admission.
+    AuthAccountsAt(
+        u64,
+        Vec<AccountId>,
+        oneshot::Sender<Option<Vec<(AccountId, Option<PasskeyAccountState>)>>>,
+    ),
     /// Multi-key `StateDb` proofs anchored to one atomic commit turn (no intervening commit).
     ProveStateMany(Vec<[u8; 32]>, oneshot::Sender<Option<Vec<AnchoredStateProof>>>),
     /// Multi-key `StateDb` proofs without per-key `BlockArchive` lookups (`/rpc/app/*`, `Task 4.1`).
@@ -780,6 +786,17 @@ where
                 }
                 ArchiveRequest::PrefetchRawStates(keys, reply) => {
                     reply.send_lossy(store.get_raw_states_batch(&keys).await.ok());
+                }
+                ArchiveRequest::AuthAccountsAt(height, ids, reply) => {
+                    if store.commit_anchor().is_some_and(|a| a.height == height) {
+                        let rows = futures::future::try_join_all(ids.into_iter().map(|id| {
+                            let store = &store;
+                            async move { Ok::<_, String>((id, store.get_account(id).await?)) }
+                        })).await;
+                        reply.send_lossy(rows.ok());
+                    } else {
+                        reply.send_lossy(None);
+                    }
                 }
                 ArchiveRequest::Commit(mut entry, delta) => {
                     let certified = !entry.encoded_certificate.is_empty();

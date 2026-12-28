@@ -212,6 +212,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 next_ts,
                 &cand_txs,
                 &cand_orders,
+                &[],
             )
             .await
         } else {
@@ -461,6 +462,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
         timestamp_unix_ms: u64,
         candidate_txs: &[SignedPasskeyTx],
         candidate_orders: &[rta_core::threshold::GatewayOrder],
+        extra_sys_ops: &[SystemOp],
     ) -> Option<rta_core::chain_kernel::paged_cache::BlockPrefetchContext> {
         use rta_core::chain_kernel::paged_cache::{
             collect_block_prefetch_round2, collect_recovery_execution_round2_keys,
@@ -492,6 +494,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 timestamp_unix_ms,
                 candidate_txs,
                 candidate_orders,
+                extra_sys_ops,
             )?
         };
 
@@ -677,9 +680,9 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 (block.reconstruct_system_ops()?, block.reconstruct_txs()?)
             };
             let orders: Vec<_> = sys_ops
-                .into_iter()
+                .iter()
                 .filter_map(|op| match op {
-                    SystemOp::EnqueueGatewayOrder { order } => Some(order),
+                    SystemOp::EnqueueGatewayOrder { order } => Some(order.clone()),
                     _ => None,
                 })
                 .collect();
@@ -689,6 +692,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 block.timestamp_unix_ms,
                 &txs,
                 &orders,
+                &sys_ops,
             )
             .await
         } else {
@@ -1062,6 +1066,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 next_ts,
                 &cand_txs,
                 &cand_orders,
+                &[],
             )
             .await
         } else {

@@ -440,7 +440,7 @@ impl ConsensusState {
         let (
             expected_tip,
             chain_id,
-            sender_accts,
+            mut sender_accts,
             q4,
             proposer,
             view,
@@ -461,13 +461,9 @@ impl ConsensusState {
             let view = st.tip_view.saturating_add(1);
             let mut sender_accts = BTreeMap::new();
             for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
-                let acct = st
-                    .canonical_chain
-                    .accounts
-                    .get(&tx.sender)
-                    .cloned()
-                    .ok_or("unknown order sender")?;
-                sender_accts.insert(tx.sender, acct);
+                if let Some(acct) = st.canonical_chain.accounts.get(&tx.sender) {
+                    sender_accts.insert(tx.sender, acct.clone());
+                }
             }
             (
                 st.tip_digest,
@@ -483,9 +479,6 @@ impl ConsensusState {
                 st.canonical_chain.is_paged_mode(),
             )
         };
-        for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
-            Chain::verify_auth_at(&chain_id, &sender_accts, tx, q4)?;
-        }
         let prefetch = if is_paged {
             Some(
                 Self::build_paged_block_prefetch_blocking(
@@ -502,6 +495,17 @@ impl ConsensusState {
         } else {
             None
         };
+        for tx in std::iter::once(&order.request).chain(order.fee.as_ref()) {
+            if let std::collections::btree_map::Entry::Vacant(entry) = sender_accts.entry(tx.sender)
+            {
+                let acct = prefetch
+                    .as_ref()
+                    .and_then(|pf| pf.accounts.get_borrowed(&tx.sender))
+                    .ok_or("unknown order sender")?;
+                entry.insert(acct.clone());
+            }
+            Chain::verify_auth_at(&chain_id, &sender_accts, tx, q4)?;
+        }
         let mut st = state.lock().map_err(|_| "consensus unavailable")?;
         if st.tip_digest != expected_tip {
             return Err("head advanced, retry against new order".into());
@@ -586,6 +590,7 @@ impl ConsensusState {
                 timestamp_unix_ms,
                 candidate_txs,
                 candidate_orders,
+                &[],
             )?
         };
 

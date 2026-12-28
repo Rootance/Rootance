@@ -107,9 +107,7 @@ impl Chain {
         let mut accepted_ordinal: usize = 0;
         let mut background_count = 0usize;
         let mut reveal_count = 0usize;
-        let mut block_total_threshold_orders = 0usize;
-        let mut block_x509_admissions = 0usize;
-        let mut block_tkd_admissions_by_bucket: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+        let mut threshold_admissions = BlockThresholdAdmissions::default();
         let q1_active = self.qvsp.is_some_and(|q| q.q1_active(new_height));
         let mut stage1_new_tkd_count: u64 = 0;
         let (mut filter_active_user_syscalls, mut filter_active_tkd_callers) =
@@ -202,15 +200,8 @@ impl Chain {
             };
             let pulse = tx.payload.governance_pulse();
             let reveal = tx.payload.is_governance_reveal();
-            let syscall_kind = match &tx.payload {
-                _ if pulse.is_some() => Some(true),
-                SystemPrimitivePayload::CallAppVaultDerive { .. }
-                | SystemPrimitivePayload::CallTimelockDerive { .. }
-                | SystemPrimitivePayload::DeriveTkdIdentityKey { .. }
-                | SystemPrimitivePayload::DeriveTkdByKey { .. } => Some(true),
-                SystemPrimitivePayload::RequestThresholdX509Cert { .. } => Some(false),
-                _ => None,
-            };
+            let bucket = self.threshold_admission_bucket(&tx.payload);
+            let syscall_kind = bucket.map(|b| b != ThresholdAdmissionBucket::X509);
             let registered_key = match &tx.payload {
                 _ if pulse.is_some() => pulse.map(|r| *r.master),
                 SystemPrimitivePayload::DeriveTkdByKey { master_key_id, .. }
@@ -626,34 +617,8 @@ impl Chain {
                             next_block_gas, MAX_BLOCK_GAS
                         ));
                     }
-                    // Dual-bucket physical resource isolation (`RFC-005` §7.1 Bucket 2):
-                    // decouples lightweight L1 state capacity (`32,000 Gas`) from L2 MPC order rate.
-                    if let Some(is_tkd) = syscall_kind {
-                        if block_total_threshold_orders >= MAX_BLOCK_TOTAL_THRESHOLD_ORDERS {
-                            return Err(format!(
-                                "BLOCK_THRESHOLD_BUCKET_EXCEEDED: total block threshold orders {} >= {}",
-                                block_total_threshold_orders, MAX_BLOCK_TOTAL_THRESHOLD_ORDERS
-                            ));
-                        }
-                        if is_tkd {
-                            let bucket_key = registered_key
-                                .unwrap_or(*staged.accounting.master.master_key_id);
-                            let used_in_bucket = block_tkd_admissions_by_bucket
-                                .get(&bucket_key)
-                                .copied()
-                                .unwrap_or(0);
-                            if used_in_bucket >= MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD {
-                                return Err(format!(
-                                    "BLOCK_THRESHOLD_BUCKET_EXCEEDED: shard/master TKD orders {} >= {}",
-                                    used_in_bucket, MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD
-                                ));
-                            }
-                        } else if block_x509_admissions >= MAX_BLOCK_X509_ADMISSIONS {
-                            return Err(format!(
-                                "BLOCK_THRESHOLD_BUCKET_EXCEEDED: block X.509 threshold orders {} >= {}",
-                                block_x509_admissions, MAX_BLOCK_X509_ADMISSIONS
-                            ));
-                        }
+                    if bucket.is_some_and(|b| threshold_admissions.is_full(b)) {
+                        return Err("BLOCK_THRESHOLD_BUCKET_EXCEEDED".into());
                     }
 
                     if staged.accounting.signed_genesis {
@@ -948,15 +913,10 @@ impl Chain {
                     for id in cred_mutated_accounts {
                         mutated_cred_accounts.insert(id);
                     }
+                    if let Some(b) = bucket {
+                        threshold_admissions.record(b);
+                    }
                     if let Some(is_tkd) = syscall_kind {
-                        block_total_threshold_orders += 1;
-                        if is_tkd {
-                            let bucket_key = registered_key
-                                .unwrap_or(*staged.accounting.master.master_key_id);
-                            *block_tkd_admissions_by_bucket.entry(bucket_key).or_insert(0) += 1;
-                        } else {
-                            block_x509_admissions += 1;
-                        }
                         if is_filtering && simplex {
                             filter_active_user_syscalls += 1;
                             if is_tkd {

@@ -430,6 +430,10 @@ impl<K> Default for Changes<K> {
 }
 
 impl<K: Ord + Clone, V> TrackedMap<K, V> {
+    pub(crate) fn stop_tracking_changes(&mut self) {
+        *self.changes.get_mut().unwrap() = Changes::default();
+    }
+
     fn touch(&mut self, key: &K) {
         let changes = self.changes.get_mut().unwrap();
         if changes.cursor != 0 && !changes.keys.contains(key) {

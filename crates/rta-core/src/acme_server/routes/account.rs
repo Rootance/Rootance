@@ -271,7 +271,7 @@ pub(in crate::acme_server) fn new_account(
         let auto_fund = sponsor_id.is_none() && st.config.auto_fund_devnet_acme;
         let welcome_gas = 1_000u64;
         let do_welcome_burn =
-            auto_fund && st.chain.gas_rate.remaining_mint_capacity() >= welcome_gas;
+            auto_fund && st.chain.projected_gas_rate().remaining_mint_capacity() >= welcome_gas;
         let gas_burn_seed = if do_welcome_burn {
             st.chain.gas_rate.quote_burn_uqtn(welcome_gas).unwrap_or(0)
         } else {

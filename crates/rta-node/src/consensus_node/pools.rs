@@ -90,7 +90,8 @@ impl ConsensusState {
                 .canonical_chain
                 .accounts
                 .get(&sender)
-                .and_then(|a| a.tx_nonce.checked_add(1));
+                .and_then(|a| a.tx_nonce.checked_add(1))
+                .or_else(|| self.auth_snapshot.read().ok()?.get_account_arc(&sender)?.tx_nonce.checked_add(1));
             if next != Some(entry.tx.nonce) {
                 return Err("MEMPOOL_SENDER_FULL");
             }

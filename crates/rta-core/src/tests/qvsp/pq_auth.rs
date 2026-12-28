@@ -1619,6 +1619,21 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
     );
     replay(&mut c, &mut rep, vec![burn_tx]);
     assert!(c.gas_rate.window_gas_minted >= big_mint);
+    c.mint_gas_by_burning_qtn(roster[0].0, roster[0].0, 1, u64::MAX)
+        .expect("gateway burn shares the transaction window");
+    let slot = crate::chain_kernel::GAS_RATE_WINDOW_BLOCKS;
+    let mut projected = c.gas_rate;
+    projected.advance_to_slot_at_height_with_reserve_for_shards(
+        slot,
+        c.height + 1,
+        c.liquid_gas_supply(),
+        c.current_reserve_vote_median_uqtn(),
+        4,
+    );
+    assert_eq!(
+        c.gas_mint_rate_at_timestamp_ms(c.genesis_unix_ms + slot * 2_000),
+        projected.mint_rate_uqtn
+    );
 }
 
 #[test]
@@ -1688,6 +1703,20 @@ fn rfc005_review_guards_inline_anchor_last_pq_revoke_and_recovery_prefetch() {
         .unwrap()
         .cred_id
         .clone();
+    let before = c.accounts[&owner_u.0].clone();
+    let mut without_anchor = before.clone();
+    without_anchor.inline_pq_auth_anchor = None;
+    assert_ne!(before.canonical_hash(), without_anchor.canonical_hash());
+    assert!(c
+        .rotate_credential_from_gateway(
+            owner_u.0,
+            CosePasskeyAlg::Es256Classical,
+            before.credentials["es-backup"].public_key_bytes.to_vec(),
+            false,
+            Some(&pq_cred_id),
+        )
+        .is_err());
+    assert_eq!(c.accounts[&owner_u.0], before);
     let bad_revoke = tx(&c, &owner_u, P::RevokePasskey { cred_id: pq_cred_id });
     let h = c.height + 1;
     let ts = c.last_block_timestamp_ms + 2_000;

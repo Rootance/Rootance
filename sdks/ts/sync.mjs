@@ -358,12 +358,12 @@ export async function respondSyncBundle(qrUri, receivedEk, bundle) {
 }
 
 export async function finishSyncInitiator(initiator, wireResponse) {
-  if (!(wireResponse instanceof Uint8Array) || wireResponse.length < PQ_CTAP_SYNC_CT_BYTES + 140)
-    throw new Error("PQ_CTAP_SYNC_RESPONSE_TOO_SHORT");
-  const ct = wireResponse.subarray(0, PQ_CTAP_SYNC_CT_BYTES);
-  const aead = wireResponse.subarray(PQ_CTAP_SYNC_CT_BYTES);
   let sharedSecret;
   try {
+    if (!(wireResponse instanceof Uint8Array) || wireResponse.length < PQ_CTAP_SYNC_CT_BYTES + 140)
+      throw new Error("PQ_CTAP_SYNC_RESPONSE_TOO_SHORT");
+    const ct = wireResponse.subarray(0, PQ_CTAP_SYNC_CT_BYTES);
+    const aead = wireResponse.subarray(PQ_CTAP_SYNC_CT_BYTES);
     sharedSecret = ml_kem768.decapsulate(ct, initiator.decapsulationKey);
     const ctSha256 = await sha256(ct);
     return await openSyncAead(

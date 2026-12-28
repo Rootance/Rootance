@@ -1436,7 +1436,12 @@ impl Execution<'_, '_> {
                             return Err("stale or mismatched credential grant".into());
                         }
                         let pq = team.pq_lock || *enable_pq_lock;
-                        crate::qvsp::replacement(credentials, pq, next.q4_at(self.pos.height))?;
+                        crate::qvsp::replacement(
+                            credentials,
+                            pq,
+                            team.inline_pq_auth_anchor.is_some(),
+                            next.q4_at(self.pos.height),
+                        )?;
                         if credentials.iter().flat_map(|c| c.subkeys()).any(|part| {
                             team.credentials
                                 .values()

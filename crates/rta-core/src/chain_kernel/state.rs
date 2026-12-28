@@ -46,6 +46,15 @@ fn active_rows(delta: &StateDelta) -> Result<BTreeMap<Hash256, Vec<u8>>, String>
 }
 
 impl Chain {
+    pub(super) fn require_full_state(&self) -> Result<(), String> {
+        if self.is_paged_mode() {
+            return Err(
+                "full ledger state required: read the committed StateDb in unpaged mode".into(),
+            );
+        }
+        Ok(())
+    }
+
     /// Exports the immutable genesis static anchor persisted once in `HeadMeta` (`RFC-002 §3.1`).
     pub fn export_genesis_static_anchor(&self) -> GenesisStaticAnchor {
         let ica_pk_digest: Hash256 =
@@ -266,6 +275,11 @@ impl Chain {
     /// Exports the complete current chain state as a full `StateDelta` (used only to seed `StateDb`
     /// and `MtcTiledLogStore` at genesis height `0`).
     pub fn export_full_state_delta(&self) -> StateDelta {
+        self.try_export_full_state_delta().expect("full ledger state required")
+    }
+
+    pub fn try_export_full_state_delta(&self) -> Result<StateDelta, String> {
+        self.require_full_state()?;
         let mut delta = self.export_active_state_delta_without_history();
         let mut ordered_ct: Vec<(u64, Hash256, CtCertRecord)> = self
             .cert_registry
@@ -286,19 +300,21 @@ impl Chain {
                 }
             }
         }
-        delta
+        Ok(delta)
     }
 
     /// Encodes the whole active state as a sorted `(StateDb key -> encoded value)` map without
     /// reconstructing historical CT or MTC append streams (`S01`). `O(N)`: roots and proofs come
     /// from [`Self::v8_state_tree`] instead.
     pub fn build_standalone_v8_kv_map(&self) -> Result<BTreeMap<Hash256, Vec<u8>>, String> {
+        self.require_full_state()?;
         active_rows(&self.export_active_state_delta_without_history())
     }
 
     /// The authenticated tree over the current state. Only rows changed since the last call are
     /// encoded and rehashed. The returned copy is a cheap snapshot.
     pub fn v8_state_tree(&self) -> Result<StateTree, String> {
+        self.require_full_state()?;
         let mut slot = self.state_tree.lock().unwrap();
         // An error leaves the default behind, and the next call starts from scratch.
         let cache = self.updated_state_tree(std::mem::take(&mut *slot))?;
@@ -819,6 +835,7 @@ impl Chain {
             return Err(e);
         }
         if is_paged {
+            *self.state_tree.get_mut().unwrap() = Default::default();
             if let Some(ref mut pc) = paged_cache_opt {
                 let to_evict: Vec<AccountId> = self
                     .accounts
@@ -828,7 +845,7 @@ impl Chain {
                     .collect();
                 for id in to_evict {
                     if let Some(acct) = self.accounts.remove(&id) {
-                        let wlen = paged_cache::approx_account_wire_bytes(&acct);
+                        let wlen = paged_cache::account_cache_row_bytes(&acct);
                         pc.account_cache.put(id, wlen, Some(acct));
                     }
                 }

@@ -74,6 +74,41 @@ impl GatewayOperation {
 /// Most fees one gateway-operation block may carry.
 pub const MAX_GATEWAY_FEES_PER_BLOCK: usize = 128;
 
+pub(super) struct FeeBlockUndo {
+    global: GlobalEconomicsState,
+    accounts: account::AccountDelta,
+    delegations: crate::mtc_plants::OverlayMapDelta<(AccountId, AccountId), u64>,
+    stake: crate::mtc_plants::OverlayMapDelta<StakeKey, StakeRow>,
+    beacon: crate::mtc_plants::OverlayMapDelta<Hash256, BeaconNamespaceEntry>,
+    rewards: crate::mtc_plants::RewardLedgerUndo,
+    expired_dacme: Vec<(Hash256, u64)>,
+}
+
+impl FeeBlockUndo {
+    pub(super) fn rollback(self, chain: &mut Chain) {
+        chain.accounts.apply(self.accounts);
+        self.delegations.apply(&mut chain.delegations);
+        self.stake.apply(&mut chain.stake_rows);
+        self.beacon.apply(&mut chain.beacon_entries);
+        self.rewards.rollback(&mut chain.staking_rewards);
+        for (id, height) in self.expired_dacme {
+            chain.used_dacme_attestations.insert(id, height);
+        }
+        let g = self.global;
+        chain.qvsp = g.qvsp;
+        chain.gas_rate = g.gas_rate;
+        chain.emission_ema = g.emission_ema;
+        chain.total_gas_supply = g.total_gas_supply;
+        chain.cumulative_gas_minted = g.cumulative_gas_minted;
+        chain.cumulative_gas_consumed = g.cumulative_gas_consumed;
+        chain.total_liquid_and_locked_supply_uqtn = g.total_liquid_and_locked_supply_uqtn;
+        chain.cumulative_burned_uqtn = g.cumulative_burned_uqtn;
+        chain.fast_beacon = *g.fast_beacon;
+        chain.active_beacon_round_start_height = g.active_beacon_round_start_height;
+        chain.active_beacon_round_start_slot = g.active_beacon_round_start_slot;
+    }
+}
+
 impl Chain {
     /// Direct kernel helper performing a strict 100%-burn pure-BME `QTN -> Gas` conversion
     /// (`payer` permanently burns `gas_amount * mint_rate_uqtn` `uQTN` to credit `recipient.minted_gas`).
@@ -108,21 +143,23 @@ impl Chain {
         } else {
             self.height
         };
-        next_rate.advance_to_slot_at_height_with_reserve(
+        let shards = self.active_tkd_shard_count();
+        next_rate.advance_to_slot_at_height_with_reserve_for_shards(
             effective_slot,
             self.height,
             self.liquid_gas_supply(),
             self.current_reserve_vote_median_uqtn(),
+            shards,
         );
         let new_window_minted = next_rate
             .window_gas_minted
             .checked_add(gas_amount)
             .ok_or("window gas mint overflow")?;
-        if new_window_minted > next_rate.max_mint_per_window() {
+        if new_window_minted > next_rate.max_mint_per_window_for_shards(shards) {
             return Err(format!(
                 "GAS_WINDOW_MINT_CAP_EXCEEDED: requested {} Gas, remaining window capacity {} Gas",
                 gas_amount,
-                next_rate.remaining_mint_capacity()
+                next_rate.remaining_mint_capacity_for_shards(shards)
             ));
         }
         let burn_uqtn = next_rate.quote_burn_uqtn(gas_amount)?;
@@ -509,7 +546,7 @@ impl Chain {
         replay: Option<&FinalizedPublicBlock>,
     ) -> Result<(FinalizedPublicBlock, Vec<GatewayFeeReceipt>), String> {
         let (inputs, receipts) =
-            self.stage_fee_block(proposer_account, fees, at_height, replay, None)?;
+            self.stage_fee_block(proposer_account, fees, at_height, replay, None, None, None)?;
         let blk = self.seal_block(inputs, replay)?;
         Ok((blk, receipts))
     }
@@ -523,6 +560,8 @@ impl Chain {
         at_height: Option<u64>,
         replay: Option<&FinalizedPublicBlock>,
         mut dirty: Option<&mut DirtyStateTracker>,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
+        undo: Option<&mut Option<Box<FeeBlockUndo>>>,
     ) -> Result<(BlockSealInputs, Vec<GatewayFeeReceipt>), String> {
         if replay.is_none() {
             self.check_unjournaled_mutation_before_step();
@@ -562,12 +601,18 @@ impl Chain {
             .map(FinalizedPublicBlock::header_hash)
             .unwrap_or(self.last_block_header_hash);
 
-        let mut staged_accounts = OverlayMap::new(&self.accounts);
+        let mut staged_accounts = match prefetch {
+            Some(pf) => OverlayMap::with_resident_and_prefetched(&self.accounts, &pf.accounts),
+            None => OverlayMap::new(&self.accounts),
+        };
         let mut staged_gas_rate = self.gas_rate;
         let mut staged_ema = self.emission_ema.clone();
         let mut staged_rewards = RewardLedgerOverlay::new(&self.staking_rewards);
         let mut staged_total_gas_supply = self.total_gas_supply;
-        let mut staged_stake = OverlayMap::new(&self.stake_rows);
+        let mut staged_stake = match prefetch {
+            Some(pf) => OverlayMap::with_prefetched(&pf.stake),
+            None => OverlayMap::new(&self.stake_rows),
+        };
         let mut legacy = OverlayMap::new(&self.delegations);
         let mut fee_qvsp = self.qvsp;
         crate::qvsp::advance_protocol(&mut fee_qvsp, new_height, timestamp_unix_ms)?;
@@ -587,18 +632,24 @@ impl Chain {
                 &mut activation.accounts,
                 timestamp_unix_ms,
             )?;
-            h.cleanup(&self.stake_rows, &mut staged_stake, timestamp_unix_ms)?;
+            if let Some(pf) = prefetch {
+                h.cleanup_prefetched(&pf.expired_checkpoints, &mut staged_stake, timestamp_unix_ms)?;
+            } else {
+                h.cleanup(&self.stake_rows, &mut staged_stake, timestamp_unix_ms)?;
+            }
         }
         let vote_median = Self::reserve_vote_median_overlay(
             &staged_accounts,
             &legacy,
             &OverlayMap::new(&self.reserve_rate_votes),
         );
-        staged_gas_rate.advance_to_slot_at_height_with_reserve(
+        let shards = self.active_tkd_shard_count();
+        staged_gas_rate.advance_to_slot_at_height_with_reserve_for_shards(
             effective_slot,
             new_height,
             crate::qvsp::liquid_gas_supply(staged_total_gas_supply, self.qvsp),
             vote_median,
+            shards,
         );
         let active_rate = staged_gas_rate.mint_rate_uqtn;
         let active_reserve = staged_gas_rate.reserve_rate_uqtn;
@@ -625,12 +676,12 @@ impl Chain {
                         .window_gas_minted
                         .checked_add(shortfall)
                         .ok_or("window gas mint overflow")?;
-                    if new_win_minted > staged_gas_rate.max_mint_per_window() {
+                    if new_win_minted > staged_gas_rate.max_mint_per_window_for_shards(shards) {
                         return Err(format!(
                             "GAS_WINDOW_MINT_CAP_EXCEEDED: sponsor '{}' needs {} Gas, remaining window capacity {} Gas",
                             sid,
                             shortfall,
-                            staged_gas_rate.remaining_mint_capacity()
+                            staged_gas_rate.remaining_mint_capacity_for_shards(shards)
                         ));
                     }
                     let q = staged_gas_rate.quote_burn_uqtn(shortfall)?;
@@ -765,6 +816,8 @@ impl Chain {
         // `ArchivePublicTimelockKey` system ops to the executing block's exact `(new_height, timestamp_unix_ms)`
         // and `next_fast_beacon` (live stamps them; replay strictly verifies equality!).
         let mut staged_beacon_entries = OverlayMap::new(&self.beacon_entries);
+        let mut round_height = self.active_beacon_round_start_height;
+        let mut round_slot = self.active_beacon_round_start_slot;
         Self::reconcile_block_time_system_ops(
             &mut self.pending_system_ops,
             &mut staged_beacon_entries,
@@ -774,8 +827,8 @@ impl Chain {
             next_fast_beacon,
             self.latest_strong_beacon,
             self.genesis_unix_ms,
-            &mut self.active_beacon_round_start_height,
-            &mut self.active_beacon_round_start_slot,
+            &mut round_height,
+            &mut round_slot,
             replay.is_some(),
         )?;
 
@@ -800,11 +853,33 @@ impl Chain {
             d.beacon_entries
                 .extend(beacon_entries_delta.changes().map(|(k, _)| *k));
         }
+        if prefetch.is_some_and(|pf| pf.total_miss_count() > 0) {
+            return Err("PAGED_PREFETCH_KEY_MISS: gateway fee".into());
+        }
+        if let Some(slot) = undo {
+            *slot = Some(Box::new(FeeBlockUndo {
+                global: self.export_global_economics_state(),
+                accounts: self.accounts.apply_reversible(accounts_delta),
+                stake: stake_delta.apply_reversible(&mut self.stake_rows),
+                delegations: legacy_delta.apply_reversible(&mut self.delegations),
+                beacon: beacon_entries_delta.apply_reversible(&mut self.beacon_entries),
+                rewards: rewards_delta.apply_reversible(&mut self.staking_rewards),
+                expired_dacme: self
+                    .used_dacme_attestations
+                    .iter()
+                    .filter_map(|(&id, &exp)| (exp < new_height).then_some((id, exp)))
+                    .collect(),
+            }));
+        } else {
+            stake_delta.apply(&mut self.stake_rows);
+            legacy_delta.apply(&mut self.delegations);
+            self.accounts.apply(accounts_delta);
+            beacon_entries_delta.apply(&mut self.beacon_entries);
+            rewards_delta.apply(&mut self.staking_rewards);
+        }
+        self.active_beacon_round_start_height = round_height;
+        self.active_beacon_round_start_slot = round_slot;
         self.qvsp = fee_qvsp;
-        stake_delta.apply(&mut self.stake_rows);
-        legacy_delta.apply(&mut self.delegations);
-        self.accounts.apply(accounts_delta);
-        beacon_entries_delta.apply(&mut self.beacon_entries);
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
         self.total_gas_supply = staged_total_gas_supply;
@@ -813,7 +888,6 @@ impl Chain {
         self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
         self.fast_beacon = next_fast_beacon;
-        rewards_delta.apply(&mut self.staking_rewards);
         self.used_dacme_attestations.retain(|key, exp| {
             if *exp >= new_height {
                 return true;

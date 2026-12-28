@@ -25,11 +25,12 @@ pub(in crate::acme_server) fn status(
         c.height.saturating_add(1)
     };
     let next_window_slot = (c.gas_rate.window_index + 1).saturating_mul(GAS_RATE_WINDOW_BLOCKS);
+    let projected = c.projected_gas_rate();
     let gas_json = json!({
         "mintRateUqtn": c.gas_rate.mint_rate_uqtn,
         "nextBlockMintRateUqtn": c.next_block_gas_mint_rate_uqtn(),
         "quotedAtSlot": active_slot,
-        "projectedNextWindowRateUqtn": c.gas_rate.next_window_rate(c.liquid_gas_supply()),
+        "projectedNextWindowRateUqtn": projected.next_window_rate(c.liquid_gas_supply()),
         "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
         "currentVoteMedianUqtn": vote_median,
         "projectedNextReserveRateUqtn": next_reserve,
@@ -43,14 +44,14 @@ pub(in crate::acme_server) fn status(
         "windowBlocks": GAS_RATE_WINDOW_BLOCKS,
         "nextWindowSlot": next_window_slot,
         "nextWindowHeight": next_window_slot,
-        "targetGasPerWindow": c.gas_rate.target_gas_per_window,
-        "maxMintPerWindow": c.gas_rate.max_mint_per_window(),
-        "remainingMintCapacity": c.gas_rate.remaining_mint_capacity(),
+        "targetGasPerWindow": projected.target_gas_per_window,
+        "maxMintPerWindow": projected.max_mint_per_window(),
+        "remainingMintCapacity": projected.remaining_mint_capacity(),
         "windowGasMinted": c.gas_rate.window_gas_minted,
         "windowGasConsumed": c.gas_rate.window_gas_consumed,
-        "overhangBufferGas": c.gas_rate.overhang_buffer_gas(),
-        "overhangPressureGas": c.gas_rate.overhang_pressure_gas(c.liquid_gas_supply()),
-        "overhangBrakeActive": c.liquid_gas_supply() > c.gas_rate.overhang_buffer_gas(),
+        "overhangBufferGas": projected.overhang_buffer_gas(),
+        "overhangPressureGas": projected.overhang_pressure_gas(c.liquid_gas_supply()),
+        "overhangBrakeActive": c.liquid_gas_supply() > projected.overhang_buffer_gas(),
         "totalGasSupply": c.total_gas_supply,
         "liquidGasSupply": c.liquid_gas_supply(),
         "lockedGovernanceGasSupply": c.qvsp_economics().map_or(0, |q| q.locked_governance_gas_supply),

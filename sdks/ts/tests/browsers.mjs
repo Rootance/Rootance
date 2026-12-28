@@ -197,6 +197,24 @@ async function checkWorker(page) {
     const opaque = await call({ action: "site", wrapped, ctx, prf, delegation: new Uint8Array(4) });
     const wrong = await call({ action: "site", wrapped, ctx: { ...ctx, generation: 8n }, prf });
     const noL2 = await call({ action: "site", wrapped, ctx: { ...ctx, level: 2 }, prf });
+    const independent = crypto.getRandomValues(new Uint8Array(32));
+    const l2 = { ...ctx, level: 2 };
+    const { result: original } = await call({ action: "site", wrapped, ctx: l2, prf, independent });
+    const blindTag = Uint8Array.from(original.blind.match(/../g), (s) => parseInt(s, 16));
+    const { result: init } = await call({ action: "ctap-sync-init" });
+    const { result: response } = await call({
+      action: "ctap-sync-respond", wrapped, ctx, prf,
+      qrUri: init.qrUri, encapsulationKey: init.encapsulationKey,
+      level2Sites: [{ blindTag, siteSeed: independent }],
+    });
+    const newPrf = crypto.getRandomValues(new Uint8Array(32));
+    const { result: synced } = await call({
+      action: "ctap-sync-finish", ctx, prf: newPrf,
+      sessionState: init.sessionState, wireResponse: response.wireResponse,
+    });
+    const restored = { action: "site", wrapped: synced.wrapped, ctx: l2, prf: newPrf };
+    const { result: recovered } = await call(restored);
+    const other = await call({ ...restored, ctx: { ...l2, origin: "https://other.example.test" } });
     const missing = await call({ action: "wrap", secret, ctx });
     w.terminate();
     return {
@@ -204,6 +222,10 @@ async function checkWorker(page) {
       denied,
       ok:
         dual &&
+        Object.keys(init.sessionState).join() === "sessionId" &&
+        synced.level2SiteCount === 1 &&
+        recovered.publicKey.every((v, i) => v === original.publicKey[i]) &&
+        !!other.error &&
         site?.sub === result.sub &&
         site.publicKey.length === 1952 &&
         site.signed.length > 5000 &&

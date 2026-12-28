@@ -65,10 +65,12 @@ On restart the standalone gateway verifies the saved root and issuing CA signatu
 
 ### 2.3 Zero-Index Stateless Witness Validator Mode
 
-For ultra-dense deployments (`3B–10B+` active accounts) where an operator wants **`0 GB` of in-memory `StateDb` key index**, `crates/rta-node/src/stateless_witness.rs` provides `StatelessWitnessValidator<E, S>`:
+`StatelessWitnessValidator<E, S>` is a library API for replaying certified blocks with a compact journal. The validator daemon uses the indexed StateDb. The billion-key capacity figures are design targets.
 
 - **Prover (`StorageEngine::build_stateless_block_witness`)**: Runs the deterministic 2-round `BlockPrefetchContext` key planner against its committed `StateDb` at `parent_state_root` and packages self-verifying `VerifiableStateProof`s (`KeyValueProof` / `ExclusionProof`) for `GLOBAL` plus every touched non-resident account, `APPC`/`APPR` row, and `G0` stake row into a `StatelessBlockWitness`.
 - **Verifier (`StatelessWitnessValidator::verify_and_apply_block`)**: Retains `0` `PartitionedDb` partitions and `0` cached non-staker accounts / app rows / stake rows between blocks (`Chain::strip_to_stateless_core`), cryptographically verifies every pre-state proof against its pinned `head_state_root`, independently recomputes Round-1 + Round-2 required keys to reject witness omissions or duplicates, executes witness-free `Chain::replay_canonical_block_with_prefetch`, and commits a compact `StatelessTransitionRecord` into Commonware's peak-only `qmdb::keyless::variable::CompactDb<mmb::Family, E, Vec<u8>, Sha256, S>` (`O(log H)` Merkle peaks in RAM with an auto-advancing inactivity floor).
+
+The caller authenticates the finalized header before replay. The witness proves the parent rows. The post-state QMDB root comes from the certified header. On restart the supplied checkpoint must match the journal's height and header hash. At the approved parent of a G0 staking migration, reconciliation requires all legacy accounts for one block. Ordinary accounts return to paging once that block finalizes. Generate full snapshots and standalone state proofs from an unpaged StateDb restore. The paged validator serves proofs from StateDb directly.
 
 ## 3. `StateDb` 22-Namespace Keyspace, `p16m + FourCap` Index & `NS_ACCT` Paging
 

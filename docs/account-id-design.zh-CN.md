@@ -239,6 +239,7 @@ flowchart LR
 - [PQ-Auth](qvsp-reference.zh-CN.md#pq-auth-设备登录与恢复)为守护策略、未决换钥和否决冻结截止时间保留键 28–30。单一守护人与策略互斥。绑定 RP 的注册使用覆盖注册持有证明挑战的 Q4 断言。增添和恢复混合凭证都须出示两份签名。恢复后 16 字节账户 ID 不变。ACME JWS 仅接受未绑定 RP 的凭证。
 - [分源质押](qvsp-reference.zh-CN.md#分源质押)增加可选账户键 31，分别记录 L1 和 L2 本金、转出与转入委托、日期、解绑槽和两池分红游标。旧余额字段是可核对的投影。16 字节账户 ID 及其派生规则不变。待封存的系统质押变更会在表内暂存原验证者权重和剩余新增本金，结算时按父权重计息并清除。
 - [团队投票](qvsp-reference.zh-CN.md#团队透明投票)使用账户键 32 记录 `locked_governance_gas`，零值省略。非零时在账户摘要中追加 `QTN-GOV-LOCK-V1|` 和 8 字节大端金额。提案押金与键 27 的存储锁定额分账。退还时计入提案人可消费、不可转出的 `received_gas`。
+- 可选账户键 33 保存 PQ-Auth 内联锚点。存在锚点时，账户摘要追加 `QTN-INLINE-PQ-AUTH-V1|`、8 字节大端长度及锚点的有序 CBOR 编码。账户在撤销凭证、守护恢复、ACME 换钥及治理轮换后均须保留至少一把 PQ 凭证。
 - 团队安装时可用权限位 16 和至少 72 小时延迟开启[凭证交割](qvsp-reference.zh-CN.md#协议治理)。票据绑定账户密钥纪元。每把新钥均需证明持有，交割保留 PQ 锁，替换整套凭证并立即使同块预验证缓存失效。
 - [密封投票](qvsp-reference.zh-CN.md#密封投票)提案人的治理锁定额还包含一笔具名公共提取的 50 Gas。成功入队只收取一次，未动用的部分在预约结束时退入原提案人的接收 Gas。
 - **质押奖励**在旧规则下按户记入 `REWARD`。G0 后该行保留旧账未领额，新增收益由质押表游标与 `GLOBAL` 指数共同确定。单机节点的 `GET /chain/account/{id}` 用 `pending_validator_rewards_uqtn` 和 `pending_signer_rewards_uqtn` 返回合并后的可领整单位。使用 `ClaimStakingRewards` 提取。

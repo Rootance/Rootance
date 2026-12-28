@@ -65,10 +65,12 @@ flowchart TB
 
 ### 2.3 零索引无状态见证验证模式（`StatelessWitnessValidator`）
 
-面向 `30 亿 ～ 100 亿+` 账户超大规模场景下追求 **`0 GB` 内存 `StateDb` 键索引开销** 的验证角色，`crates/rta-node/src/stateless_witness.rs` 提供 `StatelessWitnessValidator<E, S>`：
+`StatelessWitnessValidator<E, S>` 是使用紧凑日志重放已认证区块的库接口。验证节点进程使用带索引的 StateDb。十亿键容量仍是设计目标。
 
 - **见证生成端（`StorageEngine::build_stateless_block_witness`）**：基于父块已提交的 `parent_state_root` 运行确定性两轮 `BlockPrefetchContext` 键发现算法，为 `GLOBAL` 以及本块触及的全部非常驻普通账户、`APPC`/`APPR` 应用行与 `G0` 质押行提取自验证 `VerifiableStateProof`（`KeyValueProof` 或 `ExclusionProof`），组装为紧凑 `StatelessBlockWitness`。
 - **零索引验证端（`StatelessWitnessValidator::verify_and_apply_block`）**：跨块持有 `0` 个 `PartitionedDb` 分区与 `0` 条常驻普通账户 / 应用行 / 质押行（`Chain::strip_to_stateless_core`），先针对本地锚定的 `head_state_root` 逐条密码学核验块前状态证明，再独立重算两轮必需键集以拒绝任何漏报或重复注入的恶意见证，随后调用无见证 `Chain::replay_canonical_block_with_prefetch` 复核全部共识与 E-RoT 守恒不变量，并将紧凑状态转移摘要 `StatelessTransitionRecord` 追加写入 Commonware 仅保留 `O(log H)` 峰值的 `qmdb::keyless::variable::CompactDb<mmb::Family, E, Vec<u8>, Sha256, S>`（自动推进 `inactivity_floor` 裁剪历史日志）。
+
+调用方须先验证区块头的终局证明。见证用于核验父状态行，执行后的 QMDB 根取自已认证的区块头。重启时，检查点的高度和区块头哈希必须同时匹配日志。G0 质押迁移在获批的父高度读取全部旧账户进行核对，迁移块终局后普通账户恢复分页。需要完整快照或单机状态证明时，从 StateDb 以非分页模式恢复。分页验证节点直接从 StateDb 提供证明。
 
 ## 3. `StateDb` 22 命名空间规范、`p16m + FourCap` 索引与 `NS_ACCT` 分页
 

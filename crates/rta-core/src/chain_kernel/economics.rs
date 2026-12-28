@@ -116,6 +116,75 @@ pub const MAX_BLOCK_X509_ADMISSIONS: usize = 64;
 /// Hard ceiling on total L2 threshold orders (`PQ-TKD` + `X.509`) admitted inside a single block
 /// (`RFC-005` §7.1 Bucket 2: prevents onboarding surges or `32,000` Gas blocks from flooding L2 MPC).
 pub const MAX_BLOCK_TOTAL_THRESHOLD_ORDERS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ThresholdAdmissionBucket {
+    X509,
+    IdentityShard(u8, u16),
+    Master(Hash256),
+}
+
+impl ThresholdAdmissionBucket {
+    fn tkd(key: Hash256, purpose: Option<crate::pq_tkd::lifecycle::Purpose>) -> Self {
+        use crate::pq_tkd::lifecycle::Purpose;
+        match purpose {
+            Some(Purpose::IdentitySharded {
+                shard_prefix_bits,
+                shard_id,
+            }) => Self::IdentityShard(shard_prefix_bits, shard_id),
+            Some(Purpose::Identity) => Self::IdentityShard(0, 0),
+            _ => Self::Master(key),
+        }
+    }
+}
+
+/// Accepted orders in the current block, including extractions from previous key generations.
+#[derive(Default)]
+pub struct BlockThresholdAdmissions {
+    total: usize,
+    counts: BTreeMap<ThresholdAdmissionBucket, usize>,
+}
+
+impl BlockThresholdAdmissions {
+    pub fn is_full(&self, bucket: ThresholdAdmissionBucket) -> bool {
+        let limit = match bucket {
+            ThresholdAdmissionBucket::X509 => MAX_BLOCK_X509_ADMISSIONS,
+            _ => MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD,
+        };
+        self.total >= MAX_BLOCK_TOTAL_THRESHOLD_ORDERS
+            || self.counts.get(&bucket).copied().unwrap_or(0) >= limit
+    }
+
+    pub fn record(&mut self, bucket: ThresholdAdmissionBucket) {
+        self.total += 1;
+        *self.counts.entry(bucket).or_default() += 1;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rfc005_threshold_admissions_share_one_limit_across_shard_generations() {
+    use crate::pq_tkd::lifecycle::Purpose;
+    let shard = |id| {
+        Some(Purpose::IdentitySharded {
+            shard_prefix_bits: 2,
+            shard_id: id,
+        })
+    };
+    let old = ThresholdAdmissionBucket::tkd([1; 32], shard(2));
+    let active = ThresholdAdmissionBucket::tkd([2; 32], shard(2));
+    let mut admissions = BlockThresholdAdmissions::default();
+    for i in 0..MAX_BLOCK_TKD_ADMISSIONS_PER_SHARD {
+        let bucket = if i % 2 == 0 { old } else { active };
+        assert!(!admissions.is_full(bucket));
+        admissions.record(bucket);
+    }
+    assert!(admissions.is_full(old));
+    assert!(admissions.is_full(active));
+    assert!(!admissions.is_full(ThresholdAdmissionBucket::tkd([3; 32], shard(1))));
+    assert!(!admissions.is_full(ThresholdAdmissionBucket::X509));
+}
+
 /// Additional per-window `Gas` target contributed by each active horizontal `PQ-TKD` shard beyond shard 0
 /// (`RFC-005` §7.1: `T_per_shard = 100,000 Gas/h`).
 pub const TKD_SHARD_WINDOW_GAS_CAPACITY: u64 = 100_000;
@@ -577,6 +646,25 @@ pub struct PoolSettlement {
 }
 
 impl Chain {
+    pub fn threshold_admission_bucket(
+        &self,
+        payload: &SystemPrimitivePayload,
+    ) -> Option<ThresholdAdmissionBucket> {
+        use SystemPrimitivePayload::*;
+        let key = match payload {
+            RequestThresholdX509Cert { .. } => return Some(ThresholdAdmissionBucket::X509),
+            DeriveTkdByKey { master_key_id, .. } => **master_key_id,
+            CallAppVaultDerive { .. } | CallTimelockDerive { .. } | DeriveTkdIdentityKey { .. } => {
+                *self.threshold_accounting.master.master_key_id
+            }
+            _ => payload.governance_pulse_master()?,
+        };
+        Some(ThresholdAdmissionBucket::tkd(
+            key,
+            self.tkd_masters.get(&key).map(|m| m.purpose),
+        ))
+    }
+
     /// Computes live voting stake (`self_bonded + delegated_in`) for `validator`.
     pub fn effective_validator_stake_uqtn(&self, validator: &AccountId) -> u64 {
         Self::effective_validator_stake_on(&self.accounts, self.delegations.iter(), validator)
@@ -651,6 +739,16 @@ impl Chain {
             / 10_000u128) as u64
     }
 
+    /// Read-only projection for quotes and status. The ledger stores the base target.
+    pub(crate) fn projected_gas_rate(&self) -> GasRateState {
+        GasRateState {
+            target_gas_per_window: self
+                .gas_rate
+                .effective_target_gas_per_window_for_shards(self.active_tkd_shard_count()),
+            ..self.gas_rate
+        }
+    }
+
     /// Forecast of the `QTN -> Gas` burn rate (`uQTN` per `1 Gas`) applicable at UNIX timestamp
     /// `ts_ms` (wall-slot driven when `genesis_unix_ms > 0`, height-driven otherwise — `B19`).
     pub fn gas_mint_rate_at_timestamp_ms(&self, ts_ms: u64) -> u64 {
@@ -660,7 +758,8 @@ impl Chain {
         } else {
             self.height.saturating_add(1)
         };
-        self.gas_rate.rate_at_height(slot, self.liquid_gas_supply(), med)
+        self.projected_gas_rate()
+            .rate_at_height(slot, self.liquid_gas_supply(), med)
     }
 
     /// Forecast of the `QTN -> Gas` burn rate (`uQTN` per `1 Gas`) applicable to the next block.
@@ -669,7 +768,7 @@ impl Chain {
             self.gas_mint_rate_at_timestamp_ms(unix_now_ms())
         } else {
             let med = self.current_reserve_vote_median_uqtn();
-            self.gas_rate
+            self.projected_gas_rate()
                 .rate_at_height(self.height.saturating_add(1), self.liquid_gas_supply(), med)
         }
     }

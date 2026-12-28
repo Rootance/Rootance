@@ -564,16 +564,6 @@ impl Chain {
                 filter_ctx,
                 &mut system_ops,
             )?;
-            if let Some(pf) = prefetch {
-                let acct_misses = pf.accounts.missed_count();
-                let app_misses = pf.apps.missed_count();
-                let stake_misses = pf.stake.missed_count();
-                if acct_misses > 0 || app_misses > 0 || stake_misses > 0 {
-                    return Err(format!(
-                        "PAGED_PREFETCH_KEY_MISS: missed {acct_misses} account keys, {app_misses} app keys and {stake_misses} stake keys"
-                    ));
-                }
-            }
             Ok((txs, ready))
         });
         self.pending_system_ops = system_ops;
@@ -826,6 +816,16 @@ impl Chain {
         };
         if let Some(h) = staged.maps.rewards.g0.as_mut() {
             h.finish_block(self, &mut staged.maps.accounts, &tx_dirty.accounts)?;
+        }
+        if let Some(pf) = prefetch {
+            let acct_misses = pf.accounts.missed_count();
+            let app_misses = pf.apps.missed_count();
+            let stake_misses = pf.stake.missed_count();
+            if acct_misses > 0 || app_misses > 0 || stake_misses > 0 {
+                return Err(format!(
+                    "PAGED_PREFETCH_KEY_MISS: missed {acct_misses} account keys, {app_misses} app keys and {stake_misses} stake keys"
+                ));
+            }
         }
         let new_cum_slashed = match self
             .cumulative_slashed_uqtn

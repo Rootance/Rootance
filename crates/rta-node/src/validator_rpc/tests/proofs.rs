@@ -1226,7 +1226,6 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
     use commonware_utils::channel::fallible::OneshotExt as _;
     use futures::StreamExt;
     use rta_core::chain_kernel::{PasskeyAccountState, PasskeyCredential};
-    use rta_core::state_delta::{acct_state_key, encode_acct_value};
     use serde_bytes::ByteArray;
 
     let sk = MlDsa65PrivateKey::from_seed_bytes([0x69; 32]);
@@ -1287,17 +1286,15 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
         locked_storage_gas: 0,
         inline_pq_auth_anchor: None,
     };
-    let expected_key = acct_state_key(&cold_acct_id);
-    let encoded_cold = encode_acct_value(&cold_state).unwrap();
-
     let (arch_tx, mut arch_rx) = futures::channel::mpsc::unbounded();
     let worker = std::thread::spawn(move || {
         let req = futures::executor::block_on(arch_rx.next()).unwrap();
-        let ArchiveRequest::PrefetchRawStates(keys, reply) = req else {
-            panic!("expected PrefetchRawStates");
+        let ArchiveRequest::AuthAccountsAt(height, ids, reply) = req else {
+            panic!("expected AuthAccountsAt");
         };
-        assert_eq!(keys, vec![expected_key]);
-        reply.send_lossy(Some(vec![(expected_key, Some(encoded_cold))]));
+        assert_eq!(height, 0);
+        assert_eq!(ids, vec![cold_acct_id]);
+        reply.send_lossy(Some(vec![(cold_acct_id, Some(cold_state))]));
     });
 
     let rpc = spawn_validator_rpc_server(

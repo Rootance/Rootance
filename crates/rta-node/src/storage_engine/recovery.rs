@@ -1481,6 +1481,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             static_anchor.g0_cutover = Some(Box::new(plan.clone()));
         }
 
+        if static_anchor
+            .g0_cutover
+            .as_ref()
+            .is_some_and(|cutover| anchor.height.checked_add(1) == Some(cutover.height))
+        {
+            let restored = self.restore_with_plan(chain, plan).await?;
+            chain.enable_paged_row_cache(cache_budget_bytes, strict_audit, panic_on_miss);
+            return Ok((restored, false));
+        }
+
         let start_hint = self
             .try_head_meta_ref()?
             .get(&meta_paged_index_key())
@@ -1612,7 +1622,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             let mut core_entries = Vec::new();
             let mut syscall_needed_accts = std::collections::BTreeSet::new();
             let mut resident_acct_ids = std::collections::BTreeSet::new();
-            let mut paged_gas_sum = 0u64;
+            let mut account_gas = 0u64;
             let mut built_idx = PersistedPagedCoreIndex {
                 height: anchor.height,
                 state_root: anchor.state_root,
@@ -1620,6 +1630,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             };
             {
                 let db = self.try_db_ref()?;
+                // GLOBAL can occur after ACCT in key order. Read it first so streamed rows
+                // are checked against the committed clock and portal schedule.
+                let global = self.get_global_economics().await?.ok_or("corrupt StateDb: missing GLOBAL")?;
+                let q4 = global.qvsp.and_then(|q| q.q4_at(global.height));
                 let stream = db.stream_range(..);
                 pin_mut!(stream);
                 while let Some(item) = stream.next().await {
@@ -1628,7 +1642,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         .as_ref()
                         .try_into()
                         .map_err(|_| "StateDb key is not 32 bytes".to_string())?;
-                    match decode_state_db_entry(&key_arr, &v)? {
+                    let entry = decode_state_db_entry(&key_arr, &v)?;
+                    if let DecodedStateEntry::Account(acct) = &entry {
+                        account_gas = account_gas.checked_add(acct.minted_gas)
+                            .and_then(|g| g.checked_add(acct.received_gas))
+                            .ok_or("corrupt StateDb: total account gas overflow")?;
+                    }
+                    match entry {
                         DecodedStateEntry::App(val) => {
                             let ak = val.key()?;
                             built_idx.total_app_rows += 1;
@@ -1651,29 +1671,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         DecodedStateEntry::Account(acct)
                             if !rta_core::chain_kernel::is_resident_core_account(&acct) =>
                         {
-                            acct.validate_recovery(0, None).ok();
-                            if let Some(ref inline) = acct.inline_pq_auth_anchor {
-                                inline.validate()?;
-                                if !acct.pq_lock
-                                    && !acct.credentials.values().any(|c| c.alg.is_pq())
-                                {
-                                    return Err(format!(
-                                        "corrupt StateDb: paged account {} holds inline_pq_auth_anchor without PQ credential",
-                                        acct.account_id
-                                    ));
-                                }
-                            }
-                            for c in acct.credentials.values() {
-                                rta_core::chain_kernel::validate_passkey_credential(c)?;
-                            }
-                            rta_core::chain_kernel::check_credential_invariants(&acct)?;
-                            let acct_gas = acct
-                                .minted_gas
-                                .checked_add(acct.received_gas)
-                                .ok_or("corrupt StateDb: paged account gas overflow")?;
-                            paged_gas_sum = paged_gas_sum
-                                .checked_add(acct_gas)
-                                .ok_or("corrupt StateDb: total paged gas overflow")?;
+                            acct.validate_restored_credentials(global.last_block_timestamp_ms, q4)
+                                .map_err(|e| format!("corrupt StateDb: account {}: {e}", acct.account_id))?;
                             built_idx.total_paged_accounts += 1;
                             let aid = acct.account_id;
                             pc.seed_account_row(aid, acct);
@@ -1704,6 +1703,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         }
                     }
                 }
+                let bonds = global.qvsp.map(|q| q.locked_gas_supply()).transpose()?.unwrap_or(0);
+                if account_gas.checked_add(bonds) != Some(global.total_gas_supply) {
+                    return Err(format!(
+                        "corrupt StateDb: account gas {account_gas} + locked {bonds} != total_gas_supply {}",
+                        global.total_gas_supply
+                    ));
+                }
             }
             if !syscall_needed_accts.is_empty() {
                 let db = self.try_db_ref()?;
@@ -1727,34 +1733,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 core_entries,
                 pc,
             )?;
-            // Verify exact global Gas conservation across resident + paged accounts + storage bonds!
-            // Note: non-staker accounts temporarily passed in `core_entries` for `check_refund_headroom`
-            // are already evicted back out of `chain.accounts` by `restore_from_state_entries_paged`,
-            // so `chain.accounts` holds strictly `is_resident_core_account` rows (`unpromoted_paged_gas == paged_gas_sum`).
-            let resident_gas = chain
-                .accounts
-                .values()
-                .try_fold(0u64, |acc, a| {
-                    a.minted_gas
-                        .checked_add(a.received_gas)
-                        .and_then(|t| acc.checked_add(t))
-                })
-                .ok_or("corrupt StateDb: resident gas overflow")?;
-            let storage_bonds = chain
-                .qvsp_economics()
-                .map(|q| q.locked_gas_supply())
-                .transpose()?
-                .unwrap_or(0);
-            let full_gas = resident_gas
-                .checked_add(paged_gas_sum)
-                .and_then(|s| s.checked_add(storage_bonds))
-                .ok_or("corrupt StateDb: full gas conservation overflow")?;
-            if full_gas != chain.total_gas_supply {
-                return Err(format!(
-                    "corrupt StateDb: resident gas {} + paged gas {} + storage bonds {} != total_gas_supply {}",
-                    resident_gas, paged_gas_sum, storage_bonds, chain.total_gas_supply
-                ));
-            }
             let frame = PagedIndexJournalFrame::Snapshot {
                 snapshot: built_idx.clone(),
             };

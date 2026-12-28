@@ -497,6 +497,20 @@ fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h
             .collect();
         signers.sort_by_key(|k| *k.raw_pk_bytes());
         let validators: Vec<_> = signers.iter().map(|k| *k.raw_pk_bytes()).collect();
+        let ordinary = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &validators[0], 1);
+        chain.apply_system_op(SystemOp::RegisterAccount {
+            account: ordinary,
+            add_bond_uqtn: 0,
+            add_liquid_uqtn: MICRO_QTN,
+            credential: PasskeyCredential {
+                cred_id: "ordinary".into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: validators[0].to_vec().into(),
+                webauthn_rp_id_sha256: None,
+            },
+            derivation_nonce: 1,
+            pq_lock: true,
+        }).unwrap();
         let mut mapping = StakeMapping::default();
         for key in &validators {
             let alg = CosePasskeyAlg::MlDsa65PostQuantum;
@@ -533,6 +547,7 @@ fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h
         let original = chain.export_genesis_static_anchor();
         let mut parent = genesis;
         let mut approved = None;
+        let mut paged_cutover = None;
         for h in [1, 2] {
             let prepared = chain
                 .prepare_simplex_block(
@@ -633,6 +648,28 @@ fn qvsp_g0_approved_existing_ledger_cutover_restarts_and_withdraws_only_before_h
                     .unwrap();
                 assert_eq!(chain.v8_state_root(), root);
                 approved = Some(id);
+
+                let mut paged = Box::new(make_small_chain(40));
+                store.restore_validator_state_paged(
+                    &mut paged, genesis, &validators, None, None, 2048, true, false,
+                ).await.unwrap();
+                let pf = chain.build_in_memory_strict_prefetch_view(
+                    AccountId::GATEWAY_PROPOSER, 4000, &[], &[], true,
+                );
+                let prepared = paged.prepare_simplex_block_speculative_with_randao_mode_hints_and_prefetch(
+                    AccountId::GATEWAY_PROPOSER, 2, 4000, 2, [9; 32], None,
+                    vec![], vec![], None, Some(&pf), false, false, None,
+                ).unwrap();
+                paged_cutover = Some((paged, prepared));
+            } else {
+                let (mut paged, prepared) = paged_cutover.take().unwrap();
+                let (paged_block, paged_delta) = prepared.seal_standalone(&paged.chain_id, Some(roots)).unwrap();
+                assert_eq!(paged_delta.to_kv_writes().unwrap(), delta.to_kv_writes().unwrap());
+                assert_eq!(paged_block.header_hash(), block.header_hash());
+                assert!(paged_delta.accounts[&ordinary].as_ref().unwrap().stake_sheet.is_some());
+                paged.commit_finalized_state_delta(&paged_delta, block.header_hash(), block.to_summary("cutover")).unwrap();
+                assert_eq!(paged.resident_non_staker_account_count(), 0);
+                assert_eq!(paged.paged_cache_ref().unwrap().total_paged_accounts, 1);
             }
         }
         drop(store);
