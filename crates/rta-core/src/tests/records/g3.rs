@@ -1657,3 +1657,148 @@ fn revoke_cert_admission_validates_reason_utc_and_pipelined_nonces() {
     );
     assert!(snap.verify_mempool_tx_admission(&unowned).is_err());
 }
+
+/// Runs one block on the full chain and on a paged copy whose row cache retains nothing, and
+/// returns the paged copy after both committed the same delta.
+fn paged_twin(c: &mut Chain, ms: u64, txs: Vec<SignedPasskeyTx>) -> Box<Chain> {
+    let mut paged = cold(c);
+    paged.enable_paged_row_cache(0, true, false);
+    let h = c.height + 1;
+    let randao = c
+        .accounts
+        .get(&PROPOSER)
+        .map(|_| headless_gateway_randao(c));
+    let pf = c.build_in_memory_strict_prefetch_view(PROPOSER, ms, &txs, &[], false);
+    let out = paged
+        .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+            PROPOSER,
+            h,
+            ms,
+            h,
+            [0x55; 32],
+            randao,
+            vec![],
+            vec![],
+            vec![],
+            txs.clone(),
+            None,
+            Some(&pf),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        out.accepted_txs.len(),
+        txs.len(),
+        "paged replica rejected a transaction that the full chain accepts"
+    );
+    let full = c
+        .prepare_simplex_block_filtered_with_randao(
+            PROPOSER,
+            h,
+            ms,
+            h,
+            [0x55; 32],
+            randao,
+            vec![],
+            vec![],
+            vec![],
+            txs.clone(),
+            false,
+        )
+        .unwrap();
+    let delta = out.prepared.state_delta();
+    assert_eq!(
+        delta.to_kv_writes().unwrap(),
+        full.prepared.state_delta().to_kv_writes().unwrap()
+    );
+    let block = at(c, ms, txs).unwrap();
+    paged
+        .commit_finalized_state_delta(delta, block.header_hash(), block.to_summary("paged"))
+        .unwrap();
+    paged
+}
+
+/// Validators page archived pulse keys out of RAM by default, so every G3 command must plan the
+/// key it reads: a silent miss rejects a reveal that a full-state node accepts.
+#[test]
+fn records_g3_paged_replica_matches_full_state_through_reveal_and_close() {
+    let (mut c, u) = g2::boot_profile(false, true);
+    let t = team(&mut c, &u, false);
+    let p = start(&mut c, &u, &t, 8);
+    let r = p.seal().unwrap().request;
+    let o = opening(&u[0], Role::Member, Choice::Yes);
+    let vote = cast(&c, &u, &t, &p, &o, 2);
+    let ms = c.last_block_timestamp_ms + 2_000;
+    paged_twin(&mut c, ms, vec![vote]);
+
+    let open = p.deadline_ms + 3_600_000;
+    archive(&mut c, r, open);
+    let publish = tx(&c, &u[2], &t, reveal(&p, o), &[]);
+    // Full and paged nodes must plan the same key: a stateless verifier rejects any difference.
+    let mut paged = cold(&c);
+    paged.enable_paged_row_cache(0, true, false);
+    for chain in [&*c, &*paged] {
+        let mut planned = std::collections::BTreeSet::new();
+        let txs = std::slice::from_ref(&publish);
+        chain.collect_ambient_prefetch_beacon_keys(&[], txs, &[], &mut planned);
+        assert!(planned.contains(&r.archive_key()));
+    }
+    paged_twin(&mut c, open + 2_000, vec![publish]);
+    assert_eq!(pending(&c, &t, 1).tally.yes, 100);
+
+    service(&mut c, open);
+    let close = tx(&c, &u[3], &t, execute(&p), &[]);
+    paged_twin(&mut c, open + DAY_MS, vec![close]);
+    assert_eq!(pending(&c, &t, 1).status, GOV_TIMELOCK);
+}
+
+/// Row totals feed the stateless witness, so they must not depend on what the cache holds.
+#[test]
+fn records_g3_paged_row_totals_stay_exact_with_a_cold_cache() {
+    let (mut c, u) = g2::boot_profile(false, true);
+    let t = team(&mut c, &u, false);
+    let r = reserve(&c, 2 * DAY_MS, 2);
+    let create = tx(&c, &u[0], &t, submit(1, r), &[]);
+    let ms = c.last_block_timestamp_ms + 2_000;
+    let before = c.resident_unpaged_row_counts();
+    let paged = paged_twin(&mut c, ms, vec![create]);
+    let pc = paged.paged_cache_ref().unwrap();
+    assert!(c.resident_unpaged_row_counts() > before);
+    assert_eq!(
+        (pc.total_app_rows, pc.total_stake_rows),
+        c.resident_unpaged_row_counts()
+    );
+}
+
+/// Unfinalized ancestors are applied and rolled back around every proposal, so the sealed
+/// proposal index must come back exactly as it was.
+#[test]
+fn records_g3_paged_rollback_restores_the_sealed_proposal_index() {
+    use crate::chain_kernel::paged_cache::PagedChainCache;
+    let (mut c, u) = g2::boot_profile(false, true);
+    let t = team(&mut c, &u, false);
+    let p = start(&mut c, &u, &t, 2);
+    let archive_key = p.seal().unwrap().request.archive_key();
+    let key = app_record_state_key(&t.ns_owner, "dao-proposals", 0, &1u64.to_be_bytes()).unwrap();
+    let row = c.app_row(&key).unwrap().clone();
+    let (none, no_beacons) = (BTreeMap::new(), BTreeMap::new());
+    let mut pc = PagedChainCache::new(0, true, false);
+
+    let created = BTreeMap::from([(key, Some(row.clone()))]);
+    let undo =
+        pc.apply_delta_reversible(&none, 0, &BTreeMap::new(), &created, &no_beacons, 0, None);
+    assert!(pc.active_sealed_timelock_keys.contains(&archive_key));
+    pc.rollback_undo(undo);
+    assert!(pc.active_sealed_proposals.is_empty());
+    assert!(pc.active_sealed_timelock_keys.is_empty());
+
+    pc.seed_app_row(key, row.clone());
+    let removed = BTreeMap::from([(key, None)]);
+    let undo =
+        pc.apply_delta_reversible(&none, 0, &BTreeMap::new(), &removed, &no_beacons, 0, None);
+    assert_eq!((pc.total_app_rows, pc.active_sealed_proposals.len()), (0, 0));
+    pc.rollback_undo(undo);
+    assert_eq!(pc.total_app_rows, 1);
+    assert_eq!(pc.active_sealed_proposals.get(&key), Some(&row));
+    assert!(pc.active_sealed_timelock_keys.contains(&archive_key));
+}

@@ -493,6 +493,18 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
     assert_eq!(acct_json["liquid_urta"], 20 * MICRO_RTA);
     assert_eq!(acct_json["pq_lock"], true);
 
+    // Collection listings are forwarded too. This validator keeps no index and answers 503, so the
+    // gateway runs out of upstreams (502); a route it does not know would be a 404.
+    let list = format!("/chain/app-list/{alice_acct}/notes?limit=256");
+    let (st, _, _, _) =
+        forward_http_once(&gw, "GET", &list, "", &[], Duration::from_secs(2)).unwrap();
+    assert_eq!(st, 502);
+    // A page of proofs may be as large as on the other proof routes.
+    assert_eq!(
+        upstream_response_body_limit("GET", &list),
+        upstream_response_body_limit("GET", "/chain/app/")
+    );
+
     // 3. Valid Passkey-signed tx submitted via stateless gateway lands in validator mempool.
     let alice_fips_sk =
         fips204::ml_dsa_65::PrivateKey::try_from_bytes(*alice_sk.raw_sk_bytes()).unwrap();

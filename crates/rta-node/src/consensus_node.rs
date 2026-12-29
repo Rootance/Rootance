@@ -731,6 +731,15 @@ impl SimplexBlock {
                 "SIMPLEX_VERIFY: detached_witnesses required on SimplexHeader block".into(),
             );
         }
+        // `witness_subtree_root` does not cover this field, so any relay could fill it with
+        // megabytes of junk that every validator would then store.
+        if block
+            .detached_witnesses
+            .as_ref()
+            .is_some_and(|w| w.stateless_state_witness.is_some())
+        {
+            return Err("SIMPLEX_VERIFY: unauthenticated stateless_state_witness".into());
+        }
         if subtrees_preverified {
             return Ok(());
         }

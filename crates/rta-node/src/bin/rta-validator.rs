@@ -352,9 +352,6 @@ fn main() {
             }
             "--stateless-validator" => {
                 stateless_validator = true;
-                index_scale = StateIndexScale::StandardP64k;
-                page_cache_mb = page_cache_mb.min(64);
-                app_cache_mb = app_cache_mb.min(64).max(16);
                 idx += 1;
             }
             "--index-scale" => {
@@ -528,6 +525,12 @@ fn main() {
         }
     }
 
+    if stateless_validator {
+        // After parsing, so that the order of the flags does not matter.
+        index_scale = StateIndexScale::StandardP64k;
+        page_cache_mb = page_cache_mb.min(64);
+        app_cache_mb = app_cache_mb.clamp(16, 64);
+    }
     if stateless_validator && archive_mode {
         eprintln!("error: --stateless-validator cannot be combined with --archive-mode");
         std::process::exit(2);

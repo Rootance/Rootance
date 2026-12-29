@@ -497,6 +497,26 @@ fn phase1_f01_f05_f06_cold_beacon_paging_chunked_index_and_tile_tamper_detection
 
         drop(store);
 
+        // A crash can leave the last mirrored tile at full length but with wrong bytes.
+        {
+            let mut tile0 = vec![0u8];
+            tile0.extend_from_slice(&0u64.to_be_bytes());
+            let (blob, len) = context
+                .child("torn_tile")
+                .open("val-f0156-l1-header-tiles", &tile0)
+                .await
+                .unwrap();
+            assert_eq!(len, 8192);
+            blob.write_at(
+                4096,
+                vec![0u8; 4096],
+                commonware_runtime::WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+            blob.sync().await.unwrap();
+        }
+
         // F-01: Cold restart #1 into paged mode builds `PersistedPagedCoreIndex` excluding all 3 `TSA|`
         // entries from `paged_chain.beacon_entries`, and Cold restart #2 hits fast index path!
         let mut s2 = StorageEngine::open_with_mtc_dir(
@@ -508,6 +528,10 @@ fn phase1_f01_f05_f06_cold_beacon_paging_chunked_index_and_tile_tamper_detection
         )
         .await
         .unwrap();
+        // The first mirror pass after a restart rewrites that tile, and only that one.
+        assert!(s2.verify_mirrored_header_tile_blobs().await.is_err());
+        assert_eq!(s2.mirror_sealed_header_tiles_to_blobs().await.unwrap(), 1);
+        assert_eq!(s2.verify_mirrored_header_tile_blobs().await.unwrap(), 1);
         let mut paged1 = make_small_chain(902);
         let (_, fast1) = s2
             .restore_chain_paged(&mut paged1, 32 * 1024, true, true)
@@ -3025,6 +3049,133 @@ fn phase2_f10_generational_external_value_store_reclaims_dead_blobs_while_preser
         assert_eq!(stats.reclaimed_blobs_total, report.reclaimed_blobs_total);
         let scrub2 = reopened.scrub_storage_integrity(64).await.unwrap();
         assert_eq!(scrub2.active_state_entries, scrub1.active_state_entries);
+    });
+}
+
+/// A block sweeps only a bounded number of leaves, so a sweep spans many blocks and a restart can
+/// cut it short. No live value may be lost on the way, and dead ones must be gone at the end.
+#[test]
+fn phase2_f10_sealed_generation_sweep_spans_blocks_and_survives_a_restart() {
+    use crate::storage_engine::value_store::SIMULATION_SWEEP_LEAVES_PER_BLOCK;
+    use commonware_utils::sequence::FixedBytes;
+    use rta_core::state_delta::global_state_key;
+
+    deterministic::Runner::default().start(|context| async move {
+        let mut chain = make_small_chain(912);
+        chain.genesis_unix_ms = 1_750_000_000_000;
+        chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+        for i in 0..4 * SIMULATION_SWEEP_LEAVES_PER_BLOCK as u8 {
+            let key = vec![i; ml_dsa_65::PK_LEN];
+            let alg = CosePasskeyAlg::MlDsa65PostQuantum;
+            chain
+                .apply_system_op(SystemOp::RegisterAccount {
+                    account: derive_account_id(alg, &key, 0),
+                    credential: PasskeyCredential {
+                        cred_id: "sweep".into(),
+                        alg,
+                        public_key_bytes: key.into(),
+                        webauthn_rp_id_sha256: None,
+                    },
+                    derivation_nonce: 0,
+                    pq_lock: true,
+                    add_bond_urta: 0,
+                    add_liquid_urta: MICRO_RTA,
+                })
+                .unwrap();
+        }
+        chain.clear_genesis_system_ops();
+
+        let mut store = StorageEngine::open_simulation(context.child("run0"), "val-sweep")
+            .await
+            .unwrap();
+        store
+            .seed_genesis_if_empty(&chain, [0; 32])
+            .await
+            .unwrap();
+        let global = store
+            .try_db_ref()
+            .unwrap()
+            .get(&FixedBytes::new(global_state_key()))
+            .await
+            .unwrap()
+            .unwrap();
+        let dead_sha: [u8; 32] = global.as_ref()[14..46].try_into().unwrap();
+        let mut values = store.take_value_store().unwrap();
+        assert!(values.rotate_mutable_generation().await.unwrap());
+        store.value_store = Some(values);
+
+        let mut parent = [0; 32];
+        let mut blocks_after_restart = 0;
+        for h in 1u64.. {
+            let ts = chain.last_block_timestamp_ms + 2_000;
+            let prep = chain
+                .prepare_simplex_block_speculative(
+                    AccountId::GATEWAY_PROPOSER,
+                    h,
+                    ts,
+                    h,
+                    [h as u8; 32],
+                    vec![],
+                    vec![],
+                    false,
+                )
+                .unwrap();
+            let (tok, comm) = store
+                .prepare_speculative_block(parent, h, prep.state_delta())
+                .await
+                .unwrap();
+            let (blk, delta) = chain
+                .finalize_prepared_simplex_block(prep, Some(comm))
+                .unwrap();
+            chain
+                .commit_finalized_state_delta(&delta, blk.header_hash(), blk.to_summary("sweep"))
+                .unwrap();
+            let sd = [h as u8; 32];
+            store
+                .register_speculative_block(tok, sd, blk.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk,
+                        simplex_digest: sd,
+                        simplex_block: b"blk",
+                        certificate: b"qc",
+                        certified_digest: sd,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            parent = sd;
+            // Reads every value from disk, whichever generation holds it.
+            store.scrub_storage_integrity(4).await.unwrap();
+            if h == 2 {
+                assert!(store.external_value_compaction_stats().unwrap().has_sealed_generation);
+                drop(store);
+                store = StorageEngine::open_simulation(context.child("run1"), "val-sweep")
+                    .await
+                    .unwrap();
+                store.scrub_storage_integrity(4).await.unwrap();
+            }
+            if h > 2 {
+                blocks_after_restart += 1;
+            }
+            if !store.external_value_compaction_stats().unwrap().has_sealed_generation {
+                break;
+            }
+        }
+        assert!(blocks_after_restart >= 4, "one block swept the whole state");
+        let stats = store.external_value_compaction_stats().unwrap();
+        assert_eq!(stats.compactions_completed, 1);
+        let values = store.try_value_store_ref().unwrap();
+        assert!(values
+            .get_raw_external_blob_by_sha256(&dead_sha)
+            .await
+            .unwrap()
+            .is_none());
+        // The survivors alone must not make the next rotation due.
+        assert!(values.mutable_rotation_threshold() >= 2 * values.active_mutable_inserts());
     });
 }
 

@@ -50,15 +50,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             let start_idx = (prev_size >> (usize::from(lvl) * 8)) / 256;
             let sealed = (cur_size >> (usize::from(lvl) * 8)) / 256;
             for idx in start_idx..sealed {
+                // Length alone is not enough: a crash can leave a full-length blob whose bytes
+                // never reached the disk.
+                if self.read_verified_header_tile_blob(lvl, idx).await.is_ok() {
+                    continue;
+                }
                 let name = header_tile_blob_name(lvl, idx);
                 let (blob, len) = self
                     .storage_ctx
                     .open(&part, &name)
                     .await
                     .map_err(|e| format!("open header tile blob L{lvl}/{idx}: {e}"))?;
-                if len == MTC_FULL_TILE_BYTES as u64 {
-                    continue;
-                }
                 let tile_bytes = self.header_log.read_hash_tile(lvl, idx, None)?;
                 if tile_bytes.len() != MTC_FULL_TILE_BYTES {
                     return Err("unexpected partial tile length for sealed header tile".into());

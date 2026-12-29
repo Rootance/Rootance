@@ -377,9 +377,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let heights = challenge.challenged_block_heights()?;
         let probes = challenge.challenged_state_probes()?;
 
-        // Flush hot external value cache so retrievability proofs genuinely exercise on-disk `Freezer`!
-        self.try_value_store_ref()?.clear_hot_cache();
-
         let mut block_samples = Vec::with_capacity(heights.len());
         for h in heights {
             let rec = self.get_cold_block_record(h).await?.ok_or_else(|| {

@@ -771,8 +771,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         self.db = Some(db);
 
         let mut pruned_hot_auth = false;
+        self.maybe_maintain_external_value_store(do_periodic_maintenance)
+            .await?;
         if do_periodic_maintenance {
-            self.maybe_maintain_external_value_store().await?;
             self.prune_block_archive(height).await?;
             if height > AUTH_HOT_RETENTION_BLOCKS && self.max_landmark_covered_height() > 0 {
                 let prev_cutoff = self.hot_pruned_below_height;

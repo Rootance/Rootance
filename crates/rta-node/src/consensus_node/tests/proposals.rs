@@ -379,6 +379,13 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
     let mut missing = block.clone();
     missing.detached_witnesses = None;
     assert!(verifier.verify_standalone_block(&missing).is_err());
+    // No header root covers the stateless witness, so a relay could put anything there.
+    let mut padded = block.clone();
+    let witnesses = padded.detached_witnesses.as_mut().unwrap();
+    witnesses.stateless_state_witness = Some(vec![0xEE; 64].into());
+    assert_eq!(padded.digest(), block.digest());
+    let err = verifier.verify_standalone_block(&padded).unwrap_err();
+    assert!(err.contains("stateless_state_witness"), "{err}");
 }
 
 #[test]

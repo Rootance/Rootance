@@ -7,8 +7,8 @@ use crate::pq_tkd::TkdIdentityScope;
 use crate::records::{
     accreditation_ref, app_collection_state_key, app_record_state_key, governance_proxy_key,
     AppValue, GovernanceAction, GovernanceCommand, GovernanceProposal, GovernanceState, GuardNode,
-    ModuleRole, NamespaceOwner, RecordAction, SecurityAction, SystemGovAction, VoteRole,
-    VoteWeightSource, BULLETINS, CONFIG_KEY, COUNCIL, FORMAL_SLOT, G2_TABLES, MANDATES,
+    ModuleRole, NamespaceOwner, RecordAction, RecordRequest, SecurityAction, SystemGovAction,
+    VoteRole, VoteWeightSource, BULLETINS, CONFIG_KEY, COUNCIL, FORMAL_SLOT, G2_TABLES, MANDATES,
     STAGED_SLOT, UPGRADE,
 };
 use crate::stake::{StakeHeader, StakeKey, StakeObject, StakeRow};
@@ -198,6 +198,18 @@ pub struct PagedCacheUndo {
     prev_total_paged_beacon_entries: usize,
 }
 
+/// The archived pulse key that a sealed proposal row commits to, or `None` for any other row.
+fn sealed_archive_key(row: &AppValue) -> Option<Hash256> {
+    let AppValue::Record(r) = row else {
+        return None;
+    };
+    if r.record.module_role != Some(ModuleRole::Proposals) {
+        return None;
+    }
+    let proposal = GovernanceProposal::decode(&r.record).ok()?;
+    Some(proposal.sealed.as_ref()?.request.archive_key())
+}
+
 pub fn account_cache_row_bytes(acct: &PasskeyAccountState) -> usize {
     // Pending replacement credentials and mirror hints also occupy the row cache.
     crate::state_delta::acct_wire_len(acct).unwrap_or(usize::MAX)
@@ -245,27 +257,41 @@ impl PagedChainCache {
         self.beacon_cache.clear();
     }
 
+    /// Mirrors one app row into `active_sealed_proposals` and the archive keys derived from it.
     pub(crate) fn update_sealed_proposal(&mut self, key: Hash256, opt: Option<&AppValue>) {
-        Self::track_sealed_proposal(&mut self.active_sealed_proposals, key, opt);
-        self.rebuild_active_sealed_timelock_keys();
+        let sealed = opt.and_then(|row| Some((row, sealed_archive_key(row)?)));
+        let old = match sealed {
+            Some((row, _)) => self.active_sealed_proposals.insert(key, row.clone()),
+            None => self.active_sealed_proposals.remove(&key),
+        };
+        let archive_key = sealed.map(|(_, k)| k);
+        if old.is_some_and(|row| sealed_archive_key(&row) != archive_key) {
+            // Another proposal may still use the old key, so derive the set again.
+            self.rebuild_active_sealed_timelock_keys();
+        } else if let Some(k) = archive_key {
+            self.track_sealed_timelock_key(k);
+        }
     }
 
-    pub fn rebuild_active_sealed_timelock_keys(&mut self) {
-        self.active_sealed_timelock_keys.clear();
-        for v in self.active_sealed_proposals.values() {
-            if let AppValue::Record(r) = v {
-                if let Ok(p) = GovernanceProposal::decode(&r.record) {
-                    if let Some(ref s) = p.sealed {
-                        let k = s.request.archive_key();
-                        self.active_sealed_timelock_keys.insert(k);
-                        if !self.active_sealed_timelocks.contains_key(&k) {
-                            if let Some( Some(entry)) = self.beacon_cache.peek(&k) {
-                                self.active_sealed_timelocks.insert(k, entry.clone());
-                            }
-                        }
-                    }
-                }
+    fn track_sealed_timelock_key(&mut self, k: Hash256) {
+        self.active_sealed_timelock_keys.insert(k);
+        if !self.active_sealed_timelocks.contains_key(&k) {
+            if let Some(Some(entry)) = self.beacon_cache.peek(&k) {
+                self.active_sealed_timelocks.insert(k, entry.clone());
             }
+        }
+    }
+
+    /// Decodes every sealed proposal, so call it once per batch and never per row.
+    pub fn rebuild_active_sealed_timelock_keys(&mut self) {
+        let keys: Vec<Hash256> = self
+            .active_sealed_proposals
+            .values()
+            .filter_map(sealed_archive_key)
+            .collect();
+        self.active_sealed_timelock_keys.clear();
+        for k in keys {
+            self.track_sealed_timelock_key(k);
         }
         self.active_sealed_timelocks
             .retain(|k, _| self.active_sealed_timelock_keys.contains(k));
@@ -292,30 +318,9 @@ impl PagedChainCache {
 
     pub fn seed_app_row(&mut self, key: Hash256, val: AppValue) {
         self.total_app_rows += 1;
-        Self::track_sealed_proposal(&mut self.active_sealed_proposals, key, Some(&val));
-        self.rebuild_active_sealed_timelock_keys();
+        self.update_sealed_proposal(key, Some(&val));
         let wlen = val.wire_len().unwrap_or(256);
         self.app_cache.put(key, wlen, Some(val));
-    }
-
-    fn track_sealed_proposal(
-        map: &mut BTreeMap<Hash256, AppValue>,
-        key: Hash256,
-        opt: Option<&AppValue>,
-    ) {
-        let is_sealed = opt.is_some_and(|v| match v {
-            AppValue::Record(r) if r.record.module_role == Some(ModuleRole::Proposals) => {
-                GovernanceProposal::decode(&r.record)
-                    .ok()
-                    .is_some_and(|p| p.sealed.is_some())
-            }
-            _ => false,
-        });
-        if is_sealed {
-            map.insert(key, opt.unwrap().clone());
-        } else {
-            map.remove(&key);
-        }
     }
 
     pub fn seed_stake_row(&mut self, key: StakeKey, row: StakeRow) {
@@ -327,6 +332,10 @@ impl PagedChainCache {
         self.stake_cache.put(key, wlen, Some(row));
     }
 
+    /// `exact_row_deltas` holds the `(app, stake)` row changes from the block's pre-commit hints.
+    /// Without them, a row the cache has never seen may be new or merely evicted, so only changes
+    /// to rows it knows about are counted.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_delta_reversible(
         &mut self,
         paged_account_delta: &BTreeMap<AccountId, Option<PasskeyAccountState>>,
@@ -335,6 +344,7 @@ impl PagedChainCache {
         app_delta: &BTreeMap<Hash256, Option<AppValue>>,
         paged_beacon_delta: &BTreeMap<Hash256, Option<crate::state_delta::BeaconNamespaceEntry>>,
         paged_beacon_count_delta: isize,
+        exact_row_deltas: Option<(i64, i64)>,
     ) -> PagedCacheUndo {
         let mut undo = PagedCacheUndo {
             prev_accounts: Vec::with_capacity(paged_account_delta.len()),
@@ -347,11 +357,12 @@ impl PagedChainCache {
             prev_total_stake_rows: self.total_stake_rows,
             prev_total_paged_beacon_entries: self.total_paged_beacon_entries,
         };
-        if !app_delta.is_empty() {
-            for (&k, opt) in app_delta {
-                Self::track_sealed_proposal(&mut self.active_sealed_proposals, k, opt.as_ref());
-            }
-            self.rebuild_active_sealed_timelock_keys();
+        // The beacon rows below need the new archive keys, so proposals go first. Save each old
+        // row before replacing it: `rollback_undo` restores exactly these.
+        let mut prev_sealed = Vec::with_capacity(app_delta.len());
+        for (&k, opt) in app_delta {
+            prev_sealed.push(self.active_sealed_proposals.get(&k).cloned());
+            self.update_sealed_proposal(k, opt.as_ref());
         }
         if paged_beacon_count_delta >= 0 {
             self.total_paged_beacon_entries = self
@@ -428,12 +439,10 @@ impl PagedChainCache {
                 }
             }
         }
-        for (&k, opt) in app_delta {
+        for ((&k, opt), old_sealed) in app_delta.iter().zip(prev_sealed) {
             let old_cached = self.app_cache.peek(&k).cloned();
-            let old_sealed = self.active_sealed_proposals.get(&k).cloned();
             undo.prev_apps
                 .push((k, old_cached.clone(), old_sealed.clone()));
-            Self::track_sealed_proposal(&mut self.active_sealed_proposals, k, opt.as_ref());
             match opt {
                 Some(val) => {
                     if matches!(old_cached, Some(None)) {
@@ -450,8 +459,11 @@ impl PagedChainCache {
                 }
             }
         }
-        if !app_delta.is_empty() {
-            self.rebuild_active_sealed_timelock_keys();
+        if let Some((apps, stakes)) = exact_row_deltas {
+            self.total_app_rows = undo.prev_total_app_rows.saturating_add_signed(apps as isize);
+            self.total_stake_rows = undo
+                .prev_total_stake_rows
+                .saturating_add_signed(stakes as isize);
         }
         undo
     }
@@ -508,11 +520,13 @@ impl PagedChainCache {
                 }
             }
         }
+        let mut sealed_changed = false;
         for (k, old_cached, old_sealed) in undo.prev_apps.into_iter().rev() {
             if let Some(sealed_val) = old_sealed {
                 self.active_sealed_proposals.insert(k, sealed_val);
+                sealed_changed = true;
             } else {
-                self.active_sealed_proposals.remove(&k);
+                sealed_changed |= self.active_sealed_proposals.remove(&k).is_some();
             }
             match old_cached {
                 Some(Some(val)) => {
@@ -527,7 +541,9 @@ impl PagedChainCache {
                 }
             }
         }
-        self.rebuild_active_sealed_timelock_keys();
+        if sealed_changed {
+            self.rebuild_active_sealed_timelock_keys();
+        }
         self.active_sealed_timelocks = undo.prev_active_sealed_timelocks;
     }
 }
@@ -1558,9 +1574,10 @@ impl Chain {
         }
     }
 
-    /// Collects paged `NS_BEACON` archive keys (`TSA|` timestamp anchors and `TL|`/`TL2|` UTC
-    /// timelock keys across all registered `tkd_masters`) referenced by candidate transactions,
-    /// gateway orders, pending threshold syscalls, and queued/block `SystemOp`s (`F-01`).
+    /// Collects paged `NS_BEACON` archive keys (`TSA|` timestamp anchors, `TL|`/`TL2|` UTC
+    /// timelock keys across all registered `tkd_masters`, and the pulse keys of sealed proposals)
+    /// referenced by candidate transactions, gateway orders, pending threshold syscalls, and
+    /// queued/block `SystemOp`s (`F-01`).
     pub fn collect_ambient_prefetch_beacon_keys(
         &self,
         extra_sys_ops: &[SystemOp],
@@ -1578,9 +1595,15 @@ impl Chain {
                 ));
             }
         };
+        let sys_ops = || self.pending_system_ops.iter().chain(extra_sys_ops.iter());
+        let queued_orders = sys_ops().filter_map(|op| match op {
+            SystemOp::EnqueueGatewayOrder { order } => Some(&order.request),
+            _ => None,
+        });
         for tx in candidate_txs
             .iter()
             .chain(candidate_orders.iter().map(|o| &o.request))
+            .chain(queued_orders)
         {
             match &tx.payload {
                 SystemPrimitivePayload::DeriveTkdIdentityKey {
@@ -1594,6 +1617,9 @@ impl Chain {
                 SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
                     beacon_keys.insert(crate::state_delta::tsa_digest_state_key(&**digest));
                 }
+                SystemPrimitivePayload::Records { request } => {
+                    self.add_sealed_governance_archive_keys(tx.sender, request, beacon_keys);
+                }
                 _ => {}
             }
         }
@@ -1606,7 +1632,7 @@ impl Chain {
                 }
             }
         }
-        for op in self.pending_system_ops.iter().chain(extra_sys_ops.iter()) {
+        for op in sys_ops() {
             match op {
                 SystemOp::AnchorTimestampDigest { digest, .. } => {
                     beacon_keys.insert(crate::state_delta::tsa_digest_state_key(&**digest));
@@ -1625,22 +1651,37 @@ impl Chain {
                     };
                     beacon_keys.insert(tl_k);
                 }
-                SystemOp::EnqueueGatewayOrder { order } => match &order.request.payload {
-                    SystemPrimitivePayload::DeriveTkdIdentityKey {
-                        scope: TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs },
-                        ..
-                    }
-                    | SystemPrimitivePayload::DeriveTkdByKey {
-                        scope: TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs },
-                        ..
-                    } => add_timelock_keys(beacon_keys, *unlock_unix_secs),
-                    SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
-                        beacon_keys.insert(crate::state_delta::tsa_digest_state_key(&**digest));
-                    }
-                    _ => {}
-                },
                 _ => {}
             }
+        }
+    }
+
+    /// G3 commands read the archived pulse key of the proposal they name or reserve. Archives are
+    /// always paged out, and execution takes a missing key for "not archived yet".
+    fn add_sealed_governance_archive_keys(
+        &self,
+        sender: AccountId,
+        request: &RecordRequest,
+        beacon_keys: &mut BTreeSet<Hash256>,
+    ) {
+        let RecordAction::GovernanceV1 { command } = &request.action else {
+            return;
+        };
+        if let GovernanceCommand::SubmitSealedGovernanceProposal { reservation, .. }
+        | GovernanceCommand::RequestGovernancePulse { reservation, .. } = command.as_ref()
+        {
+            beacon_keys.insert(reservation.archive_key());
+        }
+        // The access set always names the proposal row. Malformed requests never execute.
+        let Ok(access) = request.access_set(sender) else {
+            return;
+        };
+        for k in &access.writes {
+            let row = match &self.paged_cache {
+                Some(pc) => pc.active_sealed_proposals.get(k),
+                None => self.app_rows.get(k),
+            };
+            beacon_keys.extend(row.and_then(sealed_archive_key));
         }
     }
 

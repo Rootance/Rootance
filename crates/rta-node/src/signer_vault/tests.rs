@@ -1363,6 +1363,19 @@ fn scoped_runtime_wal_supersedes_legacy_metadata_and_zero_floor_allows_id_zero()
         assert!(root_vault.consume_bundle_slot(0, 0, *b"FENCED0").await.is_err());
         root_vault.consume_bundle_slot(1, 0, *b"ALLOW01").await.unwrap();
 
+        // A retry keeps the base session id and counts in the bits above it. The fence must cover
+        // it, and a floor copied from a retried id must not fence the sessions that follow.
+        let retry = |base: u64| (1 << rta_core::p2p_node::TKD_RETRY_SHIFT) | base;
+        root_vault
+            .fence_attested_high_water_exact(None, Some(retry(500)))
+            .await
+            .unwrap();
+        assert_eq!(root_vault.fenced_high_water_bounds(), (Some(0), Some(500)));
+        for (session, fenced) in [(300, true), (500, true), (501, false)] {
+            assert_eq!(root_vault.is_tkd_session_consumed(session), fenced);
+            assert_eq!(root_vault.is_tkd_session_consumed(retry(session)), fenced);
+        }
+
         // Regression 2: WAL updates and deletes MUST supersede legacy `scoped_runtime_meta`
         // even if a crash left stale entries in `scoped_runtime_meta`!
         let k_upd = crate::signer_vault::slots::SlotKey::new([0xA1; 49]);

@@ -584,8 +584,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
 
-        // Compact dead history once 512 expired/deleted records accumulate so replay stays `O(live)`.
-        if self.scoped_runtime_wal_dead_ops >= 512 {
+        // Compact once dead records outnumber live ones (and reach 512): replay stays `O(live)`
+        // and each rewrite of the live set is paid for by the history it drops.
+        if self.scoped_runtime_wal_dead_ops >= self.scoped_runtime_records.len().max(512) {
             let mut first_compact_pos: Option<u64> = None;
             if self.scoped_runtime_records.is_empty() {
                 let bounds_end = wal.bounds().end;

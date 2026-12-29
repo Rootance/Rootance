@@ -304,6 +304,8 @@ fn upstream_response_body_limit(method: &str, path: &str) -> usize {
             || route.starts_with("/chain/tx/")
             || route.starts_with("/rpc/app/")
             || route.starts_with("/chain/app/")
+            || route.starts_with("/rpc/app-list/")
+            || route.starts_with("/chain/app-list/")
             || route.starts_with("/rpc/state/proof/")
             || route.starts_with("/chain/state/proof/")
             || route.starts_with("/rpc/mtc/")
@@ -2145,7 +2147,11 @@ fn handle_gateway_connection(
                 timeout,
             );
         }
-        ("GET", p) if p.starts_with("/chain/state/proof/") || p.starts_with("/chain/app/") => {
+        ("GET", p)
+            if p.starts_with("/chain/state/proof/")
+                || p.starts_with("/chain/app/")
+                || p.starts_with("/chain/app-list/") =>
+        {
             let upstream_path = append_query(
                 format!("/rpc/{}", &p["/chain/".len()..]),
                 &req.query,

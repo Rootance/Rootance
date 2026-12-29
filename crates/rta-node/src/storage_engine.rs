@@ -662,7 +662,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
 
     pub fn stream_range<'a>(
         &'a self,
-        range: std::ops::RangeFull,
+        range: impl std::ops::RangeBounds<FixedBytes<32>> + Send + 'a,
     ) -> std::pin::Pin<
         Box<
             dyn futures::Stream<

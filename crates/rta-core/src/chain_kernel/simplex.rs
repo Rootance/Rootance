@@ -1282,6 +1282,10 @@ impl Chain {
                 &delta.app_rows,
                 &paged_beacon_delta,
                 paged_beacon_count_delta,
+                delta
+                    .pre_commit_hints
+                    .as_ref()
+                    .map(|h| (h.app_rows_delta, h.stake_rows_delta)),
             ))
         } else {
             for (key, row) in &delta.stake_rows {
@@ -1779,16 +1783,17 @@ impl Chain {
 
         let mut app_rows_delta = 0i64;
         for (k, opt) in &delta.app_rows {
+            // The cache and the prefetch know this exact row; an empty partition is the fallback.
             let existed = if !self.is_paged_mode() {
                 self.app_rows.contains_key(k)
-            } else if pc_opt.is_some_and(|pc| pc.total_app_rows == 0) {
-                false
-            } else if pc_opt.is_some_and(|pc| pc.active_sealed_proposals.contains_key(k)) {
-                true
             } else if let Some(cached) = pc_opt.and_then(|pc| pc.app_cache.peek(k)) {
                 cached.is_some()
             } else if let Some(fetched) = prefetch.and_then(|pf| pf.apps.fetched_value(k)) {
                 fetched.is_some()
+            } else if pc_opt.is_some_and(|pc| pc.active_sealed_proposals.contains_key(k)) {
+                true
+            } else if pc_opt.is_some_and(|pc| pc.total_app_rows == 0) {
+                false
             } else {
                 delta.pre_commit_hints = None;
                 return;
@@ -1804,12 +1809,12 @@ impl Chain {
         for (sk, opt) in &delta.stake_rows {
             let existed = if !self.is_paged_mode() {
                 self.stake_rows.contains_key(sk)
-            } else if pc_opt.is_some_and(|pc| pc.total_stake_rows == 0) {
-                false
             } else if let Some(cached) = pc_opt.and_then(|pc| pc.stake_cache.peek(sk)) {
                 cached.is_some()
             } else if let Some(fetched) = prefetch.and_then(|pf| pf.stake.fetched_value(sk)) {
                 fetched.is_some()
+            } else if pc_opt.is_some_and(|pc| pc.total_stake_rows == 0) {
+                false
             } else {
                 delta.pre_commit_hints = None;
                 return;

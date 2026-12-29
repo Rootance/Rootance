@@ -11,10 +11,13 @@
 //! - Mutable/expirable payloads `>= 64 B` (`GLOBAL` mutating every block, `ACCT` mutating every tx,
 //!   `APPC`, `APPR`, `CERT`, `TPK`, etc.) live in a **two-slot alternating mutable `Freezer` tier**
 //!   (`s0` / `s1`, also `0 B` in-RAM hash table!). Once `active_mut` crosses its insertion threshold,
-//!   it rotates to `sealed_mut` (`O(1)`); on the next maintenance boundary (or explicit
-//!   `compact_external_values`), live survivors referenced by `StateDb::stream_range(..)` (`64 B`
-//!   fixed leaves) are copied forward into `active_mut`, synced before `Metadata::sync()`, and
-//!   `sealed_mut` is atomically `destroy()`ed to reclaim 100% of dead historical blobs & hash slots.
+//!   it rotates to `sealed_mut` (`O(1)`). Every later block then sweeps a bounded number of
+//!   `StateDb` leaves (`PRODUCTION_SWEEP_LEAVES_PER_BLOCK`) and copies live survivors forward into
+//!   `active_mut`, so no block waits for a scan of the whole state. After the last leaf,
+//!   `active_mut` is synced before `Metadata::sync()` and `sealed_mut` is atomically `destroy()`ed
+//!   to reclaim 100% of dead historical blobs & hash slots. The next rotation waits until at least
+//!   as many blobs were inserted as survived, which keeps the copying cost per insert constant.
+//!   `compact_external_values` runs a whole cycle in one call.
 //! - Every cold read cryptographically re-verifies `verify_external_value_against_fixed_leaf(&leaf, &raw)`
 //!   (`encode_fixed_state_leaf_v1(&raw) == leaf` in constant time, including `SHA-256`), catching
 //!   any disk bit-rot or malicious local value tampering before bytes reach consensus or RPC callers.
@@ -37,7 +40,7 @@ use commonware_utils::{
     sequence::{prefixed_u64::U64, FixedBytes},
     NZU32, NZU8,
 };
-use futures::{pin_mut, StreamExt};
+use futures::{pin_mut, stream, StreamExt, TryStreamExt};
 use rta_core::{
     light_client::{
         decode_fixed_state_leaf_v1, encode_fixed_state_leaf_v1,
@@ -51,6 +54,7 @@ use serde_bytes::ByteBuf;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     num::{NonZeroU32, NonZeroUsize},
+    ops::Bound,
     sync::{Arc, Mutex},
 };
 
@@ -61,6 +65,12 @@ const MUTABLE_TIER_META_KEY: U64 = U64::new(0, 1);
 pub const PRODUCTION_MUTABLE_ROTATION_BLOBS: u64 = 131_072;
 /// Default mutable generation rotation threshold in simulation (`512` unique external blobs).
 pub const SIMULATION_MUTABLE_ROTATION_BLOBS: u64 = 512;
+/// `StateDb` leaves swept per committed block in production while a sealed generation is reclaimed.
+pub const PRODUCTION_SWEEP_LEAVES_PER_BLOCK: usize = 512;
+/// The same bound in simulation, small enough that sweeps span several blocks there too.
+pub const SIMULATION_SWEEP_LEAVES_PER_BLOCK: usize = 16;
+/// Concurrent disk reads when resolving a batch of external values.
+const BATCH_READ_CONCURRENCY: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 struct MutableValueTierMeta {
@@ -79,6 +89,9 @@ struct MutableValueTierMeta {
     #[cbor(key = 6)]
     #[serde(default)]
     reclaimed_blobs_total: u64,
+    #[cbor(key = 7)]
+    #[serde(default)]
+    rotate_at_inserts: u64,
 }
 
 /// Diagnostic & compaction report for [`ExternalValueStore`] (`F-10`).
@@ -98,6 +111,11 @@ struct SealedMutableGeneration<E: StorageContext> {
     freezer: Freezer<E, FixedBytes<32>, Vec<u8>>,
     checkpoint_bytes: Vec<u8>,
     total_inserts: u64,
+    /// Last `StateDb` key swept. Not persisted: after a restart the sweep starts over and skips
+    /// the blobs it already copied.
+    cursor: Option<FixedBytes<32>>,
+    /// Live blobs copied forward since `cursor` started.
+    migrated: u64,
 }
 
 #[derive(Clone)]
@@ -111,6 +129,7 @@ struct TierFreezerParams {
     value_target_size: u64,
     compression: Option<u8>,
     rotation_threshold: u64,
+    sweep_leaves_per_block: usize,
 }
 
 struct BoundedVerifiedBlobCache {
@@ -181,6 +200,8 @@ pub struct ExternalValueStore<E: StorageContext> {
     sealed_mut: Option<SealedMutableGeneration<E>>,
     compactions_completed: u64,
     reclaimed_blobs_total: u64,
+    /// Rotation threshold set by the last sweep from the number of survivors (`0` before one).
+    rotate_at_inserts: u64,
     meta: Option<Metadata<E, U64, Vec<u8>>>,
     immutable_dirty: bool,
     mutable_dirty: bool,
@@ -259,6 +280,7 @@ impl<E: StorageContext> ExternalValueStore<E> {
             compression,
             cache_bytes,
             rotation_threshold,
+            sweep_leaves_per_block,
         ) = match profile {
             StorageProfile::Production { .. } => (
                 65_536,
@@ -267,6 +289,7 @@ impl<E: StorageContext> ExternalValueStore<E> {
                 Some(3),
                 16 * 1024 * 1024,
                 PRODUCTION_MUTABLE_ROTATION_BLOBS,
+                PRODUCTION_SWEEP_LEAVES_PER_BLOCK,
             ),
             StorageProfile::Simulation { .. }
             | StorageProfile::SimulationTenBillionIndex { .. } => (
@@ -276,6 +299,7 @@ impl<E: StorageContext> ExternalValueStore<E> {
                 Some(1),
                 1024 * 1024,
                 SIMULATION_MUTABLE_ROTATION_BLOBS,
+                SIMULATION_SWEEP_LEAVES_PER_BLOCK,
             ),
         };
 
@@ -311,6 +335,7 @@ impl<E: StorageContext> ExternalValueStore<E> {
             value_target_size,
             compression,
             rotation_threshold,
+            sweep_leaves_per_block,
         };
 
         let mut next_ctx_seq = 1u64;
@@ -322,6 +347,7 @@ impl<E: StorageContext> ExternalValueStore<E> {
             sealed_mut,
             compactions_completed,
             reclaimed_blobs_total,
+            rotate_at_inserts,
         ) = if let Some(raw_mut_meta) = meta.get(&MUTABLE_TIER_META_KEY) {
             let mut_meta: MutableValueTierMeta = cbor2::from_slice(raw_mut_meta)
                 .map_err(|e| format!("decode MutableValueTierMeta failed: {e}"))?;
@@ -371,6 +397,8 @@ impl<E: StorageContext> ExternalValueStore<E> {
                     freezer: s_f,
                     checkpoint_bytes: s_ckpt_buf.into_vec(),
                     total_inserts: s_inserts,
+                    cursor: None,
+                    migrated: 0,
                 })
             } else {
                 None
@@ -383,12 +411,13 @@ impl<E: StorageContext> ExternalValueStore<E> {
                 sealed_opt,
                 mut_meta.compactions_completed,
                 mut_meta.reclaimed_blobs_total,
+                mut_meta.rotate_at_inserts,
             )
         } else {
             let act_f =
                 Self::init_mutable_slot_freezer(&context, &params, 0, next_ctx_seq, None).await?;
             next_ctx_seq += 1;
-            (0u8, act_f, None, 0u64, None, 0u64, 0u64)
+            (0u8, act_f, None, 0u64, None, 0u64, 0u64, 0u64)
         };
 
         Ok(Self {
@@ -403,6 +432,7 @@ impl<E: StorageContext> ExternalValueStore<E> {
             sealed_mut,
             compactions_completed,
             reclaimed_blobs_total,
+            rotate_at_inserts,
             meta: Some(meta),
             immutable_dirty: false,
             mutable_dirty: false,
@@ -421,8 +451,8 @@ impl<E: StorageContext> ExternalValueStore<E> {
     }
 
     #[inline]
-    pub const fn mutable_rotation_threshold(&self) -> u64 {
-        self.params.rotation_threshold
+    pub fn mutable_rotation_threshold(&self) -> u64 {
+        self.params.rotation_threshold.max(self.rotate_at_inserts)
     }
 
     #[inline]
@@ -452,6 +482,7 @@ impl<E: StorageContext> ExternalValueStore<E> {
             }),
             compactions_completed: self.compactions_completed,
             reclaimed_blobs_total: self.reclaimed_blobs_total,
+            rotate_at_inserts: self.rotate_at_inserts,
         };
         cbor2::to_canonical_vec(&meta).map_err(|e| format!("encode MutableValueTierMeta: {e}"))
     }
@@ -721,6 +752,8 @@ impl<E: StorageContext> ExternalValueStore<E> {
             freezer: old_active,
             checkpoint_bytes: old_ckpt_bytes,
             total_inserts: old_inserts,
+            cursor: None,
+            migrated: 0,
         });
         self.active_slot = new_slot;
         self.active_mut = Some(new_active);
@@ -737,18 +770,23 @@ impl<E: StorageContext> ExternalValueStore<E> {
         Ok(true)
     }
 
-    /// Migrates all live external blobs referenced by `db.stream_range(..)` (`64 B` fixed leaves)
-    /// that still reside exclusively in `sealed_mut` forward into `active_mut`, commits the new
-    /// checkpoint in `Metadata`, and calls `Freezer::destroy()` on `sealed_mut` to reclaim 100%
-    /// of dead historical blobs (`GLOBAL`, `ACCT`, overwritten `APPR`, etc.) on disk (`F-10`).
+    /// Sweeps up to `max_leaves` further `StateDb` leaves, copying live external blobs that still
+    /// reside exclusively in `sealed_mut` forward into `active_mut`. The call that reaches the last
+    /// leaf commits the new checkpoint in `Metadata` and calls `Freezer::destroy()` on `sealed_mut`
+    /// to reclaim 100% of dead historical blobs (`GLOBAL`, `ACCT`, overwritten `APPR`, etc.) on
+    /// disk (`F-10`).
+    ///
+    /// Blocks may commit between two calls: their values always go to `active_mut`, so a leaf
+    /// behind the cursor never needs `sealed_mut` again.
     pub async fn compact_sealed_generation<S: Strategy>(
         &mut self,
         db: &StateDb<E, S>,
+        max_leaves: usize,
     ) -> Result<ExternalValueCompactionReport, String>
     where
         E: Spawner,
     {
-        let Some(sealed) = self.sealed_mut.take() else {
+        let Some(mut sealed) = self.sealed_mut.take() else {
             return Ok(self.compaction_stats());
         };
         let imm_freezer = self.immutable_freezer.take().ok_or_else(|| {
@@ -758,15 +796,21 @@ impl<E: StorageContext> ExternalValueStore<E> {
             "ExternalValueStore poisoned: active mutable Freezer handle missing".to_string()
         })?;
         let mut act_opt = Some(act_freezer);
+        let mut cursor = sealed.cursor.clone();
+        let mut migrated = 0u64;
 
-        let migrate_res: Result<u64, String> = async {
-            let mut migrated = 0u64;
+        // `Ok(true)` once every leaf has been swept.
+        let sweep_res: Result<bool, String> = async {
             if !db.is_empty() {
-                let stream = db.stream_range(..);
+                let start = cursor.clone().map_or(Bound::Unbounded, Bound::Excluded);
+                let stream = db.stream_range((start, Bound::Unbounded)).take(max_leaves);
                 pin_mut!(stream);
+                let mut visited = 0usize;
                 while let Some(item) = stream.next().await {
-                    let (_, leaf_fb) = item
+                    let (key, leaf_fb) = item
                         .map_err(|e| format!("ExternalValueStore compaction StateDb scan: {e}"))?;
+                    visited += 1;
+                    cursor = Some(key);
                     let leaf_arr: &[u8; FIXED_STATE_LEAF_BYTES] = leaf_fb
                         .as_ref()
                         .try_into()
@@ -824,20 +868,30 @@ impl<E: StorageContext> ExternalValueStore<E> {
                     self.active_inserts = self.active_inserts.saturating_add(1);
                     migrated += 1;
                 }
+                return Ok(visited < max_leaves);
             }
-            Ok(migrated)
+            Ok(true)
         }
         .await;
 
-        let migrated_live = match migrate_res {
-            Ok(n) => n,
-            Err(e) => {
-                self.immutable_freezer = Some(imm_freezer);
-                self.active_mut = act_opt;
-                self.sealed_mut = Some(sealed);
-                return Err(e);
+        if !matches!(sweep_res, Ok(true)) {
+            self.immutable_freezer = Some(imm_freezer);
+            self.active_mut = act_opt;
+            // The next block's `sync` makes the copies durable. Until the sweep ends, `sealed_mut`
+            // still holds them, so a crash before that loses nothing.
+            self.mutable_dirty |= migrated > 0;
+            if sweep_res.is_ok() {
+                sealed.cursor = cursor;
+                sealed.migrated += migrated;
             }
-        };
+            self.sealed_mut = Some(sealed);
+            sweep_res?;
+            return Ok(ExternalValueCompactionReport {
+                migrated_live_blobs: migrated,
+                ..self.compaction_stats()
+            });
+        }
+        let migrated_live = sealed.migrated + migrated;
 
         let act_freezer = act_opt.ok_or_else(|| {
             "ExternalValueStore poisoned: active mutable Freezer handle missing".to_string()
@@ -862,6 +916,9 @@ impl<E: StorageContext> ExternalValueStore<E> {
         let reclaimed_now = sealed.total_inserts.saturating_sub(migrated_live);
         self.compactions_completed = self.compactions_completed.saturating_add(1);
         self.reclaimed_blobs_total = self.reclaimed_blobs_total.saturating_add(reclaimed_now);
+        self.rotate_at_inserts = self
+            .active_inserts
+            .saturating_add(self.active_inserts.max(self.params.rotation_threshold));
 
         // Atomic commit point: once `Metadata` records `sealed = None` alongside `act_ckpt_bytes`,
         // `active_mut` + `immutable_freezer` durably own 100% of live external state values!
@@ -908,13 +965,13 @@ impl<E: StorageContext> ExternalValueStore<E> {
         let mut total_migrated = 0u64;
         let mut total_reclaimed = 0u64;
         if self.sealed_mut.is_some() {
-            let r1 = self.compact_sealed_generation(db).await?;
+            let r1 = self.compact_sealed_generation(db, usize::MAX).await?;
             total_migrated = total_migrated.saturating_add(r1.migrated_live_blobs);
             total_reclaimed = total_reclaimed.saturating_add(r1.reclaimed_dead_blobs);
         }
         if self.active_inserts > 0 {
             self.rotate_mutable_generation().await?;
-            let r2 = self.compact_sealed_generation(db).await?;
+            let r2 = self.compact_sealed_generation(db, usize::MAX).await?;
             total_migrated = total_migrated.saturating_add(r2.migrated_live_blobs);
             total_reclaimed = total_reclaimed.saturating_add(r2.reclaimed_dead_blobs);
         }
@@ -1026,14 +1083,19 @@ impl<E: StorageContext> ExternalValueStore<E> {
         &self,
         leaves: &[Option<FixedBytes<FIXED_STATE_LEAF_BYTES>>],
     ) -> Result<Vec<Option<Vec<u8>>>, String> {
-        let mut out = Vec::with_capacity(leaves.len());
-        for opt in leaves {
-            match opt {
-                Some(leaf) => out.push(Some(self.resolve_leaf(leaf).await?)),
-                None => out.push(None),
-            }
-        }
-        Ok(out)
+        let reads: Vec<_> = leaves
+            .iter()
+            .map(|opt| async move {
+                match opt {
+                    Some(leaf) => self.resolve_leaf(leaf).await.map(Some),
+                    None => Ok(None),
+                }
+            })
+            .collect();
+        stream::iter(reads)
+            .buffered(BATCH_READ_CONCURRENCY)
+            .try_collect()
+            .await
     }
 
     /// Serves a raw external value blob by its `32 B` `SHA-256` content digest to a state-sync
@@ -1117,25 +1179,30 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         Ok(self.try_value_store_ref()?.compaction_stats())
     }
 
-    pub(super) async fn maybe_maintain_external_value_store(&mut self) -> Result<(), String> {
-        let should_act = {
+    /// Runs after every committed block: advances the sweep of a sealed generation, or at a
+    /// `periodic` boundary seals the active one if it is due.
+    pub(super) async fn maybe_maintain_external_value_store(
+        &mut self,
+        periodic: bool,
+    ) -> Result<(), String> {
+        let (sweeping, rotation_due) = {
             let vs = self.try_value_store_ref()?;
-            vs.active_mutable_inserts() >= vs.mutable_rotation_threshold()
+            (
+                vs.has_sealed_generation(),
+                periodic && vs.active_mutable_inserts() >= vs.mutable_rotation_threshold(),
+            )
         };
-        if !should_act {
-            return Ok(());
-        }
-        let has_sealed = self.try_value_store_ref()?.has_sealed_generation();
-        if has_sealed {
+        if sweeping {
             let db = self.take_db()?;
             let mut val_store = self.take_value_store()?;
+            let leaves = val_store.params.sweep_leaves_per_block;
             self.poisoned = true;
-            let res = val_store.compact_sealed_generation(&db).await;
+            let res = val_store.compact_sealed_generation(&db, leaves).await;
             self.db = Some(db);
             self.value_store = Some(val_store);
             res?;
             self.poisoned = false;
-        } else {
+        } else if rotation_due {
             let mut val_store = self.take_value_store()?;
             self.poisoned = true;
             let res = val_store.rotate_mutable_generation().await;

@@ -928,6 +928,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let max_covered = landmarks.values().map(|r| r.tree_size).max().unwrap_or(0);
         let hot_pruned_below_height = lm_meta.hot_pruned_below_height.min(max_covered + 1);
 
+        // Only the tiles sealed last can be torn, so do not reopen the whole mirror.
+        let mirrored_header_tree_size = header_log.tree_size().saturating_sub(256);
         let mut engine = Self {
             storage_ctx: context.child("engine_ext"),
             partition_prefix: partition_prefix.to_string(),
@@ -962,7 +964,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             paged_index_journal: Some(paged_index_journal),
             paged_index_dirty: false,
             collection_index,
-            mirrored_header_tree_size: 0,
+            mirrored_header_tree_size,
         };
         engine.prune_block_archive(committed_h).await?;
         if repair_mtc {

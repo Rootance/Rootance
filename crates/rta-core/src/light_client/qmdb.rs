@@ -84,6 +84,9 @@ pub fn decode_fixed_state_leaf_v1(
     let hdr = leaf[0];
     if (hdr & FIXED_STATE_EXTERNAL_BIT) == 0 {
         let len = usize::from(hdr);
+        if len > FIXED_STATE_INLINE_MAX_BYTES {
+            return Err(format!("CORRUPT_FIXED_STATE_LEAF_INLINE_LEN: {len}"));
+        }
         if leaf[1 + len..].iter().any(|&b| b != 0) {
             return Err("CORRUPT_FIXED_STATE_LEAF_NONZERO_INLINE_PADDING".into());
         }
@@ -585,6 +588,11 @@ mod tests {
                 bad_pad[63] = 1;
                 assert!(decode_fixed_state_leaf_v1(&bad_pad).is_err());
             }
+        }
+        for hdr in [0x40, 0x7F] {
+            let mut bad_len = [0u8; FIXED_STATE_LEAF_BYTES];
+            bad_len[0] = hdr;
+            assert!(decode_fixed_state_leaf_v1(&bad_len).is_err());
         }
         let mut ext = vec![TAG_APP_RECORD; 512]; // TAG_APP_RECORD = 0x16 (22)
         for (i, b) in ext.iter_mut().enumerate().skip(1) {

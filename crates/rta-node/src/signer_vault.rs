@@ -1125,6 +1125,12 @@ struct VerifiedPool {
     share: Arc<rta_core::pq_tkd::ReplicaTkdShare>,
 }
 
+/// Retries of one `PQ-TKD` session keep its base id and count attempts in the bits above it, so
+/// ordering raw ids would let a retry slip past a rollback fence.
+const fn tkd_base_session(session_id: u64) -> u64 {
+    session_id & (rta_core::p2p_node::TKD_BASE_SESSION_LIMIT - 1)
+}
+
 impl<E: StorageContext> IsolatedSignerVault<E> {
     /// Returns `true` if a prior ownership-consuming WAL or Metadata I/O failure left the vault
     /// handle unavailable. Callers must drop and re-open the vault to recover cleanly.
@@ -1175,12 +1181,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     #[inline]
     fn is_tkd_session_fenced(&self, session_id: u64) -> bool {
         self.fenced_tkd_floor
-            .is_some_and(|floor| session_id <= floor)
+            .is_some_and(|floor| tkd_base_session(session_id) <= tkd_base_session(floor))
     }
 
     /// Durably advances this signer's monotonic bundle / `PQ-TKD` session high-water fences
     /// using explicit `Option<u64>` bounds (where `Some(0)` explicitly fences ID `0` inclusive,
-    /// while `None` leaves that axis unchanged).
+    /// while `None` leaves that axis unchanged). A session bound may carry retry bits: the fence
+    /// covers every attempt of each base session up to it.
     pub async fn fence_attested_high_water_exact(
         &mut self,
         attested_max_bundle_id: Option<u64>,
@@ -1193,12 +1200,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             (None, Some(req)) => Some(req),
             (None, None) => None,
         };
-        let next_tkd = match (self.fenced_tkd_floor, attested_max_tkd_session) {
-            (Some(cur), Some(req)) => Some(cur.max(req)),
-            (Some(cur), None) => Some(cur),
-            (None, Some(req)) => Some(req),
-            (None, None) => None,
-        };
+        let next_tkd = self
+            .fenced_tkd_floor
+            .into_iter()
+            .chain(attested_max_tkd_session)
+            .map(tkd_base_session)
+            .max();
         if next_bundle == self.fenced_bundle_floor && next_tkd == self.fenced_tkd_floor {
             return Ok((next_bundle, next_tkd));
         }
