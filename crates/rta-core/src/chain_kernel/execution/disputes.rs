@@ -480,9 +480,55 @@ impl Chain {
                 slot_idx,
             } => {
                 tx_dirty.committee_epochs.insert(key_slot);
-                let state = staged.maps.committee_epochs.get_mut(&key_slot).unwrap();
-                // No authenticated contradiction can be inferred from silence.
-                state.active_signing_disputes.remove(&(bundle_id, slot_idx));
+                // No cryptographic fraud slash is inferred from silence (`0%` principal loss),
+                // but non-responding signers accrue missed-duty strikes suspending `SIGNER_POOL`
+                // reward free-riding once `>= L2_MAX_CONSECUTIVE_MISSED_DUTIES`.
+                let removed = staged
+                    .maps
+                    .committee_epochs
+                    .get_mut(&key_slot)
+                    .unwrap()
+                    .active_signing_disputes
+                    .remove(&(bundle_id, slot_idx));
+                if let Some(dispute) = removed {
+                    let bond_cap = Self::min_l2_signer_bond_for_records(staged.records)
+                        .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER);
+                    for (nid, member_acct) in dispute.signer_accounts {
+                        let answered = dispute.exonerated.contains(&nid);
+                        let Some(cur_missed) = staged
+                            .maps
+                            .accounts
+                            .get(&member_acct)
+                            .map(AccountState::l2_missed_duties)
+                        else {
+                            continue;
+                        };
+                        let next_missed = if answered {
+                            0
+                        } else {
+                            cur_missed.saturating_add(1)
+                        };
+                        if next_missed == cur_missed {
+                            continue;
+                        }
+                        let units = crate::stake::active_committee_workload_units(
+                            member_acct,
+                            &staged.maps.committee_epochs,
+                            &staged.maps.l2_signers,
+                            next_missed,
+                        );
+                        if let Some(acct) = staged.maps.accounts.get_mut(&member_acct) {
+                            acct.set_l2_workload_on_staged(
+                                &staged.maps.rewards.header,
+                                units,
+                                bond_cap,
+                            )?;
+                            acct.ensure_stake(&staged.maps.rewards.header)
+                                .l2_missed_duties = next_missed;
+                            tx_dirty.accounts.insert(member_acct);
+                        }
+                    }
+                }
             }
             _ => return Err("invalid disputes action".into()),
         }

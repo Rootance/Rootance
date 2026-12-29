@@ -415,6 +415,14 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             max_burn_urta: 42,
         },
         P::TransferGas { to: id, amount: 42 },
+        P::SetValidatorCommission { commission_bps: 500 },
+        P::ActivateAccount {
+            act_cred: cred.clone(),
+            act_derivation_nonce: 42,
+            act_pq_lock: true,
+            act_gas_amount: 10,
+            act_max_burn_urta: 500_000,
+        },
         P::DelegateStake {
             validator_account: id,
             amount_urta: 42,

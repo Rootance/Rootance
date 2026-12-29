@@ -126,6 +126,10 @@ pub struct FinalizedBlockSummary {
     #[cbor(key = 33)]
     #[serde(default)]
     pub system_op_kinds: Vec<String>,
+    /// `ARCHIVE_POOL` overflow auto-burned above the `2%` supply cap.
+    #[cbor(key = 34)]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub archive_overflow_burned_urta: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -150,6 +154,7 @@ pub struct FinalizedPublicBlock {
     pub reserve_rate_urta: u64,
     pub total_gas_supply: u64,
     pub gas_mint_burned_urta: u64,
+    pub archive_overflow_burned_urta: u64,
     pub insurance_overflow_burned_urta: u64,
     pub burned_urta: u64,
     pub burn_recycled_urta: u64,
@@ -190,6 +195,7 @@ pub struct BlockAccountingInputs<'a> {
     pub gas_minted: u64,
     pub gas_consumed: u64,
     pub gas_mint_burned_urta: u64,
+    pub archive_overflow_burned_urta: u64,
     pub insurance_overflow_burned_urta: u64,
     pub burned_urta: u64,
     pub burn_recycled_urta: u64,
@@ -240,6 +246,7 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, a.gas_minted.to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_consumed.to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_mint_burned_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, a.archive_overflow_burned_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.insurance_overflow_burned_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.burned_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.burn_recycled_urta.to_be_bytes());
@@ -259,6 +266,7 @@ impl FinalizedPublicBlock {
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
+            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
             burn_recycled_urta: self.burn_recycled_urta,
@@ -350,6 +358,7 @@ impl FinalizedPublicBlock {
             reserve_rate_urta: self.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
+            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
             burn_recycled_urta: self.burn_recycled_urta,
@@ -526,7 +535,8 @@ pub fn verify_block_body_and_invariants_with_clock(
     }
     let expected_burned = block
         .gas_mint_burned_urta
-        .checked_add(block.insurance_overflow_burned_urta)
+        .checked_add(block.archive_overflow_burned_urta)
+        .and_then(|b| b.checked_add(block.insurance_overflow_burned_urta))
         .ok_or("block burn breakdown overflow")?;
     if block.burned_urta != expected_burned {
         return Err("block burn breakdown invariant violated".into());
@@ -543,6 +553,7 @@ pub fn verify_block_body_and_invariants_with_clock(
         .validator_pool_urta
         .checked_add(block.signer_pool_urta)
         .and_then(|x| x.checked_add(block.archive_pool_urta))
+        .and_then(|x| x.checked_add(block.archive_overflow_burned_urta))
         .and_then(|x| x.checked_add(block.treasury_pool_urta))
         .and_then(|x| x.checked_add(block.insurance_pool_urta))
         .and_then(|x| x.checked_add(block.insurance_overflow_burned_urta))
@@ -2029,6 +2040,7 @@ impl StoredCanonicalBlock {
             reserve_rate_urta: s.reserve_rate_urta,
             total_gas_supply: s.total_gas_supply,
             gas_mint_burned_urta: s.gas_mint_burned_urta,
+            archive_overflow_burned_urta: s.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: s.insurance_overflow_burned_urta,
             burned_urta: s.burned_urta,
             burn_recycled_urta: s.burn_recycled_urta,
@@ -2146,7 +2158,7 @@ pub(crate) fn replay_mismatch(
     a: &FinalizedPublicBlock,
     b: &FinalizedPublicBlock,
 ) -> Option<&'static str> {
-    let checks: [(&'static str, bool); 23] = [
+    let checks: [(&'static str, bool); 24] = [
         ("state_root", a.state_root == b.state_root),
         ("block_mmb_root", a.block_mmb_root == b.block_mmb_root),
         ("ct_mmb_root", a.ct_mmb_root == b.ct_mmb_root),
@@ -2173,6 +2185,10 @@ pub(crate) fn replay_mismatch(
         (
             "burn_recycled_urta",
             a.burn_recycled_urta == b.burn_recycled_urta,
+        ),
+        (
+            "archive_overflow_burned_urta",
+            a.archive_overflow_burned_urta == b.archive_overflow_burned_urta,
         ),
         (
             "insurance_overflow_burned_urta",

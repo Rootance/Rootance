@@ -758,7 +758,9 @@ impl GovernanceTallyState {
         ))
     }
     pub fn proxy_cap(&self) -> u64 {
-        ((self.quorum_denominator as u128 * 15) / 100) as u64
+        ((self.quorum_denominator as u128
+            * crate::chain_kernel::OPERATOR_REWARD_CAP_BPS as u128)
+            / 10_000) as u64
     }
 }
 impl ValidatorProposalSlot {

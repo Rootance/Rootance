@@ -410,6 +410,12 @@ impl Chain {
                             .window_gas_consumed
                             .checked_sub(refund)
                             .ok_or("refund exceeds window consumption")?;
+                        if matches!(call, QueuedThresholdSyscall::ThresholdX509Sign { .. }) {
+                            staged.gas_rate.window_x509_gas_consumed = staged
+                                .gas_rate
+                                .window_x509_gas_consumed
+                                .saturating_sub(refund);
+                        }
                     }
                     tx_dirty.accounts.insert(payer);
                 }
@@ -792,6 +798,10 @@ impl Chain {
             &mut staged.maps.accounts,
             &mut staged_ema,
             &mut staged.maps.rewards,
+            staged.records,
+            proposer_account,
+            staged.amounts.gas_consumed,
+            Some(&mut tx_dirty.accounts),
             effective_slot,
             emission_slots,
             staged.amounts.gas_mint_burned_urta,

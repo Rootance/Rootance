@@ -7,19 +7,19 @@ use crate::records::governance::decode;
 use crate::stake::DAY_MS;
 
 impl GovernanceContext<'_, '_> {
-    fn eligible(&self, id: &AccountId) -> bool {
+    fn eligible(&self, id: &AccountId, min_bond: u64) -> bool {
         self.registrations.get(id).is_some_and(|r| r.active)
             && self
                 .accounts
                 .get(id)
-                .is_some_and(|a| a.signer_bond() >= MIN_L2_SIGNER_BOND_URTA)
+                .is_some_and(|a| a.signer_bond() >= min_bond)
     }
-    fn seats(&self) -> Result<Vec<AccountId>, String> {
+    fn seats(&self, min_bond: u64) -> Result<Vec<AccountId>, String> {
         let seats: BTreeSet<_> = self
             .committees
             .values()
             .flat_map(|s| s.members.values().copied())
-            .filter(|id| self.eligible(id))
+            .filter(|id| self.eligible(id, min_bond))
             .collect();
         if !(1..=64).contains(&seats.len()) {
             return Err("empty or oversized eligible L2 chamber".into());
@@ -172,10 +172,14 @@ impl Execution<'_, '_> {
                 target_gas_per_window,
                 storage_bond_bytes_per_gas,
                 beacon_window_slots,
+                treasury_pool_bps,
+                min_l2_signer_bond_urta,
             } => {
                 if target_gas_per_window.is_none()
                     && storage_bond_bytes_per_gas.is_none()
                     && beacon_window_slots.is_none()
+                    && treasury_pool_bps.is_none()
+                    && min_l2_signer_bond_urta.is_none()
                 {
                     return Err("empty parameter change".into());
                 }
@@ -201,6 +205,21 @@ impl Execution<'_, '_> {
                     }
                     effects.protocol.window = Some(n);
                 }
+                if let Some(bps) = *treasury_pool_bps {
+                    if u64::from(bps) > crate::chain_kernel::TREASURY_POOL_MAX_BPS {
+                        return Err("treasury share exceeds TREASURY_POOL_MAX_BPS (1000)".into());
+                    }
+                    rt.treasury_pool_bps = Some(bps);
+                }
+                if let Some(min_bond) = *min_l2_signer_bond_urta {
+                    if !(crate::chain_kernel::MIN_L2_SIGNER_BOND_URTA
+                        ..=crate::chain_kernel::MAX_GOVERNED_L2_SIGNER_BOND_URTA)
+                        .contains(&min_bond)
+                    {
+                        return Err("invalid governed L2 minimum signer bond".into());
+                    }
+                    rt.min_l2_signer_bond_urta = min_bond;
+                }
             }
             DisburseSystemPool {
                 source_pool,
@@ -211,12 +230,16 @@ impl Execution<'_, '_> {
                 let source = match source_pool {
                     1 => AccountId::TREASURY_POOL,
                     2 => AccountId::INSURANCE_POOL,
+                    3 => AccountId::ARCHIVE_POOL,
                     _ => return Err("unauthorized system pool".into()),
                 };
                 if recipient.is_system_reserved()
                     || *amount_urta == 0
                     || **audit_or_claim_report_sha3 == [0; 32]
-                    || !ctx.accounts.contains_key(recipient)
+                    || ctx
+                        .accounts
+                        .get(recipient)
+                        .is_none_or(|a| a.is_unactivated_counterfactual())
                     || ctx
                         .accounts
                         .get(&source)
@@ -234,10 +257,11 @@ impl Execution<'_, '_> {
                 source_epoch,
             } => {
                 let state = ctx.committees.get(key_slot).ok_or("unknown committee")?;
+                let min_l2_bond = rt.min_l2_signer_bond_urta.max(MIN_L2_SIGNER_BOND_URTA);
                 if state.epoch != *source_epoch
                     || state.pending_reshare.is_some()
                     || !(DAY_MS..=14 * DAY_MS).contains(mandate_ttl_ms)
-                    || target_members.values().any(|id| !ctx.eligible(id))
+                    || target_members.values().any(|id| !ctx.eligible(id, min_l2_bond))
                 {
                     return Err("invalid committee mandate".into());
                 }
@@ -490,7 +514,11 @@ impl Execution<'_, '_> {
             },
             control: Some(ProposalControl {
                 seats: if class == ProtocolClass::Upgrade {
-                    ctx.seats()?
+                    let min_l2_bond = q
+                        .protocol
+                        .map_or(0, |rt| rt.min_l2_signer_bond_urta)
+                        .max(MIN_L2_SIGNER_BOND_URTA);
+                    ctx.seats(min_l2_bond)?
                 } else {
                     vec![]
                 },

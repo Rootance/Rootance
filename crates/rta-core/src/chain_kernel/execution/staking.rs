@@ -48,6 +48,37 @@ impl Chain {
                     return Err("invalid L2 unbond amount".into());
                 }
             }
+            SystemPrimitivePayload::SetValidatorCommission { commission_bps } => {
+                if *commission_bps > crate::stake::MAX_VALIDATOR_COMMISSION_BPS {
+                    return Err(format!(
+                        "COMMISSION_CAP_EXCEEDED: {} bps > max {} bps",
+                        commission_bps,
+                        crate::stake::MAX_VALIDATOR_COMMISSION_BPS
+                    ));
+                }
+                let acct = &staged.maps.accounts[&tx.sender];
+                let inbound = acct.inbound_delegated();
+                let cur = acct.validator_commission_bps();
+                if inbound > 0 && *commission_bps > cur {
+                    if *commission_bps - cur > crate::stake::MAX_DAILY_COMMISSION_HIKE_BPS {
+                        return Err(
+                            "COMMISSION_HIKE_STEP_EXCEEDED: max +100 bps (+1%) per day while holding delegations"
+                                .into(),
+                        );
+                    }
+                    let day_marker = stake_time.day()?.saturating_add(1);
+                    let last_day = acct
+                        .stake
+                        .as_ref()
+                        .map_or(0, |s| s.last_commission_hike_day);
+                    if last_day > 0 && day_marker <= last_day {
+                        return Err(
+                            "COMMISSION_HIKE_COOLDOWN: at most one upward commission hike per UTC day"
+                                .into(),
+                        );
+                    }
+                }
+            }
             SystemPrimitivePayload::RedelegateStake {
                 validator_account,
                 new_validator_account,
@@ -61,8 +92,30 @@ impl Chain {
                 {
                     return Err("invalid redelegation target".into());
                 }
-                if !staged.maps.accounts.contains_key(new_validator_account) {
+                let Some(target) = staged.maps.accounts.get(new_validator_account) else {
                     return Err("missing new validator".into());
+                };
+                if target.is_unactivated_counterfactual() {
+                    return Err("cannot delegate to an unactivated counterfactual account".into());
+                }
+                if target.validator_bond() == 0 {
+                    return Err(
+                        "VALIDATOR_SELF_BOND_REQUIRED: redelegation target must hold active L1 self-bond > 0"
+                            .into(),
+                    );
+                }
+                let max_deleg = target
+                    .validator_bond()
+                    .saturating_mul(MAX_VALIDATOR_DELEGATION_MULTIPLIER);
+                let next_inbound = target
+                    .inbound_delegated()
+                    .checked_add(*amount_urta)
+                    .ok_or("inbound delegation overflow")?;
+                if next_inbound > max_deleg {
+                    return Err(format!(
+                        "VALIDATOR_DELEGATION_CAP_EXCEEDED: inbound delegation {} > 20x validator self-bond cap {}",
+                        next_inbound, max_deleg
+                    ));
                 }
             }
             SystemPrimitivePayload::DelegateStake {
@@ -78,8 +131,30 @@ impl Chain {
                             .into(),
                     );
                 }
-                if !staged.maps.accounts.contains_key(validator_account) {
+                let Some(target) = staged.maps.accounts.get(validator_account) else {
                     return Err("validator_account must be a registered account".into());
+                };
+                if target.is_unactivated_counterfactual() {
+                    return Err("cannot delegate to an unactivated counterfactual account".into());
+                }
+                if target.validator_bond() == 0 {
+                    return Err(
+                        "VALIDATOR_SELF_BOND_REQUIRED: delegation target must hold active L1 self-bond > 0"
+                            .into(),
+                    );
+                }
+                let max_deleg = target
+                    .validator_bond()
+                    .saturating_mul(MAX_VALIDATOR_DELEGATION_MULTIPLIER);
+                let next_inbound = target
+                    .inbound_delegated()
+                    .checked_add(*amount_urta)
+                    .ok_or("inbound delegation overflow")?;
+                if next_inbound > max_deleg {
+                    return Err(format!(
+                        "VALIDATOR_DELEGATION_CAP_EXCEEDED: inbound delegation {} > 20x validator self-bond cap {}",
+                        next_inbound, max_deleg
+                    ));
                 }
             }
             SystemPrimitivePayload::UndelegateStake {

@@ -185,6 +185,7 @@ impl FinalityPacket {
             reserve_rate_urta: s.reserve_rate_urta,
             total_gas_supply: s.total_gas_supply,
             gas_mint_burned_urta: s.gas_mint_burned_urta,
+            archive_overflow_burned_urta: s.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: s.insurance_overflow_burned_urta,
             burned_urta: s.burned_urta,
             burn_recycled_urta: s.burn_recycled_urta,

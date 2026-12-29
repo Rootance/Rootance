@@ -343,6 +343,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             target_pairs,
             target_pair_versions,
             test_message_digest: Id::new([0x99; 32]),
+            phase_deadline_unix_ms: 0,
         });
     }
     let next_h = c.height + 1;

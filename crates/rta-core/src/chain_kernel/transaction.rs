@@ -169,6 +169,13 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 33)]
         amount: u64,
     },
+    /// Updates the validator's delegation commission rate (`0..=2_000 bps` = `0%..=20%`).
+    /// Snapshotted onto newly delegated `StakeLot`s (never retroactively taxes existing delegators;
+    /// upward hikes while `inbound_delegated_urta > 0` are capped at `+100 bps` once per UTC day).
+    SetValidatorCommission {
+        #[cbor(key = 155)]
+        commission_bps: u16,
+    },
     /// Delegates liquid `RTA` to an L1 PoS-BFT validator account.
     DelegateStake {
         #[cbor(key = 14)]
@@ -583,6 +590,23 @@ pub enum SystemPrimitivePayload {
         reg_items: Vec<AccountRegistrationItem>,
         #[cbor(key = 154)]
         reg_initial_pops: Vec<ByteBuf>,
+    },
+    /// Self-activates a counterfactually funded `AccountId` (created by `TransferRta >= 1.0 RTA`)
+    /// by proving `(act_cred.alg, act_cred.public_key_bytes, act_derivation_nonce)` derives
+    /// `tx.sender`, signing the outer `SignedPasskeyTx` with `act_cred`, and inline-burning
+    /// `RTA -> Gas` for the `1 Gas` activation fee plus optional `act_gas_amount` (`minted_gas`).
+    ActivateAccount {
+        #[cbor(key = 160)]
+        act_cred: PasskeyCredential,
+        #[cbor(key = 161)]
+        #[serde(with = "serde_u128_nonce")]
+        act_derivation_nonce: u128,
+        #[cbor(key = 162)]
+        act_pq_lock: bool,
+        #[cbor(key = 163)]
+        act_gas_amount: u64,
+        #[cbor(key = 164)]
+        act_max_burn_urta: u64,
     },
 }
 
@@ -1441,6 +1465,29 @@ fn signed_payload_digest(
         }
         SystemPrimitivePayload::BatchRegisterAccounts { reg_items, .. } => {
             hash_batch_registrations(&mut h, reg_items);
+        }
+        SystemPrimitivePayload::SetValidatorCommission { commission_bps } => {
+            sha3::Digest::update(&mut h, [0x36]);
+            sha3::Digest::update(&mut h, commission_bps.to_be_bytes());
+        }
+        SystemPrimitivePayload::ActivateAccount {
+            act_cred,
+            act_derivation_nonce,
+            act_pq_lock,
+            act_gas_amount,
+            act_max_burn_urta,
+        } => {
+            sha3::Digest::update(&mut h, [0x37]);
+            hash_str(&mut h, &act_cred.cred_id);
+            sha3::Digest::update(&mut h, (act_cred.alg as i32).to_be_bytes());
+            hash_bytes(&mut h, &act_cred.public_key_bytes);
+            sha3::Digest::update(&mut h, act_derivation_nonce.to_be_bytes());
+            sha3::Digest::update(&mut h, [u8::from(*act_pq_lock)]);
+            sha3::Digest::update(&mut h, act_gas_amount.to_be_bytes());
+            sha3::Digest::update(&mut h, act_max_burn_urta.to_be_bytes());
+            if let Some(rp) = act_cred.webauthn_rp_id_sha256 {
+                sha3::Digest::update(&mut h, *rp);
+            }
         }
     }
     sha3::Digest::finalize(h).into()
@@ -2436,7 +2483,10 @@ impl ChainAuthSnapshot {
                 pq_lock,
                 ..
             } => {
-                if self.get_account_arc(new_account_id).is_some() {
+                if self
+                    .get_account_arc(new_account_id)
+                    .is_some_and(|a| !a.is_unactivated_counterfactual())
+                {
                     return Err("ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered".into());
                 }
                 validate_passkey_credential(initial_cred)?;
@@ -2474,7 +2524,10 @@ impl ChainAuthSnapshot {
                     if item.new_account_id == tx.sender || !seen_new.insert(item.new_account_id) {
                         return Err("INVALID_BATCH_REGISTER_ACCOUNTS: duplicate or self new_account_id".into());
                     }
-                    if self.get_account_arc(&item.new_account_id).is_some() {
+                    if self
+                        .get_account_arc(&item.new_account_id)
+                        .is_some_and(|a| !a.is_unactivated_counterfactual())
+                    {
                         return Err("ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered".into());
                     }
                     validate_passkey_credential(&item.initial_cred)?;
@@ -2774,10 +2827,18 @@ impl ChainAuthSnapshot {
         let q4 = self
             .records
             .and_then(|q| q.q4_at(self.height.saturating_add(1)));
+        let cred_for_digest = match &tx.payload {
+            SystemPrimitivePayload::ActivateAccount { act_cred, .. }
+                if acct.is_unactivated_counterfactual() =>
+            {
+                act_cred
+            }
+            _ => &acct.credentials[&tx.cred_id],
+        };
         Ok(PreverifiedTxAuth {
             tx_digest,
             signature_digest: tx_signature_digest(tx),
-            credential_digest: credential_digest(&acct.credentials[&tx.cred_id]),
+            credential_digest: credential_digest(cred_for_digest),
             key_epoch: acct.key_epoch,
             alg,
             q4,
@@ -2834,11 +2895,54 @@ impl Chain {
                     .into(),
             );
         }
-        let cred = acct
-            .credentials
-            .get(&tx.cred_id)
-            .ok_or_else(|| format!("credential '{}' not bound to account", tx.cred_id))?;
-        if acct.pq_lock && cred.alg == CosePasskeyAlg::Es256Classical {
+        let (cred, effective_pq_lock) = if acct.is_unactivated_counterfactual() {
+            let SystemPrimitivePayload::ActivateAccount {
+                act_cred,
+                act_derivation_nonce,
+                act_pq_lock,
+                ..
+            } = &tx.payload
+            else {
+                return Err(
+                    "UNACTIVATED_COUNTERFACTUAL_ACCOUNT: account must execute ActivateAccount first"
+                        .into(),
+                );
+            };
+            if tx.nonce != 1 {
+                return Err(format!(
+                    "UNACTIVATED_COUNTERFACTUAL_ACCOUNT: ActivateAccount requires nonce == 1, got {}",
+                    tx.nonce
+                ));
+            }
+            if tx.cred_id != act_cred.cred_id {
+                return Err("ACTIVATE_ACCOUNT_CRED_MISMATCH: tx.cred_id != act_cred.cred_id".into());
+            }
+            validate_passkey_credential(act_cred)?;
+            verify_user_account_derivation(
+                tx.sender,
+                act_cred.alg,
+                &act_cred.public_key_bytes,
+                *act_derivation_nonce,
+            )
+            .map_err(|e| e.to_string())?;
+            if *act_pq_lock && !act_cred.alg.is_pq() {
+                return Err(
+                    "cannot enable pq_lock on ActivateAccount without COSE -49 ML-DSA-65 credential"
+                        .into(),
+                );
+            }
+            (act_cred, *act_pq_lock)
+        } else {
+            if matches!(tx.payload, SystemPrimitivePayload::ActivateAccount { .. }) {
+                return Err("ACCOUNT_ALREADY_ACTIVATED: sender already holds Passkey credentials".into());
+            }
+            let c = acct
+                .credentials
+                .get(&tx.cred_id)
+                .ok_or_else(|| format!("credential '{}' not bound to account", tx.cred_id))?;
+            (c, acct.pq_lock)
+        };
+        if effective_pq_lock && cred.alg == CosePasskeyAlg::Es256Classical {
             return Err(
                 "QUANTUM_RATCHET_REJECTED: pq_lock is active; classical COSE -7 key is permanently barred from all transactions"
                     .into(),
@@ -2949,6 +3053,41 @@ impl Chain {
             }
         }
         if witness_free_replay {
+            if acct.is_unactivated_counterfactual() {
+                let SystemPrimitivePayload::ActivateAccount {
+                    act_cred,
+                    act_derivation_nonce,
+                    act_pq_lock,
+                    ..
+                } = &tx.payload
+                else {
+                    return Err(
+                        "UNACTIVATED_COUNTERFACTUAL_ACCOUNT: account must execute ActivateAccount first"
+                            .into(),
+                    );
+                };
+                if tx.cred_id != act_cred.cred_id {
+                    return Err("ACTIVATE_ACCOUNT_CRED_MISMATCH: tx.cred_id != act_cred.cred_id".into());
+                }
+                validate_passkey_credential(act_cred)?;
+                verify_user_account_derivation(
+                    tx.sender,
+                    act_cred.alg,
+                    &act_cred.public_key_bytes,
+                    *act_derivation_nonce,
+                )
+                .map_err(|e| e.to_string())?;
+                if *act_pq_lock && !act_cred.alg.is_pq() {
+                    return Err(
+                        "cannot enable pq_lock on ActivateAccount without COSE -49 ML-DSA-65 credential"
+                            .into(),
+                    );
+                }
+                return Ok(act_cred.alg);
+            }
+            if matches!(tx.payload, SystemPrimitivePayload::ActivateAccount { .. }) {
+                return Err("ACCOUNT_ALREADY_ACTIVATED: sender already holds Passkey credentials".into());
+            }
             let cred = acct
                 .credentials
                 .get(&tx.cred_id)
@@ -2996,11 +3135,19 @@ impl Chain {
                     tx_hints
                         .and_then(|h| h.get(idx).and_then(Option::as_ref))
                         .filter(|pv| {
+                            let cred_opt = match &tx.payload {
+                                SystemPrimitivePayload::ActivateAccount { act_cred, .. }
+                                    if acct.is_unactivated_counterfactual() =>
+                                {
+                                    Some(act_cred)
+                                }
+                                _ => acct.credentials.get(&tx.cred_id),
+                            };
                             pv.q4 == q4
                                 && pv.key_epoch == acct.key_epoch
                                 && pv.tx_digest == tx_digest
                                 && pv.signature_digest == tx_signature_digest(tx)
-                                && acct.credentials.get(&tx.cred_id).is_some_and(|cred| {
+                                && cred_opt.is_some_and(|cred| {
                                     pv.credential_digest == credential_digest(cred)
                                 })
                         })

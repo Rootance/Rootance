@@ -838,6 +838,9 @@ struct PersistedWalBlockCbor {
     #[cbor(key = 39)]
     #[serde(default)]
     next_bundle_id: u64,
+    #[cbor(key = 40)]
+    #[serde(default)]
+    archive_overflow_burned_urta: u64,
 }
 
 impl PersistedWalBlockCbor {
@@ -865,6 +868,7 @@ impl PersistedWalBlockCbor {
             reserve_rate_urta: b.reserve_rate_urta,
             total_gas_supply: b.total_gas_supply,
             gas_mint_burned_urta: b.gas_mint_burned_urta,
+            archive_overflow_burned_urta: b.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: b.insurance_overflow_burned_urta,
             burned_urta: b.burned_urta,
             burn_recycled_urta: b.burn_recycled_urta,
@@ -914,6 +918,7 @@ impl PersistedWalBlockCbor {
             reserve_rate_urta: self.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
+            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
             burn_recycled_urta: self.burn_recycled_urta,

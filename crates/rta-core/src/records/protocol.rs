@@ -74,6 +74,12 @@ pub struct ProtocolRuntime {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_federated_origins: Option<PortalFederatedOrigins>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub treasury_pool_bps: Option<u16>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub min_l2_signer_bond_urta: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ProtocolUpgradeSpec {
@@ -124,6 +130,12 @@ pub enum SystemGovAction {
         storage_bond_bytes_per_gas: Option<u16>,
         #[cbor(key = 3)]
         beacon_window_slots: Option<u64>,
+        #[cbor(key = 28)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        treasury_pool_bps: Option<u16>,
+        #[cbor(key = 29)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_l2_signer_bond_urta: Option<u64>,
     },
     DisburseSystemPool {
         #[cbor(key = 4)]
@@ -303,6 +315,12 @@ impl RecordsEconomics {
                     || (height < g.activation_height && p != ProtocolRuntime::default())
                     || (p.storage_bytes_per_gas != 0
                         && !(32..=1024).contains(&p.storage_bytes_per_gas))
+                    || p.treasury_pool_bps
+                        .is_some_and(|b| u64::from(b) > crate::chain_kernel::TREASURY_POOL_MAX_BPS)
+                    || (p.min_l2_signer_bond_urta != 0
+                        && !(crate::chain_kernel::MIN_L2_SIGNER_BOND_URTA
+                            ..=crate::chain_kernel::MAX_GOVERNED_L2_SIGNER_BOND_URTA)
+                            .contains(&p.min_l2_signer_bond_urta))
                 {
                     return Err("invalid G2 schedule".into());
                 }

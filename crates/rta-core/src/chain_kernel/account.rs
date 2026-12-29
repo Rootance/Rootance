@@ -282,12 +282,36 @@ impl AccountState {
         self.set_randao(nonce, commit);
     }
 
+    /// Returns `true` iff this entry is a pre-funded counterfactual account (`>= 1.0 RTA` liquid
+    /// deposit awaiting the owner's self-signed `ActivateAccount` transaction, holding zero
+    /// credentials, zero gas, zero stake/vesting/recovery/consensus extensions, and `key_epoch == 0`).
+    pub fn is_unactivated_counterfactual(&self) -> bool {
+        !self.account_id.is_system_reserved()
+            && self.credentials.is_empty()
+            && self.key_epoch == 0
+            && self.tx_nonce == 0
+            && !self.pq_lock
+            && self.inline_pq_auth_anchor.is_none()
+            && self.minted_gas == 0
+            && self.received_gas == 0
+            && self.locked_storage_gas == 0
+            && self.locked_governance_gas == 0
+            && self.stake.is_none()
+            && self.vesting.is_none()
+            && self.recovery.is_none()
+            && self.validator_consensus.is_none()
+            && self.liquid_urta >= MIN_COUNTERFACTUAL_DEPOSIT_URTA
+    }
+
     /// Validate a non-system account against the same checkpoint in both restore modes.
     pub fn validate_restored_credentials(
         &self,
         now: u64,
         q4: Option<crate::records::Q4Schedule>,
     ) -> Result<(), String> {
+        if self.is_unactivated_counterfactual() {
+            return Ok(());
+        }
         self.validate_recovery(now, q4)?;
         if self
             .validator_consensus

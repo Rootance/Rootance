@@ -173,6 +173,7 @@ struct Execution<'a, 'b> {
     sender: AccountId,
     alg: CosePasskeyAlg,
     q1: bool,
+    storage_rate: u16,
     request: &'a RecordRequest,
     rows: &'a Rows<'a, 'b>,
     deps: Vec<ReadSlot<'a>>,
@@ -268,6 +269,7 @@ impl RecordRequest {
             sender,
             alg,
             q1,
+            storage_rate: next.storage_rate(),
             request: self,
             rows,
             deps,
@@ -670,6 +672,15 @@ impl Execution<'_, '_> {
                 if !governed && !self.authorized(s, GuardRole::Write, current, Some(v))? {
                     return Err("record write denied".into());
                 }
+                let live_storage_rate =
+                    if (s.ns_owner.is_gov() && s.collection_slug != BULLETINS)
+                        || s.ns_owner.is_ra()
+                        || s.ns_owner.is_portal()
+                    {
+                        s.storage_bytes_per_gas
+                    } else {
+                        self.storage_rate
+                    };
                 let row = AppStagedValueWire {
                     ns_owner: s.ns_owner.clone(),
                     collection_slug: s.collection_slug.clone(),
@@ -678,7 +689,7 @@ impl Execution<'_, '_> {
                     instance_id: s.instance_id,
                     cache: AppWireCache::default(),
                     candidate: StagedRecordCandidate {
-                        storage_bytes_per_gas: s.storage_bytes_per_gas,
+                        storage_bytes_per_gas: live_storage_rate,
                         candidate_id: (pos.height << 16) | u64::from(pos.ordinal),
                         base_seq_no: seq,
                         next_schema_id: v.schema_id,

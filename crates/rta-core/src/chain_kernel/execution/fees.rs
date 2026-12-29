@@ -38,11 +38,13 @@ impl FeePlan {
             | SystemPrimitivePayload::SetGuardianRecovery { .. }
             | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
             | SystemPrimitivePayload::RegisterAccount { .. }
+            | SystemPrimitivePayload::ActivateAccount { .. }
             | SystemPrimitivePayload::TransferRta { .. }
             | SystemPrimitivePayload::BondL2SignerStake { .. }
             | SystemPrimitivePayload::InitiateL2Unbond { .. }
             | SystemPrimitivePayload::RedelegateStake { .. }
             | SystemPrimitivePayload::BondStake { .. }
+            | SystemPrimitivePayload::SetValidatorCommission { .. }
             | SystemPrimitivePayload::BurnRtaForGas { .. }
             | SystemPrimitivePayload::TransferGas { .. }
             | SystemPrimitivePayload::SetReserveGasRateVote { .. }
@@ -125,7 +127,10 @@ impl FeePlan {
                 {
                     return Err("organization issuance requires Q3 signed Simplex genesis".into());
                 }
-                crate::records::certificate_gas(days)?
+                let base_gas = crate::records::certificate_gas(days)?;
+                staged
+                    .gas_rate
+                    .quote_x509_gas(base_gas, staged.gas_rate.target_gas_per_window)?
             }
         };
         Ok(gas_cost)
@@ -148,12 +153,20 @@ impl FeePlan {
         // Pure BME one-hop `Gas` debit (`received_gas` is always spent before `minted_gas`;
         // `BurnRtaForGas` auto-mints its 1 Gas tx fee inline if `sender.total_gas() == 0`
         // so funded `RTA` accounts can never soft-lock).
-        if let SystemPrimitivePayload::BurnRtaForGas {
-            recipient,
-            gas_amount,
-            max_burn_urta,
-        } = &tx.payload
-        {
+        let bme_mint_opt = match &tx.payload {
+            SystemPrimitivePayload::BurnRtaForGas {
+                recipient,
+                gas_amount,
+                max_burn_urta,
+            } => Some((*recipient, *gas_amount, *max_burn_urta)),
+            SystemPrimitivePayload::ActivateAccount {
+                act_gas_amount,
+                act_max_burn_urta,
+                ..
+            } => Some((tx.sender, *act_gas_amount, *act_max_burn_urta)),
+            _ => None,
+        };
+        if let Some((recipient, gas_amount, max_burn_urta)) = bme_mint_opt {
             let sender_total_gas = staged.maps.accounts[&tx.sender].total_gas();
             let sender_liquid = staged.maps.accounts[&tx.sender].liquid_urta;
             let fee_auto_mint = if sender_total_gas >= gas_cost {
@@ -178,7 +191,7 @@ impl FeePlan {
                 ));
             }
             let burn_urta = staged.gas_rate.quote_burn_urta(total_minted)?;
-            if burn_urta > *max_burn_urta {
+            if burn_urta > max_burn_urta {
                 return Err(format!(
                     "GAS_SLIPPAGE_EXCEEDED: required {} uRTA > max_burn_urta {} uRTA (rate {} uRTA/Gas)",
                     burn_urta, max_burn_urta, active_rate
@@ -219,10 +232,10 @@ impl FeePlan {
                 sender_acct.consume_gas(gas_cost)?;
             }
             sender_acct.tx_nonce += 1;
-            let recip_acct = staged.maps.accounts.get_mut(recipient).unwrap();
+            let recip_acct = staged.maps.accounts.get_mut(&recipient).unwrap();
             let new_recip_minted = recip_acct
                 .minted_gas
-                .checked_add(*gas_amount)
+                .checked_add(gas_amount)
                 .ok_or("recipient minted_gas overflow")?;
             new_recip_minted
                 .checked_add(recip_acct.received_gas)
@@ -285,6 +298,13 @@ impl FeePlan {
                 .window_gas_consumed
                 .checked_add(gas_cost)
                 .ok_or("window gas consumed overflow")?;
+            if matches!(tx.payload, SystemPrimitivePayload::RequestThresholdX509Cert { .. }) {
+                staged.gas_rate.window_x509_gas_consumed = staged
+                    .gas_rate
+                    .window_x509_gas_consumed
+                    .checked_add(gas_cost)
+                    .ok_or("window X.509 gas consumed overflow")?;
+            }
             staged.total_gas_supply = staged
                 .total_gas_supply
                 .checked_sub(gas_cost)

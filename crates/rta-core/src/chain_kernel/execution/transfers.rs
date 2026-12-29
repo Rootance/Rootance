@@ -23,7 +23,12 @@ impl Chain {
                             .into(),
                     );
                 }
-                if !staged.maps.accounts.contains_key(recipient) {
+                if staged
+                    .maps
+                    .accounts
+                    .get(recipient)
+                    .is_none_or(|a| a.is_unactivated_counterfactual())
+                {
                     return Err(
                         "recipient account must be registered with a Passkey credential first"
                             .into(),
@@ -43,7 +48,12 @@ impl Chain {
                             .into(),
                     );
                 }
-                if !staged.maps.accounts.contains_key(to) {
+                if staged
+                    .maps
+                    .accounts
+                    .get(to)
+                    .is_none_or(|a| a.is_unactivated_counterfactual())
+                {
                     return Err(
                         "recipient account must be registered with a Passkey credential first"
                             .into(),
@@ -68,18 +78,20 @@ impl Chain {
                     );
                 }
             }
-            SystemPrimitivePayload::TransferRta { to, .. } => {
+            SystemPrimitivePayload::TransferRta { to, amount_urta } => {
                 if to.is_system_reserved() {
                     return Err(
                         "ACCOUNT_ID_SYSTEM_RESERVED: cannot transfer RTA to ZERO or a system reserved account"
                             .into(),
                     );
                 }
-                if !staged.maps.accounts.contains_key(to) {
-                    return Err(
-                        "recipient account must be registered with a Passkey credential first"
-                            .into(),
-                    );
+                if !staged.maps.accounts.contains_key(to)
+                    && *amount_urta < MIN_COUNTERFACTUAL_DEPOSIT_URTA
+                {
+                    return Err(format!(
+                        "COUNTERFACTUAL_DEPOSIT_TOO_SMALL: minimum {} uRTA (1.0 RTA) required to fund an unactivated counterfactual AccountId",
+                        MIN_COUNTERFACTUAL_DEPOSIT_URTA
+                    ));
                 }
             }
             _ => return Err("invalid transfers action".into()),
@@ -107,11 +119,34 @@ impl Chain {
                     .get_mut(&tx.sender)
                     .unwrap()
                     .debit_unlocked_liquid(amount_urta, timestamp_unix_ms)?;
-                let dst = staged.maps.accounts.get_mut(&to).unwrap();
-                dst.liquid_urta = dst
-                    .liquid_urta
-                    .checked_add(amount_urta)
-                    .ok_or("recipient balance overflow")?;
+                if let Some(dst) = staged.maps.accounts.get_mut(&to) {
+                    dst.liquid_urta = dst
+                        .liquid_urta
+                        .checked_add(amount_urta)
+                        .ok_or("recipient balance overflow")?;
+                } else {
+                    tx_dirty.newly_created_accounts.insert(to);
+                    staged.maps.accounts.insert(
+                        to,
+                        PasskeyAccountState {
+                            account_id: to,
+                            credentials: BTreeMap::new(),
+                            pq_lock: false,
+                            key_epoch: 0,
+                            tx_nonce: 0,
+                            inline_pq_auth_anchor: None,
+                            liquid_urta: amount_urta,
+                            minted_gas: 0,
+                            received_gas: 0,
+                            locked_storage_gas: 0,
+                            locked_governance_gas: 0,
+                            stake: None,
+                            vesting: None,
+                            recovery: None,
+                            validator_consensus: None,
+                        },
+                    );
+                }
             }
             SystemPrimitivePayload::BurnRtaForGas { recipient, .. } => {
                 // Already applied atomically in the pure-BME Gas accounting phase above.

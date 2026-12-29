@@ -616,9 +616,12 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
         11_250
     );
     let mut gr_ep = chain.gas_rate.clone();
-    gr_ep.advance_to_height_with_reserve(EPOCH_BLOCKS, 0, Some(20_000));
+    gr_ep.advance_to_height_with_reserve(RESERVE_RATE_STEP_BLOCKS, 0, Some(20_000));
     assert_eq!(gr_ep.reserve_rate_urta, 11_250);
     assert_eq!(gr_ep.mint_rate_urta, 11_250);
+    gr_ep.advance_to_height_with_reserve(EPOCH_BLOCKS, 0, Some(20_000));
+    assert_eq!(gr_ep.reserve_rate_urta, 20_000);
+    assert_eq!(gr_ep.mint_rate_urta, 20_000);
 
     // 3. 30-day EMA burn recycling (α = 25%)
     let mut ema = EmissionEmaState::genesis(0);
@@ -784,4 +787,577 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
     assert_eq!(blk_cap.burned_urta, blk_cap.insurance_overflow_burned_urta);
     assert_eq!(chain.emission_ema.epoch_burned_urta, ema_burn_before);
     verify_finalized_block(&blk_cap, Some(&blk_l2), &chain.fast_consensus.pk).unwrap();
+}
+
+#[test]
+fn test_p0_p2_tokenomics_upgrades_end_to_end() {
+    use crate::chain_kernel::{ChainLedgerSnapshot, GAS_COST_BEACON_SEED};
+    use crate::committee::{CommitteeEpochPhase, L2SignerRegistration, ReshareSession, ThresholdKeySlot};
+    use crate::rewards::validator_weight;
+    use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+    use crate::stake::{
+        L2_MAX_CONSECUTIVE_MISSED_DUTIES, L2_WORKLOAD_UNITS_ICA, L2_WORKLOAD_UNITS_ROOT,
+        L2_WORKLOAD_UNITS_TKD, MAX_DAILY_COMMISSION_HIKE_BPS, MAX_VALIDATOR_COMMISSION_BPS,
+    };
+
+    assert_eq!(ARCHIVE_POOL_CAP_BPS, 200);
+    let mut rng = ChaCha20Rng::seed_from_u64(2026_1229);
+    let (mut chain, _) = boot_headless_test_chain();
+
+    let open_user = |chain: &mut Chain, rng: &mut ChaCha20Rng, cid: &str, liquid: u64, gas: u64| {
+        let (pk, sk) = keygen_ml_dsa_65(rng);
+        let pk_b = pk.into_bytes();
+        let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
+        chain
+            .register_derived_account(
+                id,
+                PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: cid.into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: pk_b.to_vec().into(),
+                },
+                0,
+                true,
+                0,
+                liquid,
+            )
+            .unwrap();
+        if gas > 0 {
+            chain.accounts.get_mut(&id).unwrap().minted_gas = gas;
+            chain.total_gas_supply += gas;
+        }
+        (id, sk)
+    };
+
+    let (val1, val1_sk) = open_user(&mut chain, &mut rng, "val1", 50 * MICRO_RTA, 50);
+    let (del1, del1_sk) = open_user(&mut chain, &mut rng, "del1", 400 * MICRO_RTA, 50);
+
+    // 1. 0-self-bond delegation rejected; 20x leverage cap; snapshotted StakeLot commissions & +100 bps/day hike cap.
+    let bad_del_zero = sign_passkey_tx(
+        del1,
+        "del1",
+        1,
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: val1,
+            amount_urta: 10 * MICRO_RTA,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![bad_del_zero])
+        .unwrap_err()
+        .contains("VALIDATOR_SELF_BOND_REQUIRED"));
+
+    let tx_val_bond = sign_passkey_tx(
+        val1,
+        "val1",
+        1,
+        SystemPrimitivePayload::BondStake {
+            amount_urta: 10 * MICRO_RTA,
+        },
+        Some(&val1_sk),
+        None,
+    );
+    let tx_bad_comm = sign_passkey_tx(
+        val1,
+        "val1",
+        2,
+        SystemPrimitivePayload::SetValidatorCommission {
+            commission_bps: MAX_VALIDATOR_COMMISSION_BPS + 1,
+        },
+        Some(&val1_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_val_bond.clone(), tx_bad_comm])
+        .is_err());
+
+    let tx_set_comm_10 = sign_passkey_tx(
+        val1,
+        "val1",
+        2,
+        SystemPrimitivePayload::SetValidatorCommission {
+            commission_bps: 1_000, // 10% allowed immediately when inbound_delegated == 0
+        },
+        Some(&val1_sk),
+        None,
+    );
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_val_bond, tx_set_comm_10])
+        .unwrap();
+
+    // 20x leverage cap: 10 RTA self-bond caps inbound delegation at 200 RTA.
+    let tx_over_cap = sign_passkey_tx(
+        del1,
+        "del1",
+        1,
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: val1,
+            amount_urta: (10 * MAX_VALIDATOR_DELEGATION_MULTIPLIER + 1) * MICRO_RTA,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_over_cap])
+        .unwrap_err()
+        .contains("VALIDATOR_DELEGATION_CAP_EXCEEDED"));
+
+    let tx_del_100 = sign_passkey_tx(
+        del1,
+        "del1",
+        1,
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: val1,
+            amount_urta: 100 * MICRO_RTA,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_del_100])
+        .unwrap();
+    // Validator weight = 10 self + 10% of 100 = 20 RTA; Delegator weight = 90 RTA; sum = 110 RTA!
+    assert_eq!(validator_weight(&chain.accounts[&val1]), 20 * MICRO_RTA);
+    assert_eq!(validator_weight(&chain.accounts[&del1]), 90 * MICRO_RTA);
+    assert_eq!(
+        chain.staking_rewards.header.validator.weight,
+        110 * MICRO_RTA
+    );
+
+    // Hike > +100 bps rejected while holding delegations; +100 bps accepted once per UTC day,
+    // AND existing StakeLot stays locked at 1,000 bps (zero retroactive rug-pull!).
+    let tx_hike_too_fast = sign_passkey_tx(
+        val1,
+        "val1",
+        3,
+        SystemPrimitivePayload::SetValidatorCommission {
+            commission_bps: 1_000 + MAX_DAILY_COMMISSION_HIKE_BPS + 1,
+        },
+        Some(&val1_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_hike_too_fast])
+        .is_err());
+
+    let tx_hike_ok = sign_passkey_tx(
+        val1,
+        "val1",
+        3,
+        SystemPrimitivePayload::SetValidatorCommission {
+            commission_bps: 1_100,
+        },
+        Some(&val1_sk),
+        None,
+    );
+    let tx_del_new_20 = sign_passkey_tx(
+        del1,
+        "del1",
+        2,
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: val1,
+            amount_urta: 20 * MICRO_RTA,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_hike_ok, tx_del_new_20])
+        .unwrap();
+    // Second hike on same UTC day rejected.
+    let tx_hike_same_day = sign_passkey_tx(
+        val1,
+        "val1",
+        4,
+        SystemPrimitivePayload::SetValidatorCommission {
+            commission_bps: 1_150,
+        },
+        Some(&val1_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_hike_same_day])
+        .is_err());
+
+    // Old 100 RTA lot stays at 10% (10 RTA comm), new 20 RTA lot is at 11% (2.2 RTA comm) => val1 = 22.2 RTA, del1 = 107.8 RTA!
+    assert_eq!(validator_weight(&chain.accounts[&val1]), 22_200_000);
+    assert_eq!(validator_weight(&chain.accounts[&del1]), 107_800_000);
+    assert_eq!(
+        validator_weight(&chain.accounts[&val1]) + validator_weight(&chain.accounts[&del1]),
+        chain.staking_rewards.header.validator.weight
+    );
+
+    // Partial undelegation across lots preserves exact 0-ULP weight conservation.
+    let tx_partial_undel = sign_passkey_tx(
+        del1,
+        "del1",
+        3,
+        SystemPrimitivePayload::UndelegateStake {
+            validator_account: val1,
+            amount_urta: 15_555_555,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_partial_undel])
+        .unwrap();
+    assert_eq!(
+        validator_weight(&chain.accounts[&val1]) + validator_weight(&chain.accounts[&del1]),
+        chain.staking_rewards.header.validator.weight
+    );
+    assert_reward_pools_solvent(&chain);
+
+    // 2. Proposer 10% inclusion bonus: 0 bonus on empty block, scaled bonus on non-empty tx block.
+    let val1_liq_before_empty = chain.accounts[&val1].liquid_urta;
+    let blk_empty = chain.produce_and_finalize_block(val1, vec![]).unwrap();
+    assert_eq!(chain.accounts[&val1].liquid_urta, val1_liq_before_empty);
+    assert_eq!(blk_empty.gas_consumed, 0);
+
+    let val1_liq_before_tx = chain.accounts[&val1].liquid_urta;
+    let pool_before_tx = chain.accounts[&chain.validator_pool_account].liquid_urta;
+    let tx_1gas = sign_passkey_tx(
+        del1,
+        "del1",
+        4,
+        SystemPrimitivePayload::TransferRta {
+            to: val1,
+            amount_urta: 100,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    let blk_with_tx = chain
+        .produce_and_finalize_block(val1, vec![tx_1gas])
+        .unwrap();
+    let expected_bonus = ((blk_with_tx.validator_pool_urta as u128)
+        * (PROPOSER_INCLUSION_SHARE_BPS as u128)
+        * (blk_with_tx.gas_consumed as u128)
+        / (10_000u128 * (PROPOSER_INCLUSION_TARGET_GAS as u128))) as u64;
+    assert!(expected_bonus > 0);
+    assert_eq!(
+        chain.accounts[&val1].liquid_urta,
+        val1_liq_before_tx + 100 + expected_bonus
+    );
+    assert_eq!(
+        chain.accounts[&chain.validator_pool_account].liquid_urta - pool_before_tx,
+        blk_with_tx.validator_pool_urta - expected_bonus
+    );
+    assert_reward_pools_solvent(&chain);
+
+    // 3. ARCHIVE_POOL 2% supply cap auto-burn (excluded from EMA burn recycling).
+    let archive_fill = 500 * MICRO_RTA; // well above 2% of current ~3,200 RTA supply
+    chain
+        .accounts
+        .get_mut(&chain.archive_pool_account)
+        .unwrap()
+        .liquid_urta += archive_fill;
+    chain.total_liquid_and_locked_supply_urta += archive_fill;
+    let ema_before = chain.emission_ema.epoch_burned_urta;
+    let blk_arch = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    assert_eq!(blk_arch.archive_pool_urta, 0);
+    assert_eq!(
+        blk_arch.archive_overflow_burned_urta,
+        INITIAL_BLOCK_REWARD_URTA * 15 / 100
+    );
+    assert_eq!(chain.emission_ema.epoch_burned_urta, ema_before);
+    verify_finalized_block(&blk_arch, Some(&blk_with_tx), &chain.fast_consensus.pk).unwrap();
+
+    // 4. Per-bucket X.509 congestion surge pricing (isolated from PQ-TKD shard expansion).
+    let mut gr = GasRateState::genesis(0);
+    let target = gr.target_gas_per_window;
+    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 80);
+    gr.window_x509_gas_consumed = target * 2;
+    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 160);
+    gr.window_x509_gas_consumed = target * 10;
+    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 320); // capped at 4x
+    gr.advance_to_slot_at_height_with_reserve_for_shards(
+        GAS_RATE_WINDOW_BLOCKS,
+        GAS_RATE_WINDOW_BLOCKS,
+        0,
+        None,
+        8,
+    );
+    assert_eq!(gr.window_x509_gas_consumed, 0);
+
+    // 5. Counterfactual TransferRta (>= 1.0 RTA) + self-signed ActivateAccount + full block replay.
+    let (cf_pk, cf_sk) = keygen_ml_dsa_65(&mut rng);
+    let cf_pk_b = cf_pk.into_bytes();
+    let cf_nonce = 77u128;
+    let cf_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &cf_pk_b, cf_nonce);
+    let cf_cred = PasskeyCredential {
+        webauthn_rp_id_sha256: None,
+        cred_id: "cf-pq".into(),
+        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+        public_key_bytes: cf_pk_b.to_vec().into(),
+    };
+
+    // Dust < 1.0 RTA rejected.
+    let tx_cf_dust = sign_passkey_tx(
+        del1,
+        "del1",
+        5,
+        SystemPrimitivePayload::TransferRta {
+            to: cf_id,
+            amount_urta: MIN_COUNTERFACTUAL_DEPOSIT_URTA - 1,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_cf_dust])
+        .unwrap_err()
+        .contains("COUNTERFACTUAL_DEPOSIT_TOO_SMALL"));
+
+    let snap_before_cf = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+    let tx_cf_fund = sign_passkey_tx(
+        del1,
+        "del1",
+        5,
+        SystemPrimitivePayload::TransferRta {
+            to: cf_id,
+            amount_urta: 5 * MICRO_RTA,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    let blk_cf_fund = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_cf_fund])
+        .unwrap();
+    assert!(chain.accounts[&cf_id].is_unactivated_counterfactual());
+    assert_eq!(chain.accounts[&cf_id].liquid_urta, 5 * MICRO_RTA);
+
+    // Unactivated counterfactual account cannot send normal transactions or receive Gas before activation.
+    let tx_cf_premature = sign_passkey_tx(
+        cf_id,
+        "cf-pq",
+        1,
+        SystemPrimitivePayload::TransferRta {
+            to: del1,
+            amount_urta: MICRO_RTA,
+        },
+        Some(&cf_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_cf_premature])
+        .unwrap_err()
+        .contains("UNACTIVATED_COUNTERFACTUAL_ACCOUNT"));
+
+    let rate = chain.gas_rate.mint_rate_urta;
+    let tx_cf_activate = sign_passkey_tx(
+        cf_id,
+        "cf-pq",
+        1,
+        SystemPrimitivePayload::ActivateAccount {
+            act_cred: cf_cred,
+            act_derivation_nonce: cf_nonce,
+            act_pq_lock: true,
+            act_gas_amount: 25,
+            act_max_burn_urta: MICRO_RTA,
+        },
+        Some(&cf_sk),
+        None,
+    );
+    let blk_cf_act = chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_cf_activate])
+        .unwrap();
+    assert!(!chain.accounts[&cf_id].is_unactivated_counterfactual());
+    assert!(chain.accounts[&cf_id].pq_lock);
+    assert_eq!(chain.accounts[&cf_id].tx_nonce, 1);
+    assert_eq!(chain.accounts[&cf_id].minted_gas, 25);
+    assert_eq!(
+        chain.accounts[&cf_id].liquid_urta,
+        5 * MICRO_RTA - 26 * rate
+    );
+
+    // Full deterministic block replay reproduces state root across counterfactual deposit + ActivateAccount.
+    let mut replica = boot_headless_replica_from(&chain);
+    let snap_decoded: ChainLedgerSnapshot = from_compact_slice(&snap_before_cf).unwrap();
+    replica.restore_ledger_snapshot(snap_decoded).unwrap();
+    replica
+        .replay_block(&blk_cf_fund, &chain.fast_consensus.pk)
+        .unwrap();
+    replica
+        .replay_block(&blk_cf_act, &chain.fast_consensus.pk)
+        .unwrap();
+    assert_eq!(replica.v8_state_root(), chain.v8_state_root());
+
+    // 6. L2 SIGNER_POOL 5x per-seat bond cap, multi-committee workload units (1 + 2 + 3 = 6),
+    //    real AdvanceResharePhase missed-duty suspension (0% principal slash), and heartbeat recovery.
+    let (mut chain2, _) = boot_headless_test_chain();
+    let (sig_whale, sig_whale_sk) =
+        open_user(&mut chain2, &mut rng, "sig-whale2", 100 * MICRO_RTA, 50);
+    let (sig_peer, sig_peer_sk) =
+        open_user(&mut chain2, &mut rng, "sig-peer2", 100 * MICRO_RTA, 50);
+    let (sig_tkd2, _sig_tkd2_sk) =
+        open_user(&mut chain2, &mut rng, "sig-tkd2", 100 * MICRO_RTA, 50);
+    let (sig_tkd3, _sig_tkd3_sk) =
+        open_user(&mut chain2, &mut rng, "sig-tkd3", 100 * MICRO_RTA, 50);
+    chain2
+        .seed_genesis_l2_signer_bond(sig_whale, 2_000 * MICRO_RTA)
+        .unwrap();
+    for acct in [sig_peer, sig_tkd2, sig_tkd3] {
+        chain2
+            .seed_genesis_l2_signer_bond(acct, 100 * MICRO_RTA)
+            .unwrap();
+    }
+    let mut whale_auth_pk = [0u8; PK_BYTES];
+    let mut whale_kem_ek = Vec::new();
+    for (idx, acct) in [sig_whale, sig_peer, sig_tkd2, sig_tkd3].into_iter().enumerate() {
+        let (ek, _) = rta_zk::ml_kem_768_keygen_from_seed([idx as u8 + 21; 32], [idx as u8 + 31; 32]);
+        let (apk, _) = keygen_ml_dsa_65(&mut rng);
+        let apk_b = apk.into_bytes();
+        if acct == sig_whale {
+            whale_auth_pk = apk_b;
+            whale_kem_ek = ek.to_vec();
+        }
+        chain2.l2_signers.insert(
+            acct,
+            L2SignerRegistration {
+                account: acct,
+                auth_pk: serde_bytes::ByteArray::new(apk_b),
+                kem_ek: serde_bytes::ByteBuf::from(ek.to_vec()),
+                endpoint_hint: "127.0.0.1:9200".into(),
+                registered_height: chain2.height,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+    }
+    // Bootstrap Root (2-of-2: whale & peer), Ica (2-of-2: whale & peer), Tkd (3-of-4: whale, peer, tkd2, tkd3).
+    for (slot, thr, members) in [
+        (ThresholdKeySlot::Root, 2usize, vec![(1, sig_whale), (2, sig_peer)]),
+        (ThresholdKeySlot::Ica, 2usize, vec![(1, sig_whale), (2, sig_peer)]),
+        (
+            ThresholdKeySlot::Tkd,
+            3usize,
+            vec![(1, sig_whale), (2, sig_peer), (3, sig_tkd2), (4, sig_tkd3)],
+        ),
+    ] {
+        chain2
+            .bootstrap_committee_epoch(crate::committee::CommitteeEpochState {
+                key_slot: slot,
+                epoch: 1,
+                threshold: thr,
+                public_key_bytes: serde_bytes::ByteBuf::from(
+                    chain2.ica_transcript.pk_bytes.to_vec(),
+                ),
+                members: members.iter().copied().collect(),
+                share_commitments: members
+                    .iter()
+                    .map(|(i, _)| (*i, serde_bytes::ByteArray::new([*i as u8; 32])))
+                    .collect(),
+                transport_keys: Default::default(),
+                pending_reshare: None,
+                pairwise_seed_commitments: Default::default(),
+                pair_versions: Default::default(),
+                active_signing_disputes: Default::default(),
+            })
+            .unwrap();
+    }
+    chain2.clear_genesis_system_ops();
+
+    let cap_5x = MIN_L2_SIGNER_BOND_URTA * MAX_L2_REWARD_BOND_MULTIPLIER; // 500 RTA
+    let all3_units =
+        u64::from(L2_WORKLOAD_UNITS_ROOT + L2_WORKLOAD_UNITS_ICA + L2_WORKLOAD_UNITS_TKD); // 6
+    let tkd_only_units = u64::from(L2_WORKLOAD_UNITS_TKD); // 3
+    assert_eq!(
+        chain2.accounts[&sig_whale].active_signer_weight(),
+        cap_5x * all3_units
+    );
+    assert_eq!(
+        chain2.accounts[&sig_peer].active_signer_weight(),
+        100 * MICRO_RTA * all3_units
+    );
+    assert_eq!(
+        chain2.accounts[&sig_tkd2].active_signer_weight(),
+        100 * MICRO_RTA * tkd_only_units
+    );
+    assert_eq!(
+        chain2.staking_rewards.header.signer.weight,
+        cap_5x * all3_units
+            + 100 * MICRO_RTA * all3_units
+            + 2 * (100 * MICRO_RTA * tkd_only_units)
+    );
+
+    // Trigger 2 consecutive Accumulating timeouts where sig_whale failed to commit (peer committed)
+    // via real AdvanceResharePhase transactions -> suspends sig_whale rewards (0% principal slash!).
+    for strike in 1..=L2_MAX_CONSECUTIVE_MISSED_DUTIES {
+        let rot_id = serde_bytes::ByteArray::new([strike as u8 + 0x40; 32]);
+        let cur_h = chain2.height;
+        let st = chain2
+            .committee_epochs
+            .get_mut(&ThresholdKeySlot::Ica)
+            .unwrap();
+        st.pending_reshare = Some(ReshareSession {
+            rotation_id: Some(rot_id),
+            transport_keys: Default::default(),
+            target_pairs: Default::default(),
+            target_pair_versions: Default::default(),
+            target_epoch: 2,
+            attempt: u32::from(strike),
+            target_threshold: 2,
+            target_members: [(1, sig_whale), (2, sig_peer)].into(),
+            phase: CommitteeEpochPhase::Accumulating {
+                deadline_height: cur_h,
+            },
+            dealings: Default::default(),
+            qualified_dealers: vec![1, 2],
+            complaints: vec![],
+            new_share_commitments: [(2, serde_bytes::ByteArray::new([0x22; 32]))].into(),
+            test_message_digest: serde_bytes::ByteArray::new([0; 32]),
+            phase_deadline_unix_ms: 0,
+        });
+        let tx_adv = sign_passkey_tx(
+            sig_peer,
+            "sig-peer2",
+            u64::from(strike),
+            SystemPrimitivePayload::AdvanceResharePhase {
+                rotation_id: rot_id,
+                key_slot: ThresholdKeySlot::Ica,
+            },
+            Some(&sig_peer_sk),
+            None,
+        );
+        chain2
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_adv])
+            .unwrap();
+        assert_eq!(chain2.accounts[&sig_whale].l2_missed_duties(), strike);
+    }
+    assert_eq!(chain2.accounts[&sig_whale].active_signer_weight(), 0);
+    assert_eq!(chain2.accounts[&sig_whale].signer_bond(), 2_000 * MICRO_RTA);
+    assert_eq!(
+        chain2.accounts[&sig_peer].active_signer_weight(),
+        100 * MICRO_RTA * all3_units
+    );
+
+    // RegisterL2Signer heartbeat restores sig_whale's l2_missed_duties = 0 and full 6x workload weight!
+    let _ = GAS_COST_BEACON_SEED;
+    let tx_heartbeat = sign_passkey_tx(
+        sig_whale,
+        "sig-whale2",
+        1,
+        SystemPrimitivePayload::RegisterL2Signer {
+            auth_pk: serde_bytes::ByteArray::new(whale_auth_pk),
+            kem_ek: serde_bytes::ByteBuf::from(whale_kem_ek),
+            endpoint_hint: "127.0.0.1:9201".into(),
+        },
+        Some(&sig_whale_sk),
+        None,
+    );
+    chain2
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_heartbeat])
+        .unwrap();
+    assert_eq!(chain2.accounts[&sig_whale].l2_missed_duties(), 0);
+    assert_eq!(
+        chain2.accounts[&sig_whale].active_signer_weight(),
+        cap_5x * all3_units
+    );
+    assert_reward_pools_solvent(&chain2);
 }

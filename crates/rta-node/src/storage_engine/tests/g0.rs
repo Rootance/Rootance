@@ -104,6 +104,7 @@ fn check_restart(wave: u8) {
                             amount_urta: 100,
                             warmup: Default::default(),
                             previous: None,
+                            commission_bps: 0,
                         }],
                     },
                 }
@@ -262,6 +263,8 @@ fn check_restart(wave: u8) {
                             target_gas_per_window: None,
                             storage_bond_bytes_per_gas: Some(64),
                             beacon_window_slots: None,
+                            treasury_pool_bps: None,
+                            min_l2_signer_bond_urta: None,
                         }),
                     }),
                 }

@@ -838,8 +838,11 @@ impl AppCollectionSpec {
     }
 
     pub(crate) fn check_size(&self, value: &AppValue) -> Result<(), String> {
-        if value.storage_rate() != self.storage_bytes_per_gas {
-            return Err("record storage price does not match collection".into());
+        let pinned_system_table = (self.ns_owner.is_gov() && self.collection_slug != BULLETINS)
+            || self.ns_owner.is_ra()
+            || self.ns_owner.is_portal();
+        if pinned_system_table && value.storage_rate() != self.storage_bytes_per_gas {
+            return Err("record storage price does not match system collection".into());
         }
         let max = usize::from(self.max_record_bytes);
         if value.wire_len()? > max {
@@ -944,11 +947,11 @@ pub(crate) fn restore_rows_with_predecoded(
     };
     for item in decoded_iter {
         let value = item?;
+        if value.storage_rate() != 0 && e.g2_at(height).is_none() {
+            return Err("storage rate before G2".into());
+        }
         if let AppValue::Collection(v) = &value {
             let s = &v.spec;
-            if s.storage_bytes_per_gas != 0 && e.g2_at(height).is_none() {
-                return Err("storage rate before G2".into());
-            }
             s.check_rp_guards(e.q4_at(height))?;
             if s.ns_owner.is_gov() {
                 e.g2.ok_or("system tables outside G2")?

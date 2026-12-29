@@ -463,6 +463,12 @@ impl Chain {
                             .window_gas_consumed
                             .checked_sub(refunded)
                             .ok_or("refund exceeds window consumption")?;
+                        if matches!(call, QueuedThresholdSyscall::ThresholdX509Sign { .. }) {
+                            staged.gas_rate.window_x509_gas_consumed = staged
+                                .gas_rate
+                                .window_x509_gas_consumed
+                                .saturating_sub(refunded);
+                        }
                     }
                 }
                 // Keep the serial reserved. Never publish unissued serials

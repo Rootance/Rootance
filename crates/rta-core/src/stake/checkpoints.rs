@@ -171,7 +171,9 @@ impl StakeRow {
                     || validator.is_system_reserved()
                     || !(1..=MAX_UNBOND_TRANCHES).contains(&stake.lots.len())
                     || stake.lots.iter().any(|l| {
-                        l.amount_urta == 0 || l.warmup.validate(l.amount_urta, u32::MAX).is_err()
+                        l.amount_urta == 0
+                            || l.commission_bps > MAX_VALIDATOR_COMMISSION_BPS
+                            || l.warmup.validate(l.amount_urta, u32::MAX).is_err()
                     })
                 {
                     return Err("invalid stake delegation".into());
@@ -577,6 +579,8 @@ impl ChainLedgerSnapshot {
         ];
         let mut incoming = BTreeMap::<AccountId, StakeWeight>::new();
         let mut outbound = BTreeMap::<AccountId, u64>::new();
+        let mut incoming_comm = BTreeMap::<AccountId, u64>::new();
+        let mut outbound_comm = BTreeMap::<AccountId, u64>::new();
         let mut counts = BTreeMap::<WindowId, u64>::new();
         let mut rows = BTreeMap::new();
         let mut supply = 0u64;
@@ -616,8 +620,13 @@ impl ChainLedgerSnapshot {
                             }
                         }
                         let w = stake.weight(day)?;
+                        let comm = stake.total_commission_weight()?;
                         let amount = outbound.entry(*owner).or_default();
                         *amount = add(*amount, w.principal)?;
+                        let o_comm = outbound_comm.entry(*owner).or_default();
+                        *o_comm = add(*o_comm, comm)?;
+                        let i_comm = incoming_comm.entry(*validator).or_default();
+                        *i_comm = add(*i_comm, comm)?;
                         incoming.entry(*validator).or_default().adjust(
                             w.principal,
                             &w.warmup,
@@ -649,13 +658,20 @@ impl ChainLedgerSnapshot {
                 }
                 continue;
             }
-            let expected_l2_active = is_active_committee_signer(id, &committees, &l2_regs);
-            if a.l2_reward_active() != expected_l2_active {
+            let expected_units =
+                active_committee_workload_units(id, &committees, &l2_regs, a.l2_missed_duties());
+            let expected_l2_active = expected_units > 0;
+            if a.l2_reward_active() != expected_l2_active
+                || (a.stake.as_ref().is_some_and(|s| s.l2_workload_units > 0)
+                    && a.l2_workload_units() != expected_units)
+            {
                 return Err(format!(
-                    "account {} l2_reward_active={} != expected active committee status {}",
+                    "account {} l2_reward_active={}/units={} != expected active committee status {}/{}",
                     id,
                     a.l2_reward_active(),
-                    expected_l2_active
+                    a.l2_workload_units(),
+                    expected_l2_active,
+                    expected_units
                 ));
             }
             let Some(s) = a.stake.as_ref() else {
@@ -666,6 +682,12 @@ impl ChainLedgerSnapshot {
                 }
                 continue;
             };
+            if s.commission_bps > MAX_VALIDATOR_COMMISSION_BPS
+                || s.outbound_commission_deduction_urta > s.outbound_delegated_urta
+                || s.inbound_commission_weight_urta > s.inbound_delegated_urta
+            {
+                return Err("invalid validator commission accounting".into());
+            }
             if s.is_collapsible() {
                 return Err("non-canonical collapsible AccountStakeState".into());
             }
@@ -680,7 +702,11 @@ impl ChainLedgerSnapshot {
             i.warmup.roll(day);
             if !skip_paged_rows_validation
                 && (i != incoming.remove(&id).unwrap_or_default()
-                    || s.outbound_delegated_urta != outbound.remove(&id).unwrap_or_default())
+                    || s.outbound_delegated_urta != outbound.remove(&id).unwrap_or_default()
+                    || s.inbound_commission_weight_urta
+                        != incoming_comm.remove(&id).unwrap_or_default()
+                    || s.outbound_commission_deduction_urta
+                        != outbound_comm.remove(&id).unwrap_or_default())
             {
                 return Err("stake edge sums mismatch".into());
             }

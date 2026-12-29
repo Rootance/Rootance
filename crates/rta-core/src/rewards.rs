@@ -51,7 +51,10 @@ pub fn validator_weight(a: &AccountState) -> u64 {
     if a.account_id.is_system_reserved() {
         return 0;
     }
-    a.validator_bond().saturating_add(a.outbound_delegated())
+    a.stake
+        .as_ref()
+        .and_then(|s| s.weights().ok())
+        .map_or(0, |w| w[0])
 }
 
 /// Signer-pool weight of an account (`l2_signer_bond` iff actively serving in an L2 committee).

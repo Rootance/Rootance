@@ -816,6 +816,7 @@ fn release_with_context(is_test: bool) {
             target_pairs: BTreeMap::new(),
             target_pair_versions: BTreeMap::new(),
             test_message_digest: Id::new([98; 32]),
+            phase_deadline_unix_ms: 0,
         });
         let target = TestTarget::next("test", &usage, &state, &regs, 152).unwrap();
         assert_ne!(target.challenge, test.challenge);

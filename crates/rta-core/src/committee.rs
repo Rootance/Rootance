@@ -270,6 +270,11 @@ pub struct ReshareComplaintRecord {
     pub response_deadline_height: u64,
     #[cbor(key = 6)]
     pub resolved: bool,
+    /// BFT physical wall-clock deadline (`unix_ms`, `0` on clockless snapshots) protecting dealer
+    /// complaint responses against `250 ms` fast-block window compression.
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub response_deadline_unix_ms: u64,
 }
 
 /// Active in-flight resharing session attached to a [`CommitteeEpochState`].
@@ -308,6 +313,11 @@ pub struct ReshareSession {
     /// Deterministic challenge signed in Phase 4 (`SelfTest`) to prove the preserved key works.
     #[cbor(key = 10)]
     pub test_message_digest: ByteArray<32>,
+    /// BFT physical wall-clock deadline (`unix_ms`, `0` on clockless snapshots / `SelfTest`)
+    /// protecting `Dealing`, `ComplaintWindow`, and `Accumulating` phases against fast-block bursts.
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub phase_deadline_unix_ms: u64,
 }
 
 /// Active in-flight online signing dispute session opened after deterministic on-chain detection

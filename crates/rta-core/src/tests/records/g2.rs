@@ -200,6 +200,29 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
         |c: &Chain, name: &str, n| a.sign(c, n, a.request(name, 0, create(0)));
     let t = create_table(&c, "before", nonce(&c, a));
     step(&mut c, vec![t]).unwrap();
+    // Write a pre-G2-hike record into "before": pinned at 128 B/Gas.
+    {
+        let key = a.request("before", 0, create(0)).target.key().unwrap();
+        let Some(AppValue::Collection(col)) = c.app_row(&key) else {
+            panic!()
+        };
+        let id = col.spec.instance_id;
+        let pre_tx = a.sign(
+            &c,
+            nonce(&c, a),
+            a.request(
+                "before",
+                id,
+                RecordAction::PutAppRecord {
+                    value: RecordInput {
+                        record_key: b"pre".to_vec().into(),
+                        ..input(0, 300)
+                    },
+                },
+            ),
+        );
+        step(&mut c, vec![pre_tx]).unwrap();
+    }
     let original = c.gas_rate.target_gas_per_window;
     let next_target = original + original / 4;
     let p = open(
@@ -210,6 +233,8 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
             target_gas_per_window: Some(next_target),
             storage_bond_bytes_per_gas: Some(32),
             beacon_window_slots: None,
+            treasury_pool_bps: None,
+            min_l2_signer_bond_urta: None,
         },
     );
     let early = tx(&c, a, close(p.clone()));
@@ -247,10 +272,29 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
                     .unwrap(),
             )
             .unwrap();
-        let rate = if name == "before" { 128 } else { 32 };
+        // New writes into BOTH legacy ("before") and new ("after") collections pay the live governed 32 B/Gas rate!
         assert_eq!(
             row.bond(),
-            2 * (row.payload_bytes().unwrap() + 128).div_ceil(rate)
+            2 * (row.payload_bytes().unwrap() + 128).div_ceil(32)
+        );
+    }
+    // Untouched pre-hike row in "before" retains its original 128 B/Gas bond without forced migration.
+    {
+        let key = a.request("before", 0, create(0)).target.key().unwrap();
+        let Some(AppValue::Collection(col)) = c.app_row(&key) else {
+            panic!()
+        };
+        let pre_row = c
+            .app_row(
+                &a.request("before", col.spec.instance_id, create(0))
+                    .target
+                    .record_key(0, b"pre")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            pre_row.bond(),
+            2 * (pre_row.payload_bytes().unwrap() + 128).div_ceil(128)
         );
     }
     let pause = Cmd::EmergencyRestriction {
@@ -1310,15 +1354,21 @@ fn records_g2_aborted_reshare_consumes_mandate_and_unblocks_replacement() {
     let mut peer = cold(&c);
     replay(&mut c, &mut peer, vec![start]);
     // Time out the dealing phase and abort via AdvanceResharePhase.
-    c.committee_epochs
-        .get_mut(&slot)
-        .unwrap()
-        .pending_reshare
-        .as_mut()
-        .unwrap()
-        .phase = CommitteeEpochPhase::Dealing {
-        deadline_height: c.height,
-    };
+    {
+        let now_ms = c.last_block_timestamp_ms;
+        let cur_h = c.height;
+        let session = c
+            .committee_epochs
+            .get_mut(&slot)
+            .unwrap()
+            .pending_reshare
+            .as_mut()
+            .unwrap();
+        session.phase = CommitteeEpochPhase::Dealing {
+            deadline_height: cur_h,
+        };
+        session.phase_deadline_unix_ms = now_ms;
+    }
     let snap = c.export_ledger_snapshot();
     c.restore_ledger_snapshot(snap).unwrap();
     let mut peer = cold(&c);

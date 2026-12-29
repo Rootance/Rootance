@@ -71,6 +71,7 @@ impl Chain {
                     .maps
                     .accounts
                     .get(&recovery.target)
+                    .filter(|a| !a.is_unactivated_counterfactual())
                     .ok_or("unknown recovery target")?;
                 pending_recovery = Some(recovery.stage(
                     tx,
@@ -97,15 +98,20 @@ impl Chain {
                     .maps
                     .accounts
                     .get(recovery_target)
+                    .filter(|a| !a.is_unactivated_counterfactual())
                     .ok_or("unknown recovery target")?;
                 let p = target.check_recovery_id(*recovery_id, timestamp_unix_ms, true)?;
                 target.validate_recovery(timestamp_unix_ms, q4)?;
                 if let Some(r) = p.policy_ref {
                     r.policy(*recovery_target, &staged.maps.apps)?;
                 }
-                if p.guardian_account
-                    .is_some_and(|g| !staged.maps.accounts.contains_key(&g))
-                {
+                if p.guardian_account.is_some_and(|g| {
+                    staged
+                        .maps
+                        .accounts
+                        .get(&g)
+                        .is_none_or(|a| a.is_unactivated_counterfactual())
+                }) {
                     return Err("missing guardian".into());
                 }
             }
@@ -129,11 +135,51 @@ impl Chain {
                                         .into(),
                                 );
                     }
-                    if !staged.maps.accounts.contains_key(g) {
+                    if staged
+                        .maps
+                        .accounts
+                        .get(g)
+                        .is_none_or(|a| a.is_unactivated_counterfactual())
+                    {
                         return Err(
                             "guardian_account must be an existing registered account".into()
                         );
                     }
+                }
+            }
+            SystemPrimitivePayload::ActivateAccount {
+                act_cred,
+                act_derivation_nonce,
+                act_pq_lock,
+                ..
+            } => {
+                let acct = staged
+                    .maps
+                    .accounts
+                    .get(&tx.sender)
+                    .ok_or("unknown counterfactual account")?;
+                if !acct.is_unactivated_counterfactual() {
+                    return Err(
+                        "ACCOUNT_ALREADY_ACTIVATED: sender already holds Passkey credentials"
+                            .into(),
+                    );
+                }
+                if tx.cred_id != act_cred.cred_id {
+                    return Err("ACTIVATE_ACCOUNT_CRED_MISMATCH: tx.cred_id != act_cred.cred_id".into());
+                }
+                validate_passkey_credential(act_cred)?;
+                verify_user_account_derivation(
+                    tx.sender,
+                    act_cred.alg,
+                    &act_cred.public_key_bytes,
+                    *act_derivation_nonce,
+                )
+                .map_err(|e| e.to_string())?;
+                if *act_pq_lock && !act_cred.alg.is_pq() {
+                    return Err(
+                        "cannot enable pq_lock on ActivateAccount without COSE -49 ML-DSA-65 credential"
+                            .into(),
+                    );
                 }
             }
             SystemPrimitivePayload::RegisterAccount {
@@ -153,10 +199,17 @@ impl Chain {
                     *derivation_nonce,
                 )
                 .map_err(|e| e.to_string())?;
-                if staged.maps.accounts.contains_key(new_account_id) {
-                    return Err(
-                        "ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered".into(),
-                    );
+                if let Some(existing) = staged.maps.accounts.get(new_account_id) {
+                    if !existing.is_unactivated_counterfactual() {
+                        return Err(
+                            "ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered"
+                                .into(),
+                        );
+                    }
+                    existing
+                        .liquid_urta
+                        .checked_add(*initial_liquid_urta)
+                        .ok_or("counterfactual account liquid balance overflow")?;
                 }
                 if *pq_lock && !initial_cred.alg.is_pq() {
                     return Err(
@@ -232,11 +285,17 @@ impl Chain {
                         item.derivation_nonce,
                     )
                     .map_err(|e| e.to_string())?;
-                    if staged.maps.accounts.contains_key(&item.new_account_id) {
-                        return Err(
-                            "ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered"
-                                .into(),
-                        );
+                    if let Some(existing) = staged.maps.accounts.get(&item.new_account_id) {
+                        if !existing.is_unactivated_counterfactual() {
+                            return Err(
+                                "ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered"
+                                    .into(),
+                            );
+                        }
+                        existing
+                            .liquid_urta
+                            .checked_add(item.initial_liquid_urta)
+                            .ok_or("counterfactual account liquid balance overflow")?;
                     }
                     if item.pq_lock && !item.initial_cred.alg.is_pq() {
                         return Err(
@@ -377,6 +436,16 @@ impl Chain {
                 target.pq_lock |= pending.enable_pq_lock;
                 target.bump_credential_epoch()?;
             }
+            SystemPrimitivePayload::ActivateAccount {
+                act_cred,
+                act_pq_lock,
+                ..
+            } => {
+                let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
+                acct.credentials.insert(act_cred.cred_id.clone(), act_cred);
+                acct.pq_lock = act_pq_lock;
+                acct.bump_credential_epoch()?;
+            }
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id,
                 initial_cred,
@@ -386,7 +455,13 @@ impl Chain {
                 ..
             } => {
                 tx_dirty.accounts.insert(new_account_id);
-                tx_dirty.newly_created_accounts.insert(new_account_id);
+                let prior_counterfactual_liquid = match staged.maps.accounts.get(&new_account_id) {
+                    Some(existing) => Some(existing.liquid_urta),
+                    None => {
+                        tx_dirty.newly_created_accounts.insert(new_account_id);
+                        None
+                    }
+                };
                 let total_fund = initial_bond_urta + initial_liquid_urta;
                 staged
                     .maps
@@ -394,6 +469,10 @@ impl Chain {
                     .get_mut(&tx.sender)
                     .unwrap()
                     .debit_unlocked_liquid(total_fund, timestamp_unix_ms)?;
+                let merged_liquid = prior_counterfactual_liquid
+                    .unwrap_or(0)
+                    .checked_add(initial_liquid_urta)
+                    .ok_or("counterfactual account liquid balance overflow")?;
                 let mut credentials = BTreeMap::new();
                 credentials.insert(initial_cred.cred_id.clone(), initial_cred);
                 staged.maps.accounts.insert(
@@ -405,7 +484,7 @@ impl Chain {
                         key_epoch: 1,
                         tx_nonce: 0,
                         inline_pq_auth_anchor: None,
-                        liquid_urta: initial_liquid_urta,
+                        liquid_urta: merged_liquid,
                         minted_gas: 0,
                         received_gas: 0,
                         locked_storage_gas: 0,
@@ -450,9 +529,18 @@ impl Chain {
                 }
                 for item in reg_items {
                     tx_dirty.accounts.insert(item.new_account_id);
-                    tx_dirty
-                        .newly_created_accounts
-                        .insert(item.new_account_id);
+                    let prior_counterfactual_liquid =
+                        match staged.maps.accounts.get(&item.new_account_id) {
+                            Some(existing) => Some(existing.liquid_urta),
+                            None => {
+                                tx_dirty.newly_created_accounts.insert(item.new_account_id);
+                                None
+                            }
+                        };
+                    let merged_liquid = prior_counterfactual_liquid
+                        .unwrap_or(0)
+                        .checked_add(item.initial_liquid_urta)
+                        .ok_or("counterfactual account liquid balance overflow")?;
                     let mut credentials = BTreeMap::new();
                     credentials.insert(item.initial_cred.cred_id.clone(), item.initial_cred);
                     staged.maps.accounts.insert(
@@ -464,7 +552,7 @@ impl Chain {
                             key_epoch: 1,
                             tx_nonce: 0,
                             inline_pq_auth_anchor: item.inline_pq_auth_anchor,
-                            liquid_urta: item.initial_liquid_urta,
+                            liquid_urta: merged_liquid,
                             minted_gas: 0,
                             received_gas: item.initial_received_gas,
                             locked_storage_gas: 0,

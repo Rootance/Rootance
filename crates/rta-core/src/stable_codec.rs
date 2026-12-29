@@ -637,6 +637,9 @@ pub struct FinalizedBlockSummaryRepr {
     #[cbor(key = 33)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_op_kinds: Vec<String>,
+    #[cbor(key = 34)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub archive_overflow_burned_urta: u64,
 }
 
 impl StableCodec for FinalizedBlockSummary {
@@ -667,6 +670,7 @@ impl StableCodec for FinalizedBlockSummary {
             total_gas_supply: self.total_gas_supply,
             reserve_rate_urta: self.reserve_rate_urta,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
+            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
             burn_recycled_urta: self.burn_recycled_urta,
@@ -714,6 +718,7 @@ impl StableCodec for FinalizedBlockSummary {
             total_gas_supply: repr.total_gas_supply,
             reserve_rate_urta: repr.reserve_rate_urta,
             gas_mint_burned_urta: repr.gas_mint_burned_urta,
+            archive_overflow_burned_urta: repr.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: repr.insurance_overflow_burned_urta,
             burned_urta: repr.burned_urta,
             burn_recycled_urta: repr.burn_recycled_urta,
@@ -1199,6 +1204,9 @@ pub struct GasRateStateRepr {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub window_open_height: u64,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_x509_gas_consumed: u64,
 }
 
 impl StableCodec for GasRateState {
@@ -1214,6 +1222,7 @@ impl StableCodec for GasRateState {
             reserve_epoch: self.reserve_epoch,
             reserve_rate_urta: self.reserve_rate_urta,
             window_open_height: self.window_open_height,
+            window_x509_gas_consumed: self.window_x509_gas_consumed,
         })
     }
 
@@ -1227,6 +1236,7 @@ impl StableCodec for GasRateState {
             reserve_epoch: repr.reserve_epoch,
             reserve_rate_urta: repr.reserve_rate_urta,
             window_open_height: repr.window_open_height,
+            window_x509_gas_consumed: repr.window_x509_gas_consumed,
         })
     }
 }

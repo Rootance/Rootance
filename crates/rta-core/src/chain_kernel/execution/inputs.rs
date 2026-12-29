@@ -169,6 +169,7 @@ impl Chain {
             let tx_for_record = is_candidate.then(|| tx.clone());
             let cred_mutated_accounts: Vec<AccountId> = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
+                | SystemPrimitivePayload::ActivateAccount { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. } => vec![tx.sender],
                 SystemPrimitivePayload::Records { request }
@@ -997,6 +998,7 @@ impl Chain {
             | SystemPrimitivePayload::ExecuteAccountRecovery { .. }
             | SystemPrimitivePayload::SetGuardianRecovery { .. }
             | SystemPrimitivePayload::RegisterAccount { .. }
+            | SystemPrimitivePayload::ActivateAccount { .. }
             | SystemPrimitivePayload::SetInlinePqAuthAnchor { .. }
             | SystemPrimitivePayload::BatchRegisterAccounts { .. } => {
                 ActionPlan::Credentials(self.plan_credentials(ctx, tx, staged)?)
@@ -1011,6 +1013,7 @@ impl Chain {
             | SystemPrimitivePayload::InitiateL2Unbond { .. }
             | SystemPrimitivePayload::BondL2SignerStake { .. }
             | SystemPrimitivePayload::BondStake { .. }
+            | SystemPrimitivePayload::SetValidatorCommission { .. }
             | SystemPrimitivePayload::DelegateStake { .. }
             | SystemPrimitivePayload::UndelegateStake { .. }
             | SystemPrimitivePayload::InitiateUnbond { .. }

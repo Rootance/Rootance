@@ -343,6 +343,7 @@ fn cross_day_same_source_tranches_do_not_stretch_cooldowns_and_multi_slash() {
                         until_height: 1_000_000 + UNBOND_COOLDOWN_BLOCKS,
                         until_unix_ms: 9_000_000_000_000,
                     }),
+                    commission_bps: MAX_VALIDATOR_COMMISSION_BPS,
                 })
                 .collect(),
         },

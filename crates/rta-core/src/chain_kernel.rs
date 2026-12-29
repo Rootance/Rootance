@@ -729,9 +729,19 @@ impl Chain {
         }
         let member_accounts: BTreeSet<AccountId> = state.members.values().copied().collect();
         self.committee_epochs.insert(state.key_slot, state);
+        let bond_cap = self.effective_l2_reward_bond_cap_urta();
         for acct_id in member_accounts {
+            let units = crate::stake::active_committee_workload_units(
+                acct_id,
+                &self.committee_epochs,
+                &self.l2_signers,
+                self.accounts
+                    .get(&acct_id)
+                    .map_or(0, AccountState::l2_missed_duties),
+            );
             if let Some(acct) = self.accounts.get_mut(&acct_id) {
-                if !acct.l2_reward_active() {
+                let active = units > 0;
+                if acct.l2_reward_active() != active || acct.l2_workload_units() != units {
                     let old = acct
                         .stake
                         .as_ref()
@@ -740,7 +750,9 @@ impl Chain {
                         .unwrap_or([0, 0]);
                     let s = acct.ensure_stake(&self.staking_rewards.header);
                     s.settle(&self.staking_rewards.header, old)?;
-                    s.l2_reward_active = true;
+                    s.l2_reward_active = active;
+                    s.l2_workload_units = units;
+                    s.l2_reward_bond_cap_urta = if active { bond_cap } else { 0 };
                     let new = s.weights()?;
                     if old != new {
                         self.staking_rewards.header.reweight(old, new)?;
@@ -806,6 +818,7 @@ impl Chain {
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
+            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
             burn_recycled_urta: st.burn_recycled_urta,
@@ -894,6 +907,7 @@ impl Chain {
             reserve_rate_urta: i.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
+            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
             burn_recycled_urta: st.burn_recycled_urta,
@@ -1568,6 +1582,7 @@ impl PreparedSimplexBlock {
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
+            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
             burn_recycled_urta: st.burn_recycled_urta,
@@ -1628,6 +1643,7 @@ impl PreparedSimplexBlock {
             reserve_rate_urta: i.reserve_rate_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
+            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
             insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
             burn_recycled_urta: st.burn_recycled_urta,

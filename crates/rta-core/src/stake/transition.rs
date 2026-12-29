@@ -9,6 +9,7 @@ impl SystemPrimitivePayload {
             self,
             Self::BondStake { .. }
                 | Self::BondL2SignerStake { .. }
+                | Self::SetValidatorCommission { .. }
                 | Self::DelegateStake { .. }
                 | Self::UndelegateStake { .. }
                 | Self::RedelegateStake { .. }
@@ -82,6 +83,8 @@ impl StakeHeader {
             if !unbond {
                 // Jailed / slashed L2 signers immediately lose active 40% SIGNER_POOL reward weight.
                 s.l2_reward_active = false;
+                s.l2_workload_units = 0;
+                s.l2_reward_bond_cap_urta = 0;
             }
             UnbondSource::L2SignerSelf
         } else {
@@ -123,15 +126,18 @@ impl StakeHeader {
         now: StakeTime,
         insert: Option<StakeLot>,
         moving: bool,
-    ) -> Result<Vec<StakeLot>, String> {
+    ) -> Result<(Vec<StakeLot>, u64, u64), String> {
         let validator = target.account_id;
         let to = target.ensure_stake(self);
+        let cur_tw = to.weights()?;
+        to.settle(self, cur_tw)?;
         let key = StakeKey::Delegation(owner, validator);
         let mut stake = match rows.get(&key) {
             Some(StakeRow::Delegation { stake, .. }) => stake.clone(),
             None => DelegatedStake::default(),
             _ => return Err("bad delegation key".into()),
         };
+        let comm_before = stake.total_commission_weight()?;
         let day = now.day()?;
         self.freeze(
             rows,
@@ -145,7 +151,8 @@ impl StakeHeader {
             &to.incoming(),
             now,
         )?;
-        if let Some(lot) = insert {
+        let removed = if let Some(mut lot) = insert {
+            lot.commission_bps = to.commission_bps;
             to.inbound_delegated_urta = add(to.inbound_delegated_urta, n)?;
             to.inbound_warmup.apply(&lot.warmup, day, true)?;
             stake.lots.push(lot);
@@ -155,10 +162,10 @@ impl StakeHeader {
                 StakeRow::Delegation {
                     owner,
                     validator,
-                    stake,
+                    stake: stake.clone(),
                 },
             );
-            Ok(vec![])
+            vec![]
         } else {
             let removed = stake.take(n, now, moving)?;
             for lot in &removed {
@@ -173,12 +180,18 @@ impl StakeHeader {
                     StakeRow::Delegation {
                         owner,
                         validator,
-                        stake,
+                        stake: stake.clone(),
                     },
                 );
             }
-            Ok(removed)
-        }
+            removed
+        };
+        let comm_after = stake.total_commission_weight()?;
+        to.inbound_commission_weight_urta = add(
+            sub(to.inbound_commission_weight_urta, comm_before)?,
+            comm_after,
+        )?;
+        Ok((removed, comm_before, comm_after))
     }
 
     pub(crate) fn apply(
@@ -216,12 +229,46 @@ impl StakeHeader {
                     now,
                 )?;
             }
+            SetValidatorCommission { commission_bps } => {
+                if commission_bps > MAX_VALIDATOR_COMMISSION_BPS {
+                    return Err("COMMISSION_CAP_EXCEEDED: max 2000 bps (20%)".into());
+                }
+                let a = accounts.get_mut(&owner).ok_or("unknown validator")?;
+                let inbound = a.inbound_delegated();
+                let cur = a.validator_commission_bps();
+                if commission_bps == cur {
+                    return Ok(());
+                }
+                let day_marker = now.day()?.saturating_add(1);
+                let s = a.ensure_stake(self);
+                if inbound > 0 && commission_bps > cur {
+                    if commission_bps - cur > MAX_DAILY_COMMISSION_HIKE_BPS {
+                        return Err(
+                            "COMMISSION_HIKE_STEP_EXCEEDED: max +100 bps (+1%) per day while holding delegations"
+                                .into(),
+                        );
+                    }
+                    if s.last_commission_hike_day > 0 && day_marker <= s.last_commission_hike_day {
+                        return Err(
+                            "COMMISSION_HIKE_COOLDOWN: at most one upward commission hike per UTC day"
+                                .into(),
+                        );
+                    }
+                    s.last_commission_hike_day = day_marker;
+                } else if commission_bps == 0 && inbound == 0 {
+                    s.last_commission_hike_day = 0;
+                }
+                s.commission_bps = commission_bps;
+            }
             ClaimUnbonded => {
                 let a = accounts.get_mut(&owner).ok_or("unknown staker")?;
                 let s = a.stake.as_mut().ok_or("no unbonding balance to claim")?;
                 let cur_w = s.weights()?;
                 s.settle(self, cur_w)?;
                 let amount = s.claim(now, reserve)?;
+                if now.clocked && s.l2_key_lock_until_unix_ms > 0 && now.timestamp_ms >= s.l2_key_lock_until_unix_ms {
+                    s.l2_key_lock_until_unix_ms = 0;
+                }
                 a.liquid_urta = add(a.liquid_urta, amount)?;
             }
             DelegateStake {
@@ -241,7 +288,7 @@ impl StakeHeader {
                 };
                 self.adjust_global(rows, now, n, &warmup, true)?;
                 let target = accounts.get_mut(&v).ok_or("missing validator")?;
-                self.edit_edge(
+                let (_, comm_before, comm_after) = self.edit_edge(
                     rows,
                     owner,
                     target,
@@ -251,9 +298,22 @@ impl StakeHeader {
                         amount_urta: n,
                         warmup,
                         previous: None,
+                        commission_bps: 0,
                     }),
                     false,
                 )?;
+                if comm_before != comm_after {
+                    let s = accounts
+                        .get_mut(&owner)
+                        .ok_or("unknown staker")?
+                        .stake
+                        .as_mut()
+                        .ok_or("missing staker sheet")?;
+                    s.outbound_commission_deduction_urta = add(
+                        sub(s.outbound_commission_deduction_urta, comm_before)?,
+                        comm_after,
+                    )?;
+                }
                 dirty.accounts.insert(v);
             }
             UndelegateStake {
@@ -265,9 +325,16 @@ impl StakeHeader {
                 amount_urta: n,
                 ..
             } => {
+                {
+                    let a = accounts.get_mut(&owner).ok_or("missing delegator")?;
+                    let s = a.stake.as_mut().ok_or("missing stake sheet")?;
+                    let cur_w = s.weights()?;
+                    s.settle(self, cur_w)?;
+                }
                 let moving = matches!(action, RedelegateStake { .. });
                 let target = accounts.get_mut(&v).ok_or("missing validator")?;
-                let removed = self.edit_edge(rows, owner, target, n, now, None, moving)?;
+                let (removed, comm_before_src, comm_after_src) =
+                    self.edit_edge(rows, owner, target, n, now, None, moving)?;
                 dirty.accounts.insert(v);
                 if let RedelegateStake {
                     new_validator_account: next,
@@ -289,14 +356,27 @@ impl StakeHeader {
                         until_height,
                         until_unix_ms,
                     });
-                    self.edit_edge(rows, owner, to, n, now, Some(lot), true)?;
+                    let (_, comm_before_dst, comm_after_dst) =
+                        self.edit_edge(rows, owner, to, n, now, Some(lot), true)?;
                     dirty.accounts.insert(next);
+                    let a = accounts.get_mut(&owner).ok_or("missing delegator")?;
+                    let s = a.stake.as_mut().ok_or("missing stake sheet")?;
+                    s.outbound_commission_deduction_urta = add(
+                        sub(s.outbound_commission_deduction_urta, comm_before_src)?,
+                        comm_after_src,
+                    )?;
+                    s.outbound_commission_deduction_urta = add(
+                        sub(s.outbound_commission_deduction_urta, comm_before_dst)?,
+                        comm_after_dst,
+                    )?;
                 } else {
                     let a = accounts.get_mut(&owner).ok_or("missing delegator")?;
                     let s = a.stake.as_mut().ok_or("missing stake sheet")?;
-                    let cur_w = s.weights()?;
-                    s.settle(self, cur_w)?;
                     s.outbound_delegated_urta = sub(s.outbound_delegated_urta, n)?;
+                    s.outbound_commission_deduction_urta = add(
+                        sub(s.outbound_commission_deduction_urta, comm_before_src)?,
+                        comm_after_src,
+                    )?;
                     for lot in removed {
                         self.adjust_global(rows, now, lot.amount_urta, &lot.warmup, false)?;
                         s.queue(
@@ -431,10 +511,14 @@ impl Chain {
             .total_liquid_and_locked_supply_urta
             .checked_add(add_l2_bond_urta)
             .ok_or("total supply overflow")?;
-        let active_l2 =
-            is_active_committee_signer(id, &self.committee_epochs, &self.l2_signers);
-        let mut h = self.staking_rewards.header.clone();
         let mut account = self.accounts.get(&id).ok_or("unknown account")?.clone();
+        let active_units = active_committee_workload_units(
+            id,
+            &self.committee_epochs,
+            &self.l2_signers,
+            account.l2_missed_duties(),
+        );
+        let mut h = self.staking_rewards.header.clone();
         let old = account
             .stake
             .as_ref()
@@ -443,7 +527,8 @@ impl Chain {
             .unwrap_or([0, 0]);
         let s = account.ensure_stake(&h);
         s.l2_signer_bond_urta = add(s.l2_signer_bond_urta, add_l2_bond_urta)?;
-        s.l2_reward_active = active_l2;
+        s.l2_reward_active = active_units > 0;
+        s.l2_workload_units = active_units;
         let new = s.weights()?;
         if old != new {
             h.reweight(old, new)?;
@@ -474,10 +559,14 @@ impl Chain {
             timestamp_ms: self.last_block_timestamp_ms,
             clocked: self.genesis_unix_ms != 0,
         };
-        let active_l2 =
-            is_active_committee_signer(id, &self.committee_epochs, &self.l2_signers);
-        let mut h = self.staking_rewards.header.clone();
         let mut account = self.accounts.get(&id).ok_or("unknown account")?.clone();
+        let active_units = active_committee_workload_units(
+            id,
+            &self.committee_epochs,
+            &self.l2_signers,
+            account.l2_missed_duties(),
+        );
+        let mut h = self.staking_rewards.header.clone();
         let old = account
             .stake
             .as_ref()
@@ -490,7 +579,8 @@ impl Chain {
         let mut rows = OverlayMap::new(&self.stake_rows);
         h.adjust_global(&mut rows, now, amount_urta, &dates, false)?;
         s.l2_signer_bond_urta = add(s.l2_signer_bond_urta, amount_urta)?;
-        s.l2_reward_active = active_l2;
+        s.l2_reward_active = active_units > 0;
+        s.l2_workload_units = active_units;
         if let Some(p) = &mut s.pending_system {
             p.new_bond = p.new_bond.saturating_sub(amount_urta);
             if p.new_bond == 0
@@ -521,10 +611,17 @@ impl Chain {
             .filter(|id| !id.is_system_reserved())
             .collect();
         for id in ids {
-            let expected_active =
-                is_active_committee_signer(id, &self.committee_epochs, &self.l2_signers);
+            let missed = self.accounts.get(&id).map_or(0, AccountState::l2_missed_duties);
+            let expected_units = active_committee_workload_units(
+                id,
+                &self.committee_epochs,
+                &self.l2_signers,
+                missed,
+            );
+            let expected_active = expected_units > 0;
             let needs_edit = self.accounts.get(&id).is_some_and(|a| {
                 a.l2_reward_active() != expected_active
+                    || a.l2_workload_units() != expected_units
                     || a.stake.as_ref().is_some_and(|s| s.pending_system.is_some())
             });
             if !needs_edit {
@@ -543,10 +640,11 @@ impl Chain {
                         // change `header.validator.weight`.
                     }
                 }
-                if a.l2_reward_active() != expected_active {
+                if a.l2_reward_active() != expected_active || a.l2_workload_units() != expected_units {
                     let s = a.ensure_stake(&self.staking_rewards.header);
                     let _ = s.settle(&self.staking_rewards.header, old);
                     s.l2_reward_active = expected_active;
+                    s.l2_workload_units = expected_units;
                     let new = s.weights().unwrap_or([0, 0]);
                     if old != new {
                         let _ = self.staking_rewards.header.reweight(old, new);

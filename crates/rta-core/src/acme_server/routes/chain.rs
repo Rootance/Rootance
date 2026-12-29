@@ -26,7 +26,17 @@ pub(in crate::acme_server) fn status(
     };
     let next_window_slot = (c.gas_rate.window_index + 1).saturating_mul(GAS_RATE_WINDOW_BLOCKS);
     let projected = c.projected_gas_rate();
-    let gas_json = json!({
+    let gas_costs_json = json!({
+        "lightState": GAS_COST_LIGHT_STATE,
+        "submitBeaconSeed": crate::chain_kernel::GAS_COST_BEACON_SEED,
+        "mtcShortlived": GAS_COST_MTC_SHORTLIVED,
+        "mtcEntry": GAS_COST_MTC_ENTRY,
+        "revocation": GAS_COST_REVOCATION,
+        "pqTkd": GAS_COST_PQ_TKD,
+        "thresholdX509Shortlived": GAS_COST_THRESHOLD_X509_SHORTLIVED,
+        "thresholdX509": GAS_COST_THRESHOLD_X509,
+    });
+    let mut gas_json = json!({
         "mintRateUrta": c.gas_rate.mint_rate_urta,
         "nextBlockMintRateUrta": c.next_block_gas_mint_rate_urta(),
         "quotedAtSlot": active_slot,
@@ -35,8 +45,9 @@ pub(in crate::acme_server) fn status(
         "currentVoteMedianUrta": vote_median,
         "projectedNextReserveRateUrta": next_reserve,
         "reserveEpoch": c.gas_rate.reserve_epoch,
-        "nextReserveEpochSlot": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
-        "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
+        "reserveStepBlocks": RESERVE_RATE_STEP_BLOCKS,
+        "nextReserveEpochSlot": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
+        "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
         "reserveVoteCount": c.reserve_rate_votes.len(),
         "minMintRateUrta": MIN_GAS_MINT_RATE_URTA,
         "maxMintRateUrta": MAX_GAS_MINT_RATE_URTA,
@@ -44,11 +55,14 @@ pub(in crate::acme_server) fn status(
         "windowBlocks": GAS_RATE_WINDOW_BLOCKS,
         "nextWindowSlot": next_window_slot,
         "nextWindowHeight": next_window_slot,
+    });
+    let mut gas_supply_json = json!({
         "targetGasPerWindow": projected.target_gas_per_window,
         "maxMintPerWindow": projected.max_mint_per_window(),
         "remainingMintCapacity": projected.remaining_mint_capacity(),
         "windowGasMinted": c.gas_rate.window_gas_minted,
         "windowGasConsumed": c.gas_rate.window_gas_consumed,
+        "windowX509GasConsumed": c.gas_rate.window_x509_gas_consumed,
         "overhangBufferGas": projected.overhang_buffer_gas(),
         "overhangPressureGas": projected.overhang_pressure_gas(c.liquid_gas_supply()),
         "overhangBrakeActive": c.liquid_gas_supply() > projected.overhang_buffer_gas(),
@@ -59,17 +73,12 @@ pub(in crate::acme_server) fn status(
         "cumulativeGasMinted": c.cumulative_gas_minted,
         "cumulativeGasConsumed": c.cumulative_gas_consumed,
         "maxBlockGas": MAX_BLOCK_GAS,
-        "costs": {
-            "lightState": GAS_COST_LIGHT_STATE,
-            "submitBeaconSeed": crate::chain_kernel::GAS_COST_BEACON_SEED,
-            "mtcShortlived": GAS_COST_MTC_SHORTLIVED,
-            "mtcEntry": GAS_COST_MTC_ENTRY,
-            "revocation": GAS_COST_REVOCATION,
-            "pqTkd": GAS_COST_PQ_TKD,
-            "thresholdX509Shortlived": GAS_COST_THRESHOLD_X509_SHORTLIVED,
-            "thresholdX509": GAS_COST_THRESHOLD_X509,
-        },
+        "costs": gas_costs_json,
     });
+    gas_json
+        .as_object_mut()
+        .unwrap()
+        .append(gas_supply_json.as_object_mut().unwrap());
     let emission_json = json!({
         "baseBlockRewardUrta": block_base_emission_urta(active_slot),
         "baseEmissionPerSlotUrta": block_base_emission_urta(active_slot),
@@ -84,10 +93,11 @@ pub(in crate::acme_server) fn status(
             "validator": POOL_SHARE_VALIDATOR_BPS,
             "signer": POOL_SHARE_SIGNER_BPS,
             "archive": POOL_SHARE_ARCHIVE_BPS,
-            "treasury": POOL_SHARE_TREASURY_BPS,
-            "insurance": POOL_SHARE_INSURANCE_BPS,
+            "treasury": c.effective_treasury_pool_bps(),
+            "insurance": TREASURY_POOL_MAX_BPS.saturating_sub(c.effective_treasury_pool_bps()),
         },
         "treasuryMaxBps": TREASURY_POOL_MAX_BPS,
+        "archiveCapBps": ARCHIVE_POOL_CAP_BPS,
         "insuranceCapBps": INSURANCE_POOL_CAP_BPS,
     });
     let (pending_v, pending_s) = c.staking_rewards.pending_totals();
@@ -102,6 +112,7 @@ pub(in crate::acme_server) fn status(
         "signerPoolUrta": c.accounts.get(&c.signer_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
         "archivePoolAccount": c.archive_pool_account,
         "archivePoolUrta": c.accounts.get(&c.archive_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
+        "archivePoolCapUrta": c.archive_pool_cap_urta(),
         "insurancePoolAccount": c.insurance_pool_account,
         "insurancePoolUrta": c.accounts.get(&c.insurance_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
         "insurancePoolCapUrta": c.insurance_pool_cap_urta(),
@@ -191,7 +202,9 @@ pub(in crate::acme_server) fn reserve_votes(
     let payload = json!({
         "reserveRateUrta": c.gas_rate.reserve_rate_urta,
         "reserveEpoch": c.gas_rate.reserve_epoch,
-        "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
+        "reserveStepBlocks": RESERVE_RATE_STEP_BLOCKS,
+        "nextReserveEpochSlot": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
+        "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
         "currentVoteMedianUrta": vote_median,
         "projectedNextReserveRateUrta": next_reserve,
         "minMintRateUrta": MIN_GAS_MINT_RATE_URTA,
