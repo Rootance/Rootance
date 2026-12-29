@@ -1753,6 +1753,7 @@ impl Chain {
         delta: &mut StateDelta,
         prefetch: Option<&paged_cache::BlockPrefetchContext>,
     ) {
+        let pc_opt = self.paged_cache_ref();
         let mut prior_accounts = BTreeMap::new();
         for id in delta.accounts.keys() {
             if id.is_system_reserved() {
@@ -1762,8 +1763,12 @@ impl Chain {
                 prior_accounts.insert(*id, None);
             } else if let Some(a) = self.accounts.get(id) {
                 prior_accounts.insert(*id, Some(a.clone()));
-            } else if !self.is_paged_mode() {
+            } else if !self.is_paged_mode()
+                || pc_opt.is_some_and(|pc| pc.total_paged_accounts == 0)
+            {
                 prior_accounts.insert(*id, None);
+            } else if let Some(cached) = pc_opt.and_then(|pc| pc.account_cache.peek(id)) {
+                prior_accounts.insert(*id, cached.clone());
             } else if let Some(fetched) = prefetch.and_then(|pf| pf.accounts.fetched_value(id)) {
                 prior_accounts.insert(*id, fetched.cloned());
             } else {
@@ -1776,6 +1781,12 @@ impl Chain {
         for (k, opt) in &delta.app_rows {
             let existed = if !self.is_paged_mode() {
                 self.app_rows.contains_key(k)
+            } else if pc_opt.is_some_and(|pc| pc.total_app_rows == 0) {
+                false
+            } else if pc_opt.is_some_and(|pc| pc.active_sealed_proposals.contains_key(k)) {
+                true
+            } else if let Some(cached) = pc_opt.and_then(|pc| pc.app_cache.peek(k)) {
+                cached.is_some()
             } else if let Some(fetched) = prefetch.and_then(|pf| pf.apps.fetched_value(k)) {
                 fetched.is_some()
             } else {
@@ -1793,6 +1804,10 @@ impl Chain {
         for (sk, opt) in &delta.stake_rows {
             let existed = if !self.is_paged_mode() {
                 self.stake_rows.contains_key(sk)
+            } else if pc_opt.is_some_and(|pc| pc.total_stake_rows == 0) {
+                false
+            } else if let Some(cached) = pc_opt.and_then(|pc| pc.stake_cache.peek(sk)) {
+                cached.is_some()
             } else if let Some(fetched) = prefetch.and_then(|pf| pf.stake.fetched_value(sk)) {
                 fetched.is_some()
             } else {
@@ -1820,6 +1835,16 @@ impl Chain {
                 false
             } else if !self.is_paged_mode() {
                 self.beacon_entries.contains_key(k)
+            } else if pc_opt.is_some_and(|pc| pc.total_paged_beacon_entries == 0)
+                || opt.as_ref().is_none_or(|e| {
+                    paged_cache::is_resident_core_beacon_entry(e, self.latest_strong_beacon_round)
+                })
+            {
+                false
+            } else if pc_opt.is_some_and(|pc| pc.active_sealed_timelocks.contains_key(k)) {
+                true
+            } else if let Some(cached) = pc_opt.and_then(|pc| pc.beacon_cache.peek(k)) {
+                cached.is_some()
             } else if let Some(fetched) = prefetch.and_then(|pf| pf.beacon.fetched_value(k)) {
                 fetched.is_some()
             } else {

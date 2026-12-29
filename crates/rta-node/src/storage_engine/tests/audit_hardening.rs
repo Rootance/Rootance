@@ -2332,9 +2332,13 @@ fn phase4b_beacon_seeded_archive_retrievability_audit_catches_pruned_blocks_and_
             )
             .unwrap();
 
-        // 1. Tampering any cold block body (`canonical_txs` / header) MUST fail verification!
+        // 1. Tampering any cold block body (`canonical_txs` / header / outer envelope) MUST fail verification!
         let mut bad_blk_proof = por_proof.clone();
-        bad_blk_proof.block_samples[0].cold_simplex_block_cbor[10] ^= 0xFF;
+        let tail_idx = bad_blk_proof.block_samples[0]
+            .cold_simplex_block_cbor
+            .len()
+            .saturating_sub(8);
+        bad_blk_proof.block_samples[0].cold_simplex_block_cbor[tail_idx] ^= 0xFF;
         assert!(bad_blk_proof
             .verify(
                 &challenge,
@@ -2343,6 +2347,22 @@ fn phase4b_beacon_seeded_archive_retrievability_audit_catches_pruned_blocks_and_
                 expected_hdr_leaves
             )
             .is_err());
+
+        let mut bad_outer_proof = por_proof.clone();
+        let mut parsed_cold: crate::consensus_node::SimplexBlock =
+            cbor2::from_slice(&bad_outer_proof.block_samples[0].cold_simplex_block_cbor).unwrap();
+        parsed_cold.expected_header_hash = ByteArray::new([0xEE; 32]);
+        bad_outer_proof.block_samples[0].cold_simplex_block_cbor =
+            ByteBuf::from(cbor2::to_canonical_vec(&parsed_cold).unwrap());
+        assert!(bad_outer_proof
+            .verify(
+                &challenge,
+                &expected_state_root,
+                &expected_hdr_root,
+                expected_hdr_leaves
+            )
+            .unwrap_err()
+            .contains("ARCHIVE_POR_OUTER_SIMPLEX_BLOCK_ENVELOPE_MISMATCH"));
 
         // 2. Stripping `predecessor_inclusion` (attempting to pass with StateDb gap proof alone
         //    after deleting `ExternalValueStore` Freezer blobs!) MUST fail verification!
