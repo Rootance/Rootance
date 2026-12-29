@@ -1072,6 +1072,8 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
     let mut gr = GasRateState::genesis(0);
     let target = gr.target_gas_per_window;
     assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 80);
+    gr.window_x509_gas_consumed = target + 1;
+    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 81); // rounds up
     gr.window_x509_gas_consumed = target * 2;
     assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 160);
     gr.window_x509_gas_consumed = target * 10;
@@ -1360,4 +1362,311 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         cap_5x * all3_units
     );
     assert_reward_pools_solvent(&chain2);
+}
+
+fn stake_tx(
+    (id, cid, sk): (AccountId, &str, &ml_dsa_65::PrivateKey),
+    nonce: u64,
+    payload: SystemPrimitivePayload,
+) -> crate::chain_kernel::SignedPasskeyTx {
+    sign_passkey_tx(id, cid, nonce, payload, Some(sk), None)
+}
+
+/// Restores `parent` on a fresh replica, replays `blocks` and requires the same final state.
+fn assert_replays(
+    chain: &Chain,
+    parent: &[u8],
+    blocks: &[crate::chain_kernel::FinalizedPublicBlock],
+) {
+    let mut replica = boot_headless_replica_from(chain);
+    replica
+        .restore_ledger_snapshot(crate::stable_codec::from_compact_slice(parent).unwrap())
+        .unwrap();
+    for b in blocks {
+        replica.replay_block(b, &chain.fast_consensus.pk).unwrap();
+    }
+    assert_eq!(replica.v8_state_root(), chain.v8_state_root());
+}
+
+fn compact_snapshot(chain: &Chain) -> Vec<u8> {
+    crate::stable_codec::to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap()
+}
+
+#[test]
+fn redelegation_moves_every_commission_lot_and_restores_with_pending_bond() {
+    let mut rng = ChaCha20Rng::seed_from_u64(2026_1230);
+    let (mut chain, _) = boot_headless_test_chain();
+    let gw = AccountId::GATEWAY_PROPOSER;
+    let (v1, v1_sk) = open_test_staker(&mut chain, &mut rng, "v1", 10 * MICRO_RTA);
+    let (v2, v2_sk) = open_test_staker(&mut chain, &mut rng, "v2", 10 * MICRO_RTA);
+    let (d, d_sk) = open_test_staker(&mut chain, &mut rng, "d", 0);
+    chain
+        .faucet_credit_devnet(d, None, 0, 100 * MICRO_RTA, 0)
+        .unwrap();
+    let commission =
+        |commission_bps| SystemPrimitivePayload::SetValidatorCommission { commission_bps };
+    let delegate = |amount_urta| SystemPrimitivePayload::DelegateStake {
+        validator_account: v1,
+        amount_urta,
+    };
+    for txs in [
+        vec![
+            stake_tx((v1, "v1", &v1_sk), 1, commission(500)),
+            stake_tx((v2, "v2", &v2_sk), 1, commission(1_000)),
+        ],
+        vec![stake_tx((d, "d", &d_sk), 1, delegate(10 * MICRO_RTA))],
+        vec![
+            stake_tx((v1, "v1", &v1_sk), 2, commission(600)),
+            stake_tx((d, "d", &d_sk), 2, delegate(10 * MICRO_RTA)),
+        ],
+    ] {
+        chain.produce_and_finalize_block(gw, txs).unwrap();
+    }
+    let parent = compact_snapshot(&chain);
+    let moved = stake_tx(
+        (d, "d", &d_sk),
+        3,
+        SystemPrimitivePayload::RedelegateStake {
+            validator_account: v1,
+            new_validator_account: v2,
+            amount_urta: 15 * MICRO_RTA,
+        },
+    );
+    let blk = chain.produce_and_finalize_block(gw, vec![moved]).unwrap();
+    assert_eq!(chain.accounts[&v1].inbound_delegated(), 5 * MICRO_RTA);
+    assert_eq!(chain.accounts[&v2].inbound_delegated(), 15 * MICRO_RTA);
+    // The moved 15 RTA pay v2's 10%, whatever v1 charged before.
+    let v2_stake = chain.accounts[&v2].stake.as_ref().unwrap();
+    assert_eq!(v2_stake.inbound_commission_weight_urta, 1_500_000);
+    assert_reward_pools_solvent(&chain);
+    assert_replays(&chain, &parent, &[blk]);
+
+    // An unsealed system bond on a delegator that pays commission survives a restart.
+    chain
+        .apply_system_op(crate::system_ops::SystemOp::FaucetCredit {
+            account: d,
+            opening: None,
+            add_bond_urta: MICRO_RTA,
+            add_liquid_urta: 0,
+            add_gas: 0,
+        })
+        .unwrap();
+    let pending = chain.accounts[&d].stake.as_ref().unwrap().pending_system;
+    assert!(pending.unwrap().parent_l1 < chain.accounts[&d].outbound_delegated());
+    let snap = compact_snapshot(&chain);
+    let mut restored = boot_headless_replica_from(&chain);
+    restored
+        .restore_ledger_snapshot(crate::stable_codec::from_compact_slice(&snap).unwrap())
+        .unwrap();
+    assert_eq!(compact_snapshot(&restored), snap);
+}
+
+#[test]
+fn gateway_openings_register_prefunded_counterfactual_accounts() {
+    use crate::system_ops::SystemOp;
+    let mut rng = ChaCha20Rng::seed_from_u64(2026_1231);
+    let (mut chain, _) = boot_headless_test_chain();
+    let gw = AccountId::GATEWAY_PROPOSER;
+    let (payer, payer_sk) = open_test_staker(&mut chain, &mut rng, "payer", 0);
+    let mut fresh = |cid: &str| {
+        let (pk, sk) = keygen_ml_dsa_65(&mut rng);
+        let pk = pk.into_bytes();
+        let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk, 0);
+        (
+            id,
+            test_faucet_opening(&chain.chain_id, id, cid, &pk, &sk, true),
+        )
+    };
+    let (by_faucet, faucet_opening) = fresh("faucet");
+    let (by_acme, acme_opening) = fresh("acme-1");
+    let fund = [(1, by_faucet), (2, by_acme)].map(|(nonce, to)| {
+        stake_tx(
+            (payer, "payer", &payer_sk),
+            nonce,
+            SystemPrimitivePayload::TransferRta {
+                to,
+                amount_urta: 2 * MICRO_RTA,
+            },
+        )
+    });
+    chain.produce_and_finalize_block(gw, fund.into()).unwrap();
+    assert!(chain.accounts[&by_faucet].is_unactivated_counterfactual());
+
+    let supply = chain.total_liquid_and_locked_supply_urta;
+    let parent = compact_snapshot(&chain);
+    // Without a credential the deposit stays activatable by its owner.
+    let credit = |opening| SystemOp::FaucetCredit {
+        account: by_faucet,
+        opening,
+        add_bond_urta: MICRO_RTA,
+        add_liquid_urta: MICRO_RTA,
+        add_gas: 5,
+    };
+    assert!(chain
+        .apply_system_op(credit(None))
+        .unwrap_err()
+        .contains("FAUCET_POP_REQUIRED"));
+    assert!(chain.accounts[&by_faucet].is_unactivated_counterfactual());
+    chain.apply_system_op(credit(Some(faucet_opening))).unwrap();
+    chain
+        .apply_system_op(SystemOp::RegisterAccount {
+            account: by_acme,
+            add_bond_urta: 0,
+            add_liquid_urta: 0,
+            credential: acme_opening.credential,
+            derivation_nonce: 0,
+            pq_lock: false,
+        })
+        .unwrap();
+    let a = &chain.accounts[&by_faucet];
+    assert_eq!((a.credentials.len(), a.key_epoch), (1, 1));
+    assert_eq!(a.liquid_urta, 3 * MICRO_RTA);
+    assert_eq!((a.validator_bond(), a.minted_gas), (MICRO_RTA, 5));
+    assert_eq!(chain.accounts[&by_acme].liquid_urta, 2 * MICRO_RTA);
+    assert_eq!(chain.accounts[&by_acme].credentials.len(), 1);
+    assert_eq!(
+        chain.total_liquid_and_locked_supply_urta,
+        supply + 2 * MICRO_RTA
+    );
+    let blk = chain.produce_and_finalize_block(gw, vec![]).unwrap();
+    assert_replays(&chain, &parent, &[blk]);
+}
+
+#[test]
+fn proposer_bonus_is_capped_at_one_slot_on_catch_up_blocks() {
+    let mut rng = ChaCha20Rng::seed_from_u64(2027_0101);
+    let (mut chain, _) = boot_headless_test_chain();
+    let (val, _) = open_test_staker(&mut chain, &mut rng, "val", 10 * MICRO_RTA);
+    let (user, user_sk) = open_test_staker(&mut chain, &mut rng, "user", 0);
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+        .unwrap();
+    let genesis = 1_780_000_000_000;
+    let height = chain.height + 1;
+    let start = genesis + height * crate::clock::SLOT_MS;
+    chain.genesis_unix_ms = genesis;
+    chain.last_block_timestamp_ms = start;
+    let before = chain.accounts[&val].liquid_urta;
+    let tx = stake_tx(
+        (user, "user", &user_sk),
+        1,
+        SystemPrimitivePayload::TransferRta {
+            to: val,
+            amount_urta: 1,
+        },
+    );
+    let slots = 600;
+    let blk = chain
+        .execute_simplex_block(
+            val,
+            height,
+            start + slots * crate::clock::SLOT_MS,
+            1,
+            [7; 32],
+            vec![],
+            vec![tx],
+        )
+        .unwrap();
+    assert_eq!((blk.emission_slots, blk.gas_consumed), (slots, 1));
+    let one_slot = blk.validator_pool_urta / slots;
+    let bonus = one_slot * PROPOSER_INCLUSION_SHARE_BPS / 10_000 / PROPOSER_INCLUSION_TARGET_GAS;
+    assert!(bonus > 0);
+    assert_eq!(chain.accounts[&val].liquid_urta, before + 1 + bonus);
+    assert_reward_pools_solvent(&chain);
+}
+
+#[test]
+fn aborted_complaint_window_only_counts_dealers_past_their_own_deadline() {
+    use crate::committee::{
+        CommitteeEpochPhase, CommitteeEpochState, L2SignerRegistration, ReshareComplaintRecord,
+        ReshareSession, ThresholdKeySlot,
+    };
+    use serde_bytes::{ByteArray, ByteBuf};
+    let mut rng = ChaCha20Rng::seed_from_u64(2027_0102);
+    let (mut chain, _) = boot_headless_test_chain();
+    let staked = 100 * MICRO_RTA;
+    let (late, late_sk) = open_test_l2_staker(&mut chain, &mut rng, "late", staked);
+    let (on_time, _) = open_test_l2_staker(&mut chain, &mut rng, "on-time", staked);
+    for (i, account) in [late, on_time].into_iter().enumerate() {
+        let (ek, _) = rta_zk::ml_kem_768_keygen_from_seed([i as u8 + 1; 32], [i as u8 + 3; 32]);
+        let (auth, _) = keygen_ml_dsa_65(&mut rng);
+        chain.l2_signers.insert(
+            account,
+            L2SignerRegistration {
+                account,
+                auth_pk: ByteArray::new(auth.into_bytes()),
+                kem_ek: ByteBuf::from(ek.to_vec()),
+                endpoint_hint: "127.0.0.1:9200".into(),
+                registered_height: chain.height,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+    }
+    let members: BTreeMap<NodeId, AccountId> = [(1, late), (2, on_time)].into();
+    chain
+        .bootstrap_committee_epoch(CommitteeEpochState {
+            key_slot: ThresholdKeySlot::Ica,
+            epoch: 1,
+            threshold: 2,
+            public_key_bytes: ByteBuf::from(chain.ica_transcript.pk_bytes.to_vec()),
+            members: members.clone(),
+            share_commitments: [(1, ByteArray::new([1; 32])), (2, ByteArray::new([2; 32]))].into(),
+            transport_keys: Default::default(),
+            pending_reshare: None,
+            pairwise_seed_commitments: Default::default(),
+            pair_versions: Default::default(),
+            active_signing_disputes: Default::default(),
+        })
+        .unwrap();
+    chain.clear_genesis_system_ops();
+    let h = chain.height;
+    let complaint =
+        |dealer_id, complainant_account, response_deadline_height| ReshareComplaintRecord {
+            dealer_id,
+            receiver_id: 3 - dealer_id,
+            complainant_account,
+            filed_height: h,
+            response_deadline_height,
+            resolved: false,
+            response_deadline_unix_ms: 0,
+        };
+    let rotation_id = ByteArray::new([0x55; 32]);
+    chain
+        .committee_epochs
+        .get_mut(&ThresholdKeySlot::Ica)
+        .unwrap()
+        .pending_reshare = Some(ReshareSession {
+        rotation_id: Some(rotation_id),
+        transport_keys: Default::default(),
+        target_pairs: Default::default(),
+        target_pair_versions: Default::default(),
+        target_epoch: 2,
+        attempt: 1,
+        target_threshold: 2,
+        target_members: members,
+        phase: CommitteeEpochPhase::ComplaintWindow { deadline_height: h },
+        dealings: Default::default(),
+        qualified_dealers: vec![1, 2],
+        complaints: vec![complaint(1, on_time, h), complaint(2, late, h + 100)],
+        new_share_commitments: Default::default(),
+        test_message_digest: ByteArray::new([0; 32]),
+        phase_deadline_unix_ms: 0,
+    });
+    let abort = stake_tx(
+        (late, "late", &late_sk),
+        1,
+        SystemPrimitivePayload::AdvanceResharePhase {
+            rotation_id,
+            key_slot: ThresholdKeySlot::Ica,
+        },
+    );
+    chain
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![abort])
+        .unwrap();
+    assert!(chain.committee_epochs[&ThresholdKeySlot::Ica]
+        .pending_reshare
+        .is_none());
+    assert_eq!(chain.accounts[&late].l2_missed_duties(), 1);
+    assert_eq!(chain.accounts[&on_time].l2_missed_duties(), 0);
 }

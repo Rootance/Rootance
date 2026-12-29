@@ -240,7 +240,13 @@ pub(in crate::acme_server) fn new_account(
         None
     };
 
-    let active_cred_id = if let Some(chain_acct) = st.chain.accounts.get(&acct_id) {
+    // A pre-funded counterfactual account has no credential yet: open it like a new one.
+    let active_cred_id = if let Some(chain_acct) = st
+        .chain
+        .accounts
+        .get(&acct_id)
+        .filter(|a| !a.is_unactivated_counterfactual())
+    {
         if let Some(matched) = chain_acct.credentials.values().find(|c| {
             c.webauthn_rp_id_sha256.is_none()
                 && c.alg == decoded.cose_alg()

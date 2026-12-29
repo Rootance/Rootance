@@ -632,7 +632,12 @@ impl Chain {
         dirty: Option<&mut DirtyStateTracker>,
     ) -> Result<(), String> {
         account_id.ensure_registrable().map_err(|e| e.to_string())?;
-        if self.accounts.contains_key(&account_id) {
+        // A pre-funded counterfactual deposit is not a registration: keep its balance.
+        let prior = self.accounts.get(&account_id).cloned();
+        if prior
+            .as_ref()
+            .is_some_and(|a| !a.is_unactivated_counterfactual())
+        {
             return Err("ACCOUNT_ID_ALREADY_EXISTS: account_id already registered".into());
         }
         validate_passkey_credential(&initial_cred)?;
@@ -648,6 +653,11 @@ impl Chain {
             .total_liquid_and_locked_supply_urta
             .checked_add(added)
             .ok_or("total supply overflow")?;
+        let liquid_urta = prior
+            .as_ref()
+            .map_or(0, |a| a.liquid_urta)
+            .checked_add(initial_liquid_urta)
+            .ok_or("counterfactual account liquid balance overflow")?;
 
         let mut credentials = BTreeMap::new();
         credentials.insert(initial_cred.cred_id.clone(), initial_cred);
@@ -660,7 +670,7 @@ impl Chain {
                 key_epoch: 1,
                 tx_nonce: 0,
                 inline_pq_auth_anchor: None,
-                liquid_urta: initial_liquid_urta,
+                liquid_urta,
                 minted_gas: 0,
                 received_gas: 0,
                 locked_storage_gas: 0,
@@ -673,7 +683,10 @@ impl Chain {
         );
         if let Err(e) = self.system_stake_change(account_id, locked_bond_urta, 0, journaled, dirty)
         {
-            self.accounts.remove(&account_id);
+            match prior {
+                Some(a) => self.accounts.insert(account_id, a),
+                None => self.accounts.remove(&account_id),
+            };
             return Err(e);
         }
         self.total_liquid_and_locked_supply_urta = next_supply;

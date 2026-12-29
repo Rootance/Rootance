@@ -35,6 +35,12 @@ pub(in crate::acme_server) fn status(
         "pqTkd": GAS_COST_PQ_TKD,
         "thresholdX509Shortlived": GAS_COST_THRESHOLD_X509_SHORTLIVED,
         "thresholdX509": GAS_COST_THRESHOLD_X509,
+        "nextBlockThresholdX509Shortlived": c
+            .next_block_x509_gas(GAS_COST_THRESHOLD_X509_SHORTLIVED)
+            .unwrap_or(GAS_COST_THRESHOLD_X509_SHORTLIVED),
+        "nextBlockThresholdX509": c
+            .next_block_x509_gas(GAS_COST_THRESHOLD_X509)
+            .unwrap_or(GAS_COST_THRESHOLD_X509),
     });
     let mut gas_json = json!({
         "mintRateUrta": c.gas_rate.mint_rate_urta,

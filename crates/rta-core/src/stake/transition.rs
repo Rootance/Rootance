@@ -346,7 +346,15 @@ impl StakeHeader {
                     }
                     let to = accounts.get_mut(&next).ok_or("missing new validator")?;
                     let (until_height, until_unix_ms) = now.deadline(false)?;
-                    let mut lot = removed.into_iter().next().ok_or("empty redelegation")?;
+                    // `take` returns one lot per commission rate; `edit_edge` applies the new
+                    // validator's rate to the whole amount, so they move as a single lot.
+                    let day = now.day()?;
+                    let mut removed = removed.into_iter();
+                    let mut lot = removed.next().ok_or("empty redelegation")?;
+                    for other in removed {
+                        lot.amount_urta = add(lot.amount_urta, other.amount_urta)?;
+                        lot.warmup.apply(&other.warmup, day, true)?;
+                    }
                     if lot.amount_urta != n {
                         return Err("inconsistent unlocked lot".into());
                     }
@@ -583,13 +591,13 @@ impl Chain {
         s.l2_workload_units = active_units;
         if let Some(p) = &mut s.pending_system {
             p.new_bond = p.new_bond.saturating_sub(amount_urta);
-            if p.new_bond == 0
-                && p.parent_l1 == add(s.l1_self_bond_urta, s.outbound_delegated_urta)?
-            {
-                s.pending_system = None;
-            }
         }
         let new = s.weights()?;
+        if s.pending_system
+            .is_some_and(|p| p.new_bond == 0 && p.parent_l1 == new[0])
+        {
+            s.pending_system = None;
+        }
         if old != new {
             h.reweight(old, new)?;
         }

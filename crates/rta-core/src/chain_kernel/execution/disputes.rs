@@ -13,7 +13,11 @@ impl Chain {
         tx: &SignedPasskeyTx,
         staged: &ExecutionOverlay<'_>,
     ) -> Result<Plan, String> {
-        let BlockContext { new_height, .. } = *ctx.block;
+        let BlockContext {
+            new_height,
+            stake_time,
+            ..
+        } = *ctx.block;
 
         let mut verified_open_dispute: Option<SigningDisputeSession> = None;
         let mut is_l1_equivocation: bool = false;
@@ -271,13 +275,16 @@ impl Chain {
                     ));
                 }
                 let c_tilde_arr: [u8; CTILDE_BYTES] = c_tilde;
+                let (deadline_height, deadline_unix_ms) =
+                    stake_time.duty_deadline(SIGNING_DISPUTE_WINDOW_BLOCKS)?;
                 verified_open_dispute = Some(SigningDisputeSession {
                     bundle_id: *bundle_id,
                     slot_idx: *slot_idx,
                     epoch: state.epoch,
                     signer_set: signer_set.clone(),
                     opened_height: new_height,
-                    deadline_height: new_height.saturating_add(SIGNING_DISPUTE_WINDOW_BLOCKS),
+                    deadline_height,
+                    deadline_unix_ms,
                     challenge_c_tilde: ByteArray::new(c_tilde_arr),
                     share_commitments: snap_share_comms,
                     nonce_commitments: nonce_commitments.clone(),
@@ -305,7 +312,7 @@ impl Chain {
                     .active_signing_disputes
                     .get(&(*bundle_id, *slot_idx))
                     .ok_or("NO_ACTIVE_SIGNING_DISPUTE")?;
-                if new_height > dispute.deadline_height {
+                if stake_time.overdue(dispute.deadline_height, dispute.deadline_unix_ms) {
                     return Err("SIGNING_DISPUTE_DEADLINE_PASSED".into());
                 }
                 if !dispute.signer_set.contains(node_id) {
@@ -381,9 +388,9 @@ impl Chain {
                     .active_signing_disputes
                     .get(&(*bundle_id, *slot_idx))
                     .ok_or("NO_ACTIVE_SIGNING_DISPUTE")?;
-                // Responses are accepted up to and including `deadline_height`, so the
+                // Responses are accepted up to and including the deadline, so the
                 // dispute can only be finalized strictly after it (or once all are exonerated).
-                if new_height <= dispute.deadline_height
+                if !stake_time.overdue(dispute.deadline_height, dispute.deadline_unix_ms)
                     && dispute.exonerated.len() < dispute.signer_set.len()
                 {
                     return Err("SIGNING_DISPUTE_STILL_OPEN".into());
@@ -491,42 +498,9 @@ impl Chain {
                     .active_signing_disputes
                     .remove(&(bundle_id, slot_idx));
                 if let Some(dispute) = removed {
-                    let bond_cap = Self::min_l2_signer_bond_for_records(staged.records)
-                        .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER);
                     for (nid, member_acct) in dispute.signer_accounts {
                         let answered = dispute.exonerated.contains(&nid);
-                        let Some(cur_missed) = staged
-                            .maps
-                            .accounts
-                            .get(&member_acct)
-                            .map(AccountState::l2_missed_duties)
-                        else {
-                            continue;
-                        };
-                        let next_missed = if answered {
-                            0
-                        } else {
-                            cur_missed.saturating_add(1)
-                        };
-                        if next_missed == cur_missed {
-                            continue;
-                        }
-                        let units = crate::stake::active_committee_workload_units(
-                            member_acct,
-                            &staged.maps.committee_epochs,
-                            &staged.maps.l2_signers,
-                            next_missed,
-                        );
-                        if let Some(acct) = staged.maps.accounts.get_mut(&member_acct) {
-                            acct.set_l2_workload_on_staged(
-                                &staged.maps.rewards.header,
-                                units,
-                                bond_cap,
-                            )?;
-                            acct.ensure_stake(&staged.maps.rewards.header)
-                                .l2_missed_duties = next_missed;
-                            tx_dirty.accounts.insert(member_acct);
-                        }
+                        Self::record_l2_duty(staged, tx_dirty, member_acct, answered)?;
                     }
                 }
             }

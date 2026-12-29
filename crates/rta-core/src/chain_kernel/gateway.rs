@@ -132,7 +132,11 @@ impl Chain {
                 "ACCOUNT_ID_SYSTEM_RESERVED: cannot mint Gas into a system reserved account".into(),
             );
         }
-        if !self.accounts.contains_key(&recipient) {
+        if self
+            .accounts
+            .get(&recipient)
+            .is_none_or(|a| a.is_unactivated_counterfactual())
+        {
             return Err("recipient account must be registered first".into());
         }
         let mut next_rate = self.gas_rate;
@@ -288,7 +292,11 @@ impl Chain {
             .cumulative_gas_minted
             .checked_add(add_gas)
             .ok_or("faucet cumulative gas overflow")?;
-        if self.accounts.contains_key(&account_id) {
+        if self
+            .accounts
+            .get(&account_id)
+            .is_some_and(|a| !a.is_unactivated_counterfactual())
+        {
             let (new_liquid, new_minted_gas, new_supply) = {
                 let acct = &self.accounts[&account_id];
                 acct.validator_bond()

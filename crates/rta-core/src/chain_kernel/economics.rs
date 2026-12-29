@@ -387,7 +387,12 @@ impl GasRateState {
             return Ok(base_x509_gas);
         }
         let excess = (self.window_x509_gas_consumed - tgt) as u128;
-        let surcharge = ((base_x509_gas as u128).saturating_mul(excess) / (tgt as u128)) as u64;
+        let surcharge = u64::try_from(
+            (base_x509_gas as u128)
+                .saturating_mul(excess)
+                .div_ceil(tgt as u128),
+        )
+        .unwrap_or(u64::MAX);
         let cap = base_x509_gas
             .checked_mul(X509_MAX_SURGE_MULTIPLIER)
             .ok_or("X.509 surge cap overflow")?;
@@ -833,6 +838,24 @@ impl Chain {
             .rate_at_height(slot, self.liquid_gas_supply(), med)
     }
 
+    /// Forecast of the `Gas` a threshold X.509 request with this base fee costs in the next block,
+    /// including any congestion surge (measured against the unsharded base target).
+    pub fn next_block_x509_gas(&self, base_x509_gas: u64) -> Result<u64, String> {
+        let slot = if self.genesis_unix_ms > 0 {
+            wall_slot(
+                self.genesis_unix_ms,
+                unix_now_ms().max(self.last_block_timestamp_ms),
+            )
+        } else {
+            self.height.saturating_add(1)
+        };
+        if slot / GAS_RATE_WINDOW_BLOCKS > self.gas_rate.window_index {
+            return Ok(base_x509_gas);
+        }
+        self.gas_rate
+            .quote_x509_gas(base_x509_gas, self.gas_rate.target_gas_per_window)
+    }
+
     /// Forecast of the `RTA -> Gas` burn rate (`uRTA` per `1 Gas`) applicable to the next block.
     pub fn next_block_gas_mint_rate_urta(&self) -> u64 {
         if self.genesis_unix_ms > 0 {
@@ -940,11 +963,8 @@ impl Chain {
         let archive_pool_urta = raw_archive_urta.min(archive_headroom);
         let archive_overflow_burned_urta = raw_archive_urta - archive_pool_urta;
 
-        let post_archive_supply = pre_overflow_supply
-            .checked_sub(archive_overflow_burned_urta)
-            .ok_or("supply conservation archive overflow error")?;
         let insurance_cap =
-            ((post_archive_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
+            ((pre_overflow_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
         let cur_ins = staged_accounts
             .map_get(&self.insurance_pool_account)
             .ok_or("insurance pool account missing")?
@@ -953,9 +973,11 @@ impl Chain {
         let insurance_pool_urta = raw_insurance_urta.min(headroom);
         let insurance_overflow_burned_urta = raw_insurance_urta - insurance_pool_urta;
 
-        // Proposer inclusion bonus (`<= 10%` of `validator_pool_urta`, proportional to `block_gas_consumed`
-        // up to `PROPOSER_INCLUSION_TARGET_GAS`) paid directly to non-system validator proposers so
-        // packing real user transactions strictly dominates producing empty blocks.
+        // Proposer inclusion bonus (`<= 10%` of ONE slot's validator share, proportional to
+        // `block_gas_consumed` up to `PROPOSER_INCLUSION_TARGET_GAS`) paid directly to non-system
+        // validator proposers so packing real user transactions strictly dominates producing empty
+        // blocks. A catch-up block settles up to 1,800 slots at once; scaling the bonus with them
+        // would make self-paid filler transactions profitable at the stakers' expense.
         let proposer_can_receive = !proposer_account.is_system_reserved()
             && block_gas_consumed > 0
             && staged_accounts
@@ -963,7 +985,7 @@ impl Chain {
                 .is_some_and(|a| !a.is_unactivated_counterfactual());
         let proposer_inclusion_bonus_urta = if proposer_can_receive {
             let capped_gas = block_gas_consumed.min(PROPOSER_INCLUSION_TARGET_GAS) as u128;
-            let num = (validator_pool_urta as u128)
+            let num = ((validator_pool_urta / emission_slots.max(1)) as u128)
                 * (PROPOSER_INCLUSION_SHARE_BPS as u128)
                 * capped_gas;
             let den = 10_000u128 * (PROPOSER_INCLUSION_TARGET_GAS as u128);
@@ -1027,8 +1049,9 @@ impl Chain {
             .checked_add(archive_overflow_burned_urta)
             .and_then(|b| b.checked_add(insurance_overflow_burned_urta))
             .ok_or("block burn overflow")?;
-        let new_total_supply = post_archive_supply
-            .checked_sub(insurance_overflow_burned_urta)
+        let new_total_supply = pre_overflow_supply
+            .checked_sub(archive_overflow_burned_urta)
+            .and_then(|s| s.checked_sub(insurance_overflow_burned_urta))
             .ok_or("supply conservation overflow burn error")?;
         let new_cum_burned = self
             .cumulative_burned_urta

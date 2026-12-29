@@ -271,6 +271,13 @@ pub fn certificate_gas(days: u64) -> Result<u64, String> {
     }
 }
 
+/// `true` iff `paid_gas` is a price the congestion surge can charge for this validity tier
+/// (`1x..=X509_MAX_SURGE_MULTIPLIER` of the base fee). The exact quote was enforced at admission.
+pub fn certificate_gas_in_range(days: u64, paid_gas: u64) -> Result<bool, String> {
+    let base = certificate_gas(days)?;
+    Ok((base..=base * crate::chain_kernel::X509_MAX_SURGE_MULTIPLIER).contains(&paid_gas))
+}
+
 /// Named test profiles for a signed Simplex order. An ACME adapter must
 /// finish domain validation before supplying the bound attestations.
 pub fn organization_profile(name: &str) -> Result<(u64, CertProfile, u16), String> {

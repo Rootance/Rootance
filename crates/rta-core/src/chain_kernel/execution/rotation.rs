@@ -17,6 +17,7 @@ impl Chain {
             new_height,
             timestamp_unix_ms,
             simplex,
+            stake_time,
             ..
         } = *ctx.block;
 
@@ -68,7 +69,9 @@ impl Chain {
                     } else {
                         new_height < deadline_h
                     };
-                    let key_lock_active = if self.genesis_unix_ms > 0 && acct.l2_key_lock_until_unix_ms() > 0 {
+                    // `ClaimUnbonded` clears an expired wall-clock lock; the height lock only
+                    // applies to clockless snapshots.
+                    let key_lock_active = if self.genesis_unix_ms > 0 {
                         timestamp_unix_ms < acct.l2_key_lock_until_unix_ms()
                     } else {
                         new_height < existing.key_lock_until_height
@@ -232,13 +235,7 @@ impl Chain {
                 let CommitteeEpochPhase::Dealing { deadline_height } = session.phase else {
                     return Err("RESHARE_WRONG_PHASE: expected Dealing".into());
                 };
-                let dealing_expired =
-                    if self.genesis_unix_ms > 0 && session.phase_deadline_unix_ms > 0 {
-                        timestamp_unix_ms > session.phase_deadline_unix_ms
-                    } else {
-                        new_height > deadline_height
-                    };
-                if dealing_expired {
+                if stake_time.overdue(deadline_height, session.phase_deadline_unix_ms) {
                     return Err("RESHARE_DEALING_DEADLINE_EXPIRED".into());
                 }
                 let expected_acct = state
@@ -307,12 +304,7 @@ impl Chain {
                 let CommitteeEpochPhase::ComplaintWindow { deadline_height } = session.phase else {
                     return Err("RESHARE_WRONG_PHASE: expected ComplaintWindow".into());
                 };
-                let cw_expired = if self.genesis_unix_ms > 0 && session.phase_deadline_unix_ms > 0 {
-                    timestamp_unix_ms > session.phase_deadline_unix_ms
-                } else {
-                    new_height > deadline_height
-                };
-                if cw_expired {
+                if stake_time.overdue(deadline_height, session.phase_deadline_unix_ms) {
                     return Err("RESHARE_COMPLAINT_WINDOW_EXPIRED".into());
                 }
                 let expected_receiver = session
@@ -384,13 +376,7 @@ impl Chain {
                         c.dealer_id == dealer_id && c.receiver_id == *receiver_id && !c.resolved
                     })
                     .ok_or("NO_OPEN_COMPLAINT_FOR_DEALER_AND_RECEIVER")?;
-                let resp_expired =
-                    if self.genesis_unix_ms > 0 && complaint.response_deadline_unix_ms > 0 {
-                        timestamp_unix_ms > complaint.response_deadline_unix_ms
-                    } else {
-                        new_height > complaint.response_deadline_height
-                    };
-                if resp_expired {
+                if complaint.overdue(stake_time) {
                     return Err("COMPLAINT_RESPONSE_DEADLINE_EXPIRED".into());
                 }
                 let dealing = session
@@ -448,36 +434,17 @@ impl Chain {
                 if session.rotation_id != Some(*rid) {
                     return Err("RESHARE_ROTATION_MISMATCH".into());
                 }
-                let clocked = self.genesis_unix_ms > 0;
+                // `SelfTest` has no wall-clock deadline (`phase_deadline_unix_ms == 0`).
                 let transition_due = match session.phase {
                     CommitteeEpochPhase::Dealing { deadline_height }
-                    | CommitteeEpochPhase::Accumulating { deadline_height } => {
-                        if clocked && session.phase_deadline_unix_ms > 0 {
-                            timestamp_unix_ms > session.phase_deadline_unix_ms
-                        } else {
-                            new_height > deadline_height
-                        }
-                    }
-                    CommitteeEpochPhase::SelfTest { deadline_height } => {
-                        new_height > deadline_height
+                    | CommitteeEpochPhase::Accumulating { deadline_height }
+                    | CommitteeEpochPhase::SelfTest { deadline_height } => {
+                        stake_time.overdue(deadline_height, session.phase_deadline_unix_ms)
                     }
                     CommitteeEpochPhase::ComplaintWindow { deadline_height } => {
-                        let overdue_complaint = session.complaints.iter().any(|c| {
-                            !c.resolved
-                                && if clocked && c.response_deadline_unix_ms > 0 {
-                                    timestamp_unix_ms > c.response_deadline_unix_ms
-                                } else {
-                                    new_height > c.response_deadline_height
-                                }
-                        });
-                        let cw_done = if clocked && session.phase_deadline_unix_ms > 0 {
-                            timestamp_unix_ms > session.phase_deadline_unix_ms
-                        } else {
-                            new_height > deadline_height
-                        };
-                        let window_closed_clean =
-                            cw_done && session.complaints.iter().all(|c| c.resolved);
-                        overdue_complaint || window_closed_clean
+                        session.complaints.iter().any(|c| c.unanswered(stake_time))
+                            || (stake_time.overdue(deadline_height, session.phase_deadline_unix_ms)
+                                && session.complaints.iter().all(|c| c.resolved))
                     }
                 };
                 if !transition_due {
@@ -510,13 +477,7 @@ impl Chain {
                 let CommitteeEpochPhase::Accumulating { deadline_height } = session.phase else {
                     return Err("RESHARE_WRONG_PHASE: expected Accumulating".into());
                 };
-                let acc_expired = if self.genesis_unix_ms > 0 && session.phase_deadline_unix_ms > 0
-                {
-                    timestamp_unix_ms > session.phase_deadline_unix_ms
-                } else {
-                    new_height > deadline_height
-                };
-                if acc_expired {
+                if stake_time.overdue(deadline_height, session.phase_deadline_unix_ms) {
                     return Err("RESHARE_ACCUMULATE_DEADLINE_EXPIRED".into());
                 }
                 let expected_receiver = session
@@ -717,27 +678,7 @@ impl Chain {
                     },
                 );
                 // Heartbeat clears any prior inactivity suspension and restores committee workload units.
-                if staged
-                    .maps
-                    .accounts
-                    .get(&tx.sender)
-                    .is_some_and(|a| a.l2_missed_duties() > 0)
-                {
-                    let bond_cap = Self::min_l2_signer_bond_for_records(staged.records)
-                        .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER);
-                    let units = crate::stake::active_committee_workload_units(
-                        tx.sender,
-                        &staged.maps.committee_epochs,
-                        &staged.maps.l2_signers,
-                        0,
-                    );
-                    let acct = staged.maps.accounts.get_mut(&tx.sender).unwrap();
-                    acct.set_l2_workload_on_staged(&staged.maps.rewards.header, units, bond_cap)?;
-                    if let Some(s) = acct.stake.as_mut() {
-                        s.l2_missed_duties = 0;
-                    }
-                    tx_dirty.accounts.insert(tx.sender);
-                }
+                Self::record_l2_duty(staged, tx_dirty, tx.sender, true)?;
             }
             SystemPrimitivePayload::ProposeCommitteeRotation {
                 consent,
@@ -765,16 +706,8 @@ impl Chain {
                     )?;
                 }
                 let target_epoch = state.epoch + 1;
-                let deadline_height = new_height
-                    .checked_add(RESHARE_DEALING_WINDOW_BLOCKS)
-                    .ok_or("reshare deadline overflow")?;
-                let phase_deadline_unix_ms = if self.genesis_unix_ms > 0 {
-                    timestamp_unix_ms.saturating_add(
-                        RESHARE_DEALING_WINDOW_BLOCKS.saturating_mul(crate::clock::SLOT_MS),
-                    )
-                } else {
-                    0
-                };
+                let (deadline_height, phase_deadline_unix_ms) =
+                    stake_time.duty_deadline(RESHARE_DEALING_WINDOW_BLOCKS)?;
                 let seq = staged.accounting.rotation_seq.entry(key_slot).or_default();
                 *seq = seq.checked_add(1).ok_or("rotation sequence overflow")?;
                 state.pending_reshare = Some(ReshareSession {
@@ -827,17 +760,10 @@ impl Chain {
                 );
                 if session.dealings.len() >= old_threshold {
                     session.qualified_dealers = session.dealings.keys().copied().collect();
-                    let deadline_height = new_height
-                        .checked_add(RESHARE_COMPLAINT_WINDOW_BLOCKS)
-                        .ok_or("complaint window overflow")?;
+                    let (deadline_height, deadline_ms) =
+                        stake_time.duty_deadline(RESHARE_COMPLAINT_WINDOW_BLOCKS)?;
                     session.phase = CommitteeEpochPhase::ComplaintWindow { deadline_height };
-                    session.phase_deadline_unix_ms = if self.genesis_unix_ms > 0 {
-                        timestamp_unix_ms.saturating_add(
-                            RESHARE_COMPLAINT_WINDOW_BLOCKS.saturating_mul(crate::clock::SLOT_MS),
-                        )
-                    } else {
-                        0
-                    };
+                    session.phase_deadline_unix_ms = deadline_ms;
                 }
             }
             SystemPrimitivePayload::FileReshareComplaint {
@@ -849,16 +775,8 @@ impl Chain {
                 tx_dirty.committee_epochs.insert(key_slot);
                 let state = staged.maps.committee_epochs.get_mut(&key_slot).unwrap();
                 let session = state.pending_reshare.as_mut().unwrap();
-                let response_deadline_height = new_height
-                    .checked_add(RESHARE_COMPLAINT_RESPONSE_BLOCKS)
-                    .ok_or("complaint response deadline overflow")?;
-                let response_deadline_unix_ms = if self.genesis_unix_ms > 0 {
-                    timestamp_unix_ms.saturating_add(
-                        RESHARE_COMPLAINT_RESPONSE_BLOCKS.saturating_mul(crate::clock::SLOT_MS),
-                    )
-                } else {
-                    0
-                };
+                let (response_deadline_height, response_deadline_unix_ms) =
+                    stake_time.duty_deadline(RESHARE_COMPLAINT_RESPONSE_BLOCKS)?;
                 session.complaints.push(ReshareComplaintRecord {
                     dealer_id,
                     receiver_id,
@@ -875,7 +793,8 @@ impl Chain {
                 // A valid later opening cannot establish earlier delivery.
                 // Retire the exposed polynomial in either case, without
                 // penalizing a receiver for a missing delivery.
-                if !verified_complaint_replay.ok_or("missing complaint verdict")? {
+                let answered = verified_complaint_replay.ok_or("missing complaint verdict")?;
+                if !answered {
                     let culprit_acct = tx.sender;
                     Self::slash_account_on_staged(
                         &mut staged.maps.rewards.header,
@@ -918,6 +837,9 @@ impl Chain {
                 if let Some(c) = staged.accounting.ceremonies.get_mut(&key_slot) {
                     c.passed_rotation = None;
                 }
+                if answered {
+                    Self::record_l2_duty(staged, tx_dirty, tx.sender, true)?;
+                }
             }
             SystemPrimitivePayload::AdvanceResharePhase { key_slot, .. } => {
                 tx_dirty.committee_epochs.insert(key_slot);
@@ -928,18 +850,10 @@ impl Chain {
                 if matches!(session.phase, CommitteeEpochPhase::ComplaintWindow { .. })
                     && session.complaints.iter().all(|c| c.resolved)
                 {
-                    session.phase = CommitteeEpochPhase::Accumulating {
-                        deadline_height: new_height
-                            .checked_add(RESHARE_ACCUMULATE_WINDOW_BLOCKS)
-                            .ok_or("accumulate window overflow")?,
-                    };
-                    session.phase_deadline_unix_ms = if self.genesis_unix_ms > 0 {
-                        timestamp_unix_ms.saturating_add(
-                            RESHARE_ACCUMULATE_WINDOW_BLOCKS.saturating_mul(crate::clock::SLOT_MS),
-                        )
-                    } else {
-                        0
-                    };
+                    let (deadline_height, deadline_ms) =
+                        stake_time.duty_deadline(RESHARE_ACCUMULATE_WINDOW_BLOCKS)?;
+                    session.phase = CommitteeEpochPhase::Accumulating { deadline_height };
+                    session.phase_deadline_unix_ms = deadline_ms;
                 } else {
                     let old_members = state.members.clone();
                     let aborted = state.pending_reshare.take();
@@ -947,13 +861,13 @@ impl Chain {
                     if let Some(ref s) = aborted {
                         match s.phase {
                             CommitteeEpochPhase::ComplaintWindow { .. } => {
-                                for c in &s.complaints {
-                                    if !c.resolved {
-                                        if let Some(&acct) = old_members.get(&c.dealer_id) {
-                                            silent_signers.insert(acct);
-                                        }
-                                    }
-                                }
+                                // Dealers still inside their own response window are not late.
+                                silent_signers.extend(
+                                    s.complaints
+                                        .iter()
+                                        .filter(|c| c.unanswered(stake_time))
+                                        .filter_map(|c| old_members.get(&c.dealer_id).copied()),
+                                );
                             }
                             CommitteeEpochPhase::Accumulating { .. } => {
                                 for (nid, &acct) in &s.target_members {
@@ -965,32 +879,8 @@ impl Chain {
                             _ => {}
                         }
                     }
-                    let bond_cap = Self::min_l2_signer_bond_for_records(staged.records)
-                        .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER);
                     for acct_id in silent_signers {
-                        let next_missed = staged
-                            .maps
-                            .accounts
-                            .get(&acct_id)
-                            .map_or(0, |a| a.l2_missed_duties())
-                            .saturating_add(1);
-                        let units = crate::stake::active_committee_workload_units(
-                            acct_id,
-                            &staged.maps.committee_epochs,
-                            &staged.maps.l2_signers,
-                            next_missed,
-                        );
-                        if let Some(acct) = staged.maps.accounts.get_mut(&acct_id) {
-                            acct.set_l2_workload_on_staged(
-                                &staged.maps.rewards.header,
-                                units,
-                                bond_cap,
-                            )?;
-                            if let Some(st) = acct.stake.as_mut() {
-                                st.l2_missed_duties = next_missed;
-                            }
-                            tx_dirty.accounts.insert(acct_id);
-                        }
+                        Self::record_l2_duty(staged, tx_dirty, acct_id, false)?;
                     }
                     if let (Some(g), Some(rotation)) = (
                         staged.records.and_then(|q| q.g2_at(new_height)),
@@ -1051,6 +941,7 @@ impl Chain {
                     session.phase = CommitteeEpochPhase::SelfTest { deadline_height };
                     session.phase_deadline_unix_ms = 0;
                 }
+                Self::record_l2_duty(staged, tx_dirty, tx.sender, true)?;
             }
             SystemPrimitivePayload::ActivateResharedEpoch { key_slot, .. } => {
                 tx_dirty.committee_epochs.insert(key_slot);
@@ -1133,11 +1024,8 @@ impl Chain {
                         &staged.maps.l2_signers,
                         missed,
                     );
-                    let active = units > 0;
-                    if staged.maps.accounts.get(&member_acct).is_some_and(|acct| {
-                        acct.l2_reward_active() != active || acct.l2_workload_units() != units
-                    }) {
-                        let acct = staged.maps.accounts.get_mut(&member_acct).unwrap();
+                    // Continuing members refresh too: a governed minimum bond moves the cap.
+                    if let Some(acct) = staged.maps.accounts.get_mut(&member_acct) {
                         acct.set_l2_workload_on_staged(
                             &staged.maps.rewards.header,
                             units,
@@ -1149,6 +1037,42 @@ impl Chain {
             }
             _ => return Err("invalid rotation action".into()),
         }
+        Ok(())
+    }
+
+    /// Records whether `id` met an on-chain threshold duty and refreshes its `SIGNER_POOL` weight.
+    /// Meeting one clears the count, so only consecutive misses suspend rewards.
+    pub(super) fn record_l2_duty(
+        staged: &mut ExecutionOverlay<'_>,
+        tx_dirty: &mut DirtyStateTracker,
+        id: AccountId,
+        met: bool,
+    ) -> Result<(), String> {
+        let Some(missed) = staged
+            .maps
+            .accounts
+            .get(&id)
+            .map(AccountState::l2_missed_duties)
+        else {
+            return Ok(());
+        };
+        let next = if met { 0 } else { missed.saturating_add(1) };
+        if next == missed {
+            return Ok(());
+        }
+        let bond_cap = Self::min_l2_signer_bond_for_records(staged.records)
+            .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER);
+        let units = crate::stake::active_committee_workload_units(
+            id,
+            &staged.maps.committee_epochs,
+            &staged.maps.l2_signers,
+            next,
+        );
+        let header = &staged.maps.rewards.header;
+        let acct = staged.maps.accounts.get_mut(&id).unwrap();
+        acct.set_l2_workload_on_staged(header, units, bond_cap)?;
+        acct.ensure_stake(header).l2_missed_duties = next;
+        tx_dirty.accounts.insert(id);
         Ok(())
     }
 }

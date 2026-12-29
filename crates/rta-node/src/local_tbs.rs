@@ -213,7 +213,7 @@ pub(crate) fn verify_order_policy(
         else {
             return Err("wrong order kind".into());
         };
-        if *paid_gas != rta_core::records::certificate_gas(spec.validity_days)?
+        if !rta_core::records::certificate_gas_in_range(spec.validity_days, *paid_gas)?
             || rta_core::orders::build_canonical_order_tbs_v2(&e.context, spec)? != **tbs_der
         {
             return Err("NO_BLIND_SIGN: organization fee or TBS mismatch".into());

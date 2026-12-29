@@ -96,6 +96,28 @@ impl StakeTime {
             self.height >= h
         }
     }
+    /// Inclusive `(height, unix_ms)` deadline `slots` 2-second slots from now (`unix_ms == 0` on
+    /// clockless snapshots).
+    pub(crate) fn duty_deadline(self, slots: u64) -> Result<(u64, u64), String> {
+        let ms = if self.clocked {
+            add(
+                self.timestamp_ms,
+                slots.saturating_mul(crate::clock::SLOT_MS),
+            )?
+        } else {
+            0
+        };
+        Ok((add(self.height, slots)?, ms))
+    }
+    /// `true` once strictly past a [`Self::duty_deadline`]. Clocked chains follow the wall clock, so
+    /// a burst of 250 ms blocks cannot shorten the time a signer has to answer.
+    pub(crate) fn overdue(self, h: u64, ms: u64) -> bool {
+        if self.clocked && ms > 0 {
+            self.timestamp_ms > ms
+        } else {
+            self.height > h
+        }
+    }
 }
 
 /// Only the last sixteen calendar days are retained. Anything older has

@@ -1198,7 +1198,11 @@ pub fn start_gateway_with_config(
                 .copied()
                 .unwrap_or_else(|| derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0));
             sponsor_accounts.insert(kid.clone(), sid);
-            if !chain.accounts.contains_key(&sid) {
+            if chain
+                .accounts
+                .get(&sid)
+                .is_none_or(|a| a.is_unactivated_counterfactual())
+            {
                 // Journaled `RegisterAccount` system operation (sealed into the next block).
                 let _ = chain.apply_system_op(SystemOp::SeedSponsorAccount {
                     account: sid,

@@ -424,6 +424,19 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
     chain.clock = ChainClock::WallClock {
         genesis_unix_ms: unix_now_ms() - (cw_deadline + 5) * SLOT_MS,
     };
+    // A continuing member with one earlier miss and no recorded reward cap: finishing this ceremony
+    // clears the miss and records the governed cap (`0` means the same default, so weights hold).
+    let continuing = target_members
+        .values()
+        .copied()
+        .find(|a| chain.accounts[a].l2_reward_active())
+        .unwrap();
+    {
+        let acct = chain.accounts.get_mut(&continuing).unwrap();
+        let s = acct.stake.as_mut().unwrap();
+        s.l2_missed_duties = 1;
+        s.l2_reward_bond_cap_urta = 0;
+    }
     let pre_phase34_snap = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
     let mut phase34_blocks = Vec::new();
 
@@ -715,6 +728,12 @@ fn test_committee_epoch_lifecycle_reshare_selftest_and_replay() {
     assert_eq!((promoted.epoch, promoted.threshold), (2, 3));
     assert_eq!(promoted.members, target_members);
     assert!(promoted.pending_reshare.is_none());
+    let s = chain.accounts[&continuing].stake.as_ref().unwrap();
+    assert_eq!(s.l2_missed_duties, 0);
+    assert_eq!(
+        s.l2_reward_bond_cap_urta,
+        chain.effective_l2_reward_bond_cap_urta()
+    );
 
     // Departed member `s3` (`signers[2]`) left the committee, so its `auth_pk` / `kem_ek` stay
     // locked through the 28-day L2 unbonding cooldown (preventing delayed fraud-proof evasion).

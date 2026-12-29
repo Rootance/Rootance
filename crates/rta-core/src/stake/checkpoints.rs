@@ -723,8 +723,9 @@ impl ChainLedgerSnapshot {
                     .last()
                     .filter(|(d, _)| *d == day)
                     .map_or(0, |(_, n)| *n);
+                // `parent_l1` is the commission-adjusted weight; only the self bond can have moved.
                 if pending.new_bond > today
-                    || pending.parent_l1 < s.outbound_delegated_urta
+                    || pending.parent_l1 < sub(s.weights()?[0], s.l1_self_bond_urta)?
                     || self.pending_system_ops.is_empty()
                 {
                     return Err("invalid pending system stake weight change".into());

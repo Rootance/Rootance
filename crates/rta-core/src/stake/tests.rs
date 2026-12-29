@@ -4,6 +4,29 @@ use crate::rewards::StakingRewardLedger;
 fn id(n: u128) -> AccountId {
     AccountId::from_u128(n << 64)
 }
+#[test]
+fn duty_deadlines_follow_the_wall_clock_when_blocks_come_fast() {
+    let start = StakeTime {
+        height: 100,
+        timestamp_ms: 1_000_000,
+        clocked: true,
+    };
+    let (h, ms) = start.duty_deadline(450).unwrap();
+    assert_eq!((h, ms), (550, 1_900_000));
+    let at = |height, timestamp_ms, clocked| StakeTime {
+        height,
+        timestamp_ms,
+        clocked,
+    };
+    // 450 blocks at 250 ms: the height is past, the 15 minutes are not.
+    assert!(!at(551, 1_112_750, true).overdue(h, ms));
+    assert!(!at(200, ms, true).overdue(h, ms));
+    assert!(at(200, ms + 1, true).overdue(h, ms));
+    // Clockless snapshots keep the height rule.
+    assert!(!at(550, 0, false).overdue(h, 0));
+    assert!(at(551, 0, false).overdue(h, 0));
+}
+
 fn now(day: u64) -> StakeTime {
     StakeTime {
         height: day + 1,

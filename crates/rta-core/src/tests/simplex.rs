@@ -183,6 +183,8 @@ fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
             None,
         )
     };
+    // The hour is already congested, so this order pays the surged 121 Gas instead of 120.
+    chain.gas_rate.window_x509_gas_consumed = chain.gas_rate.target_gas_per_window + 1;
     let h = chain.height + 1;
     let ts = chain.last_block_timestamp_ms.max(1_780_000_000_000) + 2000;
     let parent = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
@@ -233,6 +235,11 @@ fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
     replica.replay_simplex_block(&block).unwrap();
     assert_eq!(replica.v8_state_root(), chain.v8_state_root());
     assert_eq!(replica.pending_syscalls, chain.pending_syscalls);
+    assert_eq!(chain.pending_syscalls[0].paid_gas(), 121);
+    let snap = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+    replica
+        .restore_ledger_snapshot(from_compact_slice(&snap).unwrap())
+        .unwrap();
     let mut registry = chain.identity_registry.clone();
     crate::chain_kernel::bind_identity(&mut registry, &uri, alice, [23; 32], h);
     assert!(!spec.identities_valid(alice, &registry));

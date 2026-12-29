@@ -277,6 +277,19 @@ pub struct ReshareComplaintRecord {
     pub response_deadline_unix_ms: u64,
 }
 
+impl ReshareComplaintRecord {
+    /// The dealer can no longer answer this complaint.
+    pub(crate) fn overdue(&self, now: crate::stake::StakeTime) -> bool {
+        now.overdue(
+            self.response_deadline_height,
+            self.response_deadline_unix_ms,
+        )
+    }
+    pub(crate) fn unanswered(&self, now: crate::stake::StakeTime) -> bool {
+        !self.resolved && self.overdue(now)
+    }
+}
+
 /// Active in-flight resharing session attached to a [`CommitteeEpochState`].
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ReshareSession {
@@ -373,6 +386,11 @@ pub struct SigningDisputeSession {
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub signer_auth_pks: BTreeMap<NodeId, ByteArray<PK_BYTES>>,
+    /// BFT physical wall-clock deadline (`unix_ms`, `0` on clockless snapshots). Silence costs
+    /// signer rewards, so fast-block bursts must not shorten the time left to answer.
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub deadline_unix_ms: u64,
 }
 
 impl SigningDisputeSession {

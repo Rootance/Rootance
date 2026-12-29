@@ -626,6 +626,7 @@ impl Chain {
                 derivation_nonce,
                 pq_lock,
             } => {
+                let was_new = !self.accounts.contains_key(account);
                 self.register_derived_account_inner(
                     *account,
                     credential.clone(),
@@ -638,7 +639,9 @@ impl Chain {
                 )?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
-                    d.newly_created_accounts.insert(*account);
+                    if was_new {
+                        d.newly_created_accounts.insert(*account);
+                    }
                 }
             }
             SystemOp::SeedSponsorAccount {
@@ -648,6 +651,7 @@ impl Chain {
                 credential,
                 pq_lock,
             } => {
+                let was_new = !self.accounts.contains_key(account);
                 self.register_passkey_account_inner(
                     *account,
                     credential.clone(),
@@ -659,7 +663,9 @@ impl Chain {
                 )?;
                 if let Some(d) = dirty.as_deref_mut() {
                     d.accounts.insert(*account);
-                    d.newly_created_accounts.insert(*account);
+                    if was_new {
+                        d.newly_created_accounts.insert(*account);
+                    }
                 }
             }
             SystemOp::MintGasByBurn {
