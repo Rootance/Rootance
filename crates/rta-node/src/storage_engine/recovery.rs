@@ -74,12 +74,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 init_concurrency,
                 ..
             } => {
-                // 16 KiB pages: 64 pages per MiB (256 MiB => 16,384 pages).
+                // 16 KiB physical-aligned pages (`16,384 - 12` logical bytes + `12 B` CRC trailer = `16,384 B`).
                 let pages = NonZeroUsize::new((page_cache_mb.max(16)) * 64).unwrap();
                 let init_conc = NonZeroUsize::new(init_concurrency.clamp(1, 32)).unwrap();
                 (
-                    CacheRef::new(NZU16!(16_384), pages),
-                    ResidentHeight::new(3).expect("valid resident height 3"),
+                    CacheRef::new(aligned_page_size(16_384), pages),
+                    ResidentHeight::new(8).expect("valid resident height 8"),
                     NZU64!(65_536),
                     NZU64!(16_384),
                     NZU64!(65_536),
@@ -91,7 +91,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             StorageProfile::Simulation { .. }
             | StorageProfile::SimulationTenBillionIndex { .. } => (
-                CacheRef::new(NZU16!(4_096), NZUsize!(256)),
+                CacheRef::new(aligned_page_size(4_096), NZUsize!(256)),
                 ResidentHeight::new(5).expect("valid resident height 5"),
                 NZU64!(256),
                 NZU64!(128),
@@ -820,7 +820,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             SegmentedJournalConfig {
                 partition: format!("{partition_prefix}-pending-blocks"),
                 compression: None,
-                codec_config: ((..).into(), ()),
+                codec_config: ((0..=MAX_STORED_BLOCK_RECORD_BYTES).into(), ()),
                 page_cache: page_cache.clone(),
                 write_buffer: write_buf,
                 replay_buffer: replay_buf,
@@ -908,6 +908,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let hot_pruned_below_height = lm_meta.hot_pruned_below_height.min(max_covered + 1);
 
         let mut engine = Self {
+            storage_ctx: context.child("engine_ext"),
+            partition_prefix: partition_prefix.to_string(),
             db: Some(db),
             header_log,
             checkpoint_bodies: Default::default(),
@@ -1082,7 +1084,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         delta: &StateDelta,
         app_rows_delta: i64,
         stake_rows_delta: i64,
+        paged_beacon_delta: i64,
     ) -> Result<PagedIndexDeltaEntry, String> {
+        use rta_core::chain_kernel::paged_cache::{
+            is_resident_core_beacon_entry, RESIDENT_STRONG_BEACON_ROUNDS,
+        };
         use rta_core::records::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::StakeKey;
         let app_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
@@ -1094,17 +1100,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .keys()
             .map(rta_core::state_delta::acct_state_key)
             .collect();
+        let beacon_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
+            delta.beacon_entries.keys().copied().collect();
         let mut entry = PagedIndexDeltaEntry {
             height,
             state_root: ByteArray::new(state_root_arr),
             app_rows_delta,
             stake_rows_delta,
+            paged_beacon_delta,
             ..Default::default()
         };
         for (k, opt_v) in delta.to_kv_writes()? {
             if app_keys_in_delta.contains(&k)
                 || stake_keys_in_delta.contains(&k)
                 || acct_keys_in_delta.contains(&k)
+                || beacon_keys_in_delta.contains(&k)
             {
                 continue;
             }
@@ -1117,6 +1127,32 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 entry.core_deletes.push(kb);
             }
         }
+        let next_strong_round = delta.global_economics.latest_strong_beacon_round;
+        for (&k, opt_b) in &delta.beacon_entries {
+            let kb = ByteArray::new(k);
+            let keep_resident = opt_b
+                .as_ref()
+                .is_some_and(|e| is_resident_core_beacon_entry(e, next_strong_round));
+            if keep_resident {
+                if idx.core_keys.insert(kb) {
+                    entry.core_upserts.push(kb);
+                }
+            } else if idx.core_keys.remove(&kb) {
+                entry.core_deletes.push(kb);
+            }
+        }
+        let prev_strong_round = idx.latest_strong_beacon_round;
+        if next_strong_round > prev_strong_round {
+            let old_min_res = prev_strong_round.saturating_sub(RESIDENT_STRONG_BEACON_ROUNDS);
+            let new_min_res = next_strong_round.saturating_sub(RESIDENT_STRONG_BEACON_ROUNDS);
+            for r in old_min_res.max(1)..new_min_res {
+                let rk = ByteArray::new(rta_core::state_delta::beacon_round_state_key(r));
+                if !beacon_keys_in_delta.contains(rk.as_ref()) && idx.core_keys.remove(&rk) {
+                    entry.core_deletes.push(rk);
+                }
+            }
+        }
+        idx.latest_strong_beacon_round = next_strong_round;
         for (id, opt_acct) in &delta.accounts {
             let kb = ByteArray::new(rta_core::state_delta::acct_state_key(id));
             let was_resident = idx.core_keys.contains(&kb);
@@ -1187,6 +1223,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 .total_stake_rows
                 .saturating_sub(stake_rows_delta.unsigned_abs());
         }
+        let cur_paged_beacons = idx.total_paged_beacon_entries.unwrap_or(0);
+        idx.total_paged_beacon_entries = Some(if paged_beacon_delta >= 0 {
+            cur_paged_beacons.saturating_add(paged_beacon_delta as u64)
+        } else {
+            cur_paged_beacons.saturating_sub(paged_beacon_delta.unsigned_abs())
+        });
         idx.height = height;
         idx.state_root = ByteArray::new(state_root_arr);
         Ok(entry)
@@ -1236,8 +1278,107 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 .total_stake_rows
                 .saturating_sub(d.stake_rows_delta.unsigned_abs());
         }
+        if let Some(cur) = idx.total_paged_beacon_entries {
+            idx.total_paged_beacon_entries = Some(if d.paged_beacon_delta >= 0 {
+                cur.saturating_add(d.paged_beacon_delta as u64)
+            } else {
+                cur.saturating_sub(d.paged_beacon_delta.unsigned_abs())
+            });
+        }
         idx.height = d.height;
         idx.state_root = d.state_root;
+    }
+
+    /// Appends a bounded-frame `PersistedPagedCoreIndex` snapshot (automatically chunking
+    /// `core_keys` into `<= PAGED_INDEX_SNAPSHOT_CHUNK_KEYS` frames when large so no single
+    /// frame can ever approach `MAX_MTC_AUX_BYTES = 64 MiB`, `F-01`) and prunes older frames
+    /// up to the first frame position of the new snapshot.
+    pub(super) async fn append_and_compact_paged_index_snapshot(
+        &mut self,
+        idx: &PersistedPagedCoreIndex,
+        sync_journal: bool,
+    ) -> Result<u64, String> {
+        let mut frames_raw: Vec<Vec<u8>> = Vec::new();
+        if idx.core_keys.len() <= PAGED_INDEX_SNAPSHOT_CHUNK_KEYS {
+            let single = PagedIndexJournalFrame::Snapshot {
+                snapshot: idx.clone(),
+            };
+            let bytes = cbor2::to_canonical_vec(&single)
+                .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
+            if bytes.len() <= MAX_MTC_AUX_BYTES / 2 {
+                frames_raw.push(bytes);
+            }
+        }
+        if frames_raw.is_empty() {
+            let keys_vec: Vec<ByteArray<32>> = idx.core_keys.iter().copied().collect();
+            let chunks: Vec<&[ByteArray<32>]> =
+                keys_vec.chunks(PAGED_INDEX_SNAPSHOT_CHUNK_KEYS).collect();
+            let chunk_count = u32::try_from(chunks.len())
+                .map_err(|_| "PagedIndex core_keys chunk count overflow".to_string())?;
+            let mut header = idx.clone();
+            header.core_keys.clear();
+            let begin = PagedIndexJournalFrame::SnapshotBegin {
+                header,
+                chunk_count,
+            };
+            frames_raw.push(
+                cbor2::to_canonical_vec(&begin)
+                    .map_err(|e| format!("encode PagedIndex SnapshotBegin: {e}"))?,
+            );
+            for (ci, chunk) in chunks.iter().enumerate() {
+                let cf = PagedIndexJournalFrame::SnapshotCoreChunk {
+                    height: idx.height,
+                    chunk_idx: ci as u32,
+                    keys: chunk.to_vec(),
+                };
+                frames_raw.push(
+                    cbor2::to_canonical_vec(&cf)
+                        .map_err(|e| format!("encode PagedIndex SnapshotCoreChunk: {e}"))?,
+                );
+            }
+            let commit = PagedIndexJournalFrame::SnapshotCommit {
+                height: idx.height,
+                state_root: idx.state_root,
+                total_core_keys: idx.core_keys.len() as u64,
+            };
+            frames_raw.push(
+                cbor2::to_canonical_vec(&commit)
+                    .map_err(|e| format!("encode PagedIndex SnapshotCommit: {e}"))?,
+            );
+        }
+        for fb in &frames_raw {
+            if fb.len() > MAX_MTC_AUX_BYTES {
+                return Err(format!(
+                    "PagedIndex snapshot frame ({} B) exceeds MAX_MTC_AUX_BYTES ({MAX_MTC_AUX_BYTES} B)",
+                    fb.len()
+                ));
+            }
+        }
+        let mut journal = self.take_paged_index_journal()?;
+        let mut first_pos: Option<u64> = None;
+        for fb in &frames_raw {
+            let (next_j, pos) = journal.append(fb).await.map_err(|e| {
+                self.poisoned = true;
+                format!("PagedIndex journal snapshot append failed: {e}")
+            })?;
+            journal = next_j;
+            if first_pos.is_none() {
+                first_pos = Some(pos);
+            }
+        }
+        let snap_start_pos = first_pos.expect("at least one snapshot frame");
+        if sync_journal {
+            journal = journal.sync().await.map_err(|e| {
+                self.poisoned = true;
+                format!("PagedIndex journal snapshot sync failed: {e}")
+            })?;
+        }
+        let (journal, _) = journal.prune(snap_start_pos).await.map_err(|e| {
+            self.poisoned = true;
+            format!("PagedIndex journal prune failed: {e}")
+        })?;
+        self.paged_index_journal = Some(journal);
+        Ok(snap_start_pos)
     }
 
     /// Restores `Chain` in QMDB-backed paged mode (`Task 5.2`) with resident `app_rows` and
@@ -1274,6 +1415,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .map(u64::from_be_bytes)
             .unwrap_or(0);
         let mut replayed_idx: Option<PersistedPagedCoreIndex> = None;
+        let mut pending_chunked: Option<(
+            PersistedPagedCoreIndex,
+            u32,
+            u32,
+            BTreeSet<ByteArray<32>>,
+        )> = None;
         if let Some(ref journal) = self.paged_index_journal {
             let bounds = journal.bounds();
             let replay_start = start_hint.max(bounds.start);
@@ -1289,9 +1436,56 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                                 Ok(PagedIndexJournalFrame::Snapshot { snapshot })
                                     if snapshot.height <= anchor.height =>
                                 {
+                                    pending_chunked = None;
                                     replayed_idx = Some(snapshot);
                                 }
+                                Ok(PagedIndexJournalFrame::SnapshotBegin {
+                                    mut header,
+                                    chunk_count,
+                                }) if header.height <= anchor.height => {
+                                    header.core_keys.clear();
+                                    pending_chunked =
+                                        Some((header, chunk_count, 0, BTreeSet::new()));
+                                }
+                                Ok(PagedIndexJournalFrame::SnapshotCoreChunk {
+                                    height,
+                                    chunk_idx,
+                                    keys,
+                                }) => {
+                                    if let Some((ref hdr, total_chunks, ref mut next_idx, ref mut acc)) =
+                                        pending_chunked
+                                    {
+                                        if hdr.height == height
+                                            && chunk_idx == *next_idx
+                                            && chunk_idx < total_chunks
+                                        {
+                                            acc.extend(keys);
+                                            *next_idx += 1;
+                                        } else {
+                                            pending_chunked = None;
+                                        }
+                                    }
+                                }
+                                Ok(PagedIndexJournalFrame::SnapshotCommit {
+                                    height,
+                                    state_root,
+                                    total_core_keys,
+                                }) => {
+                                    if let Some((mut hdr, total_chunks, next_idx, acc)) =
+                                        pending_chunked.take()
+                                    {
+                                        if hdr.height == height
+                                            && hdr.state_root == state_root
+                                            && next_idx == total_chunks
+                                            && acc.len() as u64 == total_core_keys
+                                        {
+                                            hdr.core_keys = acc;
+                                            replayed_idx = Some(hdr);
+                                        }
+                                    }
+                                }
                                 Ok(PagedIndexJournalFrame::Delta { delta }) => {
+                                    pending_chunked = None;
                                     if let Some(ref mut cur) = replayed_idx {
                                         if delta.height == cur.height + 1
                                             && delta.height <= anchor.height
@@ -1308,16 +1502,19 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         }
         let saved_idx = replayed_idx.filter(|idx| {
-            idx.height == anchor.height && idx.state_root == anchor.state_root
+            idx.height == anchor.height
+                && idx.state_root == anchor.state_root
+                && idx.total_paged_beacon_entries.is_some()
         });
 
         let used_fast_index = saved_idx.is_some();
-        if let Some(idx) = saved_idx {
+        if let Some(mut idx) = saved_idx {
             let db = self.try_db_ref()?;
             let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
             pc.total_paged_accounts = idx.total_paged_accounts as usize;
             pc.total_app_rows = idx.total_app_rows as usize;
             pc.total_stake_rows = idx.total_stake_rows as usize;
+            pc.total_paged_beacon_entries = idx.total_paged_beacon_entries.unwrap_or(0) as usize;
             for &(inst, prop, obj) in &idx.checkpoint_keys {
                 let ck = StakeKey::Checkpoint(
                     WindowId {
@@ -1328,62 +1525,101 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 );
                 pc.checkpoint_keys.insert(ck);
             }
-            for kb in &idx.active_sealed_proposal_keys {
-                let raw = db
-                    .get(&FixedBytes::new(**kb))
+            if !idx.active_sealed_proposal_keys.is_empty() {
+                let sealed_kbs: Vec<ByteArray<32>> =
+                    idx.active_sealed_proposal_keys.iter().copied().collect();
+                let sealed_fbs: Vec<FixedBytes<32>> =
+                    sealed_kbs.iter().map(|kb| FixedBytes::new(**kb)).collect();
+                let raw_list = db
+                    .get_many(&sealed_fbs)
                     .await
-                    .map_err(|e| format!("StateDb fast-index sealed proposal get failed: {e}"))?
-                    .ok_or("corrupt PersistedPagedCoreIndex: missing sealed proposal key")?;
-                let DecodedStateEntry::App(val) = decode_state_db_entry(kb, &raw)? else {
-                    return Err("corrupt PersistedPagedCoreIndex: non-App entry under sealed key".into());
-                };
-                pc.active_sealed_proposals.insert(**kb, val);
+                    .map_err(|e| format!("StateDb fast-index sealed proposal get_many failed: {e}"))?;
+                for (kb, raw_opt) in sealed_kbs.iter().zip(raw_list) {
+                    let raw =
+                        raw_opt.ok_or("corrupt PersistedPagedCoreIndex: missing sealed proposal key")?;
+                    let DecodedStateEntry::App(val) = decode_state_db_entry(kb, &raw)? else {
+                        return Err("corrupt PersistedPagedCoreIndex: non-App entry under sealed key".into());
+                    };
+                    pc.active_sealed_proposals.insert(**kb, val);
+                }
+                pc.rebuild_active_sealed_timelock_keys();
+                if !pc.active_sealed_timelock_keys.is_empty() {
+                    let tl_keys: Vec<[u8; 32]> =
+                        pc.active_sealed_timelock_keys.iter().copied().collect();
+                    let tl_fbs: Vec<FixedBytes<32>> =
+                        tl_keys.iter().map(|k| FixedBytes::new(*k)).collect();
+                    let tl_raws = db
+                        .get_many(&tl_fbs)
+                        .await
+                        .map_err(|e| format!("StateDb fast-index sealed timelock get_many failed: {e}"))?;
+                    for (tl_k, opt_raw) in tl_keys.into_iter().zip(tl_raws) {
+                        if let Some(raw) = opt_raw {
+                            if let Ok(DecodedStateEntry::BeaconEntry(entry)) =
+                                decode_state_db_entry(&tl_k, &raw)
+                            {
+                                pc.active_sealed_timelocks.insert(tl_k, entry);
+                            }
+                        }
+                    }
+                }
             }
             let mut core_entries = Vec::with_capacity(idx.core_keys.len());
             let mut extra_syscall_acct_keys = std::collections::BTreeSet::new();
-            for kb in &idx.core_keys {
-                let raw = db
-                    .get(&FixedBytes::new(**kb))
+            let core_kbs: Vec<ByteArray<32>> = idx.core_keys.iter().copied().collect();
+            for chunk in core_kbs.chunks(4096) {
+                let chunk_fbs: Vec<FixedBytes<32>> =
+                    chunk.iter().map(|kb| FixedBytes::new(**kb)).collect();
+                let chunk_raws = db
+                    .get_many(&chunk_fbs)
                     .await
-                    .map_err(|e| format!("StateDb fast-index core get failed: {e}"))?
-                    .ok_or("corrupt PersistedPagedCoreIndex: missing core key")?;
-                match decode_state_db_entry(kb, &raw) {
-                    Ok(DecodedStateEntry::PendingSyscall(call)) => {
-                        let ck = ByteArray::new(rta_core::state_delta::acct_state_key(
-                            &call.caller_account(),
-                        ));
-                        if !idx.core_keys.contains(&ck) {
-                            extra_syscall_acct_keys.insert(ck);
-                        }
-                        if let Some(e) = call.execution() {
-                            let pk = ByteArray::new(rta_core::state_delta::acct_state_key(
-                                &e.debited_account,
+                    .map_err(|e| format!("StateDb fast-index core get_many failed: {e}"))?;
+                for (kb, raw_opt) in chunk.iter().zip(chunk_raws) {
+                    let raw =
+                        raw_opt.ok_or("corrupt PersistedPagedCoreIndex: missing core key")?;
+                    match decode_state_db_entry(kb, &raw) {
+                        Ok(DecodedStateEntry::PendingSyscall(call)) => {
+                            let ck = ByteArray::new(rta_core::state_delta::acct_state_key(
+                                &call.caller_account(),
                             ));
-                            if !idx.core_keys.contains(&pk) {
-                                extra_syscall_acct_keys.insert(pk);
+                            if !idx.core_keys.contains(&ck) {
+                                extra_syscall_acct_keys.insert(ck);
+                            }
+                            if let Some(e) = call.execution() {
+                                let pk = ByteArray::new(rta_core::state_delta::acct_state_key(
+                                    &e.debited_account,
+                                ));
+                                if !idx.core_keys.contains(&pk) {
+                                    extra_syscall_acct_keys.insert(pk);
+                                }
                             }
                         }
-                    }
-                    Ok(DecodedStateEntry::ThresholdHistory(rec)) => {
-                        for aid in rec.referenced_accounts().into_iter().flatten() {
-                            let ak =
-                                ByteArray::new(rta_core::state_delta::acct_state_key(&aid));
-                            if !idx.core_keys.contains(&ak) {
-                                extra_syscall_acct_keys.insert(ak);
+                        Ok(DecodedStateEntry::ThresholdHistory(rec)) => {
+                            for aid in rec.referenced_accounts().into_iter().flatten() {
+                                let ak =
+                                    ByteArray::new(rta_core::state_delta::acct_state_key(&aid));
+                                if !idx.core_keys.contains(&ak) {
+                                    extra_syscall_acct_keys.insert(ak);
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
+                    core_entries.push((**kb, raw));
                 }
-                core_entries.push((**kb, raw));
             }
-            for kb in extra_syscall_acct_keys {
-                if let Some(raw) = db
-                    .get(&FixedBytes::new(*kb))
+            if !extra_syscall_acct_keys.is_empty() {
+                let extra_kbs: Vec<ByteArray<32>> =
+                    extra_syscall_acct_keys.into_iter().collect();
+                let extra_fbs: Vec<FixedBytes<32>> =
+                    extra_kbs.iter().map(|kb| FixedBytes::new(**kb)).collect();
+                let extra_raws = db
+                    .get_many(&extra_fbs)
                     .await
-                    .map_err(|e| format!("StateDb fast-index pending syscall account get failed: {e}"))?
-                {
-                    core_entries.push((*kb, raw));
+                    .map_err(|e| format!("StateDb fast-index pending syscall account get_many failed: {e}"))?;
+                for (kb, opt_raw) in extra_kbs.into_iter().zip(extra_raws) {
+                    if let Some(raw) = opt_raw {
+                        core_entries.push((*kb, raw));
+                    }
                 }
             }
             chain.restore_from_state_entries_paged(
@@ -1392,6 +1628,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 core_entries,
                 pc,
             )?;
+            idx.latest_strong_beacon_round = chain.latest_strong_beacon_round;
             self.paged_core_index = Some(idx);
         } else {
             let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
@@ -1402,6 +1639,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             let mut built_idx = PersistedPagedCoreIndex {
                 height: anchor.height,
                 state_root: anchor.state_root,
+                total_paged_beacon_entries: Some(0),
                 ..Default::default()
             };
             {
@@ -1409,6 +1647,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 // GLOBAL can occur after ACCT in key order. Read it first so streamed rows
                 // are checked against the committed clock and portal schedule.
                 let global = self.get_global_economics().await?.ok_or("corrupt StateDb: missing GLOBAL")?;
+                built_idx.latest_strong_beacon_round = global.latest_strong_beacon_round;
                 let q4 = global.records.and_then(|q| q.q4_at(global.height));
                 let stream = db.stream_range(..);
                 pin_mut!(stream);
@@ -1458,6 +1697,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             built_idx.core_keys.insert(ByteArray::new(key_arr));
                             core_entries.push((key_arr, v));
                         }
+                        DecodedStateEntry::BeaconEntry(b_entry)
+                            if !rta_core::chain_kernel::paged_cache::is_resident_core_beacon_entry(
+                                &b_entry,
+                                global.latest_strong_beacon_round,
+                            ) =>
+                        {
+                            *built_idx.total_paged_beacon_entries.get_or_insert(0) += 1;
+                            pc.seed_beacon_row(key_arr, b_entry);
+                        }
                         DecodedStateEntry::PendingSyscall(ref call) => {
                             syscall_needed_accts.insert(call.caller_account());
                             if let Some(e) = call.execution() {
@@ -1487,19 +1735,50 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     ));
                 }
             }
+            if !pc.active_sealed_timelock_keys.is_empty() {
+                let missing_tl: Vec<[u8; 32]> = pc
+                    .active_sealed_timelock_keys
+                    .iter()
+                    .copied()
+                    .filter(|k| !pc.active_sealed_timelocks.contains_key(k))
+                    .collect();
+                if !missing_tl.is_empty() {
+                    let db = self.try_db_ref()?;
+                    let fbs: Vec<FixedBytes<32>> =
+                        missing_tl.iter().map(|k| FixedBytes::new(*k)).collect();
+                    let raws = db
+                        .get_many(&fbs)
+                        .await
+                        .map_err(|e| format!("StateDb stream_range sealed timelock get_many failed: {e}"))?;
+                    for (tl_k, opt_raw) in missing_tl.into_iter().zip(raws) {
+                        if let Some(raw) = opt_raw {
+                            if let Ok(DecodedStateEntry::BeaconEntry(entry)) =
+                                decode_state_db_entry(&tl_k, &raw)
+                            {
+                                pc.active_sealed_timelocks.insert(tl_k, entry);
+                            }
+                        }
+                    }
+                }
+            }
             if !syscall_needed_accts.is_empty() {
                 let db = self.try_db_ref()?;
-                for aid in syscall_needed_accts {
-                    if resident_acct_ids.contains(&aid) {
-                        continue;
-                    }
-                    let k_arr = rta_core::state_delta::acct_state_key(&aid);
-                    if let Some(raw_v) = db
-                        .get(&FixedBytes::new(k_arr))
+                let needed_keys: Vec<[u8; 32]> = syscall_needed_accts
+                    .into_iter()
+                    .filter(|aid| !resident_acct_ids.contains(aid))
+                    .map(|aid| rta_core::state_delta::acct_state_key(&aid))
+                    .collect();
+                if !needed_keys.is_empty() {
+                    let fbs: Vec<FixedBytes<32>> =
+                        needed_keys.iter().map(|k| FixedBytes::new(*k)).collect();
+                    let raws = db
+                        .get_many(&fbs)
                         .await
-                        .map_err(|e| format!("StateDb stream_range pending account get failed: {e}"))?
-                    {
-                        core_entries.push((k_arr, raw_v));
+                        .map_err(|e| format!("StateDb stream_range pending account get_many failed: {e}"))?;
+                    for (k_arr, opt_raw) in needed_keys.into_iter().zip(raws) {
+                        if let Some(raw_v) = opt_raw {
+                            core_entries.push((k_arr, raw_v));
+                        }
                     }
                 }
             }
@@ -1509,21 +1788,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 core_entries,
                 pc,
             )?;
-            let frame = PagedIndexJournalFrame::Snapshot {
-                snapshot: built_idx.clone(),
-            };
-            let frame_bytes = cbor2::to_canonical_vec(&frame)
-                .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
-            let journal = self.take_paged_index_journal()?;
-            let (journal, snap_pos) = journal.append(&frame_bytes).await.map_err(|e| {
-                self.poisoned = true;
-                format!("PagedIndex initial snapshot append failed: {e}")
-            })?;
-            let (journal, _) = journal.prune(snap_pos).await.map_err(|e| {
-                self.poisoned = true;
-                format!("PagedIndex initial snapshot prune failed: {e}")
-            })?;
-            self.paged_index_journal = Some(journal);
+            let snap_pos = self
+                .append_and_compact_paged_index_snapshot(&built_idx, false)
+                .await?;
             self.paged_index_dirty = true;
             let mut meta = self.take_head_meta()?;
             meta.put(meta_paged_index_key(), snap_pos.to_be_bytes().to_vec());

@@ -485,12 +485,15 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
             mut acct_map,
             mut app_map,
             mut stake_map,
+            mut beacon_map,
             missing_accts,
             missing_apps,
             missing_stakes,
+            missing_beacons,
             tot_accts,
             tot_apps,
             tot_stakes,
+            tot_beacons,
             strict,
             panic_miss,
         ) = {
@@ -508,19 +511,25 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let mut cold_fetched_accts = Vec::new();
         let mut cold_fetched_apps = Vec::new();
         let mut cold_fetched_stakes = Vec::new();
+        let mut cold_fetched_beacons = Vec::new();
         let mut r1_fetch_keys = Vec::with_capacity(
-            missing_accts.len() + missing_apps.len() + missing_stakes.len(),
+            missing_accts.len()
+                + missing_apps.len()
+                + missing_stakes.len()
+                + missing_beacons.len(),
         );
         r1_fetch_keys.extend(missing_accts.iter().map(|(_, k)| *k));
         r1_fetch_keys.extend_from_slice(&missing_apps);
         r1_fetch_keys.extend(missing_stakes.iter().map(|(_, k)| *k));
+        r1_fetch_keys.extend_from_slice(&missing_beacons);
         if !r1_fetch_keys.is_empty() {
             let fetched = query_archive(Some(archive_tx), |tx| {
                 ArchiveRequest::PrefetchRawStates(r1_fetch_keys, tx)
             })
             .await?;
             let (acct_part, rest) = fetched.split_at(missing_accts.len());
-            let (app_part, stake_part) = rest.split_at(missing_apps.len());
+            let (app_part, rest) = rest.split_at(missing_apps.len());
+            let (stake_part, beacon_part) = rest.split_at(missing_stakes.len());
             for ((aid, k), (_, raw_opt)) in missing_accts.iter().zip(acct_part) {
                 let decoded = match raw_opt {
                     Some(raw) => match decode_state_db_entry(k, raw).ok()? {
@@ -553,6 +562,17 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 };
                 cold_fetched_stakes.push((*sk, decoded.clone()));
                 stake_map.insert(*sk, decoded);
+            }
+            for (bk, raw_opt) in beacon_part {
+                let decoded = match raw_opt {
+                    Some(raw) => match decode_state_db_entry(bk, raw).ok()? {
+                        DecodedStateEntry::BeaconEntry(e) => Some(e),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                cold_fetched_beacons.push((*bk, decoded.clone()));
+                beacon_map.insert(*bk, decoded);
             }
         }
 
@@ -632,6 +652,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
         if !cold_fetched_accts.is_empty()
             || !cold_fetched_apps.is_empty()
             || !cold_fetched_stakes.is_empty()
+            || !cold_fetched_beacons.is_empty()
         {
             let mut st = self.state.lock().unwrap();
             st.warm_paged_cache_from_prefetched(
@@ -639,6 +660,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
                 &cold_fetched_accts,
                 &cold_fetched_apps,
                 &cold_fetched_stakes,
+                &cold_fetched_beacons,
             );
         }
 
@@ -646,6 +668,12 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
             accounts: PrefetchedBacking::new(acct_map, tot_accts, strict, panic_miss),
             apps: PrefetchedBacking::new(app_map, tot_apps, strict, panic_miss),
             stake: PrefetchedBacking::new(stake_map, tot_stakes, strict, panic_miss),
+            beacon: PrefetchedBacking::new_explicit_paged_audit(
+                beacon_map,
+                tot_beacons,
+                strict,
+                panic_miss,
+            ),
             expired_checkpoints: plan.expired_checkpoints,
         })
     }

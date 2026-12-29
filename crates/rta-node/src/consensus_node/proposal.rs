@@ -83,7 +83,7 @@ impl ConsensusState {
                 } else if let Some(opt) = inflight
                     .iter()
                     .rev()
-                    .find_map(|(_, accts, _, _)| accts.get(&id))
+                    .find_map(|(_, accts, _, _, _)| accts.get(&id))
                 {
                     *nonce = opt.as_ref().map_or(0, |a| a.tx_nonce.saturating_add(1));
                 } else if let Some(opt) = pc_opt.and_then(|pc| pc.account_cache.peek(&id)) {
@@ -788,9 +788,12 @@ impl ConsensusState {
         BTreeMap<AccountId, Option<PasskeyAccountState>>,
         BTreeMap<[u8; 32], Option<rta_core::records::AppValue>>,
         BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
+        BTreeMap<[u8; 32], Option<rta_core::state_delta::BeaconNamespaceEntry>>,
         Vec<(AccountId, [u8; 32])>,
         Vec<[u8; 32]>,
         Vec<(rta_core::stake::StakeKey, [u8; 32])>,
+        Vec<[u8; 32]>,
+        usize,
         usize,
         usize,
         usize,
@@ -801,7 +804,17 @@ impl ConsensusState {
             return None;
         }
         let ancestors = self.unfinalized_ancestor_deltas(parent_digest)?;
-        let (strict, panic_miss, tot_accts, tot_apps, tot_stakes, plan, resident_hit_ids) = self
+        let (
+            strict,
+            panic_miss,
+            tot_accts,
+            tot_apps,
+            tot_stakes,
+            tot_beacons,
+            plan,
+            resident_hit_ids,
+            resident_beacon_hits,
+        ) = self
             .with_parent_chain(parent_digest, |chain| {
                 let pc_ref = chain.paged_cache_ref().ok_or("missing paged cache")?;
                 let mut plan = rta_core::chain_kernel::paged_cache::collect_block_prefetch_round1(
@@ -814,6 +827,12 @@ impl ConsensusState {
                     candidate_orders,
                 );
                 chain.collect_ambient_prefetch_accounts(extra_sys_ops, &mut plan.account_ids);
+                chain.collect_ambient_prefetch_beacon_keys(
+                    extra_sys_ops,
+                    candidate_txs,
+                    candidate_orders,
+                    &mut plan.beacon_keys,
+                );
                 let (res_rec_apps, res_rec_accts) =
                     rta_core::chain_kernel::paged_cache::collect_recovery_execution_round2_keys(
                         chain.accounts.iter(),
@@ -829,14 +848,22 @@ impl ConsensusState {
                     .copied()
                     .filter(|id| chain.accounts.contains_key(id))
                     .collect();
+                let resident_b_hits: BTreeSet<[u8; 32]> = plan
+                    .beacon_keys
+                    .iter()
+                    .copied()
+                    .filter(|k| chain.beacon_entries.contains_key(k))
+                    .collect();
                 Ok((
                     pc_ref.strict_audit,
                     pc_ref.panic_on_miss,
                     pc_ref.total_paged_accounts,
                     pc_ref.total_app_rows,
                     pc_ref.total_stake_rows,
+                    pc_ref.total_paged_beacon_entries,
                     plan,
                     resident_hits,
+                    resident_b_hits,
                 ))
             })
             .ok()?;
@@ -855,7 +882,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, accts, _, _)| accts.get(&id))
+                .find_map(|(_, accts, _, _, _)| accts.get(&id))
             {
                 acct_map.insert(id, opt.clone());
             } else if let Some(cached_opt) = pc.account_cache.get(&id).cloned() {
@@ -872,7 +899,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, _, apps, _)| apps.get(&k))
+                .find_map(|(_, _, apps, _, _)| apps.get(&k))
             {
                 app_map.insert(k, opt.clone());
             } else if let Some(cached_opt) = pc.app_cache.get(&k).cloned() {
@@ -889,7 +916,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, _, _, stakes)| stakes.get(&sk))
+                .find_map(|(_, _, _, stakes, _)| stakes.get(&sk))
             {
                 stake_map.insert(sk, opt.clone());
             } else if let Some(cached_opt) = pc.stake_cache.get(&sk).cloned() {
@@ -898,18 +925,41 @@ impl ConsensusState {
                 missing_stakes.push((sk, sk.state_key()));
             }
         }
+        let mut beacon_map = BTreeMap::new();
+        let mut missing_beacons = Vec::new();
+        for &bk in &plan.beacon_keys {
+            if resident_beacon_hits.contains(&bk) {
+                continue;
+            }
+            if let Some(opt) = ancestors.iter().find_map(|d| d.beacon_entries.get(&bk)) {
+                beacon_map.insert(bk, opt.clone());
+            } else if let Some(opt) = inflight
+                .iter()
+                .rev()
+                .find_map(|(_, _, _, _, beacons)| beacons.get(&bk))
+            {
+                beacon_map.insert(bk, opt.clone());
+            } else if let Some(cached_opt) = pc.beacon_cache.get(&bk).cloned() {
+                beacon_map.insert(bk, cached_opt);
+            } else {
+                missing_beacons.push(bk);
+            }
+        }
         Some((
             tip_height,
             plan,
             acct_map,
             app_map,
             stake_map,
+            beacon_map,
             missing_accts,
             missing_apps,
             missing_stakes,
+            missing_beacons,
             tot_accts,
             tot_apps,
             tot_stakes,
+            tot_beacons,
             strict,
             panic_miss,
         ))
@@ -947,7 +997,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, _, apps, _)| apps.get(&k))
+                .find_map(|(_, _, apps, _, _)| apps.get(&k))
             {
                 hits.insert(k, opt.clone());
             } else if let Some(cached_opt) = pc.app_cache.get(&k).cloned() {
@@ -967,7 +1017,7 @@ impl ConsensusState {
             } else if let Some(opt) = inflight
                 .iter()
                 .rev()
-                .find_map(|(_, accts, _, _)| accts.get(&id))
+                .find_map(|(_, accts, _, _, _)| accts.get(&id))
             {
                 acct_hits.insert(id, opt.clone());
             } else if let Some(cached_opt) = pc.account_cache.get(&id).cloned() {
@@ -985,6 +1035,10 @@ impl ConsensusState {
         fetched_accts: &[(AccountId, Option<PasskeyAccountState>)],
         fetched_apps: &[([u8; 32], Option<rta_core::records::AppValue>)],
         fetched_stakes: &[(rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>)],
+        fetched_beacons: &[(
+            [u8; 32],
+            Option<rta_core::state_delta::BeaconNamespaceEntry>,
+        )],
     ) {
         if self.canonical_chain.height != tip_height_at_plan {
             return;
@@ -993,6 +1047,11 @@ impl ConsensusState {
             .iter()
             .map(|(id, _)| *id)
             .filter(|id| self.canonical_chain.accounts.contains_key(id))
+            .collect();
+        let resident_beacons: BTreeSet<[u8; 32]> = fetched_beacons
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| self.canonical_chain.beacon_entries.contains_key(k))
             .collect();
         let Some(pc) = self.canonical_chain.paged_cache_mut() else {
             return;
@@ -1022,6 +1081,15 @@ impl ConsensusState {
                     .and_then(|r| r.wire_len().ok())
                     .unwrap_or(0);
                 pc.stake_cache.put(*sk, wlen, opt.clone());
+            }
+        }
+        for (bk, opt) in fetched_beacons {
+            if !resident_beacons.contains(bk) && pc.beacon_cache.peek(bk).is_none() {
+                let wlen = opt
+                    .as_ref()
+                    .map(rta_core::chain_kernel::paged_cache::beacon_entry_wire_bytes)
+                    .unwrap_or(0);
+                pc.beacon_cache.put(*bk, wlen, opt.clone());
             }
         }
     }

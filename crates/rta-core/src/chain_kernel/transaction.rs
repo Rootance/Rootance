@@ -2063,7 +2063,10 @@ pub const DEFAULT_COLD_AUTH_SEED_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 struct ColdAuthCache {
-    rows: paged_cache::BoundedRowCache<AccountId, Option<Arc<PasskeyAccountState>>>,
+    /// `(seeded_at_height, opt_account)` so cross-block `ColdAuthCache` sharing (`F-03`) never
+    /// allows a late height-`H` RPC reader to overwrite a mutated height-`H + 1` account or
+    /// expose a future-height row to an older snapshot.
+    rows: paged_cache::BoundedRowCache<AccountId, (u64, Option<Arc<PasskeyAccountState>>)>,
 }
 
 /// Lock-free immutable account-credential & `dACME` snapshot backed by persistent
@@ -2113,7 +2116,7 @@ impl ChainAuthSnapshot {
                         hot_order.push_back(id);
                     } else {
                         let wlen = paged_cache::account_cache_row_bytes(acct);
-                        seeded.put(id, wlen, Some(Arc::new(acct.clone())));
+                        seeded.put(id, wlen, (chain.height, Some(Arc::new(acct.clone()))));
                     }
                 }
             }
@@ -2145,7 +2148,11 @@ impl ChainAuthSnapshot {
                 reveals.apply(
                     chain.last_block_timestamp_ms,
                     pc.active_sealed_proposals.iter().map(|(k, v)| (k, Some(v))),
-                    chain.beacon_entries.iter().map(|(k, v)| (k, Some(v))),
+                    chain
+                        .beacon_entries
+                        .iter()
+                        .chain(pc.active_sealed_timelocks.iter())
+                        .map(|(k, v)| (k, Some(v))),
                 );
             }
             None
@@ -2206,10 +2213,34 @@ impl ChainAuthSnapshot {
                 None => { next.remove_mut(id); }
             }
         }
-        let cold_seeded_accounts = self.is_paged.then(|| {
-            Arc::new(std::sync::RwLock::new(ColdAuthCache {
-                rows: paged_cache::BoundedRowCache::new(DEFAULT_COLD_AUTH_SEED_CACHE_BYTES),
-            }))
+        let new_height = delta.global_economics.height;
+        let cold_seeded_accounts = self.cold_seeded_accounts.as_ref().map(|prev_cold| {
+            if !delta.accounts.is_empty() {
+                if let Ok(mut guard) = prev_cold.write() {
+                    for (id, opt) in &delta.accounts {
+                        if next.contains_key(id) {
+                            // Now hot in `next`: place a `new_height` fence so any late height-`H`
+                            // RPC reader won't insert stale pre-block data, while occupying minimal bytes.
+                            guard.rows.put(*id, 0, (new_height, None));
+                        } else {
+                            match opt {
+                                Some(acct) => {
+                                    let wlen = paged_cache::account_cache_row_bytes(acct);
+                                    guard.rows.put(
+                                        *id,
+                                        wlen,
+                                        (new_height, Some(Arc::new(acct.clone()))),
+                                    );
+                                }
+                                None => {
+                                    guard.rows.put(*id, 0, (new_height, None));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Arc::clone(prev_cold)
         });
         let mut live_certs = self.live_certs.clone();
         for (smt_key, st) in &delta.cert_states {
@@ -2279,7 +2310,11 @@ impl ChainAuthSnapshot {
         }
         let cold = self.cold_seeded_accounts.as_ref()?;
         let guard = cold.read().ok()?;
-        guard.rows.peek(id).and_then(|opt| opt.as_ref().cloned())
+        guard
+            .rows
+            .peek(id)
+            .filter(|(h, _)| *h <= self.height)
+            .and_then(|(_, opt)| opt.as_ref().cloned())
     }
 
     #[inline]
@@ -2318,7 +2353,9 @@ impl ChainAuthSnapshot {
         let mut needed = BTreeSet::new();
         let mut visit = |id| {
             if !self.accounts.contains_key(&id)
-                && !cold.as_ref().is_some_and(|c| c.rows.peek(&id).is_some())
+                && !cold
+                    .as_ref()
+                    .is_some_and(|c| c.rows.peek(&id).is_some_and(|(h, _)| *h <= self.height))
             {
                 needed.insert(id);
             }
@@ -2352,16 +2389,23 @@ impl ChainAuthSnapshot {
             return false;
         };
         for (id, opt) in fetched {
-            if self.accounts.contains_key(id) || guard.rows.peek(id).is_some() {
+            if self.accounts.contains_key(id)
+                || guard
+                    .rows
+                    .peek(id)
+                    .is_some_and(|(cached_h, _)| *cached_h >= self.height)
+            {
                 continue;
             }
             match opt {
                 Some(acct) => {
                     let wlen = paged_cache::account_cache_row_bytes(acct);
-                    guard.rows.put(*id, wlen, Some(Arc::new(acct.clone())));
+                    guard
+                        .rows
+                        .put(*id, wlen, (self.height, Some(Arc::new(acct.clone()))));
                 }
                 None => {
-                    guard.rows.put(*id, 0, None);
+                    guard.rows.put(*id, 0, (self.height, None));
                 }
             }
         }

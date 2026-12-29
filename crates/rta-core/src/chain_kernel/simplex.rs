@@ -64,6 +64,40 @@ impl Chain {
                     load(payer)?;
                     load(recipient)?;
                 }
+                SystemOp::AnchorTimestampDigest { digest, .. } => {
+                    let tsa_k = crate::state_delta::tsa_digest_state_key(&**digest);
+                    if !self.beacon_entries.contains_key(&tsa_k) {
+                        if let Some(entry) = pf
+                            .beacon
+                            .fetched_value(&tsa_k)
+                            .ok_or("PAGED_PREFETCH_KEY_MISS: AnchorTimestampDigest beacon entry")?
+                        {
+                            self.beacon_entries.insert(tsa_k, entry.clone());
+                        }
+                    }
+                }
+                SystemOp::ArchivePublicTimelockKey {
+                    unlock_unix_secs,
+                    master_key_id,
+                    ..
+                } => {
+                    let tl_k = match master_key_id {
+                        Some(kid) => crate::state_delta::timelock_utc_key_scoped_state_key(
+                            kid.as_ref(),
+                            *unlock_unix_secs,
+                        ),
+                        None => crate::state_delta::timelock_utc_state_key(*unlock_unix_secs),
+                    };
+                    if !self.beacon_entries.contains_key(&tl_k) {
+                        if let Some(entry) = pf
+                            .beacon
+                            .fetched_value(&tl_k)
+                            .ok_or("PAGED_PREFETCH_KEY_MISS: ArchivePublicTimelockKey beacon entry")?
+                        {
+                            self.beacon_entries.insert(tl_k, entry.clone());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -617,7 +651,7 @@ impl Chain {
         } else {
             None
         };
-        let delta = self.build_state_delta_from_dirty(dirty);
+        let mut delta = self.build_state_delta_from_dirty(dirty);
 
         // Roll `self` right back to its exact pre-call state in `O(Δ)` (`R2-MT-01`):
         if let Some(u) = stage4_undo {
@@ -629,6 +663,7 @@ impl Chain {
         self.height = prev_height;
         self.last_block_timestamp_ms = prev_ts;
         self.pending_system_ops = pre_existing_sysops;
+        self.populate_pre_commit_hints(&mut delta, prefetch);
 
         Ok(PreparedSimplexBlock {
             seal_inputs,
@@ -869,7 +904,7 @@ impl Chain {
         } else {
             None
         };
-        let delta = self.build_state_delta_from_dirty(dirty);
+        let mut delta = self.build_state_delta_from_dirty(dirty);
 
         if let Some(u) = stage4_undo {
             u.rollback(self)?;
@@ -880,6 +915,7 @@ impl Chain {
         self.height = prev_height;
         self.last_block_timestamp_ms = prev_ts;
         self.pending_system_ops = pre_existing_sysops;
+        self.populate_pre_commit_hints(&mut delta, prefetch);
 
         Ok(SimplexProposalFilterOutcome {
             prepared: PreparedSimplexBlock {
@@ -1159,13 +1195,80 @@ impl Chain {
             prev_beacon_buffer.insert(*k, old);
         }
         let mut prev_beacon_entries = BTreeMap::new();
-        for (k, opt) in &delta.beacon_entries {
-            let old = match opt {
-                Some(entry) => self.beacon_entries.insert(*k, entry.clone()),
-                None => self.beacon_entries.remove(k),
-            };
-            self.sync_tkd_limit_entry(old.as_ref(), opt.as_ref());
-            prev_beacon_entries.insert(*k, old);
+        let mut paged_beacon_delta = BTreeMap::new();
+        let mut paged_beacon_count_delta: isize = 0;
+        if self.paged_cache.is_some() {
+            let next_strong_round = g.latest_strong_beacon_round;
+            for (k, opt) in &delta.beacon_entries {
+                let was_resident = self.beacon_entries.contains_key(k);
+                let cached_some = self
+                    .paged_cache
+                    .as_ref()
+                    .is_some_and(|pc| matches!(pc.beacon_cache.peek(k), Some(Some(_))));
+                let cached_none_or_miss = self
+                    .paged_cache
+                    .as_ref()
+                    .is_some_and(|pc| matches!(pc.beacon_cache.peek(k), Some(None) | None));
+                let now_resident = opt.as_ref().is_some_and(|e| {
+                    paged_cache::is_resident_core_beacon_entry(e, next_strong_round)
+                });
+                match opt {
+                    Some(entry) if now_resident => {
+                        let old = self.beacon_entries.insert(*k, entry.clone());
+                        if !was_resident && cached_some {
+                            paged_beacon_count_delta -= 1;
+                            paged_beacon_delta.insert(*k, None);
+                        }
+                        self.sync_tkd_limit_entry(old.as_ref(), Some(entry));
+                        prev_beacon_entries.insert(*k, old);
+                    }
+                    Some(entry) => {
+                        let old = self.beacon_entries.remove(k);
+                        self.sync_tkd_limit_entry(old.as_ref(), None);
+                        if was_resident || cached_none_or_miss {
+                            paged_beacon_count_delta += 1;
+                        }
+                        paged_beacon_delta.insert(*k, Some(entry.clone()));
+                        prev_beacon_entries.insert(*k, old);
+                    }
+                    None => {
+                        let old = self.beacon_entries.remove(k);
+                        self.sync_tkd_limit_entry(old.as_ref(), None);
+                        if !was_resident && cached_some {
+                            paged_beacon_count_delta -= 1;
+                        }
+                        paged_beacon_delta.insert(*k, None);
+                        prev_beacon_entries.insert(*k, old);
+                    }
+                }
+            }
+            // Demote any resident StrongBeacon round that aged out of the 64-round resident window
+            // (remains permanently queryable in StateDb; occupies 0 B in Chain RAM, `F-01`).
+            let demote_keys: Vec<Hash256> = self
+                .beacon_entries
+                .iter()
+                .filter(|(k, e)| {
+                    !delta.beacon_entries.contains_key(*k)
+                        && !paged_cache::is_resident_core_beacon_entry(e, next_strong_round)
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            for dk in demote_keys {
+                if let Some(evicted) = self.beacon_entries.remove(&dk) {
+                    paged_beacon_count_delta += 1;
+                    paged_beacon_delta.insert(dk, Some(evicted.clone()));
+                    prev_beacon_entries.insert(dk, Some(evicted));
+                }
+            }
+        } else {
+            for (k, opt) in &delta.beacon_entries {
+                let old = match opt {
+                    Some(entry) => self.beacon_entries.insert(*k, entry.clone()),
+                    None => self.beacon_entries.remove(k),
+                };
+                self.sync_tkd_limit_entry(old.as_ref(), opt.as_ref());
+                prev_beacon_entries.insert(*k, old);
+            }
         }
         let prev_stake_header =
             std::mem::replace(&mut self.staking_rewards.header, g.stake_header.clone());
@@ -1177,6 +1280,8 @@ impl Chain {
                 paged_count_delta,
                 &delta.stake_rows,
                 &delta.app_rows,
+                &paged_beacon_delta,
+                paged_beacon_count_delta,
             ))
         } else {
             for (key, row) in &delta.stake_rows {
@@ -1636,6 +1741,123 @@ impl Chain {
         self.replay_canonical_block_with_prefetch(canonical, None, external_commitments)
     }
 
+    /// Populates `delta.pre_commit_hints` from `self`'s pre-block state and `prefetch` (`F-09`)
+    /// so `StorageEngine::commit_entry` and `SpeculativeCommitter` perform zero sequential
+    /// pre-commit `StateDb::get()` calls on the critical commit path.
+    ///
+    /// Must be called while `self` is at the exact pre-block parent state. Leaves
+    /// `delta.pre_commit_hints = None` if any paged pre-block existence check was not prefetched
+    /// (allowing `StorageEngine` to fall back to `StateDb::get_many`).
+    pub(super) fn populate_pre_commit_hints(
+        &self,
+        delta: &mut StateDelta,
+        prefetch: Option<&paged_cache::BlockPrefetchContext>,
+    ) {
+        let mut prior_accounts = BTreeMap::new();
+        for id in delta.accounts.keys() {
+            if id.is_system_reserved() {
+                continue;
+            }
+            if delta.newly_created_accounts.contains(id) {
+                prior_accounts.insert(*id, None);
+            } else if let Some(a) = self.accounts.get(id) {
+                prior_accounts.insert(*id, Some(a.clone()));
+            } else if !self.is_paged_mode() {
+                prior_accounts.insert(*id, None);
+            } else if let Some(fetched) = prefetch.and_then(|pf| pf.accounts.fetched_value(id)) {
+                prior_accounts.insert(*id, fetched.cloned());
+            } else {
+                delta.pre_commit_hints = None;
+                return;
+            }
+        }
+
+        let mut app_rows_delta = 0i64;
+        for (k, opt) in &delta.app_rows {
+            let existed = if !self.is_paged_mode() {
+                self.app_rows.contains_key(k)
+            } else if let Some(fetched) = prefetch.and_then(|pf| pf.apps.fetched_value(k)) {
+                fetched.is_some()
+            } else {
+                delta.pre_commit_hints = None;
+                return;
+            };
+            if !existed && opt.is_some() {
+                app_rows_delta += 1;
+            } else if existed && opt.is_none() {
+                app_rows_delta -= 1;
+            }
+        }
+
+        let mut stake_rows_delta = 0i64;
+        for (sk, opt) in &delta.stake_rows {
+            let existed = if !self.is_paged_mode() {
+                self.stake_rows.contains_key(sk)
+            } else if let Some(fetched) = prefetch.and_then(|pf| pf.stake.fetched_value(sk)) {
+                fetched.is_some()
+            } else {
+                delta.pre_commit_hints = None;
+                return;
+            };
+            if !existed && opt.is_some() {
+                stake_rows_delta += 1;
+            } else if existed && opt.is_none() {
+                stake_rows_delta -= 1;
+            }
+        }
+
+        let next_strong_round = delta.global_economics.latest_strong_beacon_round;
+        let mut paged_beacon_rows_delta = 0i64;
+        for (k, opt) in &delta.beacon_entries {
+            let was_resident = if !self.is_paged_mode() {
+                self.beacon_entries.get(k).is_some_and(|e| {
+                    paged_cache::is_resident_core_beacon_entry(e, self.latest_strong_beacon_round)
+                })
+            } else {
+                self.beacon_entries.contains_key(k)
+            };
+            let was_paged = if was_resident {
+                false
+            } else if !self.is_paged_mode() {
+                self.beacon_entries.contains_key(k)
+            } else if let Some(fetched) = prefetch.and_then(|pf| pf.beacon.fetched_value(k)) {
+                fetched.is_some()
+            } else {
+                delta.pre_commit_hints = None;
+                return;
+            };
+            let now_resident = opt
+                .as_ref()
+                .is_some_and(|e| paged_cache::is_resident_core_beacon_entry(e, next_strong_round));
+            let now_paged = opt.is_some() && !now_resident;
+            if !was_paged && now_paged {
+                paged_beacon_rows_delta += 1;
+            } else if was_paged && !now_paged {
+                paged_beacon_rows_delta -= 1;
+            }
+        }
+        let aged_out_rounds = self
+            .beacon_entries
+            .iter()
+            .filter(|(k, e)| {
+                !delta.beacon_entries.contains_key(*k)
+                    && paged_cache::is_resident_core_beacon_entry(
+                        e,
+                        self.latest_strong_beacon_round,
+                    )
+                    && !paged_cache::is_resident_core_beacon_entry(e, next_strong_round)
+            })
+            .count() as i64;
+        paged_beacon_rows_delta += aged_out_rounds;
+
+        delta.pre_commit_hints = Some(crate::state_delta::PreCommitDeltaHints {
+            prior_accounts,
+            app_rows_delta,
+            stake_rows_delta,
+            paged_beacon_rows_delta,
+        });
+    }
+
     /// Stateless / paged witness-free canonical replay wrapper (`RFC-005` §4.5 & §9.1).
     pub fn replay_canonical_block_with_prefetch(
         &mut self,
@@ -1647,6 +1869,10 @@ impl Chain {
             .paged_cache
             .is_some()
             .then(|| self.accounts.keys().copied().collect());
+        let pre_resident_beacons: Option<BTreeSet<Hash256>> = self
+            .paged_cache
+            .is_some()
+            .then(|| self.beacon_entries.keys().copied().collect());
         let (recorded, prepared, undo) =
             self.prepare_replay_canonical_block_inner(canonical, prefetch)?;
         let delta = match self.finalize_replayed_simplex_block(
@@ -1660,9 +1886,11 @@ impl Chain {
                 return Err(e);
             }
         };
-        if let (Some(pre_res), Some(mut pc)) =
-            (pre_resident_accounts, self.paged_cache.take())
-        {
+        if let (Some(pre_res), Some(pre_res_b), Some(mut pc)) = (
+            pre_resident_accounts,
+            pre_resident_beacons,
+            self.paged_cache.take(),
+        ) {
             for (id, opt) in &delta.accounts {
                 let was_resident = pre_res.contains(id);
                 let is_created = delta.newly_created_accounts.contains(id);
@@ -1740,6 +1968,62 @@ impl Chain {
                         pc.stake_cache.put(*sk, wlen, Some(row.clone()));
                     }
                     None => pc.stake_cache.put(*sk, 0, None),
+                }
+            }
+            let next_strong_round = self.latest_strong_beacon_round;
+            for (k, opt) in &delta.beacon_entries {
+                let was_resident = pre_res_b.contains(k);
+                let was_paged = if was_resident {
+                    false
+                } else {
+                    match prefetch {
+                        Some(pf) => pf.beacon.get_borrowed(k).is_some(),
+                        None => matches!(pc.beacon_cache.peek(k), Some(Some(_))),
+                    }
+                };
+                let now_resident = opt.as_ref().is_some_and(|e| {
+                    paged_cache::is_resident_core_beacon_entry(e, next_strong_round)
+                });
+                let now_paged = opt.is_some() && !now_resident;
+                if !was_paged && now_paged {
+                    pc.total_paged_beacon_entries = pc.total_paged_beacon_entries.saturating_add(1);
+                } else if was_paged && !now_paged {
+                    pc.total_paged_beacon_entries = pc.total_paged_beacon_entries.saturating_sub(1);
+                }
+                match opt {
+                    Some(entry) if now_resident => {
+                        self.beacon_entries.insert(*k, entry.clone());
+                        let _ = pc.beacon_cache.remove(k);
+                    }
+                    Some(entry) => {
+                        let _ = self.beacon_entries.remove(k);
+                        if pc.active_sealed_timelock_keys.contains(k) {
+                            pc.active_sealed_timelocks.insert(*k, entry.clone());
+                        }
+                        let wlen = paged_cache::beacon_entry_wire_bytes(entry);
+                        pc.beacon_cache.put(*k, wlen, Some(entry.clone()));
+                    }
+                    None => {
+                        let _ = self.beacon_entries.remove(k);
+                        pc.active_sealed_timelocks.remove(k);
+                        pc.beacon_cache.put(*k, 0, None);
+                    }
+                }
+            }
+            let demote_keys: Vec<Hash256> = self
+                .beacon_entries
+                .iter()
+                .filter(|(k, e)| {
+                    !delta.beacon_entries.contains_key(*k)
+                        && !paged_cache::is_resident_core_beacon_entry(e, next_strong_round)
+                })
+                .map(|(&k, _)| k)
+                .collect();
+            for dk in demote_keys {
+                if let Some(evicted) = self.beacon_entries.remove(&dk) {
+                    pc.total_paged_beacon_entries = pc.total_paged_beacon_entries.saturating_add(1);
+                    let wlen = paged_cache::beacon_entry_wire_bytes(&evicted);
+                    pc.beacon_cache.put(dk, wlen, Some(evicted));
                 }
             }
             self.paged_cache = Some(pc);

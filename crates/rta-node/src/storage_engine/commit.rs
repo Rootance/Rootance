@@ -96,7 +96,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
             .map_err(|e| format!("encode speculative WalCommitMeta: {e}"))?;
 
-        for (k, opt_v) in delta.to_kv_writes()? {
+        let kv_writes = delta.to_kv_writes()?;
+        if !kv_writes.is_empty() {
+            let prefetch_keys: Vec<FixedBytes<32>> =
+                kv_writes.iter().map(|(k, _)| FixedBytes::new(*k)).collect();
+            let _ = self.try_db_ref()?.prefetch(&prefetch_keys).await;
+        }
+        for (k, opt_v) in kv_writes {
             qmdb_unmerkleized = qmdb_unmerkleized.write(FixedBytes::new(k), opt_v);
         }
         let qmdb_batch = match self
@@ -591,7 +597,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
                     .map_err(|e| format!("encode WalCommitMeta: {e}"))?;
                 let mut batch = self.try_db_ref()?.new_batch();
-                for (k, opt_v) in delta.to_kv_writes()? {
+                let kv_writes = delta.to_kv_writes()?;
+                if !kv_writes.is_empty() {
+                    let prefetch_keys: Vec<FixedBytes<32>> =
+                        kv_writes.iter().map(|(k, _)| FixedBytes::new(*k)).collect();
+                    let _ = self.try_db_ref()?.prefetch(&prefetch_keys).await;
+                }
+                for (k, opt_v) in kv_writes {
                     batch = batch.write(FixedBytes::new(k), opt_v);
                 }
                 self.try_db_ref()?
@@ -603,35 +615,100 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
         let mut paged_app_rows_delta = 0i64;
         let mut paged_stake_rows_delta = 0i64;
-        if self.paged_core_index.is_some()
-            && (!delta.app_rows.is_empty() || !delta.stake_rows.is_empty())
-        {
-            let db_ref = self.try_db_ref()?;
-            for (&k, opt) in &delta.app_rows {
-                let existed = db_ref
-                    .get(&FixedBytes::new(k))
-                    .await
-                    .map_err(|e| format!("StateDb pre-commit app cardinality get failed: {e}"))?
-                    .is_some();
-                if !existed && opt.is_some() {
-                    paged_app_rows_delta += 1;
-                } else if existed && opt.is_none() {
-                    paged_app_rows_delta -= 1;
+        let mut paged_beacon_delta = 0i64;
+        if let Some(ref idx) = self.paged_core_index {
+            if let Some(ref hints) = delta.pre_commit_hints {
+                paged_app_rows_delta = hints.app_rows_delta;
+                paged_stake_rows_delta = hints.stake_rows_delta;
+                paged_beacon_delta = hints.paged_beacon_rows_delta;
+            } else {
+                use rta_core::chain_kernel::paged_cache::{
+                    is_resident_core_beacon_entry, RESIDENT_STRONG_BEACON_ROUNDS,
+                };
+                let next_strong_round = delta.global_economics.latest_strong_beacon_round;
+                let non_res_beacon_checks: Vec<([u8; 32], bool)> = delta
+                    .beacon_entries
+                    .iter()
+                    .filter(|(k, _)| !idx.core_keys.contains(&ByteArray::new(**k)))
+                    .map(|(k, opt)| {
+                        let now_res = opt
+                            .as_ref()
+                            .is_some_and(|e| is_resident_core_beacon_entry(e, next_strong_round));
+                        (*k, opt.is_some() && !now_res)
+                    })
+                    .collect();
+                for (&k, opt) in &delta.beacon_entries {
+                    if idx.core_keys.contains(&ByteArray::new(k)) {
+                        let now_res = opt
+                            .as_ref()
+                            .is_some_and(|e| is_resident_core_beacon_entry(e, next_strong_round));
+                        if opt.is_some() && !now_res {
+                            paged_beacon_delta += 1;
+                        }
+                    }
                 }
-            }
-            for (&sk, opt) in &delta.stake_rows {
-                let existed = db_ref
-                    .get(&FixedBytes::new(sk.state_key()))
-                    .await
-                    .map_err(|e| format!("StateDb pre-commit stake cardinality get failed: {e}"))?
-                    .is_some();
-                if !existed && opt.is_some() {
-                    paged_stake_rows_delta += 1;
-                } else if existed && opt.is_none() {
-                    paged_stake_rows_delta -= 1;
+                let prev_strong_round = idx.latest_strong_beacon_round;
+                if next_strong_round > prev_strong_round {
+                    let old_min = prev_strong_round.saturating_sub(RESIDENT_STRONG_BEACON_ROUNDS);
+                    let new_min = next_strong_round.saturating_sub(RESIDENT_STRONG_BEACON_ROUNDS);
+                    for r in old_min.max(1)..new_min {
+                        let rk = ByteArray::new(rta_core::state_delta::beacon_round_state_key(r));
+                        if !delta.beacon_entries.contains_key(rk.as_ref())
+                            && idx.core_keys.contains(&rk)
+                        {
+                            paged_beacon_delta += 1;
+                        }
+                    }
+                }
+                let total_queries = delta.app_rows.len()
+                    + delta.stake_rows.len()
+                    + non_res_beacon_checks.len();
+                if total_queries > 0 {
+                    let mut batch_keys = Vec::with_capacity(total_queries);
+                    batch_keys.extend(delta.app_rows.keys().map(|k| FixedBytes::new(*k)));
+                    batch_keys
+                        .extend(delta.stake_rows.keys().map(|sk| FixedBytes::new(sk.state_key())));
+                    batch_keys.extend(
+                        non_res_beacon_checks
+                            .iter()
+                            .map(|(k, _)| FixedBytes::new(*k)),
+                    );
+                    let existing = self
+                        .try_db_ref()?
+                        .get_many(&batch_keys)
+                        .await
+                        .map_err(|e| format!("StateDb pre-commit cardinality get_many failed: {e}"))?;
+                    let (app_ex, rest) = existing.split_at(delta.app_rows.len());
+                    let (stake_ex, beacon_ex) = rest.split_at(delta.stake_rows.len());
+                    for (opt, ex) in delta.app_rows.values().zip(app_ex) {
+                        let existed = ex.is_some();
+                        if !existed && opt.is_some() {
+                            paged_app_rows_delta += 1;
+                        } else if existed && opt.is_none() {
+                            paged_app_rows_delta -= 1;
+                        }
+                    }
+                    for (opt, ex) in delta.stake_rows.values().zip(stake_ex) {
+                        let existed = ex.is_some();
+                        if !existed && opt.is_some() {
+                            paged_stake_rows_delta += 1;
+                        } else if existed && opt.is_none() {
+                            paged_stake_rows_delta -= 1;
+                        }
+                    }
+                    for ((_, now_paged), ex) in non_res_beacon_checks.iter().zip(beacon_ex) {
+                        let was_paged = ex.is_some();
+                        if !was_paged && *now_paged {
+                            paged_beacon_delta += 1;
+                        } else if was_paged && !*now_paged {
+                            paged_beacon_delta -= 1;
+                        }
+                    }
                 }
             }
         }
+
+        let _ = self.try_db_ref()?.prefetch_child_floor(&qmdb_batch).await;
 
         let db = self.take_db()?;
         let db = match db.apply_batch(qmdb_batch).await {
@@ -718,6 +795,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 delta,
                 paged_app_rows_delta,
                 paged_stake_rows_delta,
+                paged_beacon_delta,
             ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -726,31 +804,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     }
                 };
             if do_periodic_maintenance {
-                let frame = PagedIndexJournalFrame::Snapshot {
-                    snapshot: idx.clone(),
-                };
-                let frame_bytes = cbor2::to_canonical_vec(&frame)
-                    .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
-                let journal = self.take_paged_index_journal()?;
-                let (journal, snap_pos) = journal.append(&frame_bytes).await.map_err(|e| {
-                    self.poisoned = true;
-                    format!("PagedIndex journal snapshot append failed: {e}")
-                })?;
-                let journal = journal.sync().await.map_err(|e| {
-                    self.poisoned = true;
-                    format!("PagedIndex journal snapshot sync failed: {e}")
-                })?;
-                let (journal, _) = journal.prune(snap_pos).await.map_err(|e| {
-                    self.poisoned = true;
-                    format!("PagedIndex journal prune failed: {e}")
-                })?;
-                self.paged_index_journal = Some(journal);
+                let snap_pos = self
+                    .append_and_compact_paged_index_snapshot(&idx, true)
+                    .await?;
                 self.paged_index_dirty = false;
                 compacted_paged_pos = Some(snap_pos);
             } else {
                 let frame = PagedIndexJournalFrame::Delta { delta: delta_entry };
                 let frame_bytes = cbor2::to_canonical_vec(&frame)
                     .map_err(|e| format!("encode PagedIndex Delta: {e}"))?;
+                if frame_bytes.len() > MAX_MTC_AUX_BYTES {
+                    return Err(format!(
+                        "PagedIndex Delta frame ({} B) exceeds MAX_MTC_AUX_BYTES ({MAX_MTC_AUX_BYTES} B)",
+                        frame_bytes.len()
+                    ));
+                }
                 let journal = self.take_paged_index_journal()?;
                 let (journal, _) = journal.append(&frame_bytes).await.map_err(|e| {
                     self.poisoned = true;
@@ -786,6 +854,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
         if height.is_multiple_of(256) {
             let _ = self.header_log.save_sealed_frontier();
+            let _ = self.mirror_sealed_header_tiles_to_blobs().await;
         }
 
         Ok(StorageCommitSummary {

@@ -708,6 +708,7 @@ pub struct PrefetchedBacking<K, V> {
     entries: BTreeMap<K, Option<V>>,
     total_len: usize,
     strict_audit: bool,
+    explicit_paged_audit: bool,
     panic_on_miss: bool,
     missed_count: std::sync::atomic::AtomicUsize,
     missed_keys: std::sync::Mutex<Vec<K>>,
@@ -724,11 +725,26 @@ impl<K: Clone, V: Clone> Clone for PrefetchedBacking<K, V> {
             entries: self.entries.clone(),
             total_len: self.total_len,
             strict_audit: self.strict_audit,
+            explicit_paged_audit: self.explicit_paged_audit,
             panic_on_miss: self.panic_on_miss,
             missed_count: std::sync::atomic::AtomicUsize::new(
                 self.missed_count.load(std::sync::atomic::Ordering::Relaxed),
             ),
             missed_keys: std::sync::Mutex::new(missed),
+        }
+    }
+}
+
+impl<K: Ord, V> Default for PrefetchedBacking<K, V> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            total_len: 0,
+            strict_audit: false,
+            explicit_paged_audit: false,
+            panic_on_miss: false,
+            missed_count: std::sync::atomic::AtomicUsize::new(0),
+            missed_keys: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -744,6 +760,27 @@ impl<K: Ord + Clone + core::fmt::Debug, V> PrefetchedBacking<K, V> {
             entries,
             total_len,
             strict_audit,
+            explicit_paged_audit: strict_audit,
+            panic_on_miss,
+            missed_count: std::sync::atomic::AtomicUsize::new(0),
+            missed_keys: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Creates a hybrid backing whose resident map is authoritative for resident-complete variants
+    /// (`strict_audit = false` on generic `.get()`), while explicit paged probes via
+    /// [`OverlayMap::contains_audited_paged_key`] still record misses and honor `panic_on_miss`.
+    pub fn new_explicit_paged_audit(
+        entries: BTreeMap<K, Option<V>>,
+        total_len: usize,
+        explicit_paged_audit: bool,
+        panic_on_miss: bool,
+    ) -> Self {
+        Self {
+            entries,
+            total_len,
+            strict_audit: false,
+            explicit_paged_audit,
             panic_on_miss,
             missed_count: std::sync::atomic::AtomicUsize::new(0),
             missed_keys: std::sync::Mutex::new(Vec::new()),
@@ -1103,6 +1140,48 @@ impl<'a, K: Ord + Clone, V: Clone> OverlayMap<'a, K, V> {
         Q: Ord + ?Sized,
     {
         self.get(key).is_some()
+    }
+
+    /// Existence check for paged archive keys inside a hybrid `ResidentAndPrefetched` map:
+    /// records a prefetch miss (and honors `panic_on_miss`) if `key` is absent from both the
+    /// resident core map and the prefetched entries (`F-01`).
+    pub fn contains_audited_paged_key(&self, key: &K) -> bool
+    where
+        K: core::fmt::Debug,
+    {
+        if let Some(opt) = self.writes.get(key) {
+            return opt.is_some();
+        }
+        match &self.base {
+            OverlayBacking::Full(m) => m.contains_key(key),
+            OverlayBacking::ResidentAndPrefetched { resident, paged } => {
+                if resident.contains_key(key) {
+                    return true;
+                }
+                match paged.entries.get(key) {
+                    Some(opt) => opt.is_some(),
+                    None => {
+                        if paged.explicit_paged_audit || paged.strict_audit {
+                            paged
+                                .missed_count
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Ok(mut guard) = paged.missed_keys.lock() {
+                                if !guard.contains(key) {
+                                    guard.push(key.clone());
+                                }
+                            }
+                            assert!(
+                                !paged.panic_on_miss,
+                                "PREFETCH_KEY_MISS: unprefetched paged key accessed during OverlayMap execution: {:?}",
+                                key
+                            );
+                        }
+                        false
+                    }
+                }
+            }
+            OverlayBacking::Prefetched(p) => p.get(key).is_some(),
+        }
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {

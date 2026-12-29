@@ -797,22 +797,48 @@ where
                         .commit_anchor()
                         .is_some_and(|a| a.height.checked_add(1) == Some(entry.height))
                     {
-                        let mut pre = BTreeMap::new();
-                        for id in delta.accounts.keys() {
-                            if id.is_system_reserved() {
-                                continue;
+                        if let Some(ref hints) = delta.pre_commit_hints {
+                            Some(hints.prior_accounts.clone())
+                        } else {
+                            let mut pre = BTreeMap::new();
+                            let mut lookup_ids = Vec::new();
+                            let mut lookup_keys = Vec::new();
+                            for id in delta.accounts.keys() {
+                                if id.is_system_reserved() {
+                                    continue;
+                                }
+                                if delta.newly_created_accounts.contains(id) {
+                                    pre.insert(*id, None);
+                                } else {
+                                    lookup_ids.push(*id);
+                                    lookup_keys.push(rta_core::state_delta::acct_state_key(id));
+                                }
                             }
-                            let prev = if delta.newly_created_accounts.contains(id) {
-                                None
-                            } else {
-                                store
-                                    .get_account(*id)
+                            if !lookup_keys.is_empty() {
+                                let raws = store
+                                    .get_raw_states_batch(&lookup_keys)
                                     .await
-                                    .map_err(|e| format!("pre-commit account #{}: {e}", entry.height))?
-                            };
-                            pre.insert(*id, prev);
+                                    .map_err(|e| {
+                                        format!("pre-commit accounts batch #{}: {e}", entry.height)
+                                    })?;
+                                for (id, (_, raw_opt)) in lookup_ids.into_iter().zip(raws) {
+                                    let acct = match raw_opt {
+                                        Some(raw) => Some(
+                                            rta_core::state_delta::decode_acct_value(&id, &raw)
+                                                .map_err(|e| {
+                                                    format!(
+                                                        "decode pre-commit account #{}: {e}",
+                                                        entry.height
+                                                    )
+                                                })?,
+                                        ),
+                                        None => None,
+                                    };
+                                    pre.insert(id, acct);
+                                }
+                            }
+                            Some(pre)
                         }
-                        Some(pre)
                     } else {
                         None
                     };
@@ -1043,11 +1069,19 @@ where
                         continue;
                     };
                     if anchor_height == height {
-                        let rows = futures::future::try_join_all(ids.into_iter().map(|id| {
-                            let store = &store;
-                            async move { Ok::<_, String>((id, store.get_account(id).await?)) }
-                        }))
-                        .await;
+                        let keys: Vec<[u8; 32]> =
+                            ids.iter().map(rta_core::state_delta::acct_state_key).collect();
+                        let rows = store.get_raw_states_batch(&keys).await.and_then(|raws| {
+                            ids.into_iter()
+                                .zip(raws)
+                                .map(|(id, (_, opt))| {
+                                    let dec = opt
+                                        .map(|r| rta_core::state_delta::decode_acct_value(&id, &r))
+                                        .transpose()?;
+                                    Ok((id, dec))
+                                })
+                                .collect::<Result<Vec<_>, String>>()
+                        });
                         reply.send_lossy(rows.ok());
                     } else if anchor_height > height
                         && recent_pre_commit_accounts
@@ -1057,24 +1091,39 @@ where
                             .back()
                             .is_some_and(|(last_h, _)| *last_h == anchor_height)
                     {
-                        let recent_ref = &recent_pre_commit_accounts;
-                        let rows = futures::future::try_join_all(ids.into_iter().map(|id| {
-                            let store = &store;
-                            async move {
-                                if !id.is_system_reserved() {
-                                    if let Some(pre_val) = recent_ref
-                                        .iter()
-                                        .filter(|(h, _)| *h > height)
-                                        .find_map(|(_, m)| m.get(&id))
-                                    {
-                                        return Ok::<_, String>((id, pre_val.clone()));
-                                    }
+                        let mut out: Vec<Option<(AccountId, Option<PasskeyAccountState>)>> =
+                            Vec::with_capacity(ids.len());
+                        let mut miss_positions = Vec::new();
+                        let mut miss_keys = Vec::new();
+                        for (pos, id) in ids.into_iter().enumerate() {
+                            if !id.is_system_reserved() {
+                                if let Some(pre_val) = recent_pre_commit_accounts
+                                    .iter()
+                                    .filter(|(h, _)| *h > height)
+                                    .find_map(|(_, m)| m.get(&id))
+                                {
+                                    out.push(Some((id, pre_val.clone())));
+                                    continue;
                                 }
-                                Ok::<_, String>((id, store.get_account(id).await?))
                             }
-                        }))
-                        .await;
-                        reply.send_lossy(rows.ok());
+                            out.push(None);
+                            miss_positions.push((pos, id));
+                            miss_keys.push(rta_core::state_delta::acct_state_key(&id));
+                        }
+                        let ok = if miss_keys.is_empty() {
+                            Ok(out.into_iter().map(|x| x.unwrap()).collect())
+                        } else {
+                            store.get_raw_states_batch(&miss_keys).await.and_then(|raws| {
+                                for ((pos, id), (_, opt)) in miss_positions.into_iter().zip(raws) {
+                                    let dec = opt
+                                        .map(|r| rta_core::state_delta::decode_acct_value(&id, &r))
+                                        .transpose()?;
+                                    out[pos] = Some((id, dec));
+                                }
+                                Ok(out.into_iter().map(|x| x.unwrap()).collect())
+                            })
+                        };
+                        reply.send_lossy(ok.ok());
                     } else {
                         reply.send_lossy(None);
                     }

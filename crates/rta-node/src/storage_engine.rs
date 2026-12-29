@@ -34,7 +34,10 @@ use commonware_codec::{
 };
 use commonware_cryptography::{sha256::Digest as Sha256Digest, Sha256};
 use commonware_parallel::{Sequential, Strategy};
-use commonware_runtime::{buffer::paged::CacheRef, ReadOptions, Spawner, Supervisor};
+use commonware_runtime::{
+    buffer::paged::{page_size as aligned_page_size, CacheRef},
+    ReadOptions, Spawner, Supervisor,
+};
 use commonware_storage::{
     archive::{
         self, immutable::Archive as ImmutableArchive, immutable::Config as ImmutableArchiveConfig,
@@ -73,7 +76,7 @@ use commonware_storage::{
 };
 use commonware_utils::{
     sequence::{prefixed_u64::U64, FixedBytes},
-    NZU16, NZU32, NZU64, NZU8, NZUsize,
+    NZU32, NZU64, NZU8, NZUsize,
 };
 use futures::{pin_mut, StreamExt};
 use rta_core::{
@@ -105,14 +108,18 @@ use std::sync::Arc;
 /// Grafting bitmap chunk width (`32 B = 256 bits`, grafting height `h = 8`, `RFC-002 §2.1`).
 pub const GRAFT_CHUNK_BYTES: usize = 32;
 
-/// Maximum encoded size of a single state value inside `StateDb` (`1 MiB`).
-pub const RTA_STATE_MAX_VALUE_BYTES: usize = 1024 * 1024;
+pub use rta_core::state_delta::RTA_STATE_MAX_VALUE_BYTES;
 
 /// Maximum encoded CBOR size of a `StoredBlockRecord` in `BlockArchive` (`8 MiB`).
 pub const MAX_STORED_BLOCK_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum proof node count accepted when decoding untrusted `KeyValueProof` / `ExclusionProof` bytes.
 pub const MAX_DECODED_PROOF_DIGESTS: usize = 4096;
+
+/// Maximum keys serialized per `PagedIndexJournalFrame::SnapshotCoreChunk` (`16,384` × `34 B` ≈
+/// `557 KiB` << `64 MiB` `MAX_MTC_AUX_BYTES`), preventing `CodecError::InvalidLength` restart bricks
+/// regardless of active resident key cardinality (`F-01`).
+pub const PAGED_INDEX_SNAPSHOT_CHUNK_KEYS: usize = 16_384;
 
 /// Default periodic pruning cadence (`1,024` blocks, `RFC-002 §5.2`).
 pub const DEFAULT_PRUNE_INTERVAL_BLOCKS: u64 = 1_024;
@@ -168,6 +175,12 @@ struct PersistedPagedCoreIndex {
     // Pre-account-paging snapshots lack this field. Rebuild those from StateDb.
     #[cbor(key = 10)]
     total_paged_accounts: u64,
+    #[cbor(key = 11)]
+    #[serde(default)]
+    latest_strong_beacon_round: u64,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_paged_beacon_entries: Option<u64>,
 }
 
 /// Incremental `O(|delta|)` per-block journal frame (`~100–400 B`) appended to
@@ -205,6 +218,9 @@ struct PagedIndexDeltaEntry {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     stake_rows_delta: i64,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    paged_beacon_delta: i64,
 }
 
 #[inline]
@@ -221,6 +237,28 @@ enum PagedIndexJournalFrame {
     Delta {
         #[cbor(key = 2)]
         delta: PagedIndexDeltaEntry,
+    },
+    SnapshotBegin {
+        #[cbor(key = 3)]
+        header: PersistedPagedCoreIndex,
+        #[cbor(key = 4)]
+        chunk_count: u32,
+    },
+    SnapshotCoreChunk {
+        #[cbor(key = 5)]
+        height: u64,
+        #[cbor(key = 6)]
+        chunk_idx: u32,
+        #[cbor(key = 7)]
+        keys: Vec<ByteArray<32>>,
+    },
+    SnapshotCommit {
+        #[cbor(key = 5)]
+        height: u64,
+        #[cbor(key = 9)]
+        state_root: ByteArray<32>,
+        #[cbor(key = 10)]
+        total_core_keys: u64,
     },
 }
 
@@ -440,6 +478,33 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
         }
     }
 
+    pub async fn get_many(
+        &self,
+        keys: &[FixedBytes<32>],
+    ) -> Result<Vec<Option<Vec<u8>>>, QmdbError<mmb::Family>> {
+        match self {
+            Self::P16mFourCap(db) => db.get_many(keys).await,
+            Self::P64kFourCap(db) => db.get_many(keys).await,
+        }
+    }
+
+    pub async fn prefetch(&self, keys: &[FixedBytes<32>]) -> Result<(), commonware_runtime::Error> {
+        match self {
+            Self::P16mFourCap(db) => db.prefetch(keys).await,
+            Self::P64kFourCap(db) => db.prefetch(keys).await,
+        }
+    }
+
+    pub async fn prefetch_child_floor(
+        &self,
+        batch: &QmdbBatchArc<S>,
+    ) -> Result<(), commonware_runtime::Error> {
+        match self {
+            Self::P16mFourCap(db) => db.prefetch_child_floor(batch).await,
+            Self::P64kFourCap(db) => db.prefetch_child_floor(batch).await,
+        }
+    }
+
     pub async fn get_metadata(&self) -> Result<Option<Vec<u8>>, QmdbError<mmb::Family>> {
         match self {
             Self::P16mFourCap(db) => db.get_metadata().await,
@@ -604,18 +669,29 @@ impl Default for ArchiveMode {
     }
 }
 
+/// Active `StateDb` partition-table scale (`F-14`):
+/// - [`Self::TenBillionP16m`] (`P = 3`, `16,777,216` partitions, `~402 MiB` fixed partition header table, scales inline to 10B keys);
+/// - [`Self::StandardP64k`] (`P = 2`, `65,536` partitions, `1.5 MiB` fixed partition header table, saves `400.5 MiB` RAM on 16–32 GB nodes while producing bit-for-bit identical `StateDb::root()` and proofs!).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StateIndexScale {
+    #[default]
+    TenBillionP16m,
+    StandardP64k,
+}
+
 /// Storage tuning profile (`RFC-002 §7.1–§7.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StorageProfile {
-    /// Production NVMe tuning (`16 KiB` pages, `ResidentHeight = 3`, configurable `init_concurrency`
-    /// linked to `--threads`, `65,536` / `16,384` section sizes, `1 MiB` buffers, `zstd(3)`).
+    /// Production NVMe tuning (`16 KiB` physical-aligned pages, `ResidentHeight = 8`, configurable
+    /// `init_concurrency` linked to `--threads`, `65,536` / `16,384` section sizes, `1 MiB` buffers, `zstd(3)`).
     Production {
         page_cache_mb: usize,
         archive_mode: ArchiveMode,
         prune_interval_blocks: u64,
         init_concurrency: usize,
+        index_scale: StateIndexScale,
     },
-    /// Lightweight simulation & unit-test tuning (`4 KiB` pages, `ResidentHeight = 5`,
+    /// Lightweight simulation & unit-test tuning (`4 KiB` physical-aligned pages, `ResidentHeight = 5`,
     /// small sections for fast multi-section pruning & `storage::faulty` torn-write tests).
     Simulation {
         archive_mode: ArchiveMode,
@@ -631,6 +707,20 @@ pub enum StorageProfile {
 
 impl StorageProfile {
     pub fn production(page_cache_mb: usize, archive_mode: bool, threads: usize) -> Self {
+        Self::production_with_index_scale(
+            page_cache_mb,
+            archive_mode,
+            threads,
+            StateIndexScale::TenBillionP16m,
+        )
+    }
+
+    pub fn production_with_index_scale(
+        page_cache_mb: usize,
+        archive_mode: bool,
+        threads: usize,
+        index_scale: StateIndexScale,
+    ) -> Self {
         Self::Production {
             page_cache_mb: page_cache_mb.max(16),
             archive_mode: if archive_mode {
@@ -640,16 +730,20 @@ impl StorageProfile {
             },
             prune_interval_blocks: DEFAULT_PRUNE_INTERVAL_BLOCKS,
             init_concurrency: threads.clamp(1, 32),
+            index_scale,
         }
     }
 
     /// Returns `true` when `StateDb` opens with `P = 3` (`16,777,216` partitions + `FourCap`, `RFC-005` §4.5).
     #[inline]
     pub const fn uses_p16m_index(&self) -> bool {
-        matches!(
-            self,
-            Self::Production { .. } | Self::SimulationTenBillionIndex { .. }
-        )
+        match self {
+            Self::Production { index_scale, .. } => {
+                matches!(index_scale, StateIndexScale::TenBillionP16m)
+            }
+            Self::SimulationTenBillionIndex { .. } => true,
+            Self::Simulation { .. } => false,
+        }
     }
 
     pub fn effective_page_cache_mb(&self) -> usize {
@@ -1411,6 +1505,8 @@ struct RegisteredSpeculativeBatch<S: Strategy> {
 /// Clean-Slate Four-Pillar Storage Engine (`RFC-002` + `RFC-004` Unified `L1HeaderTiledLog`,
 /// `PrunableAuthArchive`, permanent `LandmarkAnchorStore`, & Dual-Track `MtcTiledLogStore`).
 pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy = Sequential> {
+    storage_ctx: E,
+    partition_prefix: String,
     db: Option<StateDb<E, S>>,
     header_log: L1HeaderTiledLog,
     checkpoint_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
@@ -1448,6 +1544,7 @@ mod landmarks;
 mod pending;
 mod proofs;
 mod recovery;
+pub mod tile_blobs;
 
 impl<E: StorageContext + Spawner + Supervisor> StorageEngine<E, Sequential> {
     /// Convenience constructor using `Sequential` strategy and `StorageProfile::simulation_default()`.

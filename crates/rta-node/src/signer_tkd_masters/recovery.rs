@@ -171,14 +171,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .cloned()
             .collect();
         if !stale.is_empty() {
-            let rt = self
-                .scoped_runtime_meta
-                .as_mut()
-                .ok_or("missing runtime partition")?;
-            for key in stale {
-                rt.remove(&key);
-            }
-            self.sync_scoped_runtime().await?;
+            self.apply_scoped_runtime_mutations(&[], &stale, false)
+                .await?;
         }
         self.prune_closed_deliveries(|f| retired.contains(&f.key_id))
     }
@@ -419,14 +413,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .cloned()
             .collect();
         if !stale_runtime_obs.is_empty() {
-            let rt = self
-                .scoped_runtime_meta
-                .as_mut()
-                .ok_or("missing TKD scoped runtime partition")?;
-            for k in &stale_runtime_obs {
-                rt.remove(k);
-            }
-            self.sync_scoped_runtime().await?;
+            self.apply_scoped_runtime_mutations(&[], &stale_runtime_obs, false)
+                .await?;
         }
         self.scoped_cache
             .unbound_slots

@@ -1095,6 +1095,7 @@ fn records_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             ),
             stake: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, true),
             expired_checkpoints: Vec::new(),
+            ..Default::default()
         };
 
         // After a failed prefetch the block must not run on the empty resident tables.
@@ -1120,6 +1121,7 @@ fn records_phase5_paged_qmdb_cache_fast_restart_and_bounded_memory_parity() {
             apps: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, false),
             stake: rta_core::mtc_plants::PrefetchedBacking::new(BTreeMap::new(), 0, true, false),
             expired_checkpoints: Vec::new(),
+            ..Default::default()
         };
         let miss_err = paged_chain
             .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
@@ -1660,6 +1662,7 @@ fn rfc005_wave_s1_paged_accounts_8kib_cache_staker_promotion_and_cold_restart() 
                         true,
                     ),
                     expired_checkpoints: Vec::new(),
+                    ..Default::default()
                 }
             }};
         }

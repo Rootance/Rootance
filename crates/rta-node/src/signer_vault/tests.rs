@@ -1150,3 +1150,95 @@ fn l2_registration_heartbeat_verifies_only_for_its_account_and_round() {
         .l2_registration("rta-test", account, (9, &output), "")
         .is_err());
 }
+
+#[test]
+fn wal_frame_mac_rejects_forgery_or_downgrade_and_high_water_fences_snapshot_rollback() {
+    let cfg = deterministic::Config::default().with_seed(0xF07A_u64);
+    let executor = deterministic::Runner::new(cfg);
+    executor.start(|context| async move {
+        let data = SignerVaultData::generate_fresh(
+            1,
+            ThresholdKeySlot::Ica,
+            1,
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mut vault = IsolatedSignerVault::create_with_rounds(
+            context.child("mac_create"),
+            "signer-mac",
+            data,
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+        vault.consume_bundle_slot(3, 1, *b"RTA-MAC").await.unwrap();
+        assert!(vault.is_bundle_slot_consumed(3, 1));
+        assert!(!vault.is_bundle_consumed(10));
+
+        // Simulate VM snapshot rollback recovery: peers attest bundle high-water = 25, TKD = 12.
+        let (bf, tf) = vault.fence_attested_high_water(25, 12).await.unwrap();
+        assert_eq!((bf, tf), (25, 12));
+        for b in 1..=25 {
+            assert!(vault.is_bundle_consumed(b));
+            assert!(vault.is_bundle_slot_consumed(b, 0));
+            assert!(vault.consume_bundle_slot(b, 0, *b"ROLLBCK").await.is_err());
+        }
+        assert!(!vault.is_bundle_consumed(26));
+        vault.consume_bundle_slot(26, 0, *b"FRESH26").await.unwrap();
+        drop(vault);
+
+        // Cold reopen preserves both MAC-authenticated WAL frames and high-water rollback fences:
+        let mut reopened = IsolatedSignerVault::open_with_rounds(
+            context.child("mac_reopen"),
+            "signer-mac",
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.fenced_high_water_floors(), (25, 12));
+        assert!(reopened.is_bundle_consumed(20));
+        assert!(reopened.is_bundle_slot_consumed(26, 0));
+        assert!(!reopened.is_bundle_consumed(27));
+
+        // Injecting an unauthenticated (flags=0 downgrade) or wrong-MAC frame directly into WAL
+        // (even with a valid page CRC32!) MUST fail closed on next open (`F-07`)!
+        let bad_frame = ConsumedNonceFrame::mldsa_bundle_slot(
+            ThresholdKeySlot::Ica,
+            1,
+            27,
+            0,
+            *b"DOWNGRD",
+        );
+        let mut wal = reopened.take_wal().unwrap();
+        wal = wal
+            .append(&WireNonceFrame {
+                frame: bad_frame,
+                flags: 0,
+                mac_tag: 0,
+            })
+            .await
+            .unwrap()
+            .0;
+        reopened.wal = Some(wal.sync().await.unwrap());
+        drop(reopened);
+
+        let downgrade_err = match IsolatedSignerVault::open_with_rounds(
+            context.child("mac_downgraded"),
+            "signer-mac",
+            b"pass",
+            50,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected downgrade rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            downgrade_err.contains("WAL_FRAME_DOWNGRADE_REJECTED"),
+            "unexpected error: {downgrade_err}"
+        );
+    });
+}

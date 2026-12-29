@@ -444,18 +444,209 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .ok_or_else(|| "missing TKD slot partition".into())
     }
 
-    fn scoped_runtime_store(&self) -> Result<&Metadata<E, SlotKey, Vec<u8>>, String> {
+    fn scoped_runtime_store(&self) -> Result<&BTreeMap<SlotKey, Vec<u8>>, String> {
         self.check_not_poisoned()?;
-        self.scoped_runtime_meta
-            .as_ref()
-            .ok_or_else(|| "missing TKD scoped runtime partition".into())
+        Ok(&self.scoped_runtime_records)
     }
 
     fn get_runtime_record(&self, key: &SlotKey) -> Result<Option<&Vec<u8>>, String> {
-        if let Some(v) = self.scoped_runtime_store()?.get(key) {
+        self.check_not_poisoned()?;
+        if let Some(v) = self.scoped_runtime_records.get(key) {
             return Ok(Some(v));
         }
+        if let Some(ref meta) = self.scoped_runtime_meta {
+            if let Some(v) = meta.get(key) {
+                return Ok(Some(v));
+            }
+        }
         Ok(self.scoped_store()?.get(key))
+    }
+
+    /// Replays the append-only `scoped_runtime_wal` (`F-11`) and merges any legacy
+    /// `scoped_runtime_meta` keys into `self.scoped_runtime_records`.
+    pub(in crate::signer_vault) async fn replay_scoped_runtime_wal(&mut self) -> Result<(), String> {
+        self.scoped_runtime_records.clear();
+        self.scoped_runtime_wal_dead_ops = 0;
+        let wal = self
+            .scoped_runtime_wal
+            .take()
+            .ok_or("missing TKD scoped runtime WAL")?;
+        let bounds = wal.bounds();
+        if bounds.start < bounds.end {
+            let stream = wal
+                .replay(bounds, NZUsize!(64 * 1024), ReadOptions::default())
+                .await
+                .map_err(|e| format!("replay TKD scoped runtime WAL failed: {e}"))?;
+            pin_mut!(stream);
+            while let Some(batch_res) = stream.next().await {
+                let batch = batch_res
+                    .map_err(|e| format!("corrupt frame in TKD scoped runtime WAL: {e}"))?;
+                for raw in batch.items {
+                    let Some(&op) = raw.first() else {
+                        return Err("empty frame in TKD scoped runtime WAL".into());
+                    };
+                    match op {
+                        1 => {
+                            if raw.len() < 1 + 49 {
+                                return Err("truncated PUT in TKD scoped runtime WAL".into());
+                            }
+                            let k_arr: [u8; 49] = raw[1..50].try_into().unwrap();
+                            let key = SlotKey::new(k_arr);
+                            let val = raw[50..].to_vec();
+                            if self.scoped_runtime_records.insert(key, val).is_some() {
+                                self.scoped_runtime_wal_dead_ops += 1;
+                            }
+                        }
+                        2 => {
+                            if raw.len() < 5 || (raw.len() - 5) % 49 != 0 {
+                                return Err("malformed DEL batch in TKD scoped runtime WAL".into());
+                            }
+                            let count = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
+                            if raw.len() != 5 + count * 49 {
+                                return Err("DEL batch length mismatch in TKD scoped runtime WAL".into());
+                            }
+                            for chunk in raw[5..].chunks_exact(49) {
+                                let k_arr: [u8; 49] = chunk.try_into().unwrap();
+                                let _ = self.scoped_runtime_records.remove(&SlotKey::new(k_arr));
+                                self.scoped_runtime_wal_dead_ops += 2;
+                            }
+                        }
+                        _ => return Err("unknown opcode in TKD scoped runtime WAL".into()),
+                    }
+                }
+            }
+        }
+        self.scoped_runtime_wal = Some(wal);
+        // Merge any legacy or crash-residual entries from `scoped_runtime_meta`.
+        if let Some(ref meta) = self.scoped_runtime_meta {
+            for k in meta.keys() {
+                if let Some(v) = meta.get(k) {
+                    self.scoped_runtime_records.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::signer_vault) async fn apply_scoped_runtime_mutations(
+        &mut self,
+        puts: &[(SlotKey, Vec<u8>)],
+        deletes: &[SlotKey],
+        allow_while_poisoned: bool,
+    ) -> Result<(), String> {
+        if !allow_while_poisoned {
+            self.check_not_poisoned()?;
+        }
+        if puts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        let was_poisoned = self.poisoned;
+        let mut wal = self
+            .scoped_runtime_wal
+            .take()
+            .ok_or("missing TKD scoped runtime WAL")?;
+        self.poisoned = true;
+        if !deletes.is_empty() {
+            let count = u32::try_from(deletes.len()).map_err(|_| "runtime delete batch overflow")?;
+            let mut frame = Vec::with_capacity(5 + deletes.len() * 49);
+            frame.push(2u8);
+            frame.extend_from_slice(&count.to_be_bytes());
+            for k in deletes {
+                frame.extend_from_slice(k.as_ref());
+            }
+            wal = wal
+                .append(&frame)
+                .await
+                .map_err(|e| format!("append TKD scoped runtime WAL delete failed: {e}"))?
+                .0;
+        }
+        for (k, v) in puts {
+            let mut frame = Vec::with_capacity(1 + 49 + v.len());
+            frame.push(1u8);
+            frame.extend_from_slice(k.as_ref());
+            frame.extend_from_slice(v);
+            wal = wal
+                .append(&frame)
+                .await
+                .map_err(|e| format!("append TKD scoped runtime WAL put failed: {e}"))?
+                .0;
+        }
+        wal = wal
+            .sync()
+            .await
+            .map_err(|e| format!("sync TKD scoped runtime WAL failed: {e}"))?;
+
+        for k in deletes {
+            let _ = self.scoped_runtime_records.remove(k);
+            self.scoped_runtime_wal_dead_ops += 2;
+        }
+        for (k, v) in puts {
+            if self
+                .scoped_runtime_records
+                .insert(k.clone(), v.clone())
+                .is_some()
+            {
+                self.scoped_runtime_wal_dead_ops += 1;
+            }
+        }
+
+        // Compact dead history once 512 expired/deleted records accumulate so replay stays `O(live)`.
+        if self.scoped_runtime_wal_dead_ops >= 512 {
+            let mut first_compact_pos: Option<u64> = None;
+            if self.scoped_runtime_records.is_empty() {
+                let bounds_end = wal.bounds().end;
+                wal = wal
+                    .prune(bounds_end)
+                    .await
+                    .map_err(|e| format!("prune empty TKD scoped runtime WAL failed: {e}"))?
+                    .0;
+            } else {
+                for (k, v) in &self.scoped_runtime_records {
+                    let mut frame = Vec::with_capacity(1 + 49 + v.len());
+                    frame.push(1u8);
+                    frame.extend_from_slice(k.as_ref());
+                    frame.extend_from_slice(v);
+                    let (next_w, pos) = wal
+                        .append(&frame)
+                        .await
+                        .map_err(|e| format!("compact TKD scoped runtime WAL append failed: {e}"))?;
+                    wal = next_w;
+                    if first_compact_pos.is_none() {
+                        first_compact_pos = Some(pos);
+                    }
+                }
+                wal = wal
+                    .sync()
+                    .await
+                    .map_err(|e| format!("compact TKD scoped runtime WAL sync failed: {e}"))?;
+                if let Some(p) = first_compact_pos {
+                    wal = wal
+                        .prune(p)
+                        .await
+                        .map_err(|e| format!("compact TKD scoped runtime WAL prune failed: {e}"))?
+                        .0;
+                }
+            }
+            self.scoped_runtime_wal_dead_ops = 0;
+        }
+        self.scoped_runtime_wal = Some(wal);
+
+        // Also clear any legacy/crash-residual copies from `scoped_runtime_meta` when present.
+        if !deletes.is_empty() {
+            let mut meta_dirty = false;
+            if let Some(ref mut meta) = self.scoped_runtime_meta {
+                for k in deletes {
+                    if meta.remove(k).is_some() {
+                        meta_dirty = true;
+                    }
+                }
+            }
+            if meta_dirty {
+                slots::sync(&mut self.scoped_runtime_meta).await?;
+            }
+        }
+        self.poisoned = was_poisoned;
+        Ok(())
     }
 
     pub(crate) fn has_imported_master(&self, key: &[u8; 32]) -> Result<bool, String> {
@@ -604,9 +795,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.poisoned = was_poisoned;
         }
         let rt_obs: Vec<SlotKey> = self
-            .scoped_runtime_meta
-            .as_ref()
-            .ok_or("missing TKD scoped runtime partition")?
+            .scoped_runtime_records
             .keys()
             .filter(|k| {
                 let raw: &[u8] = k.as_ref();
@@ -615,16 +804,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .cloned()
             .collect();
         if !rt_obs.is_empty() {
-            let rt = self
-                .scoped_runtime_meta
-                .as_mut()
-                .ok_or("missing TKD scoped runtime partition")?;
-            for k in &rt_obs {
-                rt.remove(k);
-            }
-            self.poisoned = true;
-            slots::sync(&mut self.scoped_runtime_meta).await?;
-            self.poisoned = was_poisoned;
+            self.apply_scoped_runtime_mutations(&[], &rt_obs, true)
+                .await?;
         }
         self.scoped_cache
             .unbound_slots
@@ -667,6 +848,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn sync_scoped_runtime(&mut self) -> Result<(), String> {
         self.poisoned = true;
         slots::sync(&mut self.scoped_runtime_meta).await?;
@@ -986,13 +1168,10 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             .data
             .seal_material(&retention_key(&key), &frame.binding_digest, &raw)?;
         check_value_size(sealed.len())?;
-        // Write hot-path BINDING strictly to the tiny `scoped_runtime_meta` partition so
-        // derivations NEVER trigger full-partition rewrites of `HEADER`/`SLOT_INDEX`.
-        self.scoped_runtime_meta
-            .as_mut()
-            .ok_or("missing TKD scoped runtime partition")?
-            .put(key.clone(), sealed);
-        self.sync_scoped_runtime().await?;
+        // Append hot-path BINDING strictly to the `O(1)` `scoped_runtime_wal` journal (`F-11`) so
+        // derivations NEVER rewrite the full `Metadata` blob (`~350 B` append vs `O(N)` MB/s!).
+        self.apply_scoped_runtime_mutations(&[(key.clone(), sealed)], &[], false)
+            .await?;
         self.scoped_cache.insert_binding(
             key,
             BindingMeta {

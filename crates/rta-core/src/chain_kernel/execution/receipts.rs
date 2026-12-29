@@ -369,7 +369,7 @@ impl Chain {
                                     || timelock_utc_state_key(unlock_unix_secs),
                                     |key| timelock_utc_key_scoped_state_key(&key, unlock_unix_secs),
                                 );
-                                if !staged.maps.beacon_entries.contains_key(&tl_key) {
+                                if !staged.maps.beacon_entries.contains_audited_paged_key(&tl_key) {
                                     let sk_tl = match crate::pq_tkd::client_recover_and_verify_identity_key(
                                         &master,
                                         &pub_tsk,

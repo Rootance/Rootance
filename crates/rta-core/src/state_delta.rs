@@ -1677,6 +1677,17 @@ pub struct ExternalBlockCommitments {
 /// and `appended_mtc_entries` streams dual-track IETF PLANTS `MtcLogEntry` leaves to
 /// `MtcTiledLogStore` in exact execution order (`appended_ct_records` retains per-block certificate
 /// lifecycle transition events for explorer/audit consumers).
+/// Optional pre-execution existence & prior-account hints captured in `O(1)` / `O(|delta.accounts|)`
+/// during `Chain` block preparation so `StorageEngine::commit_block` and `spawn_qmdb_committer`
+/// perform **`0` redundant pre-commit `StateDb::get()` reads** on the commit critical path (`F-09`).
+#[derive(Clone, Debug, Default)]
+pub struct PreCommitDeltaHints {
+    pub prior_accounts: BTreeMap<AccountId, Option<PasskeyAccountState>>,
+    pub app_rows_delta: i64,
+    pub stake_rows_delta: i64,
+    pub paged_beacon_rows_delta: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct StateDelta {
     pub stake_rows: BTreeMap<StakeKey, Option<StakeRow>>,
@@ -1709,6 +1720,8 @@ pub struct StateDelta {
     pub appended_mtc_entries: Vec<(MtcCaTrack, MtcLogEntry)>,
     /// Ordered deterministic multi-generation MTC lifecycle transitions (`RotateLog`, `PruneExpiredLogs`; `C2`).
     pub mtc_lifecycle_ops: Vec<crate::mtc_plants::tiled_log::MtcLifecycleOp>,
+    /// Transient pre-commit existence/account hints (`None` on synthetic/unhinted deltas).
+    pub pre_commit_hints: Option<PreCommitDeltaHints>,
 }
 
 impl StateDelta {
@@ -1739,6 +1752,7 @@ impl StateDelta {
             appended_ct_records: Vec::new(),
             appended_mtc_entries: Vec::new(),
             mtc_lifecycle_ops: Vec::new(),
+            pre_commit_hints: None,
         }
     }
 
@@ -1964,9 +1978,27 @@ impl StateDelta {
                 return Err("record delta collision".into());
             }
         }
+        for (key, opt_val) in &writes {
+            if let Some(val) = opt_val {
+                if val.len() > RTA_STATE_MAX_VALUE_BYTES {
+                    return Err(format!(
+                        "RTA_STATE_VALUE_TOO_LARGE: key {} encoded value ({} B) exceeds RTA_STATE_MAX_VALUE_BYTES ({RTA_STATE_MAX_VALUE_BYTES} B)",
+                        hex::encode(key),
+                        val.len()
+                    ));
+                }
+            }
+        }
         Ok(writes.into_iter().collect())
     }
 }
+
+/// Maximum encoded size of a single state value inside `StateDb` (`1 MiB`).
+///
+/// Enforced symmetrically on both write (`StateDelta::to_kv_writes`) and read (`StateDb`
+/// `VariableJournalConfig` `RangeCfg`) so an oversized state entry can never commit and brick
+/// subsequent reads or node restarts (`F-02`).
+pub const RTA_STATE_MAX_VALUE_BYTES: usize = 1024 * 1024;
 
 // =============================================================================
 // Standalone Single-Host V8 State Commitment & Inclusion/Exclusion Proof

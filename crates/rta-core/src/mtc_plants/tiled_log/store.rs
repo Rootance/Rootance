@@ -53,7 +53,7 @@ impl MtcDualTrackTiledStore {
         if index_path.exists() {
             let raw = fs::read(&index_path).map_err(|e| format!("READ_STORE_INDEX_FAILED: {e}"))?;
             let idx: PersistedDualTrackIndex =
-                cbor2::from_slice(&raw).map_err(|e| format!("DECODE_STORE_INDEX_FAILED: {e}"))?;
+                decode_checksummed_ctrl_cbor(&raw, "DECODE_STORE_INDEX_FAILED")?;
             if idx.pen != pen {
                 return Err(format!(
                     "STORE_INDEX_PEN_MISMATCH: disk {} != caller {}",
@@ -115,8 +115,8 @@ impl MtcDualTrackTiledStore {
             if commit_marker_path.exists() {
                 let raw_m = fs::read(&commit_marker_path)
                     .map_err(|e| format!("READ_DUAL_COMMIT_MARKER_FAILED: {e}"))?;
-                let marker: PersistedDualTrackCommitMarker = cbor2::from_slice(&raw_m)
-                    .map_err(|e| format!("DECODE_DUAL_COMMIT_MARKER_FAILED: {e}"))?;
+                let marker: PersistedDualTrackCommitMarker =
+                    decode_checksummed_ctrl_cbor(&raw_m, "DECODE_DUAL_COMMIT_MARKER_FAILED")?;
                 if let Some(la) = reopened.track_a_logs.get_mut(&marker.track_a_log) {
                     if la.tree_size() > marker.track_a_size {
                         la.truncate_to_size(marker.track_a_size)?;
@@ -215,8 +215,8 @@ impl MtcDualTrackTiledStore {
             track_b_log: self.track_b_current_log,
             track_b_size: self.current_log(MtcCaTrack::TrackBSovereignAgent).tree_size(),
         };
-        let bytes = cbor2::to_canonical_vec(&marker)
-            .map_err(|e| format!("ENCODE_DUAL_COMMIT_MARKER_FAILED: {e}"))?;
+        let bytes =
+            encode_checksummed_ctrl_cbor(&marker, "ENCODE_DUAL_COMMIT_MARKER_FAILED")?;
         atomic_write_file(&base.join("dual_commit.cbor"), &bytes)
     }
 
@@ -237,8 +237,7 @@ impl MtcDualTrackTiledStore {
             track_b_active_logs: self.track_b_logs.keys().copied().collect(),
             track_b_retired_ranges: self.track_b_retired_ranges.clone(),
         };
-        let bytes = cbor2::to_canonical_vec(&idx)
-            .map_err(|e| format!("ENCODE_STORE_INDEX_FAILED: {e}"))?;
+        let bytes = encode_checksummed_ctrl_cbor(&idx, "ENCODE_STORE_INDEX_FAILED")?;
         atomic_write_file(&base.join("store_index.cbor"), &bytes)
     }
 
@@ -1293,7 +1292,10 @@ impl MtcDualTrackTiledStore {
                 let Ok(raw) = fs::read(entry.path().join("meta.cbor")) else {
                     continue;
                 };
-                let Ok(meta) = cbor2::from_slice::<PersistedGenerationMeta>(&raw) else {
+                let Ok(meta) = decode_checksummed_ctrl_cbor::<PersistedGenerationMeta>(
+                    &raw,
+                    "DECODE_PUBLICATION_META",
+                ) else {
                     continue;
                 };
                 if meta.track != track || meta.log_number != no {

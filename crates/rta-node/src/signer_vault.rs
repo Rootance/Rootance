@@ -20,17 +20,18 @@ use bytes::BufMut;
 use cbor2::Cbor;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::ChaCha20Poly1305;
-use commonware_codec::{Buf, Error as CodecError, FixedSize, Read, Write};
+use commonware_codec::{Buf, Error as CodecError, FixedSize, RangeCfg, Read, Write};
 use commonware_runtime::{buffer::paged::CacheRef, ReadOptions};
 use commonware_storage::{
     journal::contiguous::{
         fixed::{Config as FixedJournalConfig, Journal as FixedJournal},
+        variable::{Config as VariableJournalConfig, Journal as VariableJournal},
         Contiguous as _,
     },
     metadata::{Config as MetadataConfig, Metadata},
     Context as StorageContext,
 };
-use commonware_utils::{sequence::prefixed_u64::U64, NZU16, NZU64, NZUsize};
+use commonware_utils::{sequence::prefixed_u64::U64, NZU64, NZUsize};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use futures::{pin_mut, StreamExt};
@@ -343,6 +344,121 @@ impl Read for ConsumedNonceFrame {
             return Err(CodecError::Invalid("WAL", "noncanonical frame"));
         }
         Ok(frame)
+    }
+}
+
+pub(crate) const WAL_FRAME_FLAG_MAC_V1: u8 = 0x01;
+const FENCED_BUNDLE_FLOOR_META_KEY: U64 = U64::new(0, 11);
+const FENCED_TKD_FLOOR_META_KEY: U64 = U64::new(0, 12);
+const WAL_MAC_ENFORCED_META_KEY: U64 = U64::new(0, 13);
+
+pub(crate) fn compute_wal_frame_mac(
+    mac_key: &[u8; 32],
+    wal_pos: u64,
+    frame: &ConsumedNonceFrame,
+) -> u32 {
+    let mut h = Sha3_256::new();
+    h.update(b"RTA-SIGNER-WAL-FRAME-MAC-V1|");
+    h.update(mac_key);
+    h.update(wal_pos.to_be_bytes());
+    h.update([21, frame.kind.to_u8(), slot_to_u8(frame.key_slot)]);
+    h.update(frame.epoch.to_be_bytes());
+    h.update(frame.primary_id.to_be_bytes());
+    h.update(frame.sub_slot.to_be_bytes());
+    h.update(frame.bitmap.to_be_bytes());
+    h.update(frame.key_id);
+    h.update(frame.request_digest);
+    h.update(frame.binding_digest);
+    let digest: [u8; 32] = h.finalize().into();
+    u32::from_be_bytes(digest[..4].try_into().unwrap()).max(1)
+}
+
+/// On-disk `128 B` fixed WAL frame carrying an optional vault-keyed position-bound MAC tag in the
+/// `flags` + `u32` header slot (`F-07`), while keeping [`ConsumedNonceFrame`] equality purely logical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WireNonceFrame {
+    pub frame: ConsumedNonceFrame,
+    pub flags: u8,
+    pub mac_tag: u32,
+}
+
+impl WireNonceFrame {
+    pub fn authenticated(frame: ConsumedNonceFrame, mac_key: &[u8; 32], wal_pos: u64) -> Self {
+        Self {
+            frame,
+            flags: WAL_FRAME_FLAG_MAC_V1,
+            mac_tag: compute_wal_frame_mac(mac_key, wal_pos, &frame),
+        }
+    }
+}
+
+impl FixedSize for WireNonceFrame {
+    const SIZE: usize = 128;
+}
+
+impl Write for WireNonceFrame {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&[
+            21,
+            self.frame.kind.to_u8(),
+            slot_to_u8(self.frame.key_slot),
+            self.flags,
+        ]);
+        self.frame.epoch.write(buf);
+        self.frame.primary_id.write(buf);
+        self.frame.sub_slot.write(buf);
+        self.frame.bitmap.write(buf);
+        buf.put_u32(self.mac_tag);
+        buf.put_slice(&self.frame.key_id);
+        buf.put_slice(&self.frame.request_digest);
+        buf.put_slice(&self.frame.binding_digest);
+    }
+}
+
+impl Read for WireNonceFrame {
+    type Cfg = ();
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        if buf.remaining() < Self::SIZE {
+            return Err(CodecError::EndOfBuffer);
+        }
+        if buf.get_u8() != 21 {
+            return Err(CodecError::Invalid("WAL", "unsupported version"));
+        }
+        let kind = NonceTombstoneKind::from_u8(buf.get_u8())?;
+        let key_slot = slot_from_u8(buf.get_u8())?;
+        let flags = buf.get_u8();
+        if flags != 0 && flags != WAL_FRAME_FLAG_MAC_V1 {
+            return Err(CodecError::Invalid("WAL", "unknown flags"));
+        }
+        let mut frame = ConsumedNonceFrame {
+            kind,
+            key_slot,
+            epoch: buf.get_u64(),
+            primary_id: buf.get_u64(),
+            sub_slot: buf.get_u32(),
+            bitmap: buf.get_u32(),
+            key_id: [0; 32],
+            request_digest: [0; 32],
+            binding_digest: [0; 32],
+        };
+        let mac_tag = buf.get_u32();
+        if flags == 0 && mac_tag != 0 {
+            return Err(CodecError::Invalid("WAL", "nonzero reserved bytes"));
+        }
+        if flags == WAL_FRAME_FLAG_MAC_V1 && mac_tag == 0 {
+            return Err(CodecError::Invalid("WAL", "zero MAC tag"));
+        }
+        buf.copy_to_slice(&mut frame.key_id);
+        buf.copy_to_slice(&mut frame.request_digest);
+        buf.copy_to_slice(&mut frame.binding_digest);
+        if !frame.canonical() {
+            return Err(CodecError::Invalid("WAL", "noncanonical frame"));
+        }
+        Ok(Self {
+            frame,
+            flags,
+            mac_tag,
+        })
     }
 }
 
@@ -938,9 +1054,27 @@ fn fixed_wal_config(partition_prefix: &str) -> FixedJournalConfig {
     FixedJournalConfig {
         partition: format!("{partition_prefix}-nonce-wal"),
         items_per_blob: NZU64!(4_096),
-        page_cache: CacheRef::new(NZU16!(4_096), NZUsize!(64)),
+        page_cache: CacheRef::new(
+            commonware_runtime::buffer::paged::page_size(4_096),
+            NZUsize!(64),
+        ),
         write_buffer: NZUsize!(32 * 1024),
         replay_buffer: NZUsize!(64 * 1024),
+    }
+}
+
+fn scoped_runtime_wal_config(partition_prefix: &str) -> VariableJournalConfig<(RangeCfg<usize>, ())> {
+    VariableJournalConfig {
+        partition: format!("{partition_prefix}-tkd-scoped-wal"),
+        items_per_section: NZU64!(4_096),
+        write_buffer: NZUsize!(32 * 1024),
+        replay_buffer: NZUsize!(64 * 1024),
+        compression: None,
+        codec_config: ((0..=(MAX_ENCRYPTED_VAULT_BYTES + 64)).into(), ()),
+        page_cache: CacheRef::new(
+            commonware_runtime::buffer::paged::page_size(4_096),
+            NZUsize!(64),
+        ),
     }
 }
 
@@ -962,8 +1096,14 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     nonce_meta: Option<Metadata<E, U64, Vec<u8>>>,
     tkd_slots: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
     scoped_runtime_meta: Option<Metadata<E, slots::SlotKey, Vec<u8>>>,
+    scoped_runtime_records: BTreeMap<slots::SlotKey, Vec<u8>>,
+    scoped_runtime_wal: Option<VariableJournal<E, Vec<u8>>>,
+    scoped_runtime_wal_dead_ops: usize,
     dispute_meta: Option<Metadata<E, material::DeliveryKey, Vec<u8>>>,
-    wal: Option<FixedJournal<E, ConsumedNonceFrame>>,
+    wal: Option<FixedJournal<E, WireNonceFrame>>,
+    wal_mac_enforced: bool,
+    fenced_bundle_floor: u64,
+    fenced_tkd_floor: u64,
     poisoned: bool,
     journal_index: JournalIndex,
     consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
@@ -1000,11 +1140,58 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
     }
 
-    fn take_wal(&mut self) -> Result<FixedJournal<E, ConsumedNonceFrame>, String> {
+    fn take_wal(&mut self) -> Result<FixedJournal<E, WireNonceFrame>, String> {
         self.check_not_poisoned()?;
         self.wal
             .take()
             .ok_or_else(|| "SIGNER_VAULT_POISONED: signer WAL handle missing".into())
+    }
+
+    pub(crate) fn wal_frame_mac_key(&self) -> Zeroizing<[u8; 32]> {
+        let mut h = Sha3_256::new();
+        h.update(b"RTA-SIGNER-WAL-MAC-KEY-V1|");
+        h.update([slot_to_u8(self.data.key_slot)]);
+        h.update(self.data.auth_sk_seed.as_slice());
+        Zeroizing::new(h.finalize().into())
+    }
+
+    pub fn fenced_high_water_floors(&self) -> (u64, u64) {
+        (self.fenced_bundle_floor, self.fenced_tkd_floor)
+    }
+
+    /// Durably advances this signer's monotonic bundle / `PQ-TKD` session high-water fences against
+    /// peer-quorum or L1-attested watermarks (`F-07` VM-snapshot rollback defense).
+    ///
+    /// Any bundle ID `<= attested_max_bundle_id` or TKD session `<= attested_max_tkd_session` not
+    /// already open in the active WAL is permanently fenced in `O(1)` before online signing.
+    pub async fn fence_attested_high_water(
+        &mut self,
+        attested_max_bundle_id: u64,
+        attested_max_tkd_session: u64,
+    ) -> Result<(u64, u64), String> {
+        self.check_not_poisoned()?;
+        let next_bundle = self.fenced_bundle_floor.max(attested_max_bundle_id);
+        let next_tkd = self.fenced_tkd_floor.max(attested_max_tkd_session);
+        if next_bundle == self.fenced_bundle_floor && next_tkd == self.fenced_tkd_floor {
+            return Ok((next_bundle, next_tkd));
+        }
+        let mut meta = self.take_vault_meta()?;
+        self.poisoned = true;
+        if next_bundle > 0 {
+            meta.put(FENCED_BUNDLE_FLOOR_META_KEY, next_bundle.to_be_bytes().to_vec());
+        }
+        if next_tkd > 0 {
+            meta.put(FENCED_TKD_FLOOR_META_KEY, next_tkd.to_be_bytes().to_vec());
+        }
+        let synced = meta
+            .sync()
+            .await
+            .map_err(|e| format!("sync attested WAL high-water fence failed: {e}"))?;
+        self.vault_meta = Some(synced);
+        self.fenced_bundle_floor = next_bundle;
+        self.fenced_tkd_floor = next_tkd;
+        self.poisoned = false;
+        Ok((next_bundle, next_tkd))
     }
 
     fn take_vault_meta(&mut self) -> Result<Metadata<E, U64, Vec<u8>>, String> {
@@ -1251,12 +1438,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         slots::provision(&mut tkd_slots, &mut data, None).await?;
         let enc = encrypt_vault_bytes(&data, passphrase, kdf_rounds)?;
         vault_meta.put(vault_blob_meta_key(), enc);
+        vault_meta.put(WAL_MAC_ENFORCED_META_KEY, vec![1u8]);
         vault_meta = vault_meta
             .sync()
             .await
             .map_err(|e| format!("sync signer vault Metadata failed: {e}"))?;
 
-        let wal = FixedJournal::<E, ConsumedNonceFrame>::init(
+        let wal = FixedJournal::<E, WireNonceFrame>::init(
             context.child("nonce_wal"),
             fixed_wal_config(partition_prefix),
         )
@@ -1265,6 +1453,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         .sync()
         .await
         .map_err(|e| format!("initial sync signer fixed::Journal WAL failed: {e}"))?;
+
+        let scoped_runtime_wal = VariableJournal::<E, Vec<u8>>::init(
+            context.child("tkd_scoped_wal"),
+            scoped_runtime_wal_config(partition_prefix),
+        )
+        .await
+        .map_err(|e| format!("init signer scoped runtime WAL failed: {e}"))?;
 
         if let Some(w) = vault_meta.get(&U64::new(0, 1)) {
             let expected = u64::from_be_bytes(
@@ -1276,6 +1471,26 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("missing or rolled-back signer WAL".into());
             }
         }
+        let fenced_bundle_floor = vault_meta
+            .get(&FENCED_BUNDLE_FLOOR_META_KEY)
+            .map(|b| {
+                b.as_slice()
+                    .try_into()
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| "corrupt fenced bundle floor".to_string())
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let fenced_tkd_floor = vault_meta
+            .get(&FENCED_TKD_FLOOR_META_KEY)
+            .map(|b| {
+                b.as_slice()
+                    .try_into()
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| "corrupt fenced TKD floor".to_string())
+            })
+            .transpose()?
+            .unwrap_or(0);
         let mut vault = Self {
             kdf_rounds,
             storage_ctx: context.child("tkd_slot_blobs"),
@@ -1290,11 +1505,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             scoped_runtime_meta: Some(
                 material::partition(&context, partition_prefix, "tkd_scoped_meta").await?,
             ),
+            scoped_runtime_records: BTreeMap::new(),
+            scoped_runtime_wal: Some(scoped_runtime_wal),
+            scoped_runtime_wal_dead_ops: 0,
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
             ),
             wal: Some(wal),
+            wal_mac_enforced: true,
+            fenced_bundle_floor,
+            fenced_tkd_floor,
             poisoned: false,
             journal_index: JournalIndex::default(),
             consumed_bundle_slots: BTreeSet::new(),
@@ -1304,6 +1525,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             cached_tkd_share: None,
             scoped_cache: masters::ScopedMasterRuntime::default(),
         };
+        vault.replay_scoped_runtime_wal().await?;
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
         if let Some(rotation) = vault.pending_rotation()? {
@@ -1368,12 +1590,19 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         let tkd_slots =
             Some(material::partition(&context, partition_prefix, "tkd_slots").await?);
 
-        let wal = FixedJournal::<E, ConsumedNonceFrame>::init(
+        let wal = FixedJournal::<E, WireNonceFrame>::init(
             context.child("nonce_wal"),
             fixed_wal_config(partition_prefix),
         )
         .await
         .map_err(|e| format!("recover signer fixed::Journal WAL failed: {e}"))?;
+
+        let scoped_runtime_wal = VariableJournal::<E, Vec<u8>>::init(
+            context.child("tkd_scoped_wal"),
+            scoped_runtime_wal_config(partition_prefix),
+        )
+        .await
+        .map_err(|e| format!("recover signer scoped runtime WAL failed: {e}"))?;
 
         if let Some(w) = vault_meta.get(&U64::new(0, 1)) {
             let expected = u64::from_be_bytes(
@@ -1385,6 +1614,29 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("missing or rolled-back signer WAL".into());
             }
         }
+        let wal_mac_enforced = vault_meta
+            .get(&WAL_MAC_ENFORCED_META_KEY)
+            .is_some_and(|v| v.as_slice() == [1u8]);
+        let fenced_bundle_floor = vault_meta
+            .get(&FENCED_BUNDLE_FLOOR_META_KEY)
+            .map(|b| {
+                b.as_slice()
+                    .try_into()
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| "corrupt fenced bundle floor".to_string())
+            })
+            .transpose()?
+            .unwrap_or(0);
+        let fenced_tkd_floor = vault_meta
+            .get(&FENCED_TKD_FLOOR_META_KEY)
+            .map(|b| {
+                b.as_slice()
+                    .try_into()
+                    .map(u64::from_be_bytes)
+                    .map_err(|_| "corrupt fenced TKD floor".to_string())
+            })
+            .transpose()?
+            .unwrap_or(0);
         let mut vault = Self {
             kdf_rounds,
             storage_ctx: context.child("tkd_slot_blobs"),
@@ -1399,11 +1651,17 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             scoped_runtime_meta: Some(
                 material::partition(&context, partition_prefix, "tkd_scoped_meta").await?,
             ),
+            scoped_runtime_records: BTreeMap::new(),
+            scoped_runtime_wal: Some(scoped_runtime_wal),
+            scoped_runtime_wal_dead_ops: 0,
             nonce_meta: Some(material::partition(&context, partition_prefix, "nonce_stock").await?),
             dispute_meta: Some(
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
             ),
             wal: Some(wal),
+            wal_mac_enforced,
+            fenced_bundle_floor,
+            fenced_tkd_floor,
             poisoned: false,
             journal_index: JournalIndex::default(),
             consumed_bundle_slots: BTreeSet::new(),
@@ -1413,6 +1671,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             cached_tkd_share: None,
             scoped_cache: masters::ScopedMasterRuntime::default(),
         };
+        vault.replay_scoped_runtime_wal().await?;
         vault.replay_existing_wal().await?;
         vault.discard_interrupted().await?;
         if let Some(rotation) = vault.pending_rotation()? {
@@ -1466,9 +1725,12 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         // drops it, so no partially indexed vault can ever accept requests.
         self.load_scoped_indices()?;
         let legacy_slots = self.legacy_slot_locations();
+        let mac_key = self.wal_frame_mac_key();
+        let enforce_mac = self.wal_mac_enforced;
         let wal = self.take_wal()?;
         let bounds = wal.bounds();
         if bounds.start < bounds.end {
+            let mut cur_pos = bounds.start;
             let stream = wal
                 .replay(bounds, NZUsize!(64 * 1024), ReadOptions::default())
                 .await
@@ -1477,7 +1739,22 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             while let Some(batch_res) = stream.next().await {
                 let batch = batch_res
                     .map_err(|e| format!("corrupt frame in signer fixed::Journal WAL: {e}"))?;
-                for frame in batch.items {
+                for wire in batch.items {
+                    let pos = cur_pos;
+                    cur_pos = cur_pos.saturating_add(1);
+                    if wire.flags == WAL_FRAME_FLAG_MAC_V1 {
+                        let expected_mac = compute_wal_frame_mac(&mac_key, pos, &wire.frame);
+                        if wire.mac_tag != expected_mac {
+                            return Err(format!(
+                                "WAL_FRAME_MAC_MISMATCH: tampered, foreign, or reordered frame at pos {pos}"
+                            ));
+                        }
+                    } else if enforce_mac {
+                        return Err(format!(
+                            "WAL_FRAME_DOWNGRADE_REJECTED: unauthenticated WAL frame at pos {pos}"
+                        ));
+                    }
+                    let frame = wire.frame;
                     if frame.key_slot != self.data.key_slot || frame.epoch > maximum {
                         return Err("WAL identity mismatch".into());
                     }
@@ -1729,12 +2006,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
             staged.accept(frame)?;
         }
+        let mac_key = self.wal_frame_mac_key();
         let wal = self.take_wal()?;
         self.poisoned = true;
         let mut cur_wal = wal;
         let mut last_pos = 0u64;
         for frame in frames {
-            match cur_wal.append(frame).await {
+            let wire = WireNonceFrame::authenticated(*frame, &mac_key, cur_wal.size());
+            match cur_wal.append(&wire).await {
                 Ok((w, pos)) => {
                     cur_wal = w;
                     last_pos = pos;
@@ -1789,7 +2068,31 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if frame.key_slot != self.data.key_slot || frame.epoch != self.data.epoch {
             return Err("wrong WAL epoch or slot".into());
         }
+        if matches!(
+            frame.kind,
+            NonceTombstoneKind::OfflineStart
+                | NonceTombstoneKind::Prepare
+                | NonceTombstoneKind::Reserve
+        ) && frame.primary_id <= self.fenced_bundle_floor
+            && !self.journal_index.reservations.contains_key(&(
+                frame.key_slot,
+                frame.key_id,
+                frame.epoch,
+                frame.primary_id,
+            ))
+        {
+            return Err(format!(
+                "NONCE_ROLLBACK_FENCED: bundle_id {} <= attested fence {}",
+                frame.primary_id, self.fenced_bundle_floor
+            ));
+        }
         if frame.kind == NonceTombstoneKind::TkdSession {
+            if frame.primary_id <= self.fenced_tkd_floor {
+                return Err(format!(
+                    "TKD_ROLLBACK_FENCED: session_id {} <= attested fence {}",
+                    frame.primary_id, self.fenced_tkd_floor
+                ));
+            }
             self.check_scoped_reservation(&frame)?;
         }
         self.journal_index.accept(frame)?;
@@ -1800,9 +2103,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if !frame.canonical() {
             return Err("invalid WAL frame".into());
         }
+        let mac_key = self.wal_frame_mac_key();
         let wal = self.take_wal()?;
         self.poisoned = true;
-        let (wal, pos) = match wal.append(&frame).await {
+        let wire = WireNonceFrame::authenticated(frame, &mac_key, wal.size());
+        let (wal, pos) = match wal.append(&wire).await {
             Ok(pair) => pair,
             Err(e) => {
                 self.poisoned = true;
@@ -1847,9 +2152,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         &mut self,
         frame: ConsumedNonceFrame,
     ) -> Result<u64, String> {
+        let mac_key = self.wal_frame_mac_key();
         let wal = self.take_wal()?;
         self.poisoned = true;
-        let (wal, pos) = match wal.append(&frame).await {
+        let wire = WireNonceFrame::authenticated(frame, &mac_key, wal.size());
+        let (wal, pos) = match wal.append(&wire).await {
             Ok(pair) => pair,
             Err(e) => {
                 self.poisoned = true;
@@ -1874,14 +2181,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     ) -> Result<u64, String> {
         self.check_not_poisoned()?;
         let key = (self.data.key_slot, self.data.epoch, bundle_id, sub_slot);
-        if self.scoped_spent(bundle_id)
+        if (bundle_id > 0 && bundle_id <= self.fenced_bundle_floor)
+            || self.scoped_spent(bundle_id)
             || self.consumed_whole_bundles.contains(&bundle_id)
             || (sub_slot == WHOLE_BUNDLE_SUB_SLOT
                 && self.consumed_any_slot_bundles.contains(&bundle_id))
             || self.consumed_bundle_slots.contains(&key)
         {
             return Err(format!(
-                "NONCE_REUSE_ABORT: bundle_id {bundle_id} (slot {sub_slot}) already tombstoned in WAL"
+                "NONCE_REUSE_ABORT: bundle_id {bundle_id} (slot {sub_slot}) already tombstoned or fenced in WAL"
             ));
         }
         let frame = ConsumedNonceFrame::mldsa_bundle_slot(
@@ -1904,9 +2212,11 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     /// Atomically tombstones a `PQ-TKD` `session_id` in `fixed::Journal` (`append` + `sync`).
     pub async fn consume_tkd_session(&mut self, session_id: u64) -> Result<u64, String> {
         self.check_not_poisoned()?;
-        if self.legacy_tkd_sessions.contains_key(&session_id) {
+        if (session_id > 0 && session_id <= self.fenced_tkd_floor)
+            || self.legacy_tkd_sessions.contains_key(&session_id)
+        {
             return Err(format!(
-                "TKD_REPLAY_ABORT: session_id {session_id} already tombstoned in WAL"
+                "TKD_REPLAY_ABORT: session_id {session_id} already tombstoned or fenced in WAL"
             ));
         }
         let frame = ConsumedNonceFrame::tkd_session(
@@ -1956,11 +2266,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
     }
     pub fn is_bundle_consumed(&self, bundle_id: u64) -> bool {
-        self.scoped_spent(bundle_id) || self.consumed_any_slot_bundles.contains(&bundle_id)
+        (bundle_id > 0 && bundle_id <= self.fenced_bundle_floor)
+            || self.scoped_spent(bundle_id)
+            || self.consumed_any_slot_bundles.contains(&bundle_id)
     }
 
     pub fn is_bundle_slot_consumed(&self, bundle_id: u64, sub_slot: u32) -> bool {
-        self.scoped_spent(bundle_id)
+        (bundle_id > 0 && bundle_id <= self.fenced_bundle_floor)
+            || self.scoped_spent(bundle_id)
             || self.consumed_whole_bundles.contains(&bundle_id)
             || self.consumed_bundle_slots.contains(&(
                 self.data.key_slot,
@@ -1976,6 +2289,9 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn is_tkd_session_consumed_for(&self, key_id: &[u8; 32], session_id: u64) -> bool {
+        if session_id > 0 && session_id <= self.fenced_tkd_floor {
+            return true;
+        }
         if *key_id == [0; 32] {
             self.legacy_tkd_sessions.contains_key(&session_id)
         } else {

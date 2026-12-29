@@ -13,9 +13,51 @@ use crate::records::{
 };
 use crate::stake::{StakeHeader, StakeKey, StakeObject, StakeRow};
 
-/// Default hot row cache memory ceiling (`256 MiB`) for `APPC`/`APPR`/`STKE`/`STKCP` entries.
+/// Default hot row cache memory ceiling (`256 MiB`) for `APPC`/`APPR`/`STKE`/`STKCP`/`BEACON` entries.
 pub const DEFAULT_PAGED_ROW_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Number of recent `StrongBeaconRecord` rounds kept resident in `Chain.beacon_entries` in paged mode;
+/// older rounds remain permanently queryable in `StateDb` while occupying `0 B` in `Chain` RAM (`F-01`).
+pub const RESIDENT_STRONG_BEACON_ROUNDS: u64 = 64;
 const ENTRY_META_OVERHEAD_BYTES: usize = 96;
+
+/// Returns `true` for active/bounded `BeaconNamespaceEntry` rows that stay resident in
+/// `Chain.beacon_entries` in paged mode, and `false` for unbounded write-once archive rows
+/// (`TimestampAnchor` `TSA|`, `26,880 B` `PublicTimelockKey` `TL|`/`TL2|`, and `StrongBeacon`
+/// rounds older than [`RESIDENT_STRONG_BEACON_ROUNDS`], `F-01`).
+pub fn is_resident_core_beacon_entry(
+    entry: &crate::state_delta::BeaconNamespaceEntry,
+    latest_strong_round: u64,
+) -> bool {
+    use crate::state_delta::BeaconNamespaceEntry;
+    match entry {
+        BeaconNamespaceEntry::DacmeCheckpoint { .. }
+        | BeaconNamespaceEntry::EphemeralBatch { .. }
+        | BeaconNamespaceEntry::RegisteredTransportKey { .. }
+        | BeaconNamespaceEntry::TkdUseReservation { .. }
+        | BeaconNamespaceEntry::SpentPublicPulse { .. }
+        | BeaconNamespaceEntry::PlannedTkdMaster { .. } => true,
+        BeaconNamespaceEntry::StrongBeacon { strong_beacon } => {
+            strong_beacon
+                .round
+                .saturating_add(RESIDENT_STRONG_BEACON_ROUNDS)
+                >= latest_strong_round
+        }
+        BeaconNamespaceEntry::PublicTimelockKey { .. }
+        | BeaconNamespaceEntry::TimestampAnchor { .. } => false,
+    }
+}
+
+pub fn beacon_entry_wire_bytes(entry: &crate::state_delta::BeaconNamespaceEntry) -> usize {
+    use crate::state_delta::BeaconNamespaceEntry;
+    match entry {
+        BeaconNamespaceEntry::PublicTimelockKey { timelock_key } => {
+            128 + timelock_key.packed_sk_cbor.len()
+        }
+        BeaconNamespaceEntry::TimestampAnchor { .. } => 160,
+        BeaconNamespaceEntry::StrongBeacon { .. } => 192,
+        _ => 256,
+    }
+}
 
 /// Deterministic byte-bounded LRU cache keyed by `K` (`O(log N)` hit/evict, zero external deps).
 #[derive(Clone, Debug)]
@@ -121,15 +163,21 @@ pub struct PagedChainCache {
     pub account_cache: BoundedRowCache<AccountId, Option<PasskeyAccountState>>,
     pub app_cache: BoundedRowCache<Hash256, Option<AppValue>>,
     pub stake_cache: BoundedRowCache<StakeKey, Option<StakeRow>>,
+    pub beacon_cache: BoundedRowCache<Hash256, Option<crate::state_delta::BeaconNamespaceEntry>>,
     /// Compact active stake checkpoint key index (`<= 65,536` keys total) so `StakeHeader::cleanup`
     /// selects expired checkpoints in `O(log C)` without holding `stake_rows` in RAM.
     pub checkpoint_keys: BTreeSet<StakeKey>,
     pub total_paged_accounts: usize,
     pub total_app_rows: usize,
     pub total_stake_rows: usize,
+    pub total_paged_beacon_entries: usize,
     /// Active G3 sealed-ballot proposal rows (`<= 4,096`) retained so `ChainAuthSnapshot::from_chain`
     /// can rebuild `RevealIndex` on fast paged restart without scanning all `app_rows`.
     pub active_sealed_proposals: BTreeMap<Hash256, AppValue>,
+    /// Archive keys (`TL|`/`TL2|...`) referenced by `active_sealed_proposals` so `RevealIndex` observes them.
+    pub active_sealed_timelock_keys: BTreeSet<Hash256>,
+    /// Active unlocked `PublicTimelockKey` entries matching `active_sealed_timelock_keys` (`<= 4,096`).
+    pub active_sealed_timelocks: BTreeMap<Hash256, crate::state_delta::BeaconNamespaceEntry>,
     pub strict_audit: bool,
     pub panic_on_miss: bool,
 }
@@ -139,9 +187,15 @@ pub struct PagedCacheUndo {
     prev_accounts: Vec<(AccountId, Option<Option<PasskeyAccountState>>)>,
     prev_apps: Vec<(Hash256, Option<Option<AppValue>>, Option<AppValue>)>,
     prev_stakes: Vec<(StakeKey, bool, Option<Option<StakeRow>>)>,
+    prev_beacons: Vec<(
+        Hash256,
+        Option<Option<crate::state_delta::BeaconNamespaceEntry>>,
+    )>,
+    prev_active_sealed_timelocks: BTreeMap<Hash256, crate::state_delta::BeaconNamespaceEntry>,
     prev_total_paged_accounts: usize,
     prev_total_app_rows: usize,
     prev_total_stake_rows: usize,
+    prev_total_paged_beacon_entries: usize,
 }
 
 pub fn account_cache_row_bytes(acct: &PasskeyAccountState) -> usize {
@@ -153,17 +207,22 @@ impl PagedChainCache {
     pub fn new(total_budget_bytes: usize, strict_audit: bool, panic_on_miss: bool) -> Self {
         let account_budget = total_budget_bytes / 3;
         let rem = total_budget_bytes.saturating_sub(account_budget);
-        let app_budget = (rem / 4) * 3;
-        let stake_budget = rem.saturating_sub(app_budget);
+        let app_budget = (rem * 11) / 16;
+        let stake_budget = (rem * 3) / 16;
+        let beacon_budget = rem.saturating_sub(app_budget).saturating_sub(stake_budget);
         Self {
             account_cache: BoundedRowCache::new(account_budget),
             app_cache: BoundedRowCache::new(app_budget),
             stake_cache: BoundedRowCache::new(stake_budget),
+            beacon_cache: BoundedRowCache::new(beacon_budget),
             checkpoint_keys: BTreeSet::new(),
             total_paged_accounts: 0,
             total_app_rows: 0,
             total_stake_rows: 0,
+            total_paged_beacon_entries: 0,
             active_sealed_proposals: BTreeMap::new(),
+            active_sealed_timelock_keys: BTreeSet::new(),
+            active_sealed_timelocks: BTreeMap::new(),
             strict_audit,
             panic_on_miss,
         }
@@ -174,18 +233,55 @@ impl PagedChainCache {
             .used_bytes()
             .saturating_add(self.app_cache.used_bytes())
             .saturating_add(self.stake_cache.used_bytes())
+            .saturating_add(self.beacon_cache.used_bytes())
     }
 
-    /// Evicts all cached account, app, and stake row payloads while preserving exact partition
-    /// cardinalities, active stake `checkpoint_keys`, and `active_sealed_proposals` (`RFC-005` §4.5).
+    /// Evicts all cached account, app, stake, and archive beacon row payloads while preserving exact
+    /// partition cardinalities, active stake `checkpoint_keys`, and `active_sealed_proposals` (`RFC-005` §4.5).
     pub fn clear_hot_rows(&mut self) {
         self.account_cache.clear();
         self.app_cache.clear();
         self.stake_cache.clear();
+        self.beacon_cache.clear();
     }
 
     pub(crate) fn update_sealed_proposal(&mut self, key: Hash256, opt: Option<&AppValue>) {
         Self::track_sealed_proposal(&mut self.active_sealed_proposals, key, opt);
+        self.rebuild_active_sealed_timelock_keys();
+    }
+
+    pub fn rebuild_active_sealed_timelock_keys(&mut self) {
+        self.active_sealed_timelock_keys.clear();
+        for v in self.active_sealed_proposals.values() {
+            if let AppValue::Record(r) = v {
+                if let Ok(p) = GovernanceProposal::decode(&r.record) {
+                    if let Some(ref s) = p.sealed {
+                        let k = s.request.archive_key();
+                        self.active_sealed_timelock_keys.insert(k);
+                        if !self.active_sealed_timelocks.contains_key(&k) {
+                            if let Some( Some(entry)) = self.beacon_cache.peek(&k) {
+                                self.active_sealed_timelocks.insert(k, entry.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.active_sealed_timelocks
+            .retain(|k, _| self.active_sealed_timelock_keys.contains(k));
+    }
+
+    pub fn seed_beacon_row(
+        &mut self,
+        key: Hash256,
+        entry: crate::state_delta::BeaconNamespaceEntry,
+    ) {
+        self.total_paged_beacon_entries += 1;
+        if self.active_sealed_timelock_keys.contains(&key) {
+            self.active_sealed_timelocks.insert(key, entry.clone());
+        }
+        let wlen = beacon_entry_wire_bytes(&entry);
+        self.beacon_cache.put(key, wlen, Some(entry));
     }
 
     pub fn seed_account_row(&mut self, id: AccountId, acct: PasskeyAccountState) {
@@ -197,6 +293,7 @@ impl PagedChainCache {
     pub fn seed_app_row(&mut self, key: Hash256, val: AppValue) {
         self.total_app_rows += 1;
         Self::track_sealed_proposal(&mut self.active_sealed_proposals, key, Some(&val));
+        self.rebuild_active_sealed_timelock_keys();
         let wlen = val.wire_len().unwrap_or(256);
         self.app_cache.put(key, wlen, Some(val));
     }
@@ -236,15 +333,52 @@ impl PagedChainCache {
         paged_count_delta: isize,
         stake_delta: &BTreeMap<StakeKey, Option<StakeRow>>,
         app_delta: &BTreeMap<Hash256, Option<AppValue>>,
+        paged_beacon_delta: &BTreeMap<Hash256, Option<crate::state_delta::BeaconNamespaceEntry>>,
+        paged_beacon_count_delta: isize,
     ) -> PagedCacheUndo {
         let mut undo = PagedCacheUndo {
             prev_accounts: Vec::with_capacity(paged_account_delta.len()),
             prev_apps: Vec::with_capacity(app_delta.len()),
             prev_stakes: Vec::with_capacity(stake_delta.len()),
+            prev_beacons: Vec::with_capacity(paged_beacon_delta.len()),
+            prev_active_sealed_timelocks: self.active_sealed_timelocks.clone(),
             prev_total_paged_accounts: self.total_paged_accounts,
             prev_total_app_rows: self.total_app_rows,
             prev_total_stake_rows: self.total_stake_rows,
+            prev_total_paged_beacon_entries: self.total_paged_beacon_entries,
         };
+        if !app_delta.is_empty() {
+            for (&k, opt) in app_delta {
+                Self::track_sealed_proposal(&mut self.active_sealed_proposals, k, opt.as_ref());
+            }
+            self.rebuild_active_sealed_timelock_keys();
+        }
+        if paged_beacon_count_delta >= 0 {
+            self.total_paged_beacon_entries = self
+                .total_paged_beacon_entries
+                .saturating_add(paged_beacon_count_delta as usize);
+        } else {
+            self.total_paged_beacon_entries = self
+                .total_paged_beacon_entries
+                .saturating_sub(paged_beacon_count_delta.unsigned_abs());
+        }
+        for (&k, opt) in paged_beacon_delta {
+            let old_cached = self.beacon_cache.peek(&k).cloned();
+            undo.prev_beacons.push((k, old_cached));
+            match opt {
+                Some(entry) => {
+                    if self.active_sealed_timelock_keys.contains(&k) {
+                        self.active_sealed_timelocks.insert(k, entry.clone());
+                    }
+                    let wlen = beacon_entry_wire_bytes(entry);
+                    self.beacon_cache.put(k, wlen, Some(entry.clone()));
+                }
+                None => {
+                    self.active_sealed_timelocks.remove(&k);
+                    self.beacon_cache.put(k, 0, None);
+                }
+            }
+        }
         if paged_count_delta >= 0 {
             self.total_paged_accounts = self
                 .total_paged_accounts
@@ -316,6 +450,9 @@ impl PagedChainCache {
                 }
             }
         }
+        if !app_delta.is_empty() {
+            self.rebuild_active_sealed_timelock_keys();
+        }
         undo
     }
 
@@ -323,6 +460,21 @@ impl PagedChainCache {
         self.total_paged_accounts = undo.prev_total_paged_accounts;
         self.total_app_rows = undo.prev_total_app_rows;
         self.total_stake_rows = undo.prev_total_stake_rows;
+        self.total_paged_beacon_entries = undo.prev_total_paged_beacon_entries;
+        for (k, old_cached) in undo.prev_beacons.into_iter().rev() {
+            match old_cached {
+                Some(Some(entry)) => {
+                    let wlen = beacon_entry_wire_bytes(&entry);
+                    self.beacon_cache.put(k, wlen, Some(entry));
+                }
+                Some(None) => {
+                    self.beacon_cache.put(k, 0, None);
+                }
+                None => {
+                    let _ = self.beacon_cache.remove(&k);
+                }
+            }
+        }
         for (id, old_cached) in undo.prev_accounts.into_iter().rev() {
             match old_cached {
                 Some(Some(acct)) => {
@@ -375,15 +527,18 @@ impl PagedChainCache {
                 }
             }
         }
+        self.rebuild_active_sealed_timelock_keys();
+        self.active_sealed_timelocks = undo.prev_active_sealed_timelocks;
     }
 }
 
 /// Pre-loaded block execution view passed into `Chain` (`Tasks 5.1` & `5.2`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct BlockPrefetchContext {
     pub accounts: PrefetchedBacking<AccountId, PasskeyAccountState>,
     pub apps: PrefetchedBacking<Hash256, AppValue>,
     pub stake: PrefetchedBacking<StakeKey, StakeRow>,
+    pub beacon: PrefetchedBacking<Hash256, crate::state_delta::BeaconNamespaceEntry>,
     pub expired_checkpoints: Vec<StakeKey>,
 }
 
@@ -393,6 +548,7 @@ impl BlockPrefetchContext {
             .missed_count()
             .saturating_add(self.apps.missed_count())
             .saturating_add(self.stake.missed_count())
+            .saturating_add(self.beacon.missed_count())
     }
 
     pub fn missed_account_ids(&self) -> Vec<AccountId> {
@@ -406,6 +562,10 @@ impl BlockPrefetchContext {
     pub fn missed_stake_keys(&self) -> Vec<StakeKey> {
         self.stake.missed_keys()
     }
+
+    pub fn missed_beacon_keys(&self) -> Vec<Hash256> {
+        self.beacon.missed_keys()
+    }
 }
 
 /// Static Round-1 key plan extracted from block candidates prior to QMDB batch fetch.
@@ -414,6 +574,7 @@ pub struct Round1PrefetchPlan {
     pub app_keys: BTreeSet<Hash256>,
     pub stake_keys: BTreeSet<StakeKey>,
     pub account_ids: BTreeSet<AccountId>,
+    pub beacon_keys: BTreeSet<Hash256>,
     pub expired_checkpoints: Vec<StakeKey>,
 }
 
@@ -778,11 +939,7 @@ fn collect_single_tx_round1(
             }
         }
         SystemPrimitivePayload::DeriveTkdByKey {
-            scope,
-            app_read_deps,
-            ..
-        }
-        | SystemPrimitivePayload::DeriveTkdIdentityKey {
+            master_key_id,
             scope,
             app_read_deps,
             ..
@@ -800,6 +957,43 @@ fn collect_single_tx_round1(
                     plan.app_keys.insert(ck);
                 }
             }
+            if let TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs } = scope {
+                plan.beacon_keys
+                    .insert(crate::state_delta::timelock_utc_state_key(*unlock_unix_secs));
+                plan.beacon_keys.insert(
+                    crate::state_delta::timelock_utc_key_scoped_state_key(
+                        master_key_id.as_ref(),
+                        *unlock_unix_secs,
+                    ),
+                );
+            }
+        }
+        SystemPrimitivePayload::DeriveTkdIdentityKey {
+            scope,
+            app_read_deps,
+            ..
+        } => {
+            for dep in app_read_deps {
+                plan.app_keys.insert(**dep);
+            }
+            if let TkdIdentityScope::AppStateGuarded {
+                ns_owner,
+                collection_slug,
+                ..
+            } = scope
+            {
+                if let Ok(ck) = app_collection_state_key(ns_owner, collection_slug) {
+                    plan.app_keys.insert(ck);
+                }
+            }
+            if let TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs } = scope {
+                plan.beacon_keys
+                    .insert(crate::state_delta::timelock_utc_state_key(*unlock_unix_secs));
+            }
+        }
+        SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
+            plan.beacon_keys
+                .insert(crate::state_delta::tsa_digest_state_key(&**digest));
         }
         SystemPrimitivePayload::RequestThresholdX509Cert {
             org_claim_ref: Some(claim),
@@ -1288,6 +1482,18 @@ impl Chain {
         for (k, v) in old_stake.into_map() {
             pc.seed_stake_row(k, v);
         }
+        let latest_round = self.latest_strong_beacon_round;
+        let non_res_beacon_keys: Vec<Hash256> = self
+            .beacon_entries
+            .iter()
+            .filter(|(_, e)| !is_resident_core_beacon_entry(e, latest_round))
+            .map(|(&k, _)| k)
+            .collect();
+        for k in non_res_beacon_keys {
+            if let Some(entry) = self.beacon_entries.remove(&k) {
+                pc.seed_beacon_row(k, entry);
+            }
+        }
         self.paged_cache = Some(Box::new(pc));
     }
 
@@ -1336,9 +1542,105 @@ impl Chain {
             }
             self.app_rows = TrackedMap::default();
             self.stake_rows = TrackedMap::default();
+            let latest_round = self.latest_strong_beacon_round;
+            let drop_b: Vec<Hash256> = self
+                .beacon_entries
+                .iter()
+                .filter(|(_, e)| !is_resident_core_beacon_entry(e, latest_round))
+                .map(|(&k, _)| k)
+                .collect();
+            for k in drop_b {
+                let _ = self.beacon_entries.remove(&k);
+            }
         }
         if let Some(ref mut pc) = self.paged_cache {
             pc.clear_hot_rows();
+        }
+    }
+
+    /// Collects paged `NS_BEACON` archive keys (`TSA|` timestamp anchors and `TL|`/`TL2|` UTC
+    /// timelock keys across all registered `tkd_masters`) referenced by candidate transactions,
+    /// gateway orders, pending threshold syscalls, and queued/block `SystemOp`s (`F-01`).
+    pub fn collect_ambient_prefetch_beacon_keys(
+        &self,
+        extra_sys_ops: &[SystemOp],
+        candidate_txs: &[SignedPasskeyTx],
+        candidate_orders: &[crate::threshold::GatewayOrder],
+        beacon_keys: &mut BTreeSet<Hash256>,
+    ) {
+        let master_keys: Vec<Hash256> = self.tkd_masters.keys().copied().collect();
+        let add_timelock_keys = |out: &mut BTreeSet<Hash256>, unlock_unix_secs: u64| {
+            out.insert(crate::state_delta::timelock_utc_state_key(unlock_unix_secs));
+            for &mk in &master_keys {
+                out.insert(crate::state_delta::timelock_utc_key_scoped_state_key(
+                    &mk,
+                    unlock_unix_secs,
+                ));
+            }
+        };
+        for tx in candidate_txs
+            .iter()
+            .chain(candidate_orders.iter().map(|o| &o.request))
+        {
+            match &tx.payload {
+                SystemPrimitivePayload::DeriveTkdIdentityKey {
+                    scope: TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs },
+                    ..
+                }
+                | SystemPrimitivePayload::DeriveTkdByKey {
+                    scope: TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs },
+                    ..
+                } => add_timelock_keys(beacon_keys, *unlock_unix_secs),
+                SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
+                    beacon_keys.insert(crate::state_delta::tsa_digest_state_key(&**digest));
+                }
+                _ => {}
+            }
+        }
+        for call in &self.pending_syscalls {
+            if let QueuedThresholdSyscall::TkdDerive { enforced_scope, .. } = call {
+                if let Some(unlock_unix_secs) =
+                    parse_chain_timelock_utc_scope(&self.chain_id, enforced_scope)
+                {
+                    add_timelock_keys(beacon_keys, unlock_unix_secs);
+                }
+            }
+        }
+        for op in self.pending_system_ops.iter().chain(extra_sys_ops.iter()) {
+            match op {
+                SystemOp::AnchorTimestampDigest { digest, .. } => {
+                    beacon_keys.insert(crate::state_delta::tsa_digest_state_key(&**digest));
+                }
+                SystemOp::ArchivePublicTimelockKey {
+                    unlock_unix_secs,
+                    master_key_id,
+                    ..
+                } => {
+                    let tl_k = match master_key_id {
+                        Some(kid) => crate::state_delta::timelock_utc_key_scoped_state_key(
+                            kid.as_ref(),
+                            *unlock_unix_secs,
+                        ),
+                        None => crate::state_delta::timelock_utc_state_key(*unlock_unix_secs),
+                    };
+                    beacon_keys.insert(tl_k);
+                }
+                SystemOp::EnqueueGatewayOrder { order } => match &order.request.payload {
+                    SystemPrimitivePayload::DeriveTkdIdentityKey {
+                        scope: TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs },
+                        ..
+                    }
+                    | SystemPrimitivePayload::DeriveTkdByKey {
+                        scope: TkdIdentityScope::TimeLockUnixSec { unlock_unix_secs },
+                        ..
+                    } => add_timelock_keys(beacon_keys, *unlock_unix_secs),
+                    SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
+                        beacon_keys.insert(crate::state_delta::tsa_digest_state_key(&**digest));
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
         }
     }
 
@@ -1439,12 +1741,44 @@ impl Chain {
         for &sk in &r1.stake_keys {
             stake_entries.insert(sk, self.stake_rows.get(&sk).cloned());
         }
+
+        self.collect_ambient_prefetch_beacon_keys(
+            &[],
+            candidate_txs,
+            candidate_orders,
+            &mut r1.beacon_keys,
+        );
+        let latest_round = self.latest_strong_beacon_round;
+        let mut beacon_entries = BTreeMap::new();
+        for &bk in &r1.beacon_keys {
+            match self.beacon_entries.get(&bk) {
+                None => {
+                    beacon_entries.insert(bk, None);
+                }
+                Some(e) if !is_resident_core_beacon_entry(e, latest_round) => {
+                    beacon_entries.insert(bk, Some(e.clone()));
+                }
+                Some(_) => {}
+            }
+        }
+        let non_res_beacon_count = self
+            .beacon_entries
+            .values()
+            .filter(|e| !is_resident_core_beacon_entry(e, latest_round))
+            .count();
+
         BlockPrefetchContext {
             accounts: PrefetchedBacking::new(account_entries, non_res_count, true, panic_on_miss),
             apps: PrefetchedBacking::new(app_entries, self.app_rows.len(), true, panic_on_miss),
             stake: PrefetchedBacking::new(
                 stake_entries,
                 self.stake_rows.len(),
+                true,
+                panic_on_miss,
+            ),
+            beacon: PrefetchedBacking::new_explicit_paged_audit(
+                beacon_entries,
+                non_res_beacon_count,
                 true,
                 panic_on_miss,
             ),

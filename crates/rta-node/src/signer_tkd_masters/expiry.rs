@@ -193,25 +193,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             self.sync_scoped().await?;
         }
 
-        // Sync tiny hot-path `scoped_runtime_meta` partition when BINDING/OBSERVED changed.
-        let mut runtime_dirty = false;
-        if !retired_runtime_keys.is_empty() || put.is_some() {
-            let rt = self
-                .scoped_runtime_meta
-                .as_mut()
-                .ok_or("missing TKD scoped runtime partition")?;
-            for key in &retired_runtime_keys {
-                if rt.remove(key).is_some() {
-                    runtime_dirty = true;
-                }
-            }
-            if let Some((ref key, ref value, _)) = put {
-                rt.put(key.clone(), value.clone());
-                runtime_dirty = true;
-            }
-        }
-        if runtime_dirty {
-            self.sync_scoped_runtime().await?;
+        // Persist hot-path BINDING/OBSERVED mutations via `O(1)` `scoped_runtime_wal` (`F-11`).
+        let delete_vec: Vec<SlotKey> = retired_runtime_keys.iter().cloned().collect();
+        let put_vec: Vec<(SlotKey, Vec<u8>)> = put
+            .as_ref()
+            .map(|(k, v, _)| vec![(k.clone(), v.clone())])
+            .unwrap_or_default();
+        if !delete_vec.is_empty() || !put_vec.is_empty() {
+            self.apply_scoped_runtime_mutations(&put_vec, &delete_vec, false)
+                .await?;
         }
 
         // Metadata is now durably synced: apply in-memory cache updates & unlink empty chunk blobs.

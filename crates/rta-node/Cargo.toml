@@ -21,6 +21,7 @@ path = "src/bin/rta-gateway.rs"
 
 [features]
 simulation = ["rta-mpc/simulation"]
+iouring = []
 
 [dependencies]
 rta-core.workspace = true

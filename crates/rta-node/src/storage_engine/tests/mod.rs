@@ -76,6 +76,7 @@ fn make_small_chain(seed: u64) -> Chain {
 }
 
 mod anchors;
+mod audit_hardening;
 mod mtc;
 mod restart;
 mod visibility;

@@ -74,6 +74,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if height <= self.committed_height() || self.pending.heights.contains_key(&simplex_digest) {
             return Ok(());
         }
+        if encoded_block.len() > MAX_STORED_BLOCK_RECORD_BYTES {
+            return Err(format!(
+                "pending block #{height} encoded size ({} B) exceeds MAX_STORED_BLOCK_RECORD_BYTES ({MAX_STORED_BLOCK_RECORD_BYTES} B)",
+                encoded_block.len()
+            ));
+        }
         let journal = self.take_pending_journal()?;
         match journal
             .append(height / SECTION_HEIGHTS, &encoded_block)

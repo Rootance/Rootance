@@ -8,19 +8,53 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .map_err(|e| format!("StateDb get failed: {e}"))
     }
 
-    /// Batch point-fetch of raw `StateDb` entries for lock-free pre-block QMDB prefetch (`Task 5.2`).
+    /// Batch point-fetch of raw `StateDb` entries for lock-free pre-block QMDB prefetch (`Task 5.2`, `F-09`).
+    ///
+    /// Executes a single parallel `StateDb::get_many` call so page reads coalesce across QMDB
+    /// partitions instead of issuing `N` sequential awaits.
     pub async fn get_raw_states_batch(
         &self,
         keys: &[[u8; 32]],
     ) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, String> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let db = self.try_db_ref()?;
+        let fixed_keys: Vec<FixedBytes<32>> =
+            keys.iter().map(|k| FixedBytes::new(*k)).collect();
+        let vals = db
+            .get_many(&fixed_keys)
+            .await
+            .map_err(|e| format!("StateDb batch get_many failed: {e}"))?;
+        Ok(keys.iter().copied().zip(vals).collect())
+    }
+
+    /// Cryptographically authenticated cold-read batch fetch (`F-06`):
+    /// verifies every returned value (or absence) via `KeyValueProof` / `ExclusionProof` against
+    /// `self.try_state_root()?` AND validates lossless preimage decoding via `decode_state_db_entry`
+    /// so even a bit-rot or malicious local disk corruption inside an active operation record is
+    /// caught before entering consensus or RPC responses.
+    pub async fn get_authenticated_states_batch(
+        &self,
+        keys: &[[u8; 32]],
+    ) -> Result<Vec<([u8; 32], Option<Vec<u8>>)>, String> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expected_root = self.try_state_root()?;
         let mut out = Vec::with_capacity(keys.len());
         for key in keys {
-            let val = db
-                .get(&FixedBytes::new(*key))
-                .await
-                .map_err(|e| format!("StateDb batch get failed: {e}"))?;
-            out.push((*key, val));
+            let (root, proof) = self.prove_state_key(key).await?;
+            if root != expected_root {
+                return Err("StateDb root mutated during authenticated batch read".into());
+            }
+            match proof.verify(key, &expected_root)? {
+                Some(raw) => {
+                    let _ = decode_state_db_entry(key, raw)?;
+                    out.push((*key, Some(raw.to_vec())));
+                }
+                None => out.push((*key, None)),
+            }
         }
         Ok(out)
     }
@@ -617,4 +651,134 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         )
         .is_ok_and(|r| r == expected_root)
     }
+
+    /// Runs a non-destructive background/on-demand cryptographic scrub across all four storage
+    /// pillars (`F-06`):
+    /// 1. Cross-checks `StateDb::get_metadata()` (`WalCommitMeta`) against `CommitAnchor` and
+    ///    `L1HeaderTiledLog::root_hash()` / `MtcTiledLogStore::ct_mmb_root()`;
+    /// 2. Streams active `StateDb` records, verifying key-preimage integrity (`decode_state_db_entry`)
+    ///    and spot-checking `KeyValueProof`s against `StateDb::root()`;
+    /// 3. Flushes `L1HeaderTiledLog` & `MtcTiledLogStore` disk tile caches and re-verifies every
+    ///    sealed `8,192 B` hash tile and `256`-entry bundle from cold storage against its Merkle
+    ///    parent hash (including mirrored Commonware `Storage` tile blobs).
+    pub async fn scrub_storage_integrity(
+        &self,
+        max_proof_spot_checks: usize,
+    ) -> Result<StorageScrubReport, String> {
+        self.check_not_poisoned()?;
+        let db = self.try_db_ref()?;
+        let expected_root = db.root();
+        let mut active_state_entries = 0u64;
+        let mut verified_state_proofs = 0u64;
+        let mut spot_keys = Vec::new();
+        let stride = 64u64;
+        {
+            let stream = db.stream_range(..);
+            pin_mut!(stream);
+            while let Some(item) = stream.next().await {
+                let (k, v) = item.map_err(|e| format!("scrub StateDb stream_range failed: {e}"))?;
+                let key_arr: [u8; 32] = k
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| "scrub StateDb key length != 32".to_string())?;
+                let _ = decode_state_db_entry(&key_arr, &v)?;
+                if spot_keys.len() < max_proof_spot_checks && active_state_entries.is_multiple_of(stride)
+                {
+                    spot_keys.push(key_arr);
+                }
+                active_state_entries += 1;
+            }
+        }
+        for k in &spot_keys {
+            let (r, p) = self.prove_state_key(k).await?;
+            if r != expected_root {
+                return Err("scrub StateDb root changed during proof verification".into());
+            }
+            if p.verify(k, &expected_root)?.is_none() {
+                return Err("scrub StateDb active key unexpectedly proved excluded".into());
+            }
+            verified_state_proofs += 1;
+        }
+        if let Some(ref anchor) = self.commit_anchor {
+            if <[u8; 32]>::from(expected_root) != *anchor.state_root {
+                return Err("scrub CommitAnchor.state_root diverged from StateDb::root()".into());
+            }
+            if anchor.height > 0 {
+                if let Some(meta_raw) = db
+                    .get_metadata()
+                    .await
+                    .map_err(|e| format!("scrub StateDb::get_metadata failed: {e}"))?
+                {
+                    let wm: WalCommitMeta = cbor2::from_slice(&meta_raw)
+                        .map_err(|e| format!("scrub decode WalCommitMeta failed: {e}"))?;
+                    if wm.height != anchor.height
+                        || wm.block_mmb_leaves != anchor.block_mmb_leaves
+                        || wm.ct_mmb_leaves != anchor.ct_mmb_leaves
+                        || wm.ct_mmb_root != anchor.ct_mmb_root
+                    {
+                        return Err("scrub WalCommitMeta diverged from CommitAnchor".into());
+                    }
+                }
+            }
+            if self.header_log.tree_size() != anchor.block_mmb_leaves
+                || self.header_log.root_hash() != *anchor.block_mmb_root
+            {
+                return Err("scrub L1HeaderTiledLog frontier diverged from CommitAnchor".into());
+            }
+            if self.mtc_store.ct_mmb_root() != *anchor.ct_mmb_root {
+                return Err("scrub MtcTiledLogStore ct_mmb_root diverged from CommitAnchor".into());
+            }
+        }
+
+        // Flush disk LRU tile caches so every cold `.tile` is re-read and verified against its parent hash.
+        self.header_log.clear_disk_cache();
+        let mut verified_header_tiles = 0u64;
+        for lvl in 0..=5u8 {
+            let sealed = (self.header_log.tree_size() >> (usize::from(lvl) * 8)) / 256;
+            for idx in 0..sealed {
+                let _ = self.header_log.read_hash_tile(lvl, idx, None)?;
+                verified_header_tiles += 1;
+            }
+        }
+        let verified_blob_tiles = self.verify_mirrored_header_tile_blobs().await?;
+
+        let mut verified_mtc_tiles = 0u64;
+        for track in [
+            MtcCaTrack::TrackAPublicWebPki,
+            MtcCaTrack::TrackBSovereignAgent,
+        ] {
+            let cur = self.mtc_store.current_log(track);
+            cur.clear_disk_cache();
+            for lvl in 0..=5u8 {
+                let sealed = (cur.tree_size() >> (usize::from(lvl) * 8)) / 256;
+                for idx in 0..sealed {
+                    let _ = cur.read_hash_tile(lvl, idx, None)?;
+                    verified_mtc_tiles += 1;
+                }
+            }
+            let sealed_entries = cur.tree_size() / 256;
+            for idx in 0..sealed_entries {
+                let _ = cur.read_entry_bundle(idx, None)?;
+                verified_mtc_tiles += 1;
+            }
+        }
+
+        Ok(StorageScrubReport {
+            active_state_entries,
+            verified_state_proofs,
+            verified_header_tiles,
+            verified_blob_tiles,
+            verified_mtc_tiles,
+        })
+    }
+}
+
+/// Summary returned by [`StorageEngine::scrub_storage_integrity`] (`F-06`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageScrubReport {
+    pub active_state_entries: u64,
+    pub verified_state_proofs: u64,
+    pub verified_header_tiles: u64,
+    pub verified_blob_tiles: u64,
+    pub verified_mtc_tiles: u64,
 }

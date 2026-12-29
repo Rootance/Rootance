@@ -279,6 +279,7 @@ fn multi_master_streaming_replay_keeps_all_three_tombstones() {
         .await
         .unwrap();
         let f = fixtures[0].1;
+        let mac_key = v.wal_frame_mac_key();
         let mut wal = v.take_wal().unwrap();
         // Synthetic expired history, without generating thousands of real slots.
         for i in 0..4096u32 {
@@ -288,7 +289,8 @@ fn multi_master_streaming_replay_keeps_all_three_tombstones() {
                 bitmap: i,
                 ..f
             };
-            wal = wal.append(&row).await.unwrap().0;
+            let wire = WireNonceFrame::authenticated(row, &mac_key, wal.size());
+            wal = wal.append(&wire).await.unwrap().0;
         }
         v.wal = Some(wal.sync().await.unwrap());
         drop(v);

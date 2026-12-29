@@ -254,6 +254,7 @@ impl Chain {
             appended_ct_records: Vec::new(),
             appended_mtc_entries: Vec::new(),
             mtc_lifecycle_ops: Vec::new(),
+            pre_commit_hints: None,
         }
     }
 
@@ -818,6 +819,22 @@ impl Chain {
                         pc.account_cache.put(id, wlen, Some(acct));
                     }
                 }
+                let latest_round = self.latest_strong_beacon_round;
+                let beacon_to_evict: Vec<Hash256> = self
+                    .beacon_entries
+                    .iter()
+                    .filter(|(_, e)| !paged_cache::is_resident_core_beacon_entry(e, latest_round))
+                    .map(|(&k, _)| k)
+                    .collect();
+                for k in beacon_to_evict {
+                    if let Some(entry) = self.beacon_entries.remove(&k) {
+                        if pc.active_sealed_timelock_keys.contains(&k) {
+                            pc.active_sealed_timelocks.insert(k, entry.clone());
+                        }
+                        let wlen = paged_cache::beacon_entry_wire_bytes(&entry);
+                        pc.beacon_cache.put(k, wlen, Some(entry));
+                    }
+                }
             }
         }
         self.paged_cache = paged_cache_opt.map(Box::new);
@@ -978,6 +995,7 @@ impl Chain {
             appended_ct_records: dirty.ct_events,
             appended_mtc_entries: dirty.mtc_entries,
             mtc_lifecycle_ops: dirty.mtc_lifecycle_ops,
+            pre_commit_hints: None,
         }
     }
 }

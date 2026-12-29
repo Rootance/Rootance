@@ -23,7 +23,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{
     ordered::{Map, Set},
-    NZUsize, TryCollect, NZU16, NZU32,
+    NZUsize, TryCollect, NZU32,
 };
 use rta_node::genesis::LoadPublicGenesis as _;
 use rta_core::{
@@ -48,7 +48,7 @@ use rta_node::{
         CH_RESHARE, CH_SIGNING, CH_TKD,
     },
     storage_engine::{
-        StorageEngine, StorageProfile, DEFAULT_PRODUCTION_APP_CACHE_MB,
+        StateIndexScale, StorageEngine, StorageProfile, DEFAULT_PRODUCTION_APP_CACHE_MB,
         DEFAULT_PRODUCTION_PAGE_CACHE_MB,
     },
     validator_rpc::spawn_validator_rpc_server,
@@ -79,6 +79,8 @@ OPTIONS:
                                    file whose validator votes cover the epoch start block
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
   --app-cache-mb <MB>              Bounded verifiable-records/stake hot row cache in MiB (default: 128; 0 = unpaged full-RAM)
+  --index-scale <billion|standard> StateDb partition table scale: billion (P=3, 16.7M partitions) or standard (P=2, 65k partitions, saves 400 MiB RAM)
+  --runtime <tokio|iouring>        Commonware async/storage runtime backend (default: tokio; iouring requires Linux)
   --target-gas-per-window <GAS>    Initial 1-hour window Gas target (--dev without --genesis only)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
   --threads <N>                    Rayon parallel worker threads for StateDb/MMB merkleization & ML-DSA-65 batch verify
@@ -217,6 +219,8 @@ fn main() {
     let mut epoch: u64 = 0;
     let mut page_cache_mb: usize = DEFAULT_PRODUCTION_PAGE_CACHE_MB;
     let mut app_cache_mb: usize = DEFAULT_PRODUCTION_APP_CACHE_MB;
+    let mut index_scale = StateIndexScale::TenBillionP16m;
+    let mut use_iouring_runtime = cfg!(all(target_os = "linux", feature = "iouring"));
     let mut target_gas_per_window: Option<u64> = None;
     let mut archive_mode = false;
     let mut threads: usize = std::thread::available_parallelism()
@@ -270,6 +274,44 @@ fn main() {
             }
             "--archive-mode" => {
                 archive_mode = true;
+                idx += 1;
+            }
+            "--index-scale" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --index-scale requires 'billion' or 'standard'");
+                    std::process::exit(2);
+                });
+                index_scale = match v.as_str() {
+                    "billion" | "p16m" => StateIndexScale::TenBillionP16m,
+                    "standard" | "p64k" => StateIndexScale::StandardP64k,
+                    _ => {
+                        eprintln!("error: invalid --index-scale '{v}' (expected 'billion' or 'standard')");
+                        std::process::exit(2);
+                    }
+                };
+                idx += 1;
+            }
+            "--runtime" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --runtime requires 'tokio' or 'iouring'");
+                    std::process::exit(2);
+                });
+                match v.as_str() {
+                    "tokio" => use_iouring_runtime = false,
+                    "iouring" => {
+                        if !cfg!(target_os = "linux") {
+                            eprintln!("error: --runtime iouring is only supported on Linux");
+                            std::process::exit(2);
+                        }
+                        use_iouring_runtime = true;
+                    }
+                    _ => {
+                        eprintln!("error: invalid --runtime '{v}' (expected 'tokio' or 'iouring')");
+                        std::process::exit(2);
+                    }
+                }
                 idx += 1;
             }
             "--key-seed" => {
@@ -636,7 +678,12 @@ fn main() {
         std::process::exit(1);
     });
 
-    let storage_profile = StorageProfile::production(page_cache_mb, archive_mode, threads);
+    let storage_profile = StorageProfile::production_with_index_scale(
+        page_cache_mb,
+        archive_mode,
+        threads,
+        index_scale,
+    );
     println!(
         "rta-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | app_cache_mb={} | archive_mode={} | data_dir={}",
         env!("CARGO_PKG_VERSION"),
@@ -652,6 +699,12 @@ fn main() {
     );
 
     let data_dir_display = data_dir.display().to_string();
+    #[cfg(target_os = "linux")]
+    if use_iouring_runtime {
+        println!("[rta-validator] Linux io_uring runtime selected (--runtime iouring)");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = use_iouring_runtime;
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
     let runner = cw_tokio::Runner::new(rt_cfg);
     runner.start(|context| async move {
@@ -827,7 +880,10 @@ fn main() {
         }
 
         let p2p_handle = p2p_net.start();
-        let simplex_page_cache = CacheRef::new(NZU16!(16_384), NZUsize!(256));
+        let simplex_page_cache = CacheRef::new(
+            commonware_runtime::buffer::paged::page_size(16_384),
+            NZUsize!(256),
+        );
         let engine_handle = start_simplex_engine_with_strategy(
             context.child("simplex"),
             format!("rta-simplex-epoch-{epoch}"),

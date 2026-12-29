@@ -55,7 +55,7 @@ use commonware_runtime::{
 use commonware_storage::Context as StorageContext;
 use commonware_utils::{
     channel::{fallible::OneshotExt, oneshot},
-    NZU16, NZU64, NZUsize, NonZeroDuration,
+    NZU64, NZUsize, NonZeroDuration,
 };
 use fips204::ml_dsa_65;
 use futures::StreamExt as _;
@@ -1201,14 +1201,15 @@ pub struct ConsensusState {
     finality_waiters: Vec<(usize, oneshot::Sender<FinalizedSimplexEntry>)>,
     /// Latest four-pillar storage commit summary (when durable storage is attached).
     last_storage_commit: Option<StorageCommitSummary>,
-    /// Finalized `(height, accounts, app_rows, stake_rows)` deltas not yet durably acknowledged by
-    /// [`Self::set_last_storage_commit`], bridging the async window between consensus finalization
-    /// and QMDB `StateDb::commit()` in paged mode.
+    /// Finalized `(height, accounts, app_rows, stake_rows, beacon_entries)` deltas not yet durably
+    /// acknowledged by [`Self::set_last_storage_commit`], bridging the async window between consensus
+    /// finalization and QMDB `StateDb::commit()` in paged mode.
     pub(super) inflight_paged_commits: VecDeque<(
         u64,
         BTreeMap<AccountId, Option<PasskeyAccountState>>,
         BTreeMap<[u8; 32], Option<rta_core::records::AppValue>>,
         BTreeMap<rta_core::stake::StakeKey, Option<rta_core::stake::StakeRow>>,
+        BTreeMap<[u8; 32], Option<rta_core::state_delta::BeaconNamespaceEntry>>,
     )>,
     pub(super) archive_sender: Option<ArchiveSender>,
     upgrade_halt: Option<fn(u64)>,
@@ -1871,7 +1872,7 @@ impl ConsensusState {
     /// Records the latest four-pillar storage commit summary.
     pub fn set_last_storage_commit(&mut self, summary: StorageCommitSummary) {
         self.inflight_paged_commits
-            .retain(|(h, _, _, _)| *h > summary.height);
+            .retain(|(h, _, _, _, _)| *h > summary.height);
         self.last_storage_commit = Some(summary);
     }
     /// Installed only by the live validator. A speculative batch, failed
@@ -2287,7 +2288,10 @@ where
     RR: P2pReceiver<Name = MlDsa65PublicKey>,
     SB: P2pSender<Name = MlDsa65PublicKey>,
 {
-    let page_cache = CacheRef::new(NZU16!(4096), NZUsize!(256));
+    let page_cache = CacheRef::new(
+        commonware_runtime::buffer::paged::page_size(4_096),
+        NZUsize!(256),
+    );
     start_simplex_engine_with_strategy(
         context,
         partition,

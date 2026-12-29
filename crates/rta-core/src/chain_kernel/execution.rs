@@ -177,7 +177,12 @@ impl Chain {
                 cert_owners: OverlayMap::new(&self.cert_owners),
                 identities: OverlayMap::new(&self.identity_registry),
                 beacon_buffer: OverlayMap::new(&self.beacon_buffer),
-                beacon_entries: OverlayMap::new(&self.beacon_entries),
+                beacon_entries: match prefetch {
+                    Some(pf) => {
+                        OverlayMap::with_resident_and_prefetched(&self.beacon_entries, &pf.beacon)
+                    }
+                    None => OverlayMap::new(&self.beacon_entries),
+                },
                 tpk_expiries: OverlaySet::new(&self.tpk_expiries),
                 account_tpks: OverlaySet::new(&self.account_tpks),
                 tkd_slot_expiries: OverlaySet::new(&self.tkd_slot_expiries),

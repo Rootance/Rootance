@@ -1,0 +1,143 @@
+//! Commonware `Storage` (`Blob`) mirror and cryptographic parent-hash verifier for immutable
+//! height-8 (`8,192 B`) transparency tiles (`F-05`).
+//!
+//! Bridges `L1HeaderTiledLog` sealed tiles into Commonware's runtime `Storage` abstraction so
+//! deterministic `commonware_runtime::storage::faulty` torn-write / bit-rot fault injection tests
+//! cover sealed `8,192 B` `.tile` blobs with cryptographic `fold_power_of_two_hashes` verification.
+
+use super::*;
+use commonware_runtime::Blob as _;
+use rta_core::mtc_plants::{mtc_node_hash, tiled_log::MTC_FULL_TILE_BYTES};
+
+fn fold_256_hashes(raw_tile: &[u8; MTC_FULL_TILE_BYTES]) -> [u8; 32] {
+    let mut layer = [[0u8; 32]; 256];
+    for (i, chunk) in raw_tile.chunks_exact(32).enumerate() {
+        layer[i].copy_from_slice(chunk);
+    }
+    let mut width = 256usize;
+    while width > 1 {
+        let half = width / 2;
+        for i in 0..half {
+            layer[i] = mtc_node_hash(&layer[2 * i], &layer[2 * i + 1]);
+        }
+        width = half;
+    }
+    layer[0]
+}
+
+fn header_tile_blob_name(level: u8, tile_index: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(level);
+    out.extend_from_slice(&tile_index.to_be_bytes());
+    out
+}
+
+impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
+    fn header_tile_blob_partition(&self) -> String {
+        format!("{}-l1-header-tiles", self.partition_prefix)
+    }
+
+    /// Mirrors newly sealed `8,192 B` `L1HeaderTiledLog` full tiles into Commonware `Storage`
+    /// `Blob`s (`{prefix}-l1-header-tiles`), writing each immutable tile atomically and syncing
+    /// before returning (`F-05`).
+    pub async fn mirror_sealed_header_tiles_to_blobs(&self) -> Result<u64, String> {
+        let part = self.header_tile_blob_partition();
+        let mut written = 0u64;
+        for lvl in 0..=5u8 {
+            let sealed = (self.header_log.tree_size() >> (usize::from(lvl) * 8)) / 256;
+            for idx in 0..sealed {
+                let name = header_tile_blob_name(lvl, idx);
+                let (blob, len) = self
+                    .storage_ctx
+                    .open(&part, &name)
+                    .await
+                    .map_err(|e| format!("open header tile blob L{lvl}/{idx}: {e}"))?;
+                if len == MTC_FULL_TILE_BYTES as u64 {
+                    continue;
+                }
+                let tile_bytes = self.header_log.read_hash_tile(lvl, idx, None)?;
+                if tile_bytes.len() != MTC_FULL_TILE_BYTES {
+                    return Err("unexpected partial tile length for sealed header tile".into());
+                }
+                if len > MTC_FULL_TILE_BYTES as u64 {
+                    blob.resize(MTC_FULL_TILE_BYTES as u64)
+                        .await
+                        .map_err(|e| format!("resize torn header tile blob L{lvl}/{idx}: {e}"))?;
+                }
+                blob.write_at(0, tile_bytes, commonware_runtime::WriteOptions::default())
+                    .await
+                    .map_err(|e| format!("write header tile blob L{lvl}/{idx}: {e}"))?;
+                blob.sync()
+                    .await
+                    .map_err(|e| format!("sync header tile blob L{lvl}/{idx}: {e}"))?;
+                written += 1;
+            }
+        }
+        Ok(written)
+    }
+
+    /// Reads a sealed `8,192 B` `L1HeaderTiledLog` tile from Commonware `Storage` `Blob`s and
+    /// cryptographically verifies that its 256 hashes fold to `header_log.expected_sealed_tile_parent_hash`
+    /// (`F-05`), rejecting torn writes, truncations, or silent bit-flips under `storage::faulty`.
+    pub async fn read_verified_header_tile_blob(
+        &self,
+        level: u8,
+        tile_index: u64,
+    ) -> Result<[u8; MTC_FULL_TILE_BYTES], String> {
+        let expected_parent = self
+            .header_log
+            .expected_sealed_tile_parent_hash(level, tile_index)?;
+        let part = self.header_tile_blob_partition();
+        let name = header_tile_blob_name(level, tile_index);
+        let (blob, len) = self
+            .storage_ctx
+            .open(&part, &name)
+            .await
+            .map_err(|e| format!("open header tile blob L{level}/{tile_index}: {e}"))?;
+        if len != MTC_FULL_TILE_BYTES as u64 {
+            return Err(format!(
+                "CORRUPT_HEADER_TILE_BLOB_LENGTH: L{level}/{tile_index} len={len} != {MTC_FULL_TILE_BYTES}"
+            ));
+        }
+        let buf = blob
+            .read_at(0, MTC_FULL_TILE_BYTES, ReadOptions::default())
+            .await
+            .map_err(|e| format!("read header tile blob L{level}/{tile_index}: {e}"))?;
+        let arr: [u8; MTC_FULL_TILE_BYTES] = buf
+            .coalesce()
+            .as_ref()
+            .try_into()
+            .map_err(|_| "CORRUPT_HEADER_TILE_BLOB_SLICE".to_string())?;
+        let actual_parent = fold_256_hashes(&arr);
+        if actual_parent != expected_parent {
+            return Err(format!(
+                "CORRUPT_HEADER_TILE_BLOB_PARENT_HASH_MISMATCH: L{level}/{tile_index}"
+            ));
+        }
+        Ok(arr)
+    }
+
+    /// Verifies all present Commonware `Storage` header tile blobs against `self.header_log`.
+    pub async fn verify_mirrored_header_tile_blobs(&self) -> Result<u64, String> {
+        let part = self.header_tile_blob_partition();
+        let mut verified = 0u64;
+        for lvl in 0..=5u8 {
+            let sealed = (self.header_log.tree_size() >> (usize::from(lvl) * 8)) / 256;
+            for idx in 0..sealed {
+                let name = header_tile_blob_name(lvl, idx);
+                let (blob, len) = self
+                    .storage_ctx
+                    .open(&part, &name)
+                    .await
+                    .map_err(|e| format!("open header tile blob L{lvl}/{idx}: {e}"))?;
+                drop(blob);
+                if len == 0 {
+                    continue;
+                }
+                let _ = self.read_verified_header_tile_blob(lvl, idx).await?;
+                verified += 1;
+            }
+        }
+        Ok(verified)
+    }
+}

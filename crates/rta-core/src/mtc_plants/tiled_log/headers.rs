@@ -98,11 +98,13 @@ impl L1HeaderTiledLog {
         for tile in &self.tail_hash_tiles[1..] {
             tails.extend_from_slice(tile.as_flattened());
         }
-        let bytes = cbor2::to_canonical_vec(&SealedHeaderFrontier {
-            size,
-            peaks: self.frontier.active_peaks(),
-        })
-        .map_err(|e| e.to_string())?;
+        let bytes = encode_checksummed_ctrl_cbor(
+            &SealedHeaderFrontier {
+                size,
+                peaks: self.frontier.active_peaks(),
+            },
+            "ENCODE_L1_FRONTIER_CBOR_FAILED",
+        )?;
         // Fsync disposable temp files before atomic rename so reopened hints are never torn (`R1`).
         for (name, data) in [("frontier.tails", tails), ("frontier.cbor", bytes)] {
             let tmp = dir.join(format!("{name}.tmp"));
@@ -124,10 +126,11 @@ impl L1HeaderTiledLog {
     pub fn load_sealed_frontier(&mut self, limit: u64) -> Option<u64> {
         let dir = self.tile_dir.as_ref()?;
         let path = dir.join("frontier.cbor");
-        if path.metadata().ok()?.len() > 2560 {
+        if path.metadata().ok()?.len() > 2600 {
             return None;
         }
-        let SealedHeaderFrontier { size, peaks } = cbor2::from_slice(&fs::read(path).ok()?).ok()?;
+        let SealedHeaderFrontier { size, peaks } =
+            decode_checksummed_ctrl_cbor(&fs::read(path).ok()?, "DECODE_L1_FRONTIER").ok()?;
         if size == 0 || size > limit || !size.is_multiple_of(MTC_TILE_WIDTH as u64) {
             return None;
         }
@@ -228,6 +231,38 @@ impl L1HeaderTiledLog {
         Ok(prev_size)
     }
 
+    pub fn clear_disk_cache(&self) {
+        self.disk_cache.clear();
+    }
+
+    pub fn expected_sealed_tile_parent_hash(
+        &self,
+        tile_level: u8,
+        tile_index: u64,
+    ) -> Result<[u8; 32], String> {
+        let lvl = tile_level as usize;
+        let parent_lvl = lvl + 1;
+        if parent_lvl >= 7 {
+            return Err("L1_HDR_SEALED_TILE_LEVEL_OUT_OF_RANGE".into());
+        }
+        let sealed_at_lvl = (self.tree_size() >> (lvl * MTC_TILE_HEIGHT)) / (MTC_TILE_WIDTH as u64);
+        if tile_index >= sealed_at_lvl {
+            return Err("L1_HDR_SEALED_TILE_OUT_OF_BOUNDS".into());
+        }
+        let parent_tile = tile_index / (MTC_TILE_WIDTH as u64);
+        let parent_offset = (tile_index % (MTC_TILE_WIDTH as u64)) as usize;
+        let sealed_at_parent = sealed_at_lvl / (MTC_TILE_WIDTH as u64);
+        if parent_tile < sealed_at_parent {
+            let pt = self.load_sealed_hash_tile(parent_lvl as u8, parent_tile)?;
+            Ok(pt[parent_offset])
+        } else {
+            self.tail_hash_tiles[parent_lvl]
+                .get(parent_offset)
+                .copied()
+                .ok_or_else(|| "L1_HDR_PARENT_TAIL_OUT_OF_BOUNDS".into())
+        }
+    }
+
     fn load_sealed_hash_tile(
         &self,
         tile_level: u8,
@@ -245,6 +280,7 @@ impl L1HeaderTiledLog {
         if let Some(hit) = self.disk_cache.get_hash_tile(tile_level, tile_index) {
             return Ok(hit);
         }
+        let expected_parent = self.expected_sealed_tile_parent_hash(tile_level, tile_index)?;
         let dir = self.tile_dir.as_ref().unwrap();
         let rel = format_c2sp_hash_tile_path(tile_level, tile_index, None);
         let raw = fs::read(dir.join(rel)).map_err(|e| format!("READ_L1_HDR_SEALED_TILE: {e}"))?;
@@ -254,6 +290,12 @@ impl L1HeaderTiledLog {
         let mut arr = [[0u8; 32]; MTC_TILE_WIDTH];
         for (i, chunk) in raw.chunks_exact(32).enumerate() {
             arr[i].copy_from_slice(chunk);
+        }
+        let folded = fold_power_of_two_hashes(&arr);
+        if !ct_eq_bytes(&folded, &expected_parent) {
+            return Err(format!(
+                "CORRUPT_L1_HDR_SEALED_TILE_HASH_MISMATCH: level={tile_level} index={tile_index}"
+            ));
         }
         let arc = Arc::new(arr);
         self.disk_cache

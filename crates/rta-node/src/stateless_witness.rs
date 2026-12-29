@@ -17,7 +17,7 @@ use commonware_storage::{
     qmdb::keyless::variable::{CompactConfig, CompactDb},
     Context as StorageContext,
 };
-use commonware_utils::{NZU16, NZU64, NZUsize};
+use commonware_utils::{NZU64, NZUsize};
 use rta_core::{
     account_id::AccountId,
     block::{FinalizedPublicBlock, StoredCanonicalBlock},
@@ -103,6 +103,12 @@ pub struct StatelessBlockWitness {
     pub app_proofs: Vec<(ByteArray<32>, VerifiableStateProof)>,
     #[cbor(key = 9)]
     pub stake_proofs: Vec<(StatelessStakeKeyWire, VerifiableStateProof)>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beacon_proofs: Vec<(ByteArray<32>, VerifiableStateProof)>,
+    #[cbor(key = 11)]
+    #[serde(default)]
+    pub total_paged_beacon_entries: u64,
 }
 
 /// Compact transition commitment appended into [`StatelessWitnessValidator`]'s peak-only
@@ -125,6 +131,9 @@ pub struct StatelessTransitionRecord {
     pub total_app_rows: u64,
     #[cbor(key = 8)]
     pub total_stake_rows: u64,
+    #[cbor(key = 9)]
+    #[serde(default)]
+    pub total_paged_beacon_entries: u64,
 }
 
 fn hash_state_delta_kv_writes(delta: &StateDelta) -> Result<[u8; 32], String> {
@@ -189,6 +198,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             &orders,
         );
         parent_chain.collect_ambient_prefetch_accounts(&recorded.system_ops, &mut plan.account_ids);
+        parent_chain.collect_ambient_prefetch_beacon_keys(
+            &recorded.system_ops,
+            &recorded.txs,
+            &orders,
+            &mut plan.beacon_keys,
+        );
         for fee in &recorded.gateway_fees {
             plan.account_ids.insert(fee.payer_account);
             plan.account_ids.extend(fee.sponsor_account);
@@ -333,22 +348,59 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             stake_proofs.push((StatelessStakeKeyWire::from(*sk), p));
         }
 
-        let (total_paged_accounts, total_app_rows, total_stake_rows) =
-            if let Some(pc) = parent_chain.paged_cache_ref() {
-                (
-                    pc.total_paged_accounts as u64,
-                    pc.total_app_rows as u64,
-                    pc.total_stake_rows as u64,
+        let mut beacon_proofs = Vec::new();
+        for &bk in &plan.beacon_keys {
+            if parent_chain.beacon_entries.get(&bk).is_some_and(|e| {
+                rta_core::chain_kernel::paged_cache::is_resident_core_beacon_entry(
+                    e,
+                    parent_chain.latest_strong_beacon_round,
                 )
-            } else {
-                let paged_accts = parent_chain
-                    .accounts
-                    .values()
-                    .filter(|a| !parent_chain.keep_account_resident(a))
-                    .count() as u64;
-                let (unpaged_apps, unpaged_stakes) = parent_chain.resident_unpaged_row_counts();
-                (paged_accts, unpaged_apps as u64, unpaged_stakes as u64)
-            };
+            }) {
+                continue;
+            }
+            let (r, p) = self.prove_state_key(&bk).await?;
+            if r != parent_root {
+                return Err("concurrent StateDb mutation during beacon witness build".into());
+            }
+            beacon_proofs.push((ByteArray::new(bk), p));
+        }
+
+        let (
+            total_paged_accounts,
+            total_app_rows,
+            total_stake_rows,
+            total_paged_beacon_entries,
+        ) = if let Some(pc) = parent_chain.paged_cache_ref() {
+            (
+                pc.total_paged_accounts as u64,
+                pc.total_app_rows as u64,
+                pc.total_stake_rows as u64,
+                pc.total_paged_beacon_entries as u64,
+            )
+        } else {
+            let paged_accts = parent_chain
+                .accounts
+                .values()
+                .filter(|a| !parent_chain.keep_account_resident(a))
+                .count() as u64;
+            let paged_beacons = parent_chain
+                .beacon_entries
+                .values()
+                .filter(|e| {
+                    !rta_core::chain_kernel::paged_cache::is_resident_core_beacon_entry(
+                        e,
+                        parent_chain.latest_strong_beacon_round,
+                    )
+                })
+                .count() as u64;
+            let (unpaged_apps, unpaged_stakes) = parent_chain.resident_unpaged_row_counts();
+            (
+                paged_accts,
+                unpaged_apps as u64,
+                unpaged_stakes as u64,
+                paged_beacons,
+            )
+        };
 
         let app_proofs = app_proof_map
             .into_iter()
@@ -365,6 +417,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             account_proofs,
             app_proofs,
             stake_proofs,
+            beacon_proofs,
+            total_paged_beacon_entries,
         })
     }
 }
@@ -415,7 +469,10 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                 replay_buffer: NZUsize!(64 * 1024),
                 compression: None,
                 codec_config: ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ()),
-                page_cache: CacheRef::new(NZU16!(4_096), NZUsize!(64)),
+                page_cache: CacheRef::new(
+                    commonware_runtime::buffer::paged::page_size(4_096),
+                    NZUsize!(64),
+                ),
             },
         };
         let compact_db = CompactDb::<mmb::Family, E, Vec<u8>, Sha256, S>::init(
@@ -442,6 +499,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                 if last_rec.total_paged_accounts != pc.total_paged_accounts as u64
                     || last_rec.total_app_rows != pc.total_app_rows as u64
                     || last_rec.total_stake_rows != pc.total_stake_rows as u64
+                    || last_rec.total_paged_beacon_entries != pc.total_paged_beacon_entries as u64
                 {
                     return Err("STATELESS_REOPEN_CARDINALITY_MISMATCH".into());
                 }
@@ -532,6 +590,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
             if witness.total_paged_accounts != pc.total_paged_accounts as u64
                 || witness.total_app_rows != pc.total_app_rows as u64
                 || witness.total_stake_rows != pc.total_stake_rows as u64
+                || witness.total_paged_beacon_entries != pc.total_paged_beacon_entries as u64
             {
                 return Err("STATELESS_WITNESS_PARTITION_CARDINALITY_MISMATCH".into());
             }
@@ -587,6 +646,24 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
             }
         }
 
+        let mut verified_beacons = BTreeMap::new();
+        for (kb, proof) in &witness.beacon_proofs {
+            if self.chain.beacon_entries.contains_key(kb.as_ref()) {
+                return Err("STATELESS_WITNESS_DUPLICATE_RESIDENT_BEACON".into());
+            }
+            let opt_raw = proof.verify(kb, &parent_root_digest)?;
+            let decoded = match opt_raw {
+                Some(raw) => match decode_state_db_entry(kb, raw)? {
+                    DecodedStateEntry::BeaconEntry(e) => Some(e),
+                    _ => return Err("STATELESS_WITNESS_NON_BEACON_ENTRY".into()),
+                },
+                None => None,
+            };
+            if verified_beacons.insert(**kb, decoded).is_some() {
+                return Err("STATELESS_WITNESS_DUPLICATE_BEACON_PROOF".into());
+            }
+        }
+
         // 3. Independently recompute the 2-round prefetch keyset and ensure the witness covers
         //    100% of required keys (so a malicious prover can never omit an existing key!).
         let recorded = canonical.to_witness_free_ledger_block()?;
@@ -602,6 +679,12 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         );
         self.chain
             .collect_ambient_prefetch_accounts(&recorded.system_ops, &mut required.account_ids);
+        self.chain.collect_ambient_prefetch_beacon_keys(
+            &recorded.system_ops,
+            &recorded.txs,
+            &orders,
+            &mut required.beacon_keys,
+        );
         for fee in &recorded.gateway_fees {
             required.account_ids.insert(fee.payer_account);
             required.account_ids.extend(fee.sponsor_account);
@@ -656,6 +739,11 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                 return Err("STATELESS_WITNESS_INCOMPLETE_STAKE_SET".into());
             }
         }
+        for bk in &required.beacon_keys {
+            if !self.chain.beacon_entries.contains_key(bk) && !verified_beacons.contains_key(bk) {
+                return Err("STATELESS_WITNESS_INCOMPLETE_BEACON_SET".into());
+            }
+        }
 
         // 4. Execute witness-free canonical replay strictly over the verified `BlockPrefetchContext`!
         let prefetch = BlockPrefetchContext {
@@ -677,6 +765,12 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
                 true,
                 false,
             ),
+            beacon: PrefetchedBacking::new_explicit_paged_audit(
+                verified_beacons,
+                witness.total_paged_beacon_entries as usize,
+                true,
+                false,
+            ),
             expired_checkpoints: required.expired_checkpoints,
         };
 
@@ -687,16 +781,18 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         )?;
 
         // Keep stateless validator hot row cache strictly at 0 bytes across blocks (`0 GB` index)!
-        let (post_accts, post_apps, post_stakes) = if let Some(pc) = self.chain.paged_cache_mut() {
-            pc.clear_hot_rows();
-            (
-                pc.total_paged_accounts as u64,
-                pc.total_app_rows as u64,
-                pc.total_stake_rows as u64,
-            )
-        } else {
-            (0, 0, 0)
-        };
+        let (post_accts, post_apps, post_stakes, post_beacons) =
+            if let Some(pc) = self.chain.paged_cache_mut() {
+                pc.clear_hot_rows();
+                (
+                    pc.total_paged_accounts as u64,
+                    pc.total_app_rows as u64,
+                    pc.total_stake_rows as u64,
+                    pc.total_paged_beacon_entries as u64,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
 
         let rec = StatelessTransitionRecord {
             height: blk.height,
@@ -707,6 +803,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
             total_paged_accounts: post_accts,
             total_app_rows: post_apps,
             total_stake_rows: post_stakes,
+            total_paged_beacon_entries: post_beacons,
         };
         let rec_bytes = cbor2::to_canonical_vec(&rec)
             .map_err(|e| format!("encode StatelessTransitionRecord: {e}"))?;

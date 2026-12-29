@@ -1,0 +1,661 @@
+use super::*;
+use commonware_runtime::{Blob as _, Storage as _};
+use rta_core::{
+    chain_kernel::{sign_passkey_tx_for_chain, ChainAuthSnapshot},
+    state_delta::{
+        acct_state_key, tsa_digest_state_key, BeaconNamespaceEntry, StateDelta,
+        TimestampAnchorRecord, RTA_STATE_MAX_VALUE_BYTES,
+    },
+};
+
+#[test]
+fn phase1_f02_f03_size_guards_and_cold_auth_cache_cross_block_retention() {
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let mut chain = make_small_chain(901);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk_a, sk_a) = ml_dsa_65::KG::keygen_from_seed(&[0x41; 32]);
+        let (pk_b, _sk_b) = ml_dsa_65::KG::keygen_from_seed(&[0x42; 32]);
+        let pk_a_bytes = pk_a.into_bytes().to_vec();
+        let pk_b_bytes = pk_b.into_bytes().to_vec();
+        let cred_a = PasskeyCredential {
+            cred_id: "cold-a".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk_a_bytes.clone().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let cred_b = PasskeyCredential {
+            cred_id: "cold-b".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk_b_bytes.into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let acct_a = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred_a.public_key_bytes,
+            0,
+        );
+        let acct_b = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred_b.public_key_bytes,
+            0,
+        );
+        chain.genesis_unix_ms = 1_750_000_000_000;
+        chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: acct_a,
+                credential: cred_a,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 500_000 * MICRO_RTA,
+            })
+            .unwrap();
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: acct_b,
+                credential: cred_b,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 500_000 * MICRO_RTA,
+            })
+            .unwrap();
+        chain.clear_genesis_system_ops();
+
+        let mut store = StorageEngine::open_simulation(context.child("f02_store"), "val-f02")
+            .await
+            .unwrap();
+        store
+            .seed_genesis_if_empty(&chain, [0x12; 32])
+            .await
+            .unwrap();
+
+        // F-02 write guard #1: pending_blocks must reject > MAX_STORED_BLOCK_RECORD_BYTES before appending!
+        let oversized_block = vec![0xABu8; MAX_STORED_BLOCK_RECORD_BYTES + 1];
+        let pend_err = store
+            .append_pending_block(1, [0x33; 32], oversized_block)
+            .await
+            .unwrap_err();
+        assert!(
+            pend_err.contains("MAX_STORED_BLOCK_RECORD_BYTES"),
+            "unexpected pending block error: {pend_err}"
+        );
+        assert!(
+            !store.is_poisoned(),
+            "rejected oversized write must not poison StorageEngine"
+        );
+
+        // F-02 write guard #2: StateDelta::to_kv_writes() must reject > RTA_STATE_MAX_VALUE_BYTES!
+        let mut bad_acct = chain.accounts[&acct_a].clone();
+        let huge_id = String::from_utf8(vec![b'x'; RTA_STATE_MAX_VALUE_BYTES + 64]).unwrap();
+        bad_acct.credentials.insert(
+            huge_id.clone(),
+            PasskeyCredential {
+                cred_id: huge_id,
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: pk_a_bytes.into(),
+                webauthn_rp_id_sha256: None,
+            },
+        );
+        let mut bad_delta = StateDelta {
+            stake_rows: BTreeMap::new(),
+            app_rows: BTreeMap::new(),
+            governed_dacme: None,
+            global_economics: chain.export_global_economics_state(),
+            accounts: BTreeMap::new(),
+            newly_created_accounts: BTreeSet::new(),
+            reserve_rate_votes: BTreeMap::new(),
+            cert_states: BTreeMap::new(),
+            identities: BTreeMap::new(),
+            dacme_attestations: BTreeMap::new(),
+            l2_signers: BTreeMap::new(),
+            committee_epochs: BTreeMap::new(),
+            threshold_history: BTreeMap::new(),
+            new_fraud_slashes: BTreeSet::new(),
+            pending_syscalls: BTreeMap::new(),
+            completed_receipts: BTreeMap::new(),
+            pending_system_ops: BTreeMap::new(),
+            beacon_buffer: BTreeMap::new(),
+            beacon_entries: BTreeMap::new(),
+            tkd_masters: BTreeMap::new(),
+            tkd_directory: None,
+            appended_ct_records: Vec::new(),
+            appended_mtc_entries: Vec::new(),
+            mtc_lifecycle_ops: Vec::new(),
+            pre_commit_hints: None,
+        };
+        bad_delta.accounts.insert(acct_a, Some(bad_acct));
+        let kv_err = bad_delta.to_kv_writes().unwrap_err();
+        assert!(
+            kv_err.contains("RTA_STATE_MAX_VALUE_BYTES"),
+            "unexpected kv size error: {kv_err}"
+        );
+
+        // F-03: Enable paged mode so non-staker accounts acct_a & acct_b are paged out of RAM,
+        // seed acct_b into ChainAuthSnapshot's ColdAuthCache, advance a block that mutates ONLY
+        // acct_a, and verify acct_b stays warm in ColdAuthCache across `updated_with_delta`!
+        let saved_b = chain.accounts[&acct_b].clone();
+        chain.enable_paged_row_cache(64 * 1024, true, true);
+        chain.paged_cache_mut().unwrap().clear_hot_rows();
+        assert_eq!(chain.resident_non_staker_account_count(), 0);
+        let snap0 = ChainAuthSnapshot::from_chain(&chain);
+        assert!(snap0.get_account_arc(&acct_b).is_none());
+        snap0.seed_cold_accounts(&[(acct_b, Some(saved_b.clone()))]);
+        assert_eq!(
+            snap0.get_account_arc(&acct_b).as_deref(),
+            Some(&saved_b),
+            "seeded cold account must resolve in O(1)"
+        );
+
+        let ts1 = chain.last_block_timestamp_ms + 2_000;
+        let tx1 = sign_passkey_tx_for_chain(
+            &chain.chain_id,
+            acct_a,
+            "cold-a",
+            1,
+            SystemPrimitivePayload::BurnRtaForGas {
+                recipient: acct_a,
+                gas_amount: 20,
+                max_burn_urta: 50_000 * MICRO_RTA,
+            },
+            Some(&sk_a),
+            None,
+        );
+        let mut unpaged_ref = make_small_chain(901);
+        let _ = store.restore_chain_state(&mut unpaged_ref).await.unwrap();
+        let pf = unpaged_ref.build_in_memory_strict_prefetch_view(
+            proposer,
+            ts1,
+            std::slice::from_ref(&tx1),
+            &[],
+            true,
+        );
+        let out = chain
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                1,
+                ts1,
+                1,
+                [0x11; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![tx1],
+                None,
+                Some(&pf),
+                false,
+            )
+            .unwrap();
+        assert!(
+            out.prepared.state_delta().pre_commit_hints.is_some(),
+            "F-09 pre_commit_hints must be populated on prefetched execution"
+        );
+        let (_, comm1) = store
+            .prepare_speculative_block([0x12; 32], 1, out.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = chain
+            .finalize_prepared_simplex_block(out.prepared, Some(comm1))
+            .unwrap();
+        chain
+            .commit_finalized_state_delta(&delta1, blk1.header_hash(), blk1.to_summary("b1"))
+            .unwrap();
+        let snap1 = snap0.updated_with_delta(&delta1);
+        assert_eq!(
+            snap1.get_account_arc(&acct_b).as_deref(),
+            Some(&saved_b),
+            "F-03: untouched cold account acct_b MUST remain cached across updated_with_delta!"
+        );
+        assert_eq!(
+            snap1.get_account_arc(&acct_a).unwrap().tx_nonce,
+            1,
+            "mutated cold account acct_a must reflect updated nonce in ColdAuthCache"
+        );
+    });
+}
+
+#[test]
+fn phase1_f01_f05_f06_cold_beacon_paging_chunked_index_and_tile_tamper_detection() {
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rta_phase1_tile_audit_{}_{}",
+            std::process::id(),
+            0xF056u32
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let mut ref_chain = make_small_chain(902);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x51; 32]);
+        let cred = PasskeyCredential {
+            cred_id: "tsa-u".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk.into_bytes().to_vec().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let user = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred.public_key_bytes,
+            0,
+        );
+        ref_chain.genesis_unix_ms = 1_750_000_000_000;
+        ref_chain.last_block_timestamp_ms = ref_chain.genesis_unix_ms;
+        ref_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 500_000 * MICRO_RTA,
+            })
+            .unwrap();
+        ref_chain.clear_genesis_system_ops();
+
+        let mut store = StorageEngine::open_with_mtc_dir(
+            context.child("run1"),
+            "val-f0156",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tmp_dir.clone()),
+        )
+        .await
+        .unwrap();
+        let gen_digest = [0x77; 32];
+        store
+            .seed_genesis_if_empty(&ref_chain, gen_digest)
+            .await
+            .unwrap();
+
+        // Block 1: Mint Gas + anchor 3 TSA digests (`NS_BEACON` `TSA|` entries, `F-01`), then
+        // advance to height 256 so L1HeaderTiledLog seals a full 256-leaf (8,192 B) `.tile`
+        // AND mirrors it into Commonware Storage blobs!
+        let mut parent_digest = gen_digest;
+        let mut tsa_digests = Vec::new();
+        for i in 0..3u8 {
+            tsa_digests.push([0xA0 + i; 32]);
+        }
+        let mut b1_txs = vec![sign_passkey_tx_for_chain(
+            &ref_chain.chain_id,
+            user,
+            "tsa-u",
+            1,
+            SystemPrimitivePayload::BurnRtaForGas {
+                recipient: user,
+                gas_amount: 100,
+                max_burn_urta: 200_000 * MICRO_RTA,
+            },
+            Some(&sk),
+            None,
+        )];
+        for (idx, d) in tsa_digests.iter().enumerate() {
+            b1_txs.push(sign_passkey_tx_for_chain(
+                &ref_chain.chain_id,
+                user,
+                "tsa-u",
+                2 + idx as u64,
+                SystemPrimitivePayload::AnchorTimestampDigest {
+                    digest: ByteArray::new(*d),
+                },
+                Some(&sk),
+                None,
+            ));
+        }
+
+        for h in 1..=256u64 {
+            let txs = if h == 1 {
+                std::mem::take(&mut b1_txs)
+            } else {
+                Vec::new()
+            };
+            let ts = ref_chain.last_block_timestamp_ms + 2_000;
+            let prep = ref_chain
+                .prepare_simplex_block_speculative(proposer, h, ts, h, [h as u8; 32], vec![], txs, false)
+                .unwrap();
+            let (tok, comm) = store
+                .prepare_speculative_block(parent_digest, h, prep.state_delta())
+                .await
+                .unwrap();
+            let (blk, delta) = ref_chain
+                .finalize_prepared_simplex_block(prep, Some(comm))
+                .unwrap();
+            ref_chain
+                .commit_finalized_state_delta(
+                    &delta,
+                    blk.header_hash(),
+                    blk.to_summary(format!("h{h}")),
+                )
+                .unwrap();
+            let mut sd = [0u8; 32];
+            sd[..8].copy_from_slice(&h.to_be_bytes());
+            store
+                .register_speculative_block(tok, sd, blk.header_hash())
+                .unwrap();
+            store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk,
+                        simplex_digest: sd,
+                        simplex_block: b"blk",
+                        certificate: b"qc",
+                        certified_digest: sd,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            parent_digest = sd;
+        }
+
+        // F-06: Authenticated cold read batch + full 4-pillar integrity scrub must pass!
+        let auth_keys = vec![
+            acct_state_key(&user),
+            tsa_digest_state_key(&tsa_digests[0]),
+            [0xFE; 32],
+        ];
+        let auth_batch = store.get_authenticated_states_batch(&auth_keys).await.unwrap();
+        assert!(auth_batch[0].1.is_some());
+        assert!(auth_batch[1].1.is_some());
+        assert!(auth_batch[2].1.is_none());
+
+        let scrub = store.scrub_storage_integrity(8).await.unwrap();
+        assert_eq!(scrub.verified_header_tiles, 1);
+        assert_eq!(scrub.verified_blob_tiles, 1);
+        assert!(scrub.verified_state_proofs >= 1);
+
+        // F-05 test #1: Flip 1 bit in the mirrored Commonware Storage `Blob` for L1 header tile 0/0 -> MUST fail!
+        {
+            let part = "val-f0156-l1-header-tiles";
+            let mut name = vec![0u8];
+            name.extend_from_slice(&0u64.to_be_bytes());
+            let (blob, len) = context
+                .child("run1")
+                .child("engine_ext")
+                .open(part, &name)
+                .await
+                .unwrap();
+            assert_eq!(len, 8192);
+            let orig = blob
+                .read_at(0, 8192, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            let mut corrupted = orig.as_ref().to_vec();
+            corrupted[137] ^= 0x01;
+            blob.write_at(
+                0,
+                corrupted,
+                commonware_runtime::WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+            blob.sync().await.unwrap();
+            drop(blob);
+            let blob_err = store
+                .read_verified_header_tile_blob(0, 0)
+                .await
+                .unwrap_err();
+            assert!(
+                blob_err.contains("CORRUPT_HEADER_TILE_BLOB_PARENT_HASH_MISMATCH"),
+                "unexpected blob tamper error: {blob_err}"
+            );
+            // Restore clean bytes so subsequent reopen succeeds:
+            let (blob, _) = context
+                .child("run1")
+                .child("engine_ext")
+                .open(part, &name)
+                .await
+                .unwrap();
+            blob.write_at(
+                0,
+                orig.as_ref().to_vec(),
+                commonware_runtime::WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+            blob.sync().await.unwrap();
+        }
+
+        // F-05 test #2: Flip 1 bit in on-disk `l1_headers/tile/0/000` -> cold read MUST reject!
+        let tile_path = tmp_dir.join("l1_headers/tile/0/000");
+        let orig_tile = std::fs::read(&tile_path).unwrap();
+        assert_eq!(orig_tile.len(), 8192);
+        {
+            let mut bad_tile = orig_tile.clone();
+            bad_tile[4096] ^= 0x80;
+            std::fs::write(&tile_path, &bad_tile).unwrap();
+            let scrub_err = store.scrub_storage_integrity(2).await.unwrap_err();
+            assert!(
+                scrub_err.contains("CORRUPT_L1_HDR_SEALED_TILE_HASH_MISMATCH"),
+                "unexpected disk tile tamper error: {scrub_err}"
+            );
+            std::fs::write(&tile_path, &orig_tile).unwrap();
+        }
+
+        // F-05 test #3: Flip 1 bit in `l1_headers/frontier.cbor` -> `RTCM` SHA-256 checksum rejects!
+        let frontier_path = tmp_dir.join("l1_headers/frontier.cbor");
+        let orig_frontier = std::fs::read(&frontier_path).unwrap();
+        assert!(orig_frontier.starts_with(b"RTCM"));
+        {
+            let mut bad_frontier = orig_frontier.clone();
+            let last = bad_frontier.len() - 1;
+            bad_frontier[last] ^= 0x01;
+            std::fs::write(&frontier_path, &bad_frontier).unwrap();
+            let mut probe_log =
+                L1HeaderTiledLog::with_tile_dir(Some(tmp_dir.join("l1_headers"))).unwrap();
+            assert_eq!(
+                probe_log.load_sealed_frontier(256),
+                None,
+                "tampered RTCM frontier.cbor must be rejected"
+            );
+            std::fs::write(&frontier_path, &orig_frontier).unwrap();
+        }
+
+        drop(store);
+
+        // F-01: Cold restart #1 into paged mode builds `PersistedPagedCoreIndex` excluding all 3 `TSA|`
+        // entries from `paged_chain.beacon_entries`, and Cold restart #2 hits fast index path!
+        let mut s2 = StorageEngine::open_with_mtc_dir(
+            context.child("run2"),
+            "val-f0156",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tmp_dir.clone()),
+        )
+        .await
+        .unwrap();
+        let mut paged1 = make_small_chain(902);
+        let (_, fast1) = s2
+            .restore_chain_paged(&mut paged1, 32 * 1024, true, true)
+            .await
+            .unwrap();
+        assert!(!fast1);
+        for d in &tsa_digests {
+            assert!(
+                !paged1.beacon_entries.contains_key(&tsa_digest_state_key(d)),
+                "TSA| entries must be paged out of resident Chain.beacon_entries"
+            );
+        }
+        assert_eq!(
+            paged1.paged_cache_ref().unwrap().total_paged_beacon_entries,
+            3
+        );
+        drop(s2);
+
+        let mut s3 = StorageEngine::open_with_mtc_dir(
+            context.child("run3"),
+            "val-f0156",
+            Sequential,
+            StorageProfile::simulation_default(),
+            Some(tmp_dir.clone()),
+        )
+        .await
+        .unwrap();
+        let mut paged2 = make_small_chain(902);
+        let (_, fast2) = s3
+            .restore_chain_paged(&mut paged2, 32 * 1024, true, true)
+            .await
+            .unwrap();
+        assert!(fast2, "second paged restart must use fast PersistedPagedCoreIndex");
+        assert_eq!(
+            paged2.paged_cache_ref().unwrap().total_paged_beacon_entries,
+            3
+        );
+
+        // Execute Block 257 in paged mode attempting a duplicate TSA digest (must reject via
+        // `contains_audited_paged_key`!) and a fresh TSA digest #4 (must succeed and increment
+        // `total_paged_beacon_entries` 3 -> 4!).
+        let dup_tsa_tx = sign_passkey_tx_for_chain(
+            &paged2.chain_id,
+            user,
+            "tsa-u",
+            5,
+            SystemPrimitivePayload::AnchorTimestampDigest {
+                digest: ByteArray::new(tsa_digests[0]),
+            },
+            Some(&sk),
+            None,
+        );
+        let fresh_tsa_tx = sign_passkey_tx_for_chain(
+            &paged2.chain_id,
+            user,
+            "tsa-u",
+            5,
+            SystemPrimitivePayload::AnchorTimestampDigest {
+                digest: ByteArray::new([0xD4; 32]),
+            },
+            Some(&sk),
+            None,
+        );
+        let cand = vec![dup_tsa_tx, fresh_tsa_tx];
+        let ts257 = ref_chain.last_block_timestamp_ms + 2_000;
+        let pf257 =
+            ref_chain.build_in_memory_strict_prefetch_view(proposer, ts257, &cand, &[], true);
+        let out257 = paged2
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                proposer,
+                257,
+                ts257,
+                257,
+                [0x57; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                cand,
+                None,
+                Some(&pf257),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            out257.accepted_txs.len(),
+            1,
+            "duplicate paged TSA digest must be rejected"
+        );
+        assert_eq!(out257.rejected_txs.len(), 1);
+        assert_eq!(pf257.total_miss_count(), 0);
+        let (_, comm257) = s3
+            .prepare_speculative_block(parent_digest, 257, out257.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk257, delta257) = paged2
+            .finalize_prepared_simplex_block(out257.prepared, Some(comm257))
+            .unwrap();
+        paged2
+            .commit_finalized_state_delta(
+                &delta257,
+                blk257.header_hash(),
+                blk257.to_summary("h257"),
+            )
+            .unwrap();
+        assert_eq!(
+            paged2.paged_cache_ref().unwrap().total_paged_beacon_entries,
+            4
+        );
+        assert!(!paged2
+            .beacon_entries
+            .contains_key(&tsa_digest_state_key(&[0xD4; 32])));
+        let _ = BeaconNamespaceEntry::TimestampAnchor {
+            timestamp_anchor: TimestampAnchorRecord {
+                digest: ByteArray::new([0; 32]),
+                anchored_height: 1,
+                timestamp_unix_ms: 1,
+                submitter: user,
+                fast_beacon: ByteArray::new([0; 32]),
+                latest_strong_beacon: ByteArray::new([0; 32]),
+                source: None,
+            },
+        };
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    });
+}
+
+#[test]
+fn phase1_f01_chunked_paged_index_snapshot_roundtrips_over_20k_core_keys() {
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let chain = make_small_chain(903);
+        let mut store = StorageEngine::open_simulation(context.child("chunk_w"), "val-chunk")
+            .await
+            .unwrap();
+        store
+            .seed_genesis_if_empty(&chain, [0x99; 32])
+            .await
+            .unwrap();
+        let mut restored = make_small_chain(903);
+        let _ = store
+            .restore_chain_paged(&mut restored, 32 * 1024, true, true)
+            .await
+            .unwrap();
+        // Force a 20,000-key PersistedPagedCoreIndex (> PAGED_INDEX_SNAPSHOT_CHUNK_KEYS = 16,384)
+        // through `append_and_compact_paged_index_snapshot`, then verify `SnapshotBegin` + 2x
+        // `SnapshotCoreChunk` + `SnapshotCommit` replay bit-for-bit!
+        let mut big_idx = store.paged_core_index.clone().unwrap();
+        let real_core_keys = big_idx.core_keys.clone();
+        while big_idx.core_keys.len() < PAGED_INDEX_SNAPSHOT_CHUNK_KEYS + 4_000 {
+            let n = big_idx.core_keys.len() as u64;
+            let mut synth = [0xEEu8; 32];
+            synth[..8].copy_from_slice(&n.to_be_bytes());
+            big_idx.core_keys.insert(ByteArray::new(synth));
+        }
+        let snap_pos = store
+            .append_and_compact_paged_index_snapshot(&big_idx, true)
+            .await
+            .unwrap();
+        let bounds = store.paged_index_journal.as_ref().unwrap().bounds();
+        assert_eq!(bounds.start, snap_pos);
+        assert_eq!(
+            bounds.end - bounds.start,
+            4,
+            "expected SnapshotBegin + 2x SnapshotCoreChunk + SnapshotCommit = 4 frames"
+        );
+        // Restore real core keys snapshot at tail so reopen also verifies DB key loads:
+        big_idx.core_keys = real_core_keys;
+        let final_pos = store
+            .append_and_compact_paged_index_snapshot(&big_idx, true)
+            .await
+            .unwrap();
+        store
+            .head_meta
+            .as_mut()
+            .unwrap()
+            .put(meta_paged_index_key(), final_pos.to_be_bytes().to_vec());
+        store.head_dirty = true;
+        store.flush_head().await.unwrap();
+        drop(store);
+
+        let mut reopened = StorageEngine::open_simulation(context.child("chunk_r"), "val-chunk")
+            .await
+            .unwrap();
+        let mut restored2 = make_small_chain(903);
+        let (_, used_fast) = reopened
+            .restore_chain_paged(&mut restored2, 32 * 1024, true, true)
+            .await
+            .unwrap();
+        assert!(used_fast);
+    });
+}

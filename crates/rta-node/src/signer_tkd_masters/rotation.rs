@@ -91,14 +91,8 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         );
         self.sync_scoped().await?;
         if !rt_keys.is_empty() {
-            let rt = self
-                .scoped_runtime_meta
-                .as_mut()
-                .ok_or("missing TKD scoped runtime partition")?;
-            for k in &rt_keys {
-                rt.remove(k);
-            }
-            self.sync_scoped_runtime().await?;
+            self.apply_scoped_runtime_mutations(&[], &rt_keys, false)
+                .await?;
         }
 
         self.scoped_cache
@@ -412,13 +406,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             })?;
         }
         if !old_observations.is_empty() {
-            let runtime = self.scoped_runtime_meta.as_mut().ok_or("missing scoped runtime partition")?;
-            for key in old_observations {
-                runtime.remove(&key);
-            }
-            self.sync_scoped_runtime().await.map_err(|e| {
-                format!("ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED: scoped_runtime_meta sync: {e}")
-            })?;
+            self.apply_scoped_runtime_mutations(&[], &old_observations, false)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "ROTATION_COMMITTED_VAULT_REOPEN_REQUIRED: scoped_runtime_wal sync: {e}"
+                    )
+                })?;
         }
         self.prune_closed_deliveries(|f| f.epoch < new_epoch)?;
         self.unlink_slot_chunks(old_chunks.into_iter().collect()).await;

@@ -61,6 +61,56 @@ pub(crate) const MIRROR_MAX_CLOCK_SKEW_SECS: u64 = 300;
 const MAX_LRU_HASH_TILES: usize = 128; // 128 * 8 KiB = 1 MiB
 const MAX_LRU_ENTRY_TILES: usize = 16; // ~1 MiB
 const WAL_FRAME_MAGIC: [u8; 4] = *b"MTC2";
+const CTRL_CBOR_FRAME_MAGIC: [u8; 4] = *b"RTCM";
+const MAX_CTRL_CBOR_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) fn encode_checksummed_ctrl_cbor<T: serde::Serialize>(
+    value: &T,
+    err_ctx: &str,
+) -> Result<Vec<u8>, String> {
+    let payload = cbor2::to_canonical_vec(value).map_err(|e| format!("{err_ctx}: {e}"))?;
+    if payload.len() > MAX_CTRL_CBOR_BYTES {
+        return Err(format!(
+            "{err_ctx}: payload size {} exceeds MAX_CTRL_CBOR_BYTES",
+            payload.len()
+        ));
+    }
+    let len_u32 = u32::try_from(payload.len()).map_err(|_| format!("{err_ctx}: length overflow"))?;
+    let digest: [u8; 32] = Sha256::digest(&payload).into();
+    let mut out = Vec::with_capacity(40 + payload.len());
+    out.extend_from_slice(&CTRL_CBOR_FRAME_MAGIC);
+    out.extend_from_slice(&len_u32.to_be_bytes());
+    out.extend_from_slice(&digest);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+pub(super) fn decode_checksummed_ctrl_cbor<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    err_ctx: &str,
+) -> Result<T, String> {
+    if raw.starts_with(&CTRL_CBOR_FRAME_MAGIC) {
+        if raw.len() < 40 {
+            return Err(format!("{err_ctx}: truncated RTCM checksum header"));
+        }
+        let expected_len = u32::from_be_bytes(raw[4..8].try_into().unwrap()) as usize;
+        if expected_len > MAX_CTRL_CBOR_BYTES || 40 + expected_len != raw.len() {
+            return Err(format!("{err_ctx}: RTCM payload length mismatch"));
+        }
+        let expected_digest = &raw[8..40];
+        let payload = &raw[40..];
+        let actual_digest: [u8; 32] = Sha256::digest(payload).into();
+        if !ct_eq_bytes(&actual_digest, expected_digest) {
+            return Err(format!("{err_ctx}: RTCM SHA-256 checksum mismatch"));
+        }
+        return cbor2::from_slice(payload).map_err(|e| format!("{err_ctx}: {e}"));
+    }
+    // Legacy unframed CBOR map compatibility (`0xA0..=0xBF` definite-length CBOR map header).
+    if raw.first().is_some_and(|b| (0xA0..=0xBF).contains(b)) {
+        return cbor2::from_slice(raw).map_err(|e| format!("{err_ctx}: {e}"));
+    }
+    Err(format!("{err_ctx}: unrecognized or corrupted control-file magic"))
+}
 
 #[derive(Clone, Debug, Cbor)]
 struct PersistedGenerationMeta {
@@ -490,6 +540,34 @@ fn extract_nth_entry_from_bundle(raw: &[u8], target_idx: usize) -> Result<&[u8],
         idx += 1;
     }
     Err("ENTRY_INDEX_NOT_IN_BUNDLE".into())
+}
+
+/// Cryptographically authenticates a cold-read sealed 256-entry C2SP bundle against its
+/// verified level-0 hash tile before caching or serving with `Cache-Control: immutable` (`F-05`).
+pub(super) fn verify_sealed_entry_bundle_against_leaves(
+    raw: &[u8],
+    expected_leaves: &[[u8; 32]; MTC_TILE_WIDTH],
+) -> Result<(), String> {
+    let mut pos = 0usize;
+    for expected_leaf in expected_leaves.iter() {
+        if pos + 2 > raw.len() {
+            return Err("CORRUPT_SEALED_ENTRY_BUNDLE_TRUNCATED_LEN".into());
+        }
+        let len = u16::from_be_bytes([raw[pos], raw[pos + 1]]) as usize;
+        pos += 2;
+        if len == 0 || len > MTC_MAX_LOG_ENTRY_BYTES || pos + len > raw.len() {
+            return Err("CORRUPT_SEALED_ENTRY_BUNDLE_RECORD_BOUNDS".into());
+        }
+        let actual_leaf = mtc_leaf_hash(&raw[pos..pos + len]);
+        if !ct_eq_bytes(&actual_leaf, expected_leaf) {
+            return Err("CORRUPT_SEALED_ENTRY_BUNDLE_LEAF_HASH_MISMATCH".into());
+        }
+        pos += len;
+    }
+    if pos != raw.len() {
+        return Err("CORRUPT_SEALED_ENTRY_BUNDLE_TRAILING_BYTES".into());
+    }
+    Ok(())
 }
 
 /// Split a bundle once, audit the unseen suffix and fold in log order.

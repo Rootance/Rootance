@@ -68,6 +68,10 @@ impl MtcTiledIssuanceLog {
         self.append_file.close();
     }
 
+    pub fn clear_disk_cache(&self) {
+        self.disk_cache.clear();
+    }
+
     /// Creates a lightweight `O(1)` (`~1.5 KiB`) frontier-only view of this log (`R2-MT-02`).
     pub fn to_frontier_only_clone(&self) -> Self {
         Self {
@@ -123,8 +127,8 @@ impl MtcTiledIssuanceLog {
     ) -> Result<Self, String> {
         let meta_bytes = fs::read(log_dir.join("meta.cbor"))
             .map_err(|e| format!("READ_LOG_META_FAILED: {e}"))?;
-        let meta: PersistedGenerationMeta = cbor2::from_slice(&meta_bytes)
-            .map_err(|e| format!("DECODE_LOG_META_FAILED: {e}"))?;
+        let meta: PersistedGenerationMeta =
+            decode_checksummed_ctrl_cbor(&meta_bytes, "DECODE_LOG_META_FAILED")?;
         if !meta.track.allows_log_number(meta.log_number) {
             return Err("DISK_LOG_META_TRACK_LOG_NUMBER_MISMATCH".into());
         }
@@ -958,6 +962,35 @@ impl MtcTiledIssuanceLog {
         Ok((start_index, serials, undo))
     }
 
+    fn expected_sealed_tile_parent_hash(
+        &self,
+        lvl: u8,
+        tile_index: u64,
+    ) -> Result<[u8; 32], String> {
+        let lvl_usize = lvl as usize;
+        let parent_lvl = lvl_usize + 1;
+        if parent_lvl >= 7 {
+            return Err("SEALED_HASH_TILE_LEVEL_OUT_OF_RANGE".into());
+        }
+        let sealed_at_lvl =
+            (self.tree_size() >> (lvl_usize * MTC_TILE_HEIGHT)) / (MTC_TILE_WIDTH as u64);
+        if tile_index >= sealed_at_lvl {
+            return Err("SEALED_HASH_TILE_OUT_OF_BOUNDS".into());
+        }
+        let parent_tile = tile_index / (MTC_TILE_WIDTH as u64);
+        let parent_offset = (tile_index % (MTC_TILE_WIDTH as u64)) as usize;
+        let sealed_at_parent = sealed_at_lvl / (MTC_TILE_WIDTH as u64);
+        if parent_tile < sealed_at_parent {
+            let pt = self.load_sealed_hash_tile(parent_lvl as u8, parent_tile)?;
+            Ok(pt[parent_offset])
+        } else {
+            self.tail_hash_tiles[parent_lvl]
+                .get(parent_offset)
+                .copied()
+                .ok_or_else(|| "SEALED_HASH_TILE_PARENT_TAIL_OUT_OF_BOUNDS".into())
+        }
+    }
+
     fn load_sealed_hash_tile(
         &self,
         lvl: u8,
@@ -972,6 +1005,7 @@ impl MtcTiledIssuanceLog {
         if let Some(hit) = self.disk_cache.get_hash_tile(lvl, tile_index) {
             return Ok(hit);
         }
+        let expected_parent = self.expected_sealed_tile_parent_hash(lvl, tile_index)?;
         let dir = self.log_dir.as_ref().unwrap();
         let rel = format_c2sp_hash_tile_path(lvl, tile_index, None);
         let raw = fs::read(dir.join(rel)).map_err(|e| format!("READ_SEALED_HASH_TILE: {e}"))?;
@@ -981,6 +1015,12 @@ impl MtcTiledIssuanceLog {
         let mut arr = [[0u8; 32]; MTC_TILE_WIDTH];
         for (i, slot) in arr.iter_mut().enumerate() {
             slot.copy_from_slice(&raw[i * 32..(i + 1) * 32]);
+        }
+        let folded = fold_power_of_two_hashes(&arr);
+        if !ct_eq_bytes(&folded, &expected_parent) {
+            return Err(format!(
+                "CORRUPT_SEALED_HASH_TILE_PARENT_MISMATCH: level={lvl} index={tile_index}"
+            ));
         }
         let arc = Arc::new(arr);
         self.disk_cache
@@ -999,10 +1039,12 @@ impl MtcTiledIssuanceLog {
         if let Some(hit) = self.disk_cache.get_entry_tile(tile_index) {
             return Ok(hit);
         }
+        let expected_leaves = self.load_sealed_hash_tile(0, tile_index)?;
         let dir = self.log_dir.as_ref().unwrap();
         let rel = format_c2sp_entry_bundle_path(tile_index, None);
         let raw =
             fs::read(dir.join(rel)).map_err(|e| format!("READ_SEALED_ENTRY_BUNDLE: {e}"))?;
+        verify_sealed_entry_bundle_against_leaves(&raw, &expected_leaves)?;
         let arc = Arc::new(raw);
         self.disk_cache
             .insert_entry_tile(tile_index, Arc::clone(&arc));
@@ -1800,8 +1842,7 @@ impl MtcTiledIssuanceLog {
                 .map(|wire| ByteBuf::from(wire.as_ref()))
                 .collect(),
         };
-        let meta_cbor = cbor2::to_canonical_vec(&meta)
-            .map_err(|e| format!("ENCODE_LOG_META_CBOR_FAILED: {e}"))?;
+        let meta_cbor = encode_checksummed_ctrl_cbor(&meta, "ENCODE_LOG_META_CBOR_FAILED")?;
 
         // `landmarks` and `checkpoint` are exports of `meta.cbor` for static file servers. Nothing
         // reads them back, and reconciling with the ledger at startup writes them again, so only

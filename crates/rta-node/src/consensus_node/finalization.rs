@@ -768,7 +768,8 @@ impl ConsensusState {
             if self.canonical_chain.is_paged_mode()
                 && (!cached.state_delta.accounts.is_empty()
                     || !cached.state_delta.app_rows.is_empty()
-                    || !cached.state_delta.stake_rows.is_empty())
+                    || !cached.state_delta.stake_rows.is_empty()
+                    || !cached.state_delta.beacon_entries.is_empty())
             {
                 if self.inflight_paged_commits.len() >= 256 {
                     self.inflight_paged_commits.pop_front();
@@ -778,6 +779,7 @@ impl ConsensusState {
                     cached.state_delta.accounts.clone(),
                     cached.state_delta.app_rows.clone(),
                     cached.state_delta.stake_rows.clone(),
+                    cached.state_delta.beacon_entries.clone(),
                 ));
             }
             self.canonical_chain
