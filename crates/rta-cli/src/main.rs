@@ -1952,6 +1952,8 @@ fn run_genesis_cli(args: &[String]) -> Result<(), String> {
     let genesis = get_opt_checked(args, "--genesis")?;
     if sub == "validate-mainnet" {
         let snapshot = get_opt_checked(args, "--snapshot")?;
+        let (_, alloc): (_, MainnetGenesisAllocation) =
+            read_canonical_wire_file(&required("--allocations")?)?;
         let (snap, mut report) = if let Some(path) = genesis {
             let g = rta_core::genesis::PublicGenesis::decode(&read_file(&path)?)?;
             if let Some(path) = snapshot {
@@ -1961,8 +1963,9 @@ fn run_genesis_cli(args: &[String]) -> Result<(), String> {
                     );
                 }
             }
+            let snap = g.validate_mainnet_economics(&alloc)?;
             (
-                g.ledger_snapshot()?,
+                snap,
                 json!({
                     "genesisDigestHex": hex::encode(g.digest()?),
                     "validatorVoteDigestHex": hex::encode(g.validator_vote_digest()?),
@@ -1971,11 +1974,10 @@ fn run_genesis_cli(args: &[String]) -> Result<(), String> {
             )
         } else {
             let raw = read_file(&snapshot.ok_or(GENESIS_USAGE)?)?;
-            (rta_core::stable_codec::from_compact_slice(&raw)?, json!({}))
+            let snap: ChainLedgerSnapshot = rta_core::stable_codec::from_compact_slice(&raw)?;
+            snap.validate_mainnet_genesis_economics(&alloc)?;
+            (snap, json!({}))
         };
-        let (_, alloc): (_, MainnetGenesisAllocation) =
-            read_canonical_wire_file(&required("--allocations")?)?;
-        snap.validate_mainnet_genesis_economics(&alloc)?;
         report["scope"] = json!("mainnet-economics");
         report["chainId"] = json!(snap.chain_id);
         report["valid"] = json!(true);

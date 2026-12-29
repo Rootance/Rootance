@@ -4,7 +4,7 @@ use crate::{consensus_node::GenesisTemplate, mldsa_scheme::MlDsa65PublicKey};
 pub use rta_core::genesis::{EpochStart, PublicGenesis};
 use rta_core::{
     account_id::AccountId,
-    chain_kernel::{bft_quorum, MIN_L2_SIGNER_BOND_URTA},
+    chain_kernel::{bft_quorum, Chain, MAX_VALIDATOR_DELEGATION_MULTIPLIER},
     committee::{validate_ml_kem_768_ek, ThresholdKeySlot as Slot},
     dkg::PqKeyTranscript,
     p2p_node::verify_threshold_vote,
@@ -234,6 +234,8 @@ impl GenesisTemplate {
             .iter()
             .map(|a| (a.account_id, a))
             .collect();
+        let min_l1_bond = Chain::min_l1_validator_bond_for_records(snapshot.records);
+        let min_l2_bond = Chain::min_l2_signer_bond_for_records(snapshot.records);
         for (pk, account) in &validators {
             let derived = rta_core::chain_kernel::derive_account_id(
                 rta_core::chain_kernel::CosePasskeyAlg::MlDsa65PostQuantum,
@@ -242,12 +244,15 @@ impl GenesisTemplate {
             );
             if derived != *account
                 || accounts.get(account).is_none_or(|a| {
-                    a.validator_bond() == 0
+                    a.validator_bond() < min_l1_bond
+                        || a.inbound_delegated()
+                            .div_ceil(MAX_VALIDATOR_DELEGATION_MULTIPLIER)
+                            > a.validator_bond()
                         || a.randao_nonce() != 0
                         || a.randao_commit() == [0u8; 32]
                 })
             {
-                return Err("missing or mismatched validator account".into());
+                return Err("missing, underbonded, or mismatched validator account".into());
             }
         }
         let regs: BTreeMap<_, _> = snapshot.l2_signers.iter().cloned().collect();
@@ -302,7 +307,7 @@ impl GenesisTemplate {
                 let acct = accounts.get(&id).ok_or("missing signer account")?;
                 if !r.active
                     || id.is_system_reserved()
-                    || acct.signer_bond() < MIN_L2_SIGNER_BOND_URTA
+                    || acct.signer_bond() < min_l2_bond
                     || !acct.l2_reward_active()
                     || !roles.insert(r.auth_pk)
                 {
@@ -429,7 +434,10 @@ mod tests {
     use crate::mldsa_scheme::MlDsa65PrivateKey;
     use commonware_cryptography::Signer as _;
     use rta_core::{
-        chain_kernel::{derive_account_id, CosePasskeyAlg, PasskeyCredential, Chain},
+        chain_kernel::{
+            derive_account_id, Chain, CosePasskeyAlg, PasskeyCredential, MICRO_RTA,
+            MIN_L2_SIGNER_BOND_URTA,
+        },
         committee::{CommitteeEpochState, L2SignerRegistration},
         p2p_node::sign_threshold_vote,
         pq_tkd::run_pq_tkd_dkg_with_ids,
@@ -511,6 +519,7 @@ mod tests {
             validators.insert(k.public_key(), acct);
             keys.insert(k.public_key(), k);
         }
+        chain.set_beacon_l1_validators(validators.values().copied());
         let mut transcripts = BTreeMap::new();
         let mut seed = 100;
         for slot in [Slot::Ica, Slot::Root, Slot::Tkd] {
@@ -670,6 +679,74 @@ mod tests {
         let loaded = load(&g).unwrap();
         assert_eq!(loaded.landmark_wots(), g.landmark_wots.as_ref());
         if g.landmark_wots.is_some() {
+            let resign_snapshot = |snap: &rta_core::chain_kernel::ChainLedgerSnapshot| {
+                let mut cand = g.clone();
+                cand.snapshot = to_canonical_compact_vec(snap).unwrap().into();
+                let d = cand.digest().unwrap();
+                for (&(slot, i), k) in &holders {
+                    let msg = hash("GenesisMember", &(Id::new(d), slot.tag_byte(), i)).unwrap();
+                    cand.member_votes.insert(
+                        (slot, i),
+                        sign_threshold_vote(i, "GenesisMember", &msg, k.raw_sk_bytes()).unwrap(),
+                    );
+                }
+                for (index, k) in keys.values().take(quorum).enumerate() {
+                    let node = index as u32 + 1;
+                    cand.validator_votes.insert(
+                        node,
+                        sign_threshold_vote(node, "Genesis", &d, k.raw_sk_bytes()).unwrap(),
+                    );
+                }
+                cand
+            };
+            // Mismatched `beacon_l1_validators` vs `PublicGenesis.validators` MUST be rejected!
+            let mut wrong_roster = chain.export_ledger_snapshot();
+            wrong_roster.beacon_l1_validators.pop();
+            assert!(load(&resign_snapshot(&wrong_roster)).is_err());
+
+            // Pinned `min_l1_validator_bond_urta` / `min_l2_signer_bond_urta` higher than actual
+            // bonds (`100 RTA`) MUST be rejected by `PublicGenesis::load_local_testnet`!
+            let mut with_g2 = chain.export_ledger_snapshot();
+            let council: [AccountId; 5] = std::array::from_fn(|idx| {
+                *validators
+                    .values()
+                    .nth(idx % validators.len())
+                    .unwrap()
+            });
+            // Use distinct accounts from L2 signers for 5-seat council + sponsor + reviewer.
+            let signer_ids: Vec<AccountId> = with_g2.l2_signers.iter().map(|(a, _)| *a).collect();
+            let _ = council;
+            with_g2
+                .accounts
+                .iter_mut()
+                .find(|a| a.account_id == signer_ids[5])
+                .unwrap()
+                .minted_gas = 20_000;
+            with_g2.total_gas_supply += 20_000;
+            with_g2.schedule_records(1).unwrap();
+            with_g2.schedule_records_q1(1).unwrap();
+            with_g2.schedule_records_q2(1, false).unwrap();
+            with_g2.schedule_records_g1(1).unwrap();
+            with_g2
+                .schedule_records_g2(
+                    1,
+                    signer_ids[5],
+                    signer_ids[6],
+                    std::array::from_fn(|i| signer_ids[i]),
+                    2_000,
+                )
+                .unwrap();
+            let mut high_l1 = with_g2.clone();
+            high_l1
+                .set_genesis_min_bonds(200 * MICRO_RTA, MIN_L2_SIGNER_BOND_URTA)
+                .unwrap();
+            assert!(load(&resign_snapshot(&high_l1)).is_err());
+            let mut high_l2 = with_g2;
+            high_l2
+                .set_genesis_min_bonds(10 * MICRO_RTA, 200 * MICRO_RTA)
+                .unwrap();
+            assert!(load(&resign_snapshot(&high_l2)).is_err());
+
             let mut changed = g.clone();
             changed.landmark_wots = None;
             assert!(load(&changed).is_err());

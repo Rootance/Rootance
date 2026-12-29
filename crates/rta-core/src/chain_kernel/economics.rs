@@ -650,7 +650,7 @@ impl Chain {
         Self::min_l2_signer_bond_for_records(self.records)
     }
 
-    pub(crate) fn min_l2_signer_bond_for_records(
+    pub fn min_l2_signer_bond_for_records(
         records: Option<crate::records::RecordsEconomics>,
     ) -> u64 {
         records
@@ -665,7 +665,7 @@ impl Chain {
         Self::min_l1_validator_bond_for_records(self.records)
     }
 
-    pub(crate) fn min_l1_validator_bond_for_records(
+    pub fn min_l1_validator_bond_for_records(
         records: Option<crate::records::RecordsEconomics>,
     ) -> u64 {
         records

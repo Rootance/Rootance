@@ -169,7 +169,7 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
         report["minL2SignerBondUrta"],
         MAINNET_MIN_L2_SIGNER_BOND_URTA
     );
-    let g = PublicGenesis {
+    let g4 = PublicGenesis {
         version: rta_zk::threshold::VERSION,
         schema: rta_core::storage::STORAGE_SCHEMA_VERSION,
         anchor: chain.export_genesis_static_anchor(),
@@ -187,31 +187,301 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
         epoch_start: None,
     };
     fs::write(
-        dir.join("genesis.cbor"),
-        cbor2::to_canonical_vec(&g).unwrap(),
+        dir.join("genesis4.cbor"),
+        cbor2::to_canonical_vec(&g4).unwrap(),
     )
     .unwrap();
-    let validate = |snapshot: &'static str| {
-        [
+    // Pre-DKG `--snapshot` check passes on its own, while `--genesis` rejects < 64 validators!
+    assert_eq!(
+        cli(&[
             "genesis",
             "validate-mainnet",
             "--allocations",
             "alloc.json",
             "--snapshot",
-            snapshot,
-            "--genesis",
-            "genesis.cbor",
-        ]
-    };
-    assert_eq!(cli(&validate("pinned.cbor")[..6])["valid"], true);
-    let report = cli(&validate("pinned.cbor"));
-    assert_eq!(report["genesisDigestHex"], hex::encode(g.digest().unwrap()));
-    assert_eq!(report["votesVerified"], false);
-    let mismatch = command("rta-cli", &validate("before.cbor"));
-    assert!(
-        !mismatch.status.success()
-            && String::from_utf8_lossy(&mismatch.stderr).contains("GENESIS_SNAPSHOT_MISMATCH")
+            "pinned.cbor",
+        ])["valid"],
+        true
     );
+    let under_sized = command(
+        "rta-cli",
+        &[
+            "genesis",
+            "validate-mainnet",
+            "--allocations",
+            "alloc.json",
+            "--snapshot",
+            "pinned.cbor",
+            "--genesis",
+            "genesis4.cbor",
+        ],
+    );
+    assert!(
+        !under_sized.status.success()
+            && String::from_utf8_lossy(&under_sized.stderr)
+                .contains("MAINNET_GENESIS_VALIDATOR_COUNT"),
+        "{}",
+        String::from_utf8_lossy(&under_sized.stderr)
+    );
+
+    // Full 64-validator + 3-committee (`Root` 11/16, `Ica` 9/13, `Tkd` 9/13) mainnet `PublicGenesis`:
+    {
+        use rta_core::{
+            committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot as Slot},
+            threshold::{Accounting, Id},
+        };
+        use serde_bytes::{ByteArray, ByteBuf};
+
+        let (m_tpl, _) = validator_setup(0x41, 64);
+        let mut m_chain = m_tpl.instantiate_chain(&m_tpl.genesis_snapshot).unwrap();
+        m_chain.tkd_mpk.threshold = 9;
+        m_chain.tkd_mpk.num_parties = 13;
+        m_chain.threshold_accounting =
+            Accounting::genesis(m_chain.tkd_mpk.master_key_id().unwrap());
+        m_chain.threshold_accounting.signed_genesis = true;
+        let alg = CosePasskeyAlg::MlDsa65PostQuantum;
+        let reg_pk = |c: &mut Chain, pk: &[u8], l1_bond: u64, liq: u64| -> AccountId {
+            let acct = derive_account_id(alg, pk, 0);
+            c.apply_system_op(SystemOp::RegisterAccount {
+                account: acct,
+                add_bond_urta: l1_bond,
+                add_liquid_urta: liq,
+                credential: PasskeyCredential {
+                    cred_id: "pq".into(),
+                    alg,
+                    public_key_bytes: pk.to_vec().into(),
+                    webauthn_rp_id_sha256: None,
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+            })
+            .unwrap();
+            acct
+        };
+        let mut fnd_accts = Vec::new();
+        for i in 0..64u8 {
+            let sk = MlDsa65PrivateKey::from_seed_bytes([0x41u8.wrapping_add(i); 32]);
+            let pk = sk.public_key();
+            let extra = if i == 0 {
+                20_000_000 * MICRO_RTA - 64 * MAINNET_MIN_L1_VALIDATOR_BOND_URTA
+            } else {
+                0
+            };
+            let acct = reg_pk(
+                &mut m_chain,
+                pk.as_array(),
+                MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
+                extra,
+            );
+            m_chain
+                .accounts
+                .get_mut(&acct)
+                .unwrap()
+                .set_randao_commit(crate::genesis::initial_validator_randao_commit(
+                    &m_chain.chain_id,
+                    acct,
+                    &sk,
+                ));
+            fnd_accts.push(acct);
+        }
+        m_chain.set_beacon_l1_validators(fnd_accts.iter().copied());
+
+        let mut eco_accts = Vec::new();
+        let mut transcripts = BTreeMap::new();
+        let mut seed_byte = 0x90u8;
+        for slot in [Slot::Root, Slot::Ica, Slot::Tkd] {
+            let count = if slot == Slot::Root { 16u32 } else { 13u32 };
+            let mut members = BTreeMap::new();
+            let mut shares = BTreeMap::new();
+            let mut pairs = BTreeMap::new();
+            for node in 1..=count {
+                seed_byte = seed_byte.wrapping_add(1);
+                let sk = MlDsa65PrivateKey::from_seed_bytes([seed_byte; 32]);
+                let extra = if slot == Slot::Root && node == 1 {
+                    35_000_000 * MICRO_RTA - 42 * MAINNET_MIN_L2_SIGNER_BOND_URTA
+                } else {
+                    0
+                };
+                let acct = reg_pk(&mut m_chain, sk.raw_pk_bytes(), 0, extra);
+                m_chain
+                    .seed_genesis_l2_signer_bond(acct, MAINNET_MIN_L2_SIGNER_BOND_URTA)
+                    .unwrap();
+                let (ek, _) =
+                    rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([seed_byte; 32], [seed_byte ^ 0x5a; 32]);
+                m_chain.l2_signers.insert(
+                    acct,
+                    L2SignerRegistration {
+                        account: acct,
+                        auth_pk: ByteArray::new(*sk.raw_pk_bytes()),
+                        kem_ek: ByteBuf::from(ek.to_vec()),
+                        endpoint_hint: format!("127.0.0.1:{}", 19_000 + u16::from(seed_byte)),
+                        registered_height: 0,
+                        active: true,
+                        key_lock_until_height: 0,
+                    },
+                );
+                eco_accts.push(acct);
+                members.insert(node, acct);
+                shares.insert(node, Id::new([slot.tag_byte(); 32]));
+                if slot == Slot::Tkd {
+                    for prev in 1..node {
+                        pairs.insert((prev, node), Id::new([1u8; 32]));
+                    }
+                }
+            }
+            let pk_bytes = match slot {
+                Slot::Ica => m_chain.ica_transcript.pk_bytes.to_vec(),
+                Slot::Root => MlDsa65PrivateKey::from_seed_bytes([0xEE; 32])
+                    .raw_pk_bytes()
+                    .to_vec(),
+                Slot::Tkd => cbor2::to_canonical_vec(&m_chain.tkd_mpk).unwrap(),
+            };
+            transcripts.insert(slot, Id::new([slot.tag_byte(); 32]));
+            m_chain
+                .bootstrap_committee_epoch(CommitteeEpochState {
+                    key_slot: slot,
+                    epoch: 1,
+                    threshold: if count == 16 { 11 } else { 9 },
+                    public_key_bytes: pk_bytes.into(),
+                    members,
+                    share_commitments: shares,
+                    transport_keys: BTreeMap::new(),
+                    pending_reshare: None,
+                    pairwise_seed_commitments: pairs.clone(),
+                    pair_versions: pairs.keys().map(|&k| (k, 1)).collect(),
+                    active_signing_disputes: BTreeMap::new(),
+                })
+                .unwrap();
+        }
+        let mk_role = |c: &mut Chain, s: u8, millions: u64, linear_years: Option<u64>| {
+            let sk = MlDsa65PrivateKey::from_seed_bytes([s; 32]);
+            let amt = millions * 1_000_000 * MICRO_RTA;
+            let acct = reg_pk(c, sk.raw_pk_bytes(), 0, amt);
+            if let Some(yrs) = linear_years {
+                let year = 365 * DAY_MS;
+                c.accounts.get_mut(&acct).unwrap().vesting = Some(Box::new(VestingSchedule {
+                    initial_locked_urta: amt,
+                    start_unix_ms: t,
+                    cliff_unix_ms: t + year,
+                    end_unix_ms: t + (1 + yrs) * year,
+                }));
+            }
+            acct
+        };
+        let m_team = mk_role(&mut m_chain, 0xE1, 18, Some(4));
+        let m_sup = mk_role(&mut m_chain, 0xE2, 15, Some(3));
+        let m_liq = mk_role(&mut m_chain, 0xE3, 7, None);
+        let m_sponsor = mk_role(&mut m_chain, 0xE4, 0, None);
+        let m_reviewer = mk_role(&mut m_chain, 0xE5, 0, None);
+        fnd_accts.extend([m_sponsor, m_reviewer]);
+        m_chain
+            .accounts
+            .get_mut(&AccountId::INSURANCE_POOL)
+            .unwrap()
+            .liquid_urta = seed;
+        m_chain.total_liquid_and_locked_supply_urta += seed;
+        m_chain.clear_genesis_system_ops();
+
+        let m_alloc = MainnetGenesisAllocation {
+            ecosystem: eco_accts,
+            foundation: fnd_accts.clone(),
+            team: vec![m_team],
+            supporters: vec![m_sup],
+            liquidity: vec![m_liq],
+        };
+        fs::write(
+            dir.join("alloc_full.json"),
+            rta_core::wire_codec::to_json_vec(&m_alloc).unwrap(),
+        )
+        .unwrap();
+        let mut m_snap = m_chain.export_ledger_snapshot();
+        m_snap.schedule_records(1).unwrap();
+        m_snap.schedule_records_q1(1).unwrap();
+        m_snap.schedule_records_q2(1, false).unwrap();
+        m_snap.schedule_records_g1(1).unwrap();
+        let set_sp_gas = |s: &mut ChainLedgerSnapshot, gas| {
+            s.accounts
+                .iter_mut()
+                .find(|a| a.account_id == m_sponsor)
+                .unwrap()
+                .minted_gas = gas;
+            s.total_gas_supply = gas;
+        };
+        set_sp_gas(&mut m_snap, 10_000);
+        m_snap
+            .schedule_records_g2(
+                1,
+                m_sponsor,
+                m_reviewer,
+                std::array::from_fn(|i| fnd_accts[i]),
+                2_000,
+            )
+            .unwrap();
+        let m_locked = m_snap.records.unwrap().locked_storage_gas_supply;
+        set_sp_gas(&mut m_snap, 0);
+        m_snap.total_gas_supply = m_locked;
+        fs::write(
+            dir.join("m_before.cbor"),
+            to_canonical_compact_vec(&m_snap).unwrap(),
+        )
+        .unwrap();
+        cli(&[
+            "genesis",
+            "set-min-bonds",
+            "--snapshot",
+            "m_before.cbor",
+            "--out",
+            "m_pinned.cbor",
+            "--min-l1-bond",
+            "10000",
+            "--min-l2-bond",
+            "100000",
+        ]);
+        let g = PublicGenesis {
+            version: rta_zk::threshold::VERSION,
+            schema: rta_core::storage::STORAGE_SCHEMA_VERSION,
+            anchor: m_chain.export_genesis_static_anchor(),
+            snapshot: fs::read(dir.join("m_pinned.cbor")).unwrap().into(),
+            validators: m_tpl
+                .validator_accounts
+                .keys()
+                .map(|p| (*p.as_array()).into())
+                .collect(),
+            attestors: Default::default(),
+            dkg_transcripts: transcripts,
+            member_votes: Default::default(),
+            validator_votes: Default::default(),
+            landmark_wots: None,
+            epoch_start: None,
+        };
+        fs::write(
+            dir.join("genesis.cbor"),
+            cbor2::to_canonical_vec(&g).unwrap(),
+        )
+        .unwrap();
+        let validate = |snapshot: &'static str| {
+            [
+                "genesis",
+                "validate-mainnet",
+                "--allocations",
+                "alloc_full.json",
+                "--snapshot",
+                snapshot,
+                "--genesis",
+                "genesis.cbor",
+            ]
+        };
+        let report = cli(&validate("m_pinned.cbor"));
+        assert_eq!(report["valid"], true);
+        assert_eq!(report["l1Validators"], 64);
+        assert_eq!(report["genesisDigestHex"], hex::encode(g.digest().unwrap()));
+        assert_eq!(report["votesVerified"], false);
+        let mismatch = command("rta-cli", &validate("m_before.cbor"));
+        assert!(
+            !mismatch.status.success()
+                && String::from_utf8_lossy(&mismatch.stderr).contains("GENESIS_SNAPSHOT_MISMATCH")
+        );
+    }
 
     // The live RPC uses an isolated development chain, with nonzero, distinct commission rates.
     chain

@@ -444,6 +444,18 @@ impl ChainLedgerSnapshot {
         if self.beacon_l1_validators.is_empty() {
             return Err("MAINNET_GENESIS_EMPTY_L1_ROSTER".into());
         }
+        if self.beacon_l1_validators.len() > 64
+            || self.beacon_l1_validators.windows(2).any(|w| w[0] >= w[1])
+            || self
+                .beacon_l1_validators
+                .iter()
+                .any(|id| id.is_system_reserved())
+        {
+            return Err(
+                "MAINNET_GENESIS_INVALID_L1_ROSTER: beacon_l1_validators must list 1..=64 unique strictly ascending user accounts"
+                    .into(),
+            );
+        }
         let runtime = self.records.and_then(|r| r.protocol).unwrap_or_default();
         let l1_min = runtime
             .min_l1_validator_bond_urta
@@ -452,19 +464,50 @@ impl ChainLedgerSnapshot {
             .min_l2_signer_bond_urta
             .max(MAINNET_MIN_L2_SIGNER_BOND_URTA);
         for val_id in &self.beacon_l1_validators {
-            let bond = by_id.get(val_id).map_or(0, |a| a.validator_bond());
+            let acct = by_id.get(val_id);
+            let bond = acct.map_or(0, |a| a.validator_bond());
             if bond < l1_min {
                 return Err(format!(
                     "MAINNET_GENESIS_L1_BOND_BELOW_MIN: validator {val_id} has {bond} uRTA < {l1_min} uRTA"
                 ));
             }
+            let inbound = acct.map_or(0, |a| a.inbound_delegated());
+            if inbound.div_ceil(MAX_VALIDATOR_DELEGATION_MULTIPLIER) > bond {
+                return Err(format!(
+                    "MAINNET_GENESIS_L1_DELEGATION_EXCEEDS_20X: validator {val_id} inbound delegation {inbound} uRTA exceeds 20x self-bond {bond} uRTA"
+                ));
+            }
         }
+        let mut seen_signers = BTreeSet::new();
+        let mut active_signers = BTreeSet::new();
         for (signer_id, reg) in &self.l2_signers {
+            if signer_id.is_system_reserved()
+                || reg.account != *signer_id
+                || !seen_signers.insert(*signer_id)
+            {
+                return Err(format!(
+                    "MAINNET_GENESIS_INVALID_L2_SIGNER: duplicate, reserved, or mismatched L2 signer entry {signer_id}"
+                ));
+            }
             if reg.active {
                 let bond = by_id.get(signer_id).map_or(0, |a| a.signer_bond());
                 if bond < l2_min {
                     return Err(format!(
                         "MAINNET_GENESIS_L2_BOND_BELOW_MIN: signer {signer_id} has {bond} uRTA < {l2_min} uRTA"
+                    ));
+                }
+                active_signers.insert(*signer_id);
+            }
+        }
+        let mut seen_slots = BTreeSet::new();
+        for (slot, state) in &self.committee_epochs {
+            if state.key_slot != *slot || !seen_slots.insert(*slot) {
+                return Err("MAINNET_GENESIS_INVALID_COMMITTEE_SLOT".into());
+            }
+            for member_id in state.members.values() {
+                if !active_signers.contains(member_id) {
+                    return Err(format!(
+                        "MAINNET_GENESIS_INACTIVE_COMMITTEE_MEMBER: {slot:?} member {member_id} is not an active registered L2 signer"
                     ));
                 }
             }

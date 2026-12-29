@@ -119,13 +119,16 @@ fn fixture(
     let wallet = key();
     let caller = account(&mut chain, &wallet);
     let mut val = BTreeMap::new();
+    let mut val_accts = Vec::new();
     for k in validators {
         let acct = account(&mut chain, k);
         chain.accounts.get_mut(&acct).unwrap().set_randao_commit(
             rta_node::genesis::initial_validator_randao_commit(CHAIN, acct, k),
         );
+        val_accts.push(acct);
         val.insert(k.public_key(), k);
     }
+    chain.set_beacon_l1_validators(val_accts);
     let books = setup_pairwise_prf_network(13, &mut rng);
     let ids_13: Vec<u32> = (1..=13).collect();
     let (master, replicas) =

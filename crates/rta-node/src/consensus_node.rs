@@ -444,7 +444,12 @@ impl GenesisTemplate {
             chain.ica_cert_der = trust.anchor.ica_cert_der.to_vec();
         }
         chain.restore_ledger_snapshot(snapshot.clone())?;
-        if !self.validator_accounts.is_empty() && chain.beacon_l1_validators.is_empty() {
+        if self.trust.is_some() {
+            let expected: BTreeSet<AccountId> = self.validator_accounts.values().copied().collect();
+            if chain.beacon_l1_validators != expected {
+                return Err("signed genesis L1 validator roster mismatch".into());
+            }
+        } else if !self.validator_accounts.is_empty() && chain.beacon_l1_validators.is_empty() {
             chain.set_beacon_l1_validators(self.validator_accounts.values().copied());
         }
         Ok(chain)

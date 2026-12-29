@@ -2602,7 +2602,107 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
         .cliff_unix_ms = m_genesis_ms - 1;
     assert!(bad_cliff.validate_mainnet_genesis_economics(&alloc).is_err());
 
-    let mut bad_supply = m_snap;
+    let mut bad_supply = m_snap.clone();
     bad_supply.total_liquid_and_locked_supply_urta -= 1;
     assert!(bad_supply.validate_mainnet_genesis_economics(&alloc).is_err());
+
+    // Duplicate `beacon_l1_validators`, `> 20x` inbound delegation backing, and duplicate/mismatched
+    // `l2_signers` MUST all fail `validate_mainnet_genesis_economics`, and `PublicGenesis::ledger_snapshot`
+    // MUST reject `validators` != `beacon_l1_validators`!
+    let mut dup_l1 = m_snap.clone();
+    dup_l1.beacon_l1_validators.push(team);
+    refused(&dup_l1, &alloc, "MAINNET_GENESIS_INVALID_L1_ROSTER");
+
+    let mut over_20x = m_snap.clone();
+    let over_deleg = 20 * MAINNET_MIN_L1_VALIDATOR_BOND_URTA + 1;
+    let day0 = (m_genesis_ms / DAY_MS) as u32;
+    let warm = crate::stake::WarmupRing16 {
+        slots: vec![(day0, over_deleg)],
+    };
+    {
+        let eco_acct = over_20x
+            .accounts
+            .iter_mut()
+            .find(|a| a.account_id == eco)
+            .unwrap();
+        eco_acct.liquid_urta -= over_deleg;
+        let es = eco_acct.ensure_stake(&over_20x.staking_rewards.header);
+        es.outbound_delegated_urta += over_deleg;
+    }
+    {
+        let team_acct = over_20x
+            .accounts
+            .iter_mut()
+            .find(|a| a.account_id == team)
+            .unwrap();
+        let ts = team_acct.ensure_stake(&over_20x.staking_rewards.header);
+        ts.inbound_delegated_urta += over_deleg;
+        ts.inbound_warmup.apply(&warm, day0, true).unwrap();
+    }
+    over_20x.staking_rewards.header.global.principal += over_deleg;
+    over_20x
+        .staking_rewards
+        .header
+        .global
+        .warmup
+        .apply(&warm, day0, true)
+        .unwrap();
+    over_20x
+        .staking_rewards
+        .header
+        .reweight([0, 0], [over_deleg, 0])
+        .unwrap();
+    over_20x.stake_rows.push(
+        crate::stake::StakeRow::Delegation {
+            owner: eco,
+            validator: team,
+            stake: crate::stake::DelegatedStake {
+                amount_urta: over_deleg,
+                warmup: warm,
+                locked_commission_urta: 0,
+            },
+        }
+        .encode()
+        .unwrap()
+        .into(),
+    );
+    refused(&over_20x, &alloc, "MAINNET_GENESIS_L1_DELEGATION_EXCEEDS_20X");
+
+    let (dup_ek, _) = rta_zk::ml_kem_768_keygen_from_seed([0x71; 32], [0x72; 32]);
+    let (dup_apk, _) = keygen_ml_dsa_65(&mut rng);
+    let dummy_reg = L2SignerRegistration {
+        account: sup,
+        auth_pk: ByteArray::new(dup_apk.into_bytes()),
+        kem_ek: ByteBuf::from(dup_ek.to_vec()),
+        endpoint_hint: "127.0.0.1:9401".into(),
+        registered_height: 0,
+        active: true,
+        key_lock_until_height: 0,
+    };
+    let mut bad_l2 = m_snap.clone();
+    bad_l2.l2_signers = vec![(sup, dummy_reg.clone()), (sup, dummy_reg)];
+    refused(&bad_l2, &alloc, "MAINNET_GENESIS_INVALID_L2_SIGNER");
+
+    let mut signed_snap = m_snap;
+    signed_snap.threshold_accounting.signed_genesis = true;
+    let (wrong_vpk, _) = keygen_ml_dsa_65(&mut rng);
+    let mismatched_pg = crate::genesis::PublicGenesis {
+        version: rta_zk::threshold::VERSION,
+        schema: crate::storage::STORAGE_SCHEMA_VERSION,
+        anchor: live.export_genesis_static_anchor(),
+        snapshot: crate::stable_codec::to_canonical_compact_vec(&signed_snap)
+            .unwrap()
+            .into(),
+        validators: vec![ByteArray::new(wrong_vpk.into_bytes())],
+        attestors: Default::default(),
+        dkg_transcripts: Default::default(),
+        member_votes: Default::default(),
+        validator_votes: Default::default(),
+        landmark_wots: None,
+        epoch_start: None,
+    };
+    assert!(mismatched_pg
+        .ledger_snapshot()
+        .unwrap_err()
+        .contains("PUBLIC_GENESIS_L1_ROSTER_MISMATCH"));
 }

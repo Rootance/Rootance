@@ -271,6 +271,7 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
     let wallet = mk_key(&mut rng);
     let caller = reg_acct(&mut chain, &wallet);
     let mut val_map = BTreeMap::new();
+    let mut val_accts = Vec::new();
     let mut val0_acct = caller;
     let mut val1_acct = caller;
     for (idx, k) in validators.iter().enumerate() {
@@ -283,8 +284,10 @@ fn run_live_l2_multiprocess_e2e(dir: &std::path::Path) {
         chain.accounts.get_mut(&acct).unwrap().set_randao_commit(
             rta_node::genesis::initial_validator_randao_commit(LIVE_CHAIN, acct, k),
         );
+        val_accts.push(acct);
         val_map.insert(k.public_key(), k);
     }
+    chain.set_beacon_l1_validators(val_accts);
 
     let books = setup_pairwise_prf_network(13, &mut rng);
     let (master, replicas) = run_pq_tkd_dkg(9, 13, &books, &mut rng);
