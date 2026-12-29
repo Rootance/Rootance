@@ -2624,3 +2624,681 @@ fn phase4b_beacon_seeded_archive_retrievability_audit_catches_pruned_blocks_and_
         );
     });
 }
+
+#[test]
+fn phase2_f10_generational_external_value_store_reclaims_dead_blobs_while_preserving_live_and_immutable() {
+    use commonware_parallel::Sequential;
+    use commonware_utils::sequence::FixedBytes;
+    use fips204::{ml_dsa_65, traits::KeyGen as _, traits::SerDes as _};
+    use rta_core::{
+        chain_kernel::{
+            derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg, PasskeyCredential,
+            SystemPrimitivePayload, MICRO_RTA,
+        },
+        light_client::{decode_fixed_state_leaf_v1, DecodedFixedStateLeaf},
+        records::{
+            app_record_state_key, AppBlueprint, BondAccountingMode, CollectionDraft,
+            CollectionPolicy, CollectionRef, MutationMode, NamespaceOwner, RecordAction,
+            RecordInput, RecordRequest, ScalarAttr, VerifyGuard, FORMAL_SLOT,
+            MAX_APP_RECORD_WIRE_BYTES,
+        },
+        state_delta::{acct_state_key, global_state_key, tsa_digest_state_key},
+        system_ops::SystemOp,
+    };
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let mut chain = make_small_chain(910);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x9A; 32]);
+        let cred = PasskeyCredential {
+            cred_id: "f10-gc".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk.into_bytes().to_vec().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let user = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred.public_key_bytes,
+            0,
+        );
+        chain.genesis_unix_ms = 1_750_000_000_000;
+        chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
+            })
+            .unwrap();
+        chain.clear_genesis_system_ops();
+        let mut snap = chain.export_ledger_snapshot();
+        snap.set_target_gas_per_window(100_000).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
+        chain.restore_ledger_snapshot(snap).unwrap();
+
+        let mut store = StorageEngine::open_simulation(context.child("f10_run1"), "val-f10")
+            .await
+            .unwrap();
+        let gen_digest = [0xF1; 32];
+        store
+            .seed_genesis_if_empty(&chain, gen_digest)
+            .await
+            .unwrap();
+
+        let extract_sha = |leaf: &FixedBytes<64>| -> [u8; 32] {
+            let arr: &[u8; 64] = leaf.as_ref().try_into().unwrap();
+            match decode_fixed_state_leaf_v1(arr).unwrap() {
+                DecodedFixedStateLeaf::External { value_sha256, .. } => value_sha256,
+                other => panic!("expected external >= 64B leaf, got {other:?}"),
+            }
+        };
+
+        // Capture genesis GLOBAL and ACCT external hashes (both will become dead once mutated!):
+        let gen_global_sha = extract_sha(
+            &store
+                .try_db_ref()
+                .unwrap()
+                .get(&FixedBytes::new(global_state_key()))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let gen_acct_sha = extract_sha(
+            &store
+                .try_db_ref()
+                .unwrap()
+                .get(&FixedBytes::new(acct_state_key(&user)))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        let ns_owner = NamespaceOwner::Account {
+            owner_account: user,
+        };
+        let tsa_digest = [0x7A; 32];
+
+        // Block 1: Mint Gas, anchor a permanent write-once TimestampAnchor (`NS_BEACON` `TSA|` ->
+        // `immutable_freezer`), create collection `"gc-col"`, and write v1 of `"hot-doc"`:
+        let txs1 = vec![
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "f10-gc",
+                1,
+                SystemPrimitivePayload::BurnRtaForGas {
+                    recipient: user,
+                    gas_amount: 10_000,
+                    max_burn_urta: 300_000 * MICRO_RTA,
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "f10-gc",
+                2,
+                SystemPrimitivePayload::AnchorTimestampDigest {
+                    digest: ByteArray::new(tsa_digest),
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "f10-gc",
+                3,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "gc-col".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: RecordAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: "gc-col".into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 2_000,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(user),
+                                        revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                        veto: None,
+                                        tkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 3_000,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "f10-gc",
+                4,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "gc-col".into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: b"hot-doc".to_vec().into(),
+                                expected_seq_no: 0,
+                                schema_id: [0x11; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val: 1 }],
+                                body: vec![0xAAu8; 512].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 200,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+        ];
+
+        let prep1 = chain
+            .prepare_simplex_block_speculative(
+                proposer,
+                1,
+                chain.last_block_timestamp_ms + 2_000,
+                1,
+                [0xB1; 32],
+                vec![],
+                txs1,
+                false,
+            )
+            .unwrap();
+        let (tok1, comm1) = store
+            .prepare_speculative_block(gen_digest, 1, prep1.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = chain
+            .finalize_prepared_simplex_block(prep1, Some(comm1))
+            .unwrap();
+        chain
+            .commit_finalized_state_delta(&delta1, blk1.header_hash(), blk1.to_summary("f10-b1"))
+            .unwrap();
+        let sd1 = [0xC1; 32];
+        store
+            .register_speculative_block(tok1, sd1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: b"f10-b1",
+                    certificate: b"qc",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+
+        let rec_key = app_record_state_key(&ns_owner, "gc-col", FORMAL_SLOT, b"hot-doc").unwrap();
+        let v1_rec_sha = extract_sha(
+            &store
+                .try_db_ref()
+                .unwrap()
+                .get(&FixedBytes::new(rec_key))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let tsa_key = tsa_digest_state_key(&tsa_digest);
+        let tsa_sha = extract_sha(
+            &store
+                .try_db_ref()
+                .unwrap()
+                .get(&FixedBytes::new(tsa_key))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+
+        // Block 2: Overwrite `"hot-doc"` with v2 (`expected_seq_no = 1`), rendering `v1_rec_sha`
+        // AND Block 1's `GLOBAL` & `ACCT` blobs obsolete!
+        let tx2 = sign_passkey_tx_for_chain(
+            &chain.chain_id,
+            user,
+            "f10-gc",
+            5,
+            SystemPrimitivePayload::Records {
+                request: Box::new(RecordRequest {
+                    target: CollectionRef {
+                        ns_owner: ns_owner.clone(),
+                        collection_slug: "gc-col".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                    },
+                    action: RecordAction::PutAppRecord {
+                        value: RecordInput {
+                            record_key: b"hot-doc".to_vec().into(),
+                            expected_seq_no: 1,
+                            schema_id: [0x11; 32].into(),
+                            expires_at_unix_ms: 0,
+                            attrs: vec![ScalarAttr::Uint64 { val: 2 }],
+                            body: vec![0xBBu8; 512].into(),
+                        },
+                    },
+                    projection: Default::default(),
+                    read_collections: vec![],
+                    max_debit_gas: 200,
+                }),
+            },
+            Some(&sk),
+            None,
+        );
+        let prep2 = chain
+            .prepare_simplex_block_speculative(
+                proposer,
+                2,
+                chain.last_block_timestamp_ms + 2_000,
+                2,
+                [0xB2; 32],
+                vec![],
+                vec![tx2],
+                false,
+            )
+            .unwrap();
+        let (tok2, comm2) = store
+            .prepare_speculative_block(sd1, 2, prep2.state_delta())
+            .await
+            .unwrap();
+        let (blk2, delta2) = chain
+            .finalize_prepared_simplex_block(prep2, Some(comm2))
+            .unwrap();
+        chain
+            .commit_finalized_state_delta(&delta2, blk2.header_hash(), blk2.to_summary("f10-b2"))
+            .unwrap();
+        let sd2 = [0xC2; 32];
+        store
+            .register_speculative_block(tok2, sd2, blk2.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk2,
+                    simplex_digest: sd2,
+                    simplex_block: b"f10-b2",
+                    certificate: b"qc",
+                    certified_digest: sd2,
+                },
+                &delta2,
+            )
+            .await
+            .unwrap();
+        store.flush_head().await.unwrap();
+
+        let pre_root = store.state_root();
+        // Before compaction, dead historical blobs (`gen_global_sha`, `gen_acct_sha`, `v1_rec_sha`)
+        // still occupy space on disk in `active_mut`:
+        for dead_sha in [gen_global_sha, gen_acct_sha, v1_rec_sha] {
+            assert!(
+                store
+                    .try_value_store_ref()
+                    .unwrap()
+                    .get_raw_external_blob_by_sha256(&dead_sha)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "dead blob should still exist prior to compaction"
+            );
+        }
+
+        // Run full generational compaction: rotates `s0 -> sealed`, migrates live survivors to `s1`,
+        // and destroys `s0` on disk (`F-10`):
+        let report = store.compact_external_values().await.unwrap();
+        assert_eq!(store.state_root(), pre_root, "StateDb root must be 100% invariant across ExternalValueStore GC");
+        assert!(
+            report.reclaimed_dead_blobs >= 3,
+            "expected at least 3 dead historical blobs reclaimed, got {report:?}"
+        );
+        assert!(report.compactions_completed >= 1);
+
+        // Dead mutable blobs MUST now be physically reclaimed (`None`) from disk!
+        for dead_sha in [gen_global_sha, gen_acct_sha, v1_rec_sha] {
+            assert!(
+                store
+                    .try_value_store_ref()
+                    .unwrap()
+                    .get_raw_external_blob_by_sha256(&dead_sha)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "dead blob {} must be physically reclaimed after compaction",
+                hex::encode(dead_sha)
+            );
+        }
+        // Write-once `TimestampAnchor` in permanent `immutable_freezer` AND all live active entries
+        // MUST remain 100% intact and pass full cold-disk `scrub_storage_integrity`!
+        assert!(store
+            .try_value_store_ref()
+            .unwrap()
+            .get_raw_external_blob_by_sha256(&tsa_sha)
+            .await
+            .unwrap()
+            .is_some());
+        let scrub1 = store.scrub_storage_integrity(64).await.unwrap();
+        assert!(scrub1.active_state_entries > 0);
+        drop(store);
+
+        // Cold reopen reloads compacted `s1` + `immutable_freezer` cleanly and passes full scrub!
+        let reopened = StorageEngine::open(
+            context.child("f10_reopen"),
+            "val-f10",
+            Sequential,
+            StorageProfile::simulation_default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.state_root(), pre_root);
+        let stats = reopened.external_value_compaction_stats().unwrap();
+        assert_eq!(stats.compactions_completed, report.compactions_completed);
+        assert_eq!(stats.reclaimed_blobs_total, report.reclaimed_blobs_total);
+        let scrub2 = reopened.scrub_storage_integrity(64).await.unwrap();
+        assert_eq!(scrub2.active_state_entries, scrub1.active_state_entries);
+    });
+}
+
+#[test]
+fn phase3a_opt_in_collection_index_disabled_by_default_in_production_and_rebuilds_on_enable() {
+    use crate::storage_engine::StateIndexScale;
+    use commonware_parallel::Sequential;
+    use fips204::{ml_dsa_65, traits::KeyGen as _, traits::SerDes as _};
+    use rta_core::{
+        chain_kernel::{
+            derive_account_id, sign_passkey_tx_for_chain, CosePasskeyAlg, PasskeyCredential,
+            SystemPrimitivePayload, MICRO_RTA,
+        },
+        records::{
+            AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
+            MutationMode, NamespaceOwner, RecordAction, RecordInput, RecordRequest, ScalarAttr,
+            VerifyGuard, FORMAL_SLOT, MAX_APP_RECORD_WIRE_BYTES,
+        },
+        system_ops::SystemOp,
+    };
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let mut chain = make_small_chain(911);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x9B; 32]);
+        let cred = PasskeyCredential {
+            cred_id: "opt-idx".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk.into_bytes().to_vec().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let user = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred.public_key_bytes,
+            0,
+        );
+        chain.genesis_unix_ms = 1_750_000_000_000;
+        chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
+            })
+            .unwrap();
+        chain.clear_genesis_system_ops();
+        let mut snap = chain.export_ledger_snapshot();
+        snap.set_target_gas_per_window(100_000).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
+        chain.restore_ledger_snapshot(snap).unwrap();
+
+        // 1. Default Production profile disables `SecondaryCollectionIndex` (`0 B` index RAM):
+        let prod_default =
+            StorageProfile::production_with_index_scale(16, false, 1, StateIndexScale::StandardP64k);
+        assert!(!prod_default.collection_index_enabled());
+        let mut store = StorageEngine::open(
+            context.child("prod_noidx"),
+            "val-opt-idx",
+            Sequential,
+            prod_default,
+        )
+        .await
+        .unwrap();
+        assert!(!store.has_collection_index());
+        let gen_digest = [0xE1; 32];
+        store
+            .seed_genesis_if_empty(&chain, gen_digest)
+            .await
+            .unwrap();
+
+        let ns_owner = NamespaceOwner::Account {
+            owner_account: user,
+        };
+        let txs1 = vec![
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "opt-idx",
+                1,
+                SystemPrimitivePayload::BurnRtaForGas {
+                    recipient: user,
+                    gas_amount: 10_000,
+                    max_burn_urta: 300_000 * MICRO_RTA,
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "opt-idx",
+                2,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "opt-col".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: RecordAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: "opt-col".into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 2_000,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(user),
+                                        revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                        veto: None,
+                                        tkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 3_000,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "opt-idx",
+                3,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "opt-col".into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: b"item-b".to_vec().into(),
+                                expected_seq_no: 0,
+                                schema_id: [0x22; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val: 2 }],
+                                body: vec![0x42u8; 128].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 150,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "opt-idx",
+                4,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "opt-col".into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: b"item-a".to_vec().into(),
+                                expected_seq_no: 0,
+                                schema_id: [0x22; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val: 1 }],
+                                body: vec![0x41u8; 128].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 150,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+        ];
+
+        let prep1 = chain
+            .prepare_simplex_block_speculative(
+                proposer,
+                1,
+                chain.last_block_timestamp_ms + 2_000,
+                1,
+                [0xE2; 32],
+                vec![],
+                txs1,
+                false,
+            )
+            .unwrap();
+        let (tok1, comm1) = store
+            .prepare_speculative_block(gen_digest, 1, prep1.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = chain
+            .finalize_prepared_simplex_block(prep1, Some(comm1))
+            .unwrap();
+        chain
+            .commit_finalized_state_delta(&delta1, blk1.header_hash(), blk1.to_summary("opt-b1"))
+            .unwrap();
+        let sd1 = [0xE3; 32];
+        store
+            .register_speculative_block(tok1, sd1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: b"opt-b1",
+                    certificate: b"qc",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        store.flush_head().await.unwrap();
+
+        let disabled_err = store
+            .list_collection_records_verified(&ns_owner, "opt-col", FORMAL_SLOT, None, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            disabled_err.starts_with("COLLECTION_INDEX_DISABLED"),
+            "unexpected disabled error: {disabled_err}"
+        );
+        let root_h1 = store.state_root();
+        drop(store);
+
+        // 2. Restarting with `.with_collection_index(true)` (`--enable-collection-index`)
+        //    rebuilds the sorted index from `StateDb::stream_range(..)` with identical `state_root`!
+        let prod_enabled = prod_default.with_collection_index(true);
+        assert!(prod_enabled.collection_index_enabled());
+        let reopened = StorageEngine::open(
+            context.child("prod_with_idx"),
+            "val-opt-idx",
+            Sequential,
+            prod_enabled,
+        )
+        .await
+        .unwrap();
+        assert!(reopened.has_collection_index());
+        assert_eq!(reopened.state_root(), root_h1);
+        let page = reopened
+            .list_collection_records_verified(&ns_owner, "opt-col", FORMAL_SLOT, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].record_key.as_slice(), b"item-a");
+        assert_eq!(page.items[1].record_key.as_slice(), b"item-b");
+        for item in &page.items {
+            assert!(item
+                .proof
+                .verify(item.state_key.as_ref(), &root_h1)
+                .unwrap()
+                .is_some());
+        }
+    });
+}

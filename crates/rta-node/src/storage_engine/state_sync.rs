@@ -787,8 +787,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             manifest.genesis_simplex_digest.to_vec(),
         );
         if let Some(aux_raw) = peer.fetch_mtc_aux_bytes().await? {
+            if aux_raw.len() > MAX_MTC_AUX_BYTES {
+                return Err(format!(
+                    "STATE_SYNC_MTC_AUX_TOO_LARGE: {} B > {MAX_MTC_AUX_BYTES} B",
+                    aux_raw.len()
+                ));
+            }
             let aux: PersistedEngineMtcAux = cbor2::from_slice(&aux_raw)
                 .map_err(|e| format!("STATE_SYNC_INVALID_MTC_AUX: {e}"))?;
+            if aux.committed_height > target_height || aux.journal_ordinals > target_mtc_ordinals {
+                return Err("STATE_SYNC_MTC_AUX_AHEAD_OF_TARGET".into());
+            }
             if aux.committed_height == target_height
                 && aux.journal_ordinals == target_mtc_ordinals
                 && (*aux.post_ct_mmb_root != *wm.ct_mmb_root
@@ -801,10 +810,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             // and verify against `wm.ct_mmb_root`).
             let usable_for_target =
                 !(mtc_tile_dir.is_some() && aux.portable_store_bytes.starts_with(b"MTDA"));
-            if usable_for_target
-                && aux.committed_height <= target_height
-                && aux.journal_ordinals <= target_mtc_ordinals
-            {
+            if usable_for_target {
                 write_mtc_aux(&mut head_meta, aux_raw)?;
             }
         }

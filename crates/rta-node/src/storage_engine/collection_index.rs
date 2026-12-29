@@ -659,10 +659,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .commit_anchor
             .clone()
             .ok_or_else(|| "store has no committed anchor yet".to_string())?;
-        let idx = self
-            .collection_index
-            .as_ref()
-            .ok_or_else(|| "SecondaryCollectionIndex unavailable".to_string())?;
+        let idx = self.collection_index.as_ref().ok_or_else(|| {
+            "COLLECTION_INDEX_DISABLED: restart validator with --enable-collection-index to serve /rpc/app-list/*".to_string()
+        })?;
         let (rows, next_cursor) =
             idx.query_page(ns_owner, collection_slug, slot, cursor_after, limit)?;
         let mut items = Vec::with_capacity(rows.len());

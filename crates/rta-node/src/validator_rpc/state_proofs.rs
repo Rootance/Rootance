@@ -511,6 +511,9 @@ pub(super) fn app_list(
     };
     let page = match page_res {
         Ok(p) => p,
+        Err(e) if e.starts_with("COLLECTION_INDEX_DISABLED") => {
+            return write_wire_error(stream, fmt, 503, "Service Unavailable", e)
+        }
         Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
     };
     let a = &page.anchor;

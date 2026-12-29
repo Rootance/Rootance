@@ -82,8 +82,10 @@ OPTIONS:
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
   --app-cache-mb <MB>              Bounded verifiable-records/stake hot row cache in MiB (default: 128; 0 = unpaged full-RAM)
   --index-scale <billion|standard> StateDb partition table scale: billion (P=3, 16.7M partitions) or standard (P=2, 65k partitions, saves 400 MiB RAM)
+  --enable-collection-index        Enable in-RAM SecondaryCollectionIndex for GET /rpc/app-list/* (disabled by default on pure consensus validators)
   --stateless-validator            Enable lightweight stateless-oriented validator profile (forces standard P=2 minimal index + 64 MiB page/app caches)
   --verify-stateless-bundle        Verify a canonical CBOR StatelessVerificationEnvelope on stdin via CompactDb StatelessWitnessValidator and exit
+  --scrub-storage                  Run offline cryptographic integrity scrub across StateDb, ExternalValueStore, L1HeaderTiledLog & MtcTiledLogStore and exit
   --runtime <tokio|iouring>        Commonware async/storage runtime backend (default: tokio; iouring requires Linux)
   --target-gas-per-window <GAS>    Initial 1-hour window Gas target (--dev without --genesis only)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
@@ -281,7 +283,9 @@ fn main() {
     let mut page_cache_mb: usize = DEFAULT_PRODUCTION_PAGE_CACHE_MB;
     let mut app_cache_mb: usize = DEFAULT_PRODUCTION_APP_CACHE_MB;
     let mut index_scale = StateIndexScale::TenBillionP16m;
+    let mut enable_collection_index = false;
     let mut stateless_validator = false;
+    let mut scrub_storage = false;
     let mut use_iouring_runtime = cfg!(all(target_os = "linux", feature = "iouring"));
     let mut target_gas_per_window: Option<u64> = None;
     let mut archive_mode = false;
@@ -336,6 +340,14 @@ fn main() {
             }
             "--archive-mode" => {
                 archive_mode = true;
+                idx += 1;
+            }
+            "--enable-collection-index" => {
+                enable_collection_index = true;
+                idx += 1;
+            }
+            "--scrub-storage" => {
+                scrub_storage = true;
                 idx += 1;
             }
             "--stateless-validator" => {
@@ -519,6 +531,83 @@ fn main() {
     if stateless_validator && archive_mode {
         eprintln!("error: --stateless-validator cannot be combined with --archive-mode");
         std::process::exit(2);
+    }
+    if stateless_validator && enable_collection_index {
+        eprintln!("error: --stateless-validator cannot be combined with --enable-collection-index");
+        std::process::exit(2);
+    }
+    if scrub_storage {
+        let thread_count = std::num::NonZeroUsize::new(threads).expect("threads >= 1");
+        let rayon = Rayon::new(ThreadPoolBuilder::new(thread_count)).unwrap_or_else(|e| {
+            eprintln!("error: failed to initialize Rayon parallel strategy ({threads} threads): {e}");
+            std::process::exit(1);
+        });
+        let storage_profile = StorageProfile::production_with_index_scale(
+            page_cache_mb,
+            archive_mode,
+            threads,
+            index_scale,
+        )
+        .with_collection_index(enable_collection_index);
+        let data_dir_display = data_dir.display().to_string();
+        let mtc_tile_dir = data_dir.join("mtc_tiles");
+        let scrub_res: Result<String, String> = {
+            #[cfg(target_os = "linux")]
+            if use_iouring_runtime {
+                let rt_cfg =
+                    commonware_runtime::iouring::Config::default().with_storage_directory(data_dir);
+                let runner = commonware_runtime::iouring::Runner::new(rt_cfg);
+                runner.start(|context| {
+                    run_offline_storage_scrub(
+                        context,
+                        rayon,
+                        storage_profile,
+                        mtc_tile_dir,
+                        data_dir_display,
+                        "iouring",
+                    )
+                })
+            } else {
+                let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
+                let runner = cw_tokio::Runner::new(rt_cfg);
+                runner.start(|context| {
+                    run_offline_storage_scrub(
+                        context,
+                        rayon,
+                        storage_profile,
+                        mtc_tile_dir,
+                        data_dir_display,
+                        "tokio",
+                    )
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = use_iouring_runtime;
+                let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
+                let runner = cw_tokio::Runner::new(rt_cfg);
+                runner.start(|context| {
+                    run_offline_storage_scrub(
+                        context,
+                        rayon,
+                        storage_profile,
+                        mtc_tile_dir,
+                        data_dir_display,
+                        "tokio",
+                    )
+                })
+            }
+        };
+        match scrub_res {
+            Ok(json_out) => {
+                println!("{json_out}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("error: storage integrity scrub failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
     if seed_argument && !dev {
         eprintln!("--key-seed requires --dev. Supply RTA_VALIDATOR_SEED for a validator.");
@@ -756,9 +845,10 @@ fn main() {
         archive_mode,
         threads,
         index_scale,
-    );
+    )
+    .with_collection_index(enable_collection_index);
     println!(
-        "rta-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | app_cache_mb={} | archive_mode={} | stateless_mode={} | data_dir={}",
+        "rta-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | app_cache_mb={} | archive_mode={} | collection_index={} | stateless_mode={} | data_dir={}",
         env!("CARGO_PKG_VERSION"),
         acct,
         p2p_bind,
@@ -768,6 +858,7 @@ fn main() {
         storage_profile.effective_page_cache_mb(),
         app_cache_mb,
         archive_mode,
+        enable_collection_index,
         stateless_validator,
         data_dir.display(),
     );
@@ -835,6 +926,46 @@ struct ValidatorRuntimeArgs {
     archive_rx: futures::channel::mpsc::UnboundedReceiver<rta_node::consensus_node::ArchiveRequest>,
     landmark_cfg: Option<LandmarkWotsNodeConfig>,
     scheme: MlDsa65SimplexScheme,
+}
+
+async fn run_offline_storage_scrub<E>(
+    context: E,
+    rayon: Rayon,
+    storage_profile: StorageProfile,
+    mtc_tile_dir: PathBuf,
+    data_dir_display: String,
+    runtime_name: &'static str,
+) -> Result<String, String>
+where
+    E: Spawner + Supervisor + Clock + Storage + Metrics + Send + Sync + 'static,
+{
+    let store = StorageEngine::open_with_mtc_dir(
+        context.child("scrub_store"),
+        "rta-validator",
+        rayon,
+        storage_profile,
+        Some(mtc_tile_dir),
+    )
+    .await
+    .map_err(|e| format!("open StorageEngine in {data_dir_display}: {e}"))?;
+    let report = store.scrub_storage_integrity(64).await?;
+    let (height, state_root_hex) = match store.commit_anchor() {
+        Some(a) => (a.height, hex::encode(*a.state_root)),
+        None => (0, hex::encode(store.state_root())),
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "status": "ok",
+        "runtime": runtime_name,
+        "dataDir": data_dir_display,
+        "committedHeight": height,
+        "stateRootHex": state_root_hex,
+        "activeStateEntries": report.active_state_entries,
+        "verifiedStateProofs": report.verified_state_proofs,
+        "verifiedHeaderTiles": report.verified_header_tiles,
+        "verifiedBlobTiles": report.verified_blob_tiles,
+        "verifiedMtcTiles": report.verified_mtc_tiles,
+    }))
+    .map_err(|e| e.to_string())
 }
 
 async fn run_validator_runtime<E>(context: E, args: ValidatorRuntimeArgs)

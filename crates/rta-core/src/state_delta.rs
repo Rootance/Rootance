@@ -108,6 +108,32 @@ pub const TAG_APP_COLLECTION: u8 = 0x15;
 pub const TAG_APP_RECORD: u8 = 0x16;
 pub const TAG_DACME_ROSTER: u8 = 0x19;
 
+/// Returns `true` when `tag7` (`leaf[0] & 0x7F`) belongs to a namespace whose records are
+/// strictly write-once and never overwritten or deleted (`TAG_SLASH` and `TAG_THRESHOLD_HISTORY`).
+#[inline]
+pub const fn is_pure_immutable_state_tag(tag7: u8) -> bool {
+    matches!(tag7, TAG_SLASH | TAG_THRESHOLD_HISTORY)
+}
+
+/// Returns `true` for encoded `StateDb` values (`raw[0] == TAG_*`) whose lifecycle is permanent
+/// write-once archive data (`TAG_SLASH`, `TAG_THRESHOLD_HISTORY`, and `NS_BEACON`'s
+/// `StrongBeacon`, `PublicTimelockKey`, and `TimestampAnchor`), and `false` for mutable or
+/// expirable state rows (`GLOBAL`, `ACCT`, `APPC`, `APPR`, `CERT`, `BBUF`, `TPK`, etc.).
+pub fn is_write_once_archive_state_value(raw: &[u8]) -> bool {
+    match raw.first().copied() {
+        Some(TAG_SLASH | TAG_THRESHOLD_HISTORY) => true,
+        Some(TAG_BEACON) => matches!(
+            cbor2::from_slice::<BeaconNamespaceEntry>(&raw[1..]),
+            Ok(
+                BeaconNamespaceEntry::StrongBeacon { .. }
+                    | BeaconNamespaceEntry::PublicTimelockKey { .. }
+                    | BeaconNamespaceEntry::TimestampAnchor { .. }
+            )
+        ),
+        _ => false,
+    }
+}
+
 /// Computes the canonical 32-byte `StateDb` key `Sha256("RTA-STATE-V8|<ns>|" || canonical_id)`.
 pub fn state_db_key(ns: &str, canonical_id: &[u8]) -> Hash256 {
     let mut h = Sha256::new();

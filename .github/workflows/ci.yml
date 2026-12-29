@@ -118,6 +118,22 @@ jobs:
       # feature set and recompiles rta-core / rta-mpc / rta-node from scratch.
       - name: Build multi-host binaries & threshold fixture (ci profile)
         run: cargo build --profile ci --locked --workspace --bins --example threshold_dev_order
+      - name: Smoke-test Linux io_uring runtime, offline storage scrub & signer high-water fence CLI
+        run: |
+          SCRUB_DIR="$RUNNER_TEMP/rta-iouring-scrub"
+          if [ "$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0)" = "0" ]; then
+            ./target/ci/rta-validator --scrub-storage --runtime iouring --index-scale standard --page-cache-mb 16 --threads 2 --data-dir "$SCRUB_DIR"
+          else
+            ./target/ci/rta-validator --scrub-storage --runtime tokio --index-scale standard --page-cache-mb 16 --threads 2 --data-dir "$SCRUB_DIR"
+          fi
+          VAULT_DIR="$RUNNER_TEMP/rta-fence-vault"
+          PASS_FILE="$RUNNER_TEMP/rta-fence.pass"
+          printf 'ci-fence-passphrase\n' > "$PASS_FILE"
+          chmod 0600 "$PASS_FILE"
+          ./target/ci/rta-signer --init-vault --vault-dir "$VAULT_DIR" --passphrase-file "$PASS_FILE" --node-id 1 --slot ica --epoch 1
+          ./target/ci/rta-signer --fence-high-water --bundle-floor 0 --tkd-floor 7 --vault-dir "$VAULT_DIR" --passphrase-file "$PASS_FILE"
+          ./target/ci/rta-signer --inspect-vault --vault-dir "$VAULT_DIR" --passphrase-file "$PASS_FILE"
+          rm -rf "$SCRUB_DIR" "$VAULT_DIR" "$PASS_FILE"
       - name: Check operator commands, signer registration and SDK order quotes
         env:
           RTA_E2E_BIN_DIR: ${{ github.workspace }}/target/ci

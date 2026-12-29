@@ -1102,8 +1102,8 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     dispute_meta: Option<Metadata<E, material::DeliveryKey, Vec<u8>>>,
     wal: Option<FixedJournal<E, WireNonceFrame>>,
     wal_mac_enforced: bool,
-    fenced_bundle_floor: u64,
-    fenced_tkd_floor: u64,
+    fenced_bundle_floor: Option<u64>,
+    fenced_tkd_floor: Option<u64>,
     poisoned: bool,
     journal_index: JournalIndex,
     consumed_bundle_slots: BTreeSet<(ThresholdKeySlot, u64, u64, u32)>,
@@ -1156,32 +1156,59 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn fenced_high_water_floors(&self) -> (u64, u64) {
+        (
+            self.fenced_bundle_floor.unwrap_or(0),
+            self.fenced_tkd_floor.unwrap_or(0),
+        )
+    }
+
+    pub fn fenced_high_water_bounds(&self) -> (Option<u64>, Option<u64>) {
         (self.fenced_bundle_floor, self.fenced_tkd_floor)
     }
 
-    /// Durably advances this signer's monotonic bundle / `PQ-TKD` session high-water fences against
-    /// peer-quorum or L1-attested watermarks (`F-07` VM-snapshot rollback defense).
-    ///
-    /// Any bundle ID `<= attested_max_bundle_id` or TKD session `<= attested_max_tkd_session` not
-    /// already open in the active WAL is permanently fenced in `O(1)` before online signing.
-    pub async fn fence_attested_high_water(
+    #[inline]
+    fn is_bundle_id_fenced(&self, bundle_id: u64) -> bool {
+        self.fenced_bundle_floor
+            .is_some_and(|floor| bundle_id <= floor)
+    }
+
+    #[inline]
+    fn is_tkd_session_fenced(&self, session_id: u64) -> bool {
+        self.fenced_tkd_floor
+            .is_some_and(|floor| session_id <= floor)
+    }
+
+    /// Durably advances this signer's monotonic bundle / `PQ-TKD` session high-water fences
+    /// using explicit `Option<u64>` bounds (where `Some(0)` explicitly fences ID `0` inclusive,
+    /// while `None` leaves that axis unchanged).
+    pub async fn fence_attested_high_water_exact(
         &mut self,
-        attested_max_bundle_id: u64,
-        attested_max_tkd_session: u64,
-    ) -> Result<(u64, u64), String> {
+        attested_max_bundle_id: Option<u64>,
+        attested_max_tkd_session: Option<u64>,
+    ) -> Result<(Option<u64>, Option<u64>), String> {
         self.check_not_poisoned()?;
-        let next_bundle = self.fenced_bundle_floor.max(attested_max_bundle_id);
-        let next_tkd = self.fenced_tkd_floor.max(attested_max_tkd_session);
+        let next_bundle = match (self.fenced_bundle_floor, attested_max_bundle_id) {
+            (Some(cur), Some(req)) => Some(cur.max(req)),
+            (Some(cur), None) => Some(cur),
+            (None, Some(req)) => Some(req),
+            (None, None) => None,
+        };
+        let next_tkd = match (self.fenced_tkd_floor, attested_max_tkd_session) {
+            (Some(cur), Some(req)) => Some(cur.max(req)),
+            (Some(cur), None) => Some(cur),
+            (None, Some(req)) => Some(req),
+            (None, None) => None,
+        };
         if next_bundle == self.fenced_bundle_floor && next_tkd == self.fenced_tkd_floor {
             return Ok((next_bundle, next_tkd));
         }
         let mut meta = self.take_vault_meta()?;
         self.poisoned = true;
-        if next_bundle > 0 {
-            meta.put(FENCED_BUNDLE_FLOOR_META_KEY, next_bundle.to_be_bytes().to_vec());
+        if let Some(b) = next_bundle {
+            meta.put(FENCED_BUNDLE_FLOOR_META_KEY, b.to_be_bytes().to_vec());
         }
-        if next_tkd > 0 {
-            meta.put(FENCED_TKD_FLOOR_META_KEY, next_tkd.to_be_bytes().to_vec());
+        if let Some(t) = next_tkd {
+            meta.put(FENCED_TKD_FLOOR_META_KEY, t.to_be_bytes().to_vec());
         }
         let synced = meta
             .sync()
@@ -1192,6 +1219,24 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.fenced_tkd_floor = next_tkd;
         self.poisoned = false;
         Ok((next_bundle, next_tkd))
+    }
+
+    /// Durably advances this signer's monotonic bundle / `PQ-TKD` session high-water fences against
+    /// peer-quorum or L1-attested watermarks (`F-07` VM-snapshot rollback defense; non-zero inputs
+    /// advance the respective axis, while `0` leaves that axis unchanged — use
+    /// [`Self::fence_attested_high_water_exact`] to explicitly fence ID `0`).
+    pub async fn fence_attested_high_water(
+        &mut self,
+        attested_max_bundle_id: u64,
+        attested_max_tkd_session: u64,
+    ) -> Result<(u64, u64), String> {
+        let (b, t) = self
+            .fence_attested_high_water_exact(
+                (attested_max_bundle_id > 0).then_some(attested_max_bundle_id),
+                (attested_max_tkd_session > 0).then_some(attested_max_tkd_session),
+            )
+            .await?;
+        Ok((b.unwrap_or(0), t.unwrap_or(0)))
     }
 
     fn take_vault_meta(&mut self) -> Result<Metadata<E, U64, Vec<u8>>, String> {
@@ -1479,8 +1524,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     .map(u64::from_be_bytes)
                     .map_err(|_| "corrupt fenced bundle floor".to_string())
             })
-            .transpose()?
-            .unwrap_or(0);
+            .transpose()?;
         let fenced_tkd_floor = vault_meta
             .get(&FENCED_TKD_FLOOR_META_KEY)
             .map(|b| {
@@ -1489,8 +1533,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     .map(u64::from_be_bytes)
                     .map_err(|_| "corrupt fenced TKD floor".to_string())
             })
-            .transpose()?
-            .unwrap_or(0);
+            .transpose()?;
         let mut vault = Self {
             kdf_rounds,
             storage_ctx: context.child("tkd_slot_blobs"),
@@ -1625,8 +1668,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     .map(u64::from_be_bytes)
                     .map_err(|_| "corrupt fenced bundle floor".to_string())
             })
-            .transpose()?
-            .unwrap_or(0);
+            .transpose()?;
         let fenced_tkd_floor = vault_meta
             .get(&FENCED_TKD_FLOOR_META_KEY)
             .map(|b| {
@@ -1635,8 +1677,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                     .map(u64::from_be_bytes)
                     .map_err(|_| "corrupt fenced TKD floor".to_string())
             })
-            .transpose()?
-            .unwrap_or(0);
+            .transpose()?;
         let mut vault = Self {
             kdf_rounds,
             storage_ctx: context.child("tkd_slot_blobs"),
@@ -2068,15 +2109,14 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if frame.key_slot != self.data.key_slot || frame.epoch != self.data.epoch {
             return Err("wrong WAL epoch or slot".into());
         }
-        if self.fenced_bundle_floor > 0
-            && frame.key_slot != ThresholdKeySlot::Tkd
+        if frame.key_slot != ThresholdKeySlot::Tkd
             && matches!(
                 frame.kind,
                 NonceTombstoneKind::OfflineStart
                     | NonceTombstoneKind::Prepare
                     | NonceTombstoneKind::Reserve
             )
-            && frame.primary_id <= self.fenced_bundle_floor
+            && self.is_bundle_id_fenced(frame.primary_id)
             && !self.journal_index.reservations.contains_key(&(
                 frame.key_slot,
                 frame.key_id,
@@ -2086,14 +2126,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         {
             return Err(format!(
                 "NONCE_ROLLBACK_FENCED: bundle_id {} <= attested fence {}",
-                frame.primary_id, self.fenced_bundle_floor
+                frame.primary_id,
+                self.fenced_bundle_floor.unwrap_or(0)
             ));
         }
         if frame.kind == NonceTombstoneKind::TkdSession {
-            if self.fenced_tkd_floor > 0 && frame.primary_id <= self.fenced_tkd_floor {
+            if self.is_tkd_session_fenced(frame.primary_id) {
                 return Err(format!(
                     "TKD_ROLLBACK_FENCED: session_id {} <= attested fence {}",
-                    frame.primary_id, self.fenced_tkd_floor
+                    frame.primary_id,
+                    self.fenced_tkd_floor.unwrap_or(0)
                 ));
             }
             self.check_scoped_reservation(&frame)?;
@@ -2184,7 +2226,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     ) -> Result<u64, String> {
         self.check_not_poisoned()?;
         let key = (self.data.key_slot, self.data.epoch, bundle_id, sub_slot);
-        if (bundle_id > 0 && bundle_id <= self.fenced_bundle_floor)
+        if self.is_bundle_id_fenced(bundle_id)
             || self.scoped_spent(bundle_id)
             || self.consumed_whole_bundles.contains(&bundle_id)
             || (sub_slot == WHOLE_BUNDLE_SUB_SLOT
@@ -2215,7 +2257,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     /// Atomically tombstones a `PQ-TKD` `session_id` in `fixed::Journal` (`append` + `sync`).
     pub async fn consume_tkd_session(&mut self, session_id: u64) -> Result<u64, String> {
         self.check_not_poisoned()?;
-        if (session_id > 0 && session_id <= self.fenced_tkd_floor)
+        if self.is_tkd_session_fenced(session_id)
             || self.legacy_tkd_sessions.contains_key(&session_id)
         {
             return Err(format!(
@@ -2269,13 +2311,13 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         }
     }
     pub fn is_bundle_consumed(&self, bundle_id: u64) -> bool {
-        (bundle_id > 0 && bundle_id <= self.fenced_bundle_floor)
+        self.is_bundle_id_fenced(bundle_id)
             || self.scoped_spent(bundle_id)
             || self.consumed_any_slot_bundles.contains(&bundle_id)
     }
 
     pub fn is_bundle_slot_consumed(&self, bundle_id: u64, sub_slot: u32) -> bool {
-        (bundle_id > 0 && bundle_id <= self.fenced_bundle_floor)
+        self.is_bundle_id_fenced(bundle_id)
             || self.scoped_spent(bundle_id)
             || self.consumed_whole_bundles.contains(&bundle_id)
             || self.consumed_bundle_slots.contains(&(
@@ -2292,7 +2334,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
     }
 
     pub fn is_tkd_session_consumed_for(&self, key_id: &[u8; 32], session_id: u64) -> bool {
-        if session_id > 0 && session_id <= self.fenced_tkd_floor {
+        if self.is_tkd_session_fenced(session_id) {
             return true;
         }
         if *key_id == [0; 32] {

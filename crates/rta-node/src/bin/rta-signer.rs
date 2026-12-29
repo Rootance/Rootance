@@ -36,6 +36,7 @@ rta-signer — Rootance Isolated L2 Threshold & PQ-TKD Signer
 USAGE:
   rta-signer --init-vault --vault-dir <DIR> --node-id <U32> [--slot root|ica|tkd] [--epoch <U64>]
   rta-signer --inspect-vault --vault-dir <DIR>
+  rta-signer --fence-high-water [--bundle-floor <U64>] [--tkd-floor <U64>] --vault-dir <DIR>
   rta-signer --register-l2 <ACCOUNT_ID> --endpoint <HOST:PORT> --chain-id <ID> --validator-rpc <HOST:PORT> --vault-dir <DIR>
   rta-signer --mpc-self-test
   rta-signer --ceremony <PLAN.cbor> --vault-dir <DIR>
@@ -51,6 +52,9 @@ OPTIONS:
   --passphrase-env <ENV>       [Deprecated] Environment variable containing vault passphrase (default fallback: RTA_SIGNER_PASSPHRASE)
   --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in encrypted Commonware Metadata vault
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
+  --fence-high-water           Durably advance monotonic VM-snapshot rollback fences (--bundle-floor / --tkd-floor) and exit
+  --bundle-floor <U64>         Inclusive ML-DSA-65 pre-signature bundle_id floor for --fence-high-water
+  --tkd-floor <U64>            Inclusive PQ-TKD session_id floor for --fence-high-water
   --register-l2 <ACCOUNT_ID>   Sign this seat's RegisterL2Signer payload for its operator account and output it as CBOR.
                                Restores reward counting after missed duties. Stop the worker on this vault first, then
                                submit within a minute using `rta-cli tx register-l2-signer --file <payload.cbor>`
@@ -261,6 +265,9 @@ fn main() {
     let mut chain_id = None;
     let mut init_vault = false;
     let mut inspect_vault = false;
+    let mut fence_high_water = false;
+    let mut fence_bundle_floor: Option<u64> = None;
+    let mut fence_tkd_floor: Option<u64> = None;
     let mut register_l2: Option<AccountId> = None;
     let mut endpoint: Option<String> = None;
     let mut mpc_self_test = false;
@@ -376,6 +383,34 @@ fn main() {
             }
             "--inspect-vault" => {
                 inspect_vault = true;
+                idx += 1;
+            }
+            "--fence-high-water" => {
+                fence_high_water = true;
+                idx += 1;
+            }
+            "--bundle-floor" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --bundle-floor requires a u64");
+                    std::process::exit(2);
+                });
+                fence_bundle_floor = Some(v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --bundle-floor '{v}': {e}");
+                    std::process::exit(2);
+                }));
+                idx += 1;
+            }
+            "--tkd-floor" => {
+                idx += 1;
+                let v = args.get(idx).unwrap_or_else(|| {
+                    eprintln!("error: --tkd-floor requires a u64");
+                    std::process::exit(2);
+                });
+                fence_tkd_floor = Some(v.parse().unwrap_or_else(|e| {
+                    eprintln!("error: invalid --tkd-floor '{v}': {e}");
+                    std::process::exit(2);
+                }));
                 idx += 1;
             }
             "--register-l2" => {
@@ -512,6 +547,7 @@ fn main() {
             driver,
             init_vault,
             inspect_vault,
+            fence_high_water,
             register_l2.is_some(),
             mpc_self_test,
         ]
@@ -519,6 +555,8 @@ fn main() {
         .filter(|&&x| x)
         .count()
             > 1
+        || (!fence_high_water && (fence_bundle_floor.is_some() || fence_tkd_floor.is_some()))
+        || (fence_high_water && fence_bundle_floor.is_none() && fence_tkd_floor.is_none())
         || (endorse.is_some() || worker || ceremony.is_some()) && validator_rpc.is_some()
         || register_l2.is_some() != endpoint.is_some()
         || (!worker && register_l2.is_none() && chain_id.is_some())
@@ -685,11 +723,49 @@ fn main() {
                     "wal_frames_total": vault.wal_frame_count(),
                     "wal_consumed_bundles": vault.consumed_bundle_count(),
                     "wal_consumed_tkd_sessions": vault.consumed_tkd_count(),
+                    "fenced_bundle_floor": vault.fenced_high_water_bounds().0,
+                    "fenced_tkd_floor": vault.fenced_high_water_bounds().1,
                     "blind_signing_allowed": false,
                     "protocol_version": 21, "signing_ready": vault.data.has_active_share(), "mpc_profile": "profile-p2-v3",
                     "dealerless_nonce_mpc": true,
                     "private_rejection_mpc": true,
                     "tkd_extract_share_air": "plonky3-koalabear-mp12-112x4096",
+                }))
+                .unwrap()
+            );
+        });
+        return;
+    }
+
+    if fence_high_water {
+        runner.start(|context| async move {
+            let mut vault = IsolatedSignerVault::open(
+                context.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                &passphrase,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("error: failed to open signer vault in {vault_dir_display}: {e}");
+                std::process::exit(1);
+            });
+            let (bf, tf) = vault
+                .fence_attested_high_water_exact(fence_bundle_floor, fence_tkd_floor)
+                .await
+                .unwrap_or_else(|e| {
+                    eprintln!("error: failed to persist high-water rollback fence: {e}");
+                    std::process::exit(1);
+                });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "status": "ok",
+                    "vault_dir": vault_dir_display,
+                    "node_id": vault.data.node_id,
+                    "key_slot": format!("{:?}", vault.data.key_slot),
+                    "epoch": vault.data.epoch,
+                    "fenced_bundle_floor": bf,
+                    "fenced_tkd_floor": tf,
                 }))
                 .unwrap()
             );

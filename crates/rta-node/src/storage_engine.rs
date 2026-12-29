@@ -750,6 +750,7 @@ pub enum StorageProfile {
         prune_interval_blocks: u64,
         init_concurrency: usize,
         index_scale: StateIndexScale,
+        enable_collection_index: bool,
     },
     /// Lightweight simulation & unit-test tuning (`4 KiB` physical-aligned pages, `ResidentHeight = 5`,
     /// small sections for fast multi-section pruning & `storage::faulty` torn-write tests).
@@ -791,6 +792,35 @@ impl StorageProfile {
             prune_interval_blocks: DEFAULT_PRUNE_INTERVAL_BLOCKS,
             init_concurrency: threads.clamp(1, 32),
             index_scale,
+            enable_collection_index: false,
+        }
+    }
+
+    /// Configures whether `SecondaryCollectionIndex` (`GET /rpc/app-list/*`) is kept resident in RAM.
+    ///
+    /// Pure consensus L1 validators leave this disabled (`false`) by default so 10M–100M+ `APPR`
+    /// records never consume `~300 B/record` of validator RAM; RPC/indexer nodes pass
+    /// `--enable-collection-index` (`true`), rebuilding automatically on first boot.
+    #[inline]
+    pub const fn with_collection_index(mut self, enabled: bool) -> Self {
+        if let Self::Production {
+            enable_collection_index,
+            ..
+        } = &mut self
+        {
+            *enable_collection_index = enabled;
+        }
+        self
+    }
+
+    #[inline]
+    pub const fn collection_index_enabled(&self) -> bool {
+        match *self {
+            Self::Production {
+                enable_collection_index,
+                ..
+            } => enable_collection_index,
+            Self::Simulation { .. } | Self::SimulationTenBillionIndex { .. } => true,
         }
     }
 
@@ -1664,6 +1694,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     /// handles unavailable. Callers must close and re-open [`StorageEngine`] to recover.
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    #[inline]
+    pub const fn has_collection_index(&self) -> bool {
+        self.collection_index.is_some()
     }
 
     /// Authoritative committed block height (Window-A visibility wall for `BlockArchive` readers).

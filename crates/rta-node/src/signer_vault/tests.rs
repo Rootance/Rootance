@@ -1325,6 +1325,43 @@ fn scoped_runtime_wal_supersedes_legacy_metadata_and_zero_floor_allows_id_zero()
             err.contains("TKD_ROLLBACK_FENCED"),
             "expected TKD session fence error, got: {err}"
         );
+        // Once fenced (including explicit `Some(0)` fence!), `id == 0` MUST be treated as fenced
+        // across ALL query & consume methods (`is_bundle_consumed`, `is_bundle_slot_consumed`,
+        // `consume_bundle_slot`, `consume_tkd_session`, `is_tkd_session_consumed_for`):
+        assert!(vault.is_tkd_session_consumed(0));
+        assert!(vault.is_tkd_session_consumed_for(&[0x44; 32], 0));
+        assert!(vault.consume_tkd_session(0).await.is_err());
+
+        let zero_fence_data = SignerVaultData::generate_fresh(
+            1,
+            ThresholdKeySlot::Root,
+            1,
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mut root_vault = IsolatedSignerVault::create_with_rounds(
+            context.child("root_zero_fence"),
+            "signer-root-zero-fence",
+            zero_fence_data,
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(root_vault.fenced_high_water_bounds(), (None, None));
+        assert!(!root_vault.is_bundle_consumed(0));
+        assert!(!root_vault.is_bundle_slot_consumed(0, 0));
+        root_vault
+            .fence_attested_high_water_exact(Some(0), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(root_vault.fenced_high_water_bounds(), (Some(0), Some(0)));
+        assert!(root_vault.is_bundle_consumed(0));
+        assert!(root_vault.is_bundle_slot_consumed(0, 0));
+        assert!(!root_vault.is_bundle_consumed(1));
+        assert!(root_vault.consume_bundle_slot(0, 0, *b"FENCED0").await.is_err());
+        root_vault.consume_bundle_slot(1, 0, *b"ALLOW01").await.unwrap();
 
         // Regression 2: WAL updates and deletes MUST supersede legacy `scoped_runtime_meta`
         // even if a crash left stale entries in `scoped_runtime_meta`!
