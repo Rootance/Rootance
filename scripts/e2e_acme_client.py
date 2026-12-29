@@ -1001,7 +1001,7 @@ def main():
         assert vote_out["accepted"] is True and vote_out["status"] == "finalized"
         rv_pre = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_pre["voteCount"] == 1 and rv_pre["currentVoteMedianUrta"] is None
-        run_cli("faucet", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--liquid", "0", "--bond", "300", "--gas", "0")
+        run_cli("faucet", "--url", BASE_URL, "--key", alice_k, "--liquid", "0", "--bond", "300", "--gas", "0")
         rv_out = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_out["voteCount"] == 1 and rv_out["currentVoteMedianUrta"] == 12_000
         # Exercise default human-facing pure JSON transaction submission (`POST /chain/tx` with application/json)
