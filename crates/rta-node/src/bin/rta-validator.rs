@@ -80,6 +80,8 @@ OPTIONS:
   --page-cache-mb <MB>             Shared 16 KiB SLRU page cache budget in MiB (default: 256)
   --app-cache-mb <MB>              Bounded verifiable-records/stake hot row cache in MiB (default: 128; 0 = unpaged full-RAM)
   --index-scale <billion|standard> StateDb partition table scale: billion (P=3, 16.7M partitions) or standard (P=2, 65k partitions, saves 400 MiB RAM)
+  --stateless-validator            Enable lightweight stateless-oriented validator profile (forces standard P=2 minimal index + 64 MiB page/app caches)
+  --verify-stateless-bundle        Verify a canonical CBOR StatelessVerificationEnvelope on stdin via CompactDb StatelessWitnessValidator and exit
   --runtime <tokio|iouring>        Commonware async/storage runtime backend (default: tokio; iouring requires Linux)
   --target-gas-per-window <GAS>    Initial 1-hour window Gas target (--dev without --genesis only)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
@@ -185,6 +187,63 @@ fn stop_for_upgrade(id: u64) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--verify-stateless-bundle"] {
+        use commonware_runtime::deterministic;
+        use std::io::Read;
+        let result = (|| -> Result<String, String> {
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(40 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() > 40 * 1024 * 1024 {
+                return Err("oversized stateless verification bundle".into());
+            }
+            let env: rta_node::stateless_witness::StatelessVerificationEnvelope =
+                cbor2::from_slice(&bytes)
+                    .map_err(|e| format!("decode StatelessVerificationEnvelope: {e}"))?;
+            deterministic::Runner::default().start(|ctx| async move {
+                let tmpl = GenesisTemplate::deterministic(
+                    &env.checkpoint_snapshot.chain_id,
+                    0x51AB_0050,
+                    env.checkpoint_snapshot.genesis_unix_ms,
+                    BTreeMap::new(),
+                );
+                let boot = tmpl.instantiate_chain(&env.checkpoint_snapshot)?;
+                let mut validator =
+                    rta_node::stateless_witness::StatelessWitnessValidator::open_simulation(
+                        ctx.child("cli_stateless"),
+                        "cli-stateless",
+                        boot,
+                        *env.initial_state_root,
+                    )
+                    .await?;
+                let (_, rec) = validator
+                    .verify_and_apply_canonical_with_detached_bundle(
+                        &env.canonical_block,
+                        &env.detached_witnesses,
+                    )
+                    .await?;
+                Ok(serde_json::json!({
+                    "verified": true,
+                    "height": rec.height,
+                    "parentStateRootHex": hex::encode(*rec.parent_state_root),
+                    "postStateRootHex": hex::encode(*rec.post_state_root),
+                    "headerHashHex": hex::encode(*rec.header_hash),
+                })
+                .to_string())
+            })
+        })();
+        match result {
+            Ok(v) => println!("{v}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if args == ["--verify-threshold-status"] {
         use std::io::Read;
         let result = (|| -> Result<_, String> {
@@ -220,6 +279,7 @@ fn main() {
     let mut page_cache_mb: usize = DEFAULT_PRODUCTION_PAGE_CACHE_MB;
     let mut app_cache_mb: usize = DEFAULT_PRODUCTION_APP_CACHE_MB;
     let mut index_scale = StateIndexScale::TenBillionP16m;
+    let mut stateless_validator = false;
     let mut use_iouring_runtime = cfg!(all(target_os = "linux", feature = "iouring"));
     let mut target_gas_per_window: Option<u64> = None;
     let mut archive_mode = false;
@@ -274,6 +334,13 @@ fn main() {
             }
             "--archive-mode" => {
                 archive_mode = true;
+                idx += 1;
+            }
+            "--stateless-validator" => {
+                stateless_validator = true;
+                index_scale = StateIndexScale::StandardP64k;
+                page_cache_mb = page_cache_mb.min(64);
+                app_cache_mb = app_cache_mb.min(64).max(16);
                 idx += 1;
             }
             "--index-scale" => {
@@ -447,6 +514,10 @@ fn main() {
         }
     }
 
+    if stateless_validator && archive_mode {
+        eprintln!("error: --stateless-validator cannot be combined with --archive-mode");
+        std::process::exit(2);
+    }
     if seed_argument && !dev {
         eprintln!("--key-seed requires --dev. Supply RTA_VALIDATOR_SEED for a validator.");
         std::process::exit(2);
@@ -685,7 +756,7 @@ fn main() {
         index_scale,
     );
     println!(
-        "rta-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | app_cache_mb={} | archive_mode={} | data_dir={}",
+        "rta-validator {} starting | account={} | p2p={} | rpc={} | peers={} | threads={} | page_cache_mb={} | app_cache_mb={} | archive_mode={} | stateless_mode={} | data_dir={}",
         env!("CARGO_PKG_VERSION"),
         acct,
         p2p_bind,
@@ -695,6 +766,7 @@ fn main() {
         storage_profile.effective_page_cache_mb(),
         app_cache_mb,
         archive_mode,
+        stateless_validator,
         data_dir.display(),
     );
 

@@ -60,6 +60,7 @@ impl MicroBatch {
             witnesses: DetachedWitnessBundle {
                 sysop_witnesses: w_sys,
                 tx_witnesses: w_txs,
+                stateless_state_witness: None,
             },
         })
     }
@@ -761,6 +762,7 @@ impl CompactProposal {
         let inline_witnesses = DetachedWitnessBundle {
             sysop_witnesses: witnesses.sysop_witnesses[op_cursor..].to_vec(),
             tx_witnesses: Vec::new(),
+            stateless_state_witness: witnesses.stateless_state_witness.clone(),
         };
         cbor2::serialized_size(&(inline_sys_ops, empty_txs, &inline_witnesses))
             .ok()
@@ -962,6 +964,7 @@ impl CompactProposal {
                 .iter()
                 .map(|&idx| witnesses.tx_witnesses[idx].clone())
                 .collect(),
+            stateless_state_witness: witnesses.stateless_state_witness.clone(),
         };
         let inline_bytes = cbor2::serialized_size(&(&inline_sys_ops, &inline_txs, &inline_witnesses))
             .ok()
@@ -1168,6 +1171,7 @@ impl CompactProposal {
         let detached = DetachedWitnessBundle {
             sysop_witnesses,
             tx_witnesses,
+            stateless_state_witness: self.inline_witnesses.stateless_state_witness.clone(),
         };
         if detached.subtree_root() != *self.header.witness_subtree_root {
             return Err("COMPACT_PROPOSAL_WITNESS_SUBTREE_ROOT_MISMATCH".into());

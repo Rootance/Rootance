@@ -956,6 +956,7 @@ pub(super) fn synthetic_block(
     let witnesses = rta_core::block::DetachedWitnessBundle {
         sysop_witnesses: Vec::new(),
         tx_witnesses,
+        stateless_state_witness: None,
     };
     let tx_ids: Vec<[u8; 32]> = canonical_txs.iter().map(|c| c.tx_id()).collect();
     let header = SimplexHeader {

@@ -139,6 +139,7 @@ fn window_a_visibility_wall_and_mismatch_rejection_plus_stored_record_v2_codec()
             detached_witnesses: Some(DetachedWitnessBundle {
                 sysop_witnesses: vec![],
                 tx_witnesses: vec![],
+                stateless_state_witness: None,
             }),
             certified_digest: Some(ByteArray::new(d2)),
         };

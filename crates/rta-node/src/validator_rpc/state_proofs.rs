@@ -571,6 +571,56 @@ pub(super) fn app_list(
     write_wire(stream, fmt, 200, "OK", &resp);
 }
 
+pub(super) fn archive_retrievability(
+    stream: &mut TcpStream,
+    req: &SimpleHttpRequest,
+    archive: Option<&ArchiveSender>,
+) {
+    use crate::storage_engine::retrievability::ArchiveRetrievabilityChallenge;
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let req_fmt = if req.content_type.contains("application/cbor") {
+        WireFormat::Cbor
+    } else {
+        WireFormat::Json
+    };
+    let challenge: ArchiveRetrievabilityChallenge =
+        match rta_core::wire_codec::decode(req_fmt, &req.body) {
+            Ok(c) => c,
+            Err(e) => {
+                return write_wire_error(
+                    stream,
+                    fmt,
+                    400,
+                    "Bad Request",
+                    format!("invalid ArchiveRetrievabilityChallenge: {e}"),
+                )
+            }
+        };
+    if let Err(e) = challenge.validate() {
+        return write_wire_error(stream, fmt, 400, "Bad Request", e);
+    }
+    let Some(res) = query_archive_blocking(archive, |tx| {
+        ArchiveRequest::ProveArchiveRetrievability {
+            challenge,
+            reply: tx,
+        }
+    }) else {
+        return write_wire_error(
+            stream,
+            fmt,
+            503,
+            "Service Unavailable",
+            "storage archive engine unavailable",
+        );
+    };
+    match res {
+        Ok(proof) => write_wire(stream, fmt, 200, "OK", &proof),
+        Err(e) => write_wire_error(stream, fmt, 422, "Unprocessable Entity", e),
+    }
+}
+
 pub(super) fn state_proof(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,

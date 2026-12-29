@@ -1889,3 +1889,521 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
         assert_eq!(sum4.height, 4);
     });
 }
+
+#[test]
+fn phase4a_detached_witness_bundle_carries_prunable_stateless_witness_into_compact_db() {
+    use crate::stateless_witness::StatelessWitnessValidator;
+    use rta_core::block::StoredCanonicalBlock;
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x94; 32]);
+        let pk_b = pk.into_bytes();
+        let user = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
+
+        let mut prover_chain = make_small_chain_for_stateless_test(940);
+        prover_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "p4a".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: ByteBuf::from(pk_b.to_vec()),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 250_000 * MICRO_RTA,
+            })
+            .unwrap();
+        prover_chain.clear_genesis_system_ops();
+        prover_chain.beacon_window_blocks = 0;
+        prover_chain.beacon_window_slots = 0;
+        prover_chain.genesis_unix_ms = 1_750_000_000_000;
+        prover_chain.last_block_timestamp_ms = prover_chain.genesis_unix_ms;
+
+        let gen_digest = [0x94; 32];
+        let mut prover_store =
+            StorageEngine::open_simulation(context.child("p4a_prover"), "val-p4a")
+                .await
+                .unwrap();
+        let gen_anchor = prover_store
+            .seed_genesis_if_empty(&prover_chain, gen_digest)
+            .await
+            .unwrap();
+
+        let mut stateless_boot = make_small_chain_for_stateless_test(940);
+        stateless_boot
+            .restore_ledger_snapshot(prover_chain.export_ledger_snapshot())
+            .unwrap();
+        let mut stateless = StatelessWitnessValidator::open_simulation(
+            context.child("p4a_stateless"),
+            "stateless-p4a",
+            stateless_boot,
+            *gen_anchor.state_root,
+        )
+        .await
+        .unwrap();
+
+        let tx1 = sign_passkey_tx_for_chain(
+            &prover_chain.chain_id,
+            user,
+            "p4a",
+            1,
+            SystemPrimitivePayload::BurnRtaForGas {
+                recipient: user,
+                gas_amount: 100,
+                max_burn_urta: 50_000 * MICRO_RTA,
+            },
+            Some(&sk),
+            None,
+        );
+        let out1 = prover_chain
+            .prepare_simplex_block_filtered_with_randao(
+                proposer,
+                1,
+                prover_chain.last_block_timestamp_ms + 2_000,
+                1,
+                [0x14; 32],
+                None,
+                vec![],
+                vec![],
+                vec![],
+                vec![tx1],
+                false,
+            )
+            .unwrap();
+        let (tok1, comm1) = prover_store
+            .prepare_speculative_block(gen_digest, 1, out1.prepared.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = out1
+            .prepared
+            .seal_standalone(&prover_chain.chain_id, Some(comm1))
+            .unwrap();
+        let (_, _, mut detached_bundle) = blk1.split_canonical_body();
+        let wit_root_before = detached_bundle.subtree_root();
+
+        let mut hdr1 = blk1.to_standalone_simplex_header(
+            prover_chain.latest_strong_beacon,
+            prover_chain.latest_strong_beacon_round,
+            None,
+        );
+        hdr1.parent_header_log_root = ByteArray::new(prover_store.header_tiled_log().root_hash());
+        let sd1 = hdr1.simplex_digest();
+        let canonical1 = StoredCanonicalBlock::from_finalized(hdr1.clone(), &blk1, "p4a");
+
+        // Attach `StatelessBlockWitness` into `DetachedWitnessBundle` and verify:
+        // 1. `witness_subtree_root` stays bit-for-bit invariant!
+        // 2. `StatelessWitnessValidator::verify_and_apply_canonical_with_detached_bundle` succeeds!
+        // 3. `ColdCanonicalArchive` strips `DetachedWitnessBundle` (0 permanent witness bloat)!
+        prover_store
+            .attach_stateless_witness_to_bundle(&prover_chain, &canonical1, &mut detached_bundle)
+            .await
+            .unwrap();
+        assert_eq!(detached_bundle.subtree_root(), wit_root_before);
+
+        let (verified_blk, rec) = stateless
+            .verify_and_apply_canonical_with_detached_bundle(&canonical1, &detached_bundle)
+            .await
+            .unwrap();
+        assert_eq!(verified_blk.header_hash(), blk1.header_hash());
+        assert_eq!(*rec.post_state_root, comm1.state_root);
+
+        let full_simplex_blk = crate::consensus_node::SimplexBlock {
+            epoch: hdr1.epoch,
+            view: hdr1.view,
+            parent_view: hdr1.parent_view,
+            parent_digest: hdr1.parent_digest,
+            proposer_pk: ByteArray::new([0u8; rta_core::ring::PK_BYTES]),
+            proposer_account: hdr1.proposer_account,
+            height: hdr1.height,
+            timestamp_unix_ms: hdr1.timestamp_unix_ms,
+            block_entropy: hdr1.block_entropy,
+            system_ops: Vec::new(),
+            txs: Vec::new(),
+            expected_block_state_root: hdr1.block_state_root,
+            expected_header_hash: hdr1.header_hash,
+            randao_reveal: hdr1.randao_reveal,
+            next_randao_commit: hdr1.next_randao_commit,
+            latest_strong_beacon: hdr1.latest_strong_beacon,
+            latest_strong_beacon_round: hdr1.latest_strong_beacon_round,
+            settled_strong_beacon: hdr1.settled_strong_beacon.clone(),
+            chain_id: hdr1.chain_id.clone(),
+            header: Some(hdr1),
+            canonical_sys_ops: canonical1.canonical_sys_ops.clone(),
+            canonical_txs: canonical1.canonical_txs.clone(),
+            detached_witnesses: Some(detached_bundle),
+        };
+        let encoded_simplex_blk = cbor2::to_canonical_vec(&full_simplex_blk).unwrap();
+        prover_store
+            .register_speculative_block(tok1, sd1, blk1.header_hash())
+            .unwrap();
+        prover_store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: &encoded_simplex_blk,
+                    certificate: b"p4a-qc",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+        let cold_rec = prover_store.get_cold_block_record(1).await.unwrap().unwrap();
+        let cold_parsed: crate::consensus_node::SimplexBlock =
+            cbor2::from_slice(&cold_rec.simplex_block).unwrap();
+        assert!(
+            cold_parsed.detached_witnesses.is_none(),
+            "ColdCanonicalArchive MUST strip DetachedWitnessBundle (including stateless_state_witness)!"
+        );
+        let hot_rehydrated = prover_store.get_block_record(1).await.unwrap().unwrap();
+        let hot_parsed: crate::consensus_node::SimplexBlock =
+            cbor2::from_slice(&hot_rehydrated.simplex_block).unwrap();
+        assert!(
+            hot_parsed
+                .detached_witnesses
+                .as_ref()
+                .and_then(|w| w.stateless_state_witness.as_ref())
+                .is_some(),
+            "PrunableAuthArchive MUST retain stateless_state_witness during the 24h hot window!"
+        );
+    });
+}
+
+#[test]
+fn phase4b_beacon_seeded_archive_retrievability_audit_catches_pruned_blocks_and_missing_freezer_blobs() {
+    use crate::storage_engine::retrievability::ArchiveRetrievabilityChallenge;
+    use rta_core::{
+        block::StoredCanonicalBlock,
+        light_client::{decode_fixed_state_leaf_v1, DecodedFixedStateLeaf},
+        records::{
+            app_record_state_key, AppBlueprint, BondAccountingMode, CollectionDraft,
+            CollectionPolicy, CollectionRef, MutationMode, NamespaceOwner, RecordAction,
+            RecordInput, RecordRequest, ScalarAttr, VerifyGuard, FORMAL_SLOT,
+            MAX_APP_RECORD_WIRE_BYTES,
+        },
+    };
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let mut chain = make_small_chain(941);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x95; 32]);
+        let pk_b = pk.into_bytes();
+        let user = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
+        chain.genesis_unix_ms = 1_750_000_000_000;
+        chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: PasskeyCredential {
+                    webauthn_rp_id_sha256: None,
+                    cred_id: "p4b".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: ByteBuf::from(pk_b.to_vec()),
+                },
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
+            })
+            .unwrap();
+        chain.clear_genesis_system_ops();
+        let mut snap = chain.export_ledger_snapshot();
+        snap.set_target_gas_per_window(100_000).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
+        chain.restore_ledger_snapshot(snap).unwrap();
+
+        let archive_profile = StorageProfile::Simulation {
+            archive_mode: ArchiveMode::FullImmutable,
+            prune_interval_blocks: 2,
+        };
+        let mut archive_store = StorageEngine::open(
+            context.child("p4b_archive"),
+            "arch-p4b",
+            Sequential,
+            archive_profile,
+        )
+        .await
+        .unwrap();
+        let gen_digest = [0x95; 32];
+        archive_store
+            .seed_genesis_if_empty(&chain, gen_digest)
+            .await
+            .unwrap();
+
+        let ns_owner = NamespaceOwner::Account {
+            owner_account: user,
+        };
+        let txs1 = vec![
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p4b",
+                1,
+                SystemPrimitivePayload::BurnRtaForGas {
+                    recipient: user,
+                    gas_amount: 6_000,
+                    max_burn_urta: 300_000 * MICRO_RTA,
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p4b",
+                2,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "por-col".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: RecordAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: "por-col".into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 2_500,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(user),
+                                        revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                        veto: None,
+                                        tkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 3_000,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p4b",
+                3,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "por-col".into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: b"por-rec-1".to_vec().into(),
+                                expected_seq_no: 0,
+                                schema_id: [0x4B; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val: 1 }],
+                                body: vec![0x4Bu8; 2_500].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 150,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+        ];
+
+        let mut parent_digest = gen_digest;
+        for h in 1..=4u64 {
+            let cur_txs = if h == 1 { txs1.clone() } else { Vec::new() };
+            let ts = chain.last_block_timestamp_ms + 2_000;
+            let parent_hdr_root = archive_store.header_tiled_log().root_hash();
+            let prep = chain
+                .prepare_simplex_block_speculative(
+                    proposer,
+                    h,
+                    ts,
+                    h,
+                    [h as u8; 32],
+                    vec![],
+                    cur_txs,
+                    false,
+                )
+                .unwrap();
+            let (tok, comm) = archive_store
+                .prepare_speculative_block(parent_digest, h, prep.state_delta())
+                .await
+                .unwrap();
+            let (blk, delta) = chain
+                .finalize_prepared_simplex_block(prep, Some(comm))
+                .unwrap();
+            chain
+                .commit_finalized_state_delta(&delta, blk.header_hash(), blk.to_summary("por"))
+                .unwrap();
+            let mut hdr = blk.to_standalone_simplex_header(
+                chain.latest_strong_beacon,
+                chain.latest_strong_beacon_round,
+                None,
+            );
+            hdr.parent_header_log_root = ByteArray::new(parent_hdr_root);
+            let sd = hdr.simplex_digest();
+            let canonical = StoredCanonicalBlock::from_finalized(hdr.clone(), &blk, "por");
+            let (_, _, detached) = blk.split_canonical_body();
+            let full_simplex = crate::consensus_node::SimplexBlock {
+                epoch: hdr.epoch,
+                view: hdr.view,
+                parent_view: hdr.parent_view,
+                parent_digest: hdr.parent_digest,
+                proposer_pk: ByteArray::new([0u8; rta_core::ring::PK_BYTES]),
+                proposer_account: hdr.proposer_account,
+                height: hdr.height,
+                timestamp_unix_ms: hdr.timestamp_unix_ms,
+                block_entropy: hdr.block_entropy,
+                system_ops: Vec::new(),
+                txs: Vec::new(),
+                expected_block_state_root: hdr.block_state_root,
+                expected_header_hash: hdr.header_hash,
+                randao_reveal: hdr.randao_reveal,
+                next_randao_commit: hdr.next_randao_commit,
+                latest_strong_beacon: hdr.latest_strong_beacon,
+                latest_strong_beacon_round: hdr.latest_strong_beacon_round,
+                settled_strong_beacon: hdr.settled_strong_beacon.clone(),
+                chain_id: hdr.chain_id.clone(),
+                header: Some(hdr),
+                canonical_sys_ops: canonical.canonical_sys_ops,
+                canonical_txs: canonical.canonical_txs,
+                detached_witnesses: Some(detached),
+            };
+            let encoded_blk = cbor2::to_canonical_vec(&full_simplex).unwrap();
+            archive_store
+                .register_speculative_block(tok, sd, blk.header_hash())
+                .unwrap();
+            archive_store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk,
+                        simplex_digest: sd,
+                        simplex_block: &encoded_blk,
+                        certificate: b"por-qc",
+                        certified_digest: sd,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            parent_digest = sd;
+        }
+
+        let challenge = ArchiveRetrievabilityChallenge {
+            chain_id: chain.chain_id.clone(),
+            challenge_slot: 42,
+            beacon_seed: ByteArray::new([0xBE; 32]),
+            archive_node_account: user,
+            target_height: 4,
+            sample_count: 6,
+        };
+        let por_proof = archive_store
+            .build_archive_retrievability_proof(&challenge)
+            .await
+            .unwrap();
+        let expected_state_root: [u8; 32] = archive_store.state_root().into();
+        let expected_hdr_root: [u8; 32] = archive_store.block_mmb_root().unwrap().into();
+        let expected_hdr_leaves = archive_store.block_mmb_leaves();
+        por_proof
+            .verify(
+                &challenge,
+                &expected_state_root,
+                &expected_hdr_root,
+                expected_hdr_leaves,
+            )
+            .unwrap();
+
+        // 1. Tampering any cold block body (`canonical_txs` / header) MUST fail verification!
+        let mut bad_blk_proof = por_proof.clone();
+        bad_blk_proof.block_samples[0].cold_simplex_block_cbor[10] ^= 0xFF;
+        assert!(bad_blk_proof
+            .verify(
+                &challenge,
+                &expected_state_root,
+                &expected_hdr_root,
+                expected_hdr_leaves
+            )
+            .is_err());
+
+        // 2. Stripping `predecessor_inclusion` (attempting to pass with StateDb gap proof alone
+        //    after deleting `ExternalValueStore` Freezer blobs!) MUST fail verification!
+        let mut stripped_pred = por_proof.clone();
+        stripped_pred.state_samples[0].predecessor_inclusion = None;
+        assert!(stripped_pred
+            .verify(
+                &challenge,
+                &expected_state_root,
+                &expected_hdr_root,
+                expected_hdr_leaves
+            )
+            .unwrap_err()
+            .contains("ARCHIVE_POR_MISSING_PREDECESSOR_INCLUSION"));
+
+        // 3. Corrupting an external `Freezer` blob on the prover prevents building a valid PoR proof!
+        let rec_key =
+            app_record_state_key(&ns_owner, "por-col", FORMAL_SLOT, b"por-rec-1").unwrap();
+        let rec_leaf = archive_store
+            .try_db_ref()
+            .unwrap()
+            .get(&FixedBytes::new(rec_key))
+            .await
+            .unwrap()
+            .unwrap();
+        let rec_leaf_arr: &[u8; 64] = rec_leaf.as_ref().try_into().unwrap();
+        let DecodedFixedStateLeaf::External { value_sha256, .. } =
+            decode_fixed_state_leaf_v1(rec_leaf_arr).unwrap()
+        else {
+            panic!("expected external leaf");
+        };
+        archive_store
+            .try_value_store_mut()
+            .unwrap()
+            .inject_unverified_blob_for_test(value_sha256, vec![0xDE; 2_500])
+            .await
+            .unwrap();
+        // Probe immediately after `rec_key` so `rec_key` is guaranteed to be the gap predecessor!
+        let mut targeted_err = None;
+        for seed_byte in 0..=255u8 {
+            let probe_chal = ArchiveRetrievabilityChallenge {
+                chain_id: chain.chain_id.clone(),
+                challenge_slot: 100 + u64::from(seed_byte),
+                beacon_seed: ByteArray::new([seed_byte; 32]),
+                archive_node_account: user,
+                target_height: 4,
+                sample_count: 8,
+            };
+            if let Err(e) = archive_store
+                .build_archive_retrievability_proof(&probe_chal)
+                .await
+            {
+                targeted_err = Some(e);
+                break;
+            }
+        }
+        assert!(
+            targeted_err
+                .as_deref()
+                .is_some_and(|e| e.contains("CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH")),
+            "expected Freezer corruption caught by random PoR challenges, got: {targeted_err:?}"
+        );
+    });
+}

@@ -606,6 +606,7 @@ impl SimplexBlock {
                 DetachedWitnessBundle {
                     sysop_witnesses,
                     tx_witnesses,
+                    stateless_state_witness: None,
                 }
                 .subtree_root()
             }

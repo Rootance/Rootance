@@ -1899,6 +1899,12 @@ pub struct DetachedWitnessBundle {
     #[cbor(key = 2)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tx_witnesses: Vec<TxWitnessEntry>,
+    /// Optional CBOR-encoded `StatelessBlockWitness` (`RFC-005` §4.5 & `Phase 4A`), carried inside
+    /// `DetachedWitnessBundle` so `PrunableAuthArchive` prunes it automatically after the 24h hot
+    /// window with zero permanent `ColdCanonicalArchive` bloat.
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stateless_state_witness: Option<ByteBuf>,
 }
 
 impl DetachedWitnessBundle {
@@ -2099,6 +2105,7 @@ impl FinalizedPublicBlock {
             DetachedWitnessBundle {
                 sysop_witnesses,
                 tx_witnesses,
+                stateless_state_witness: None,
             },
         )
     }
@@ -2298,6 +2305,7 @@ fn streaming_witness_leaf_hash_and_parallel_bundle_subtree_match_canonical_cbor(
         let bundle = DetachedWitnessBundle {
             sysop_witnesses: vec![SysOpWitnessEntry::None],
             tx_witnesses,
+            stateless_state_witness: None,
         };
         let mut expected_leaves = vec![SysOpWitnessEntry::None.leaf_hash()];
         expected_leaves.extend(bundle.tx_witnesses.iter().map(TxWitnessEntry::leaf_hash));

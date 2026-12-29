@@ -72,6 +72,18 @@ pub enum ArchiveRequest {
             >,
         >,
     },
+    /// `FastBeacon`-seeded `ARCHIVE_POOL` Proof-of-Retrievability audit (`/rpc/archive/retrievability-proof`, `Phase 4B`).
+    ProveArchiveRetrievability {
+        challenge: crate::storage_engine::retrievability::ArchiveRetrievabilityChallenge,
+        reply: oneshot::Sender<
+            Option<
+                Result<
+                    crate::storage_engine::retrievability::ArchiveRetrievabilityProof,
+                    String,
+                >,
+            >,
+        >,
+    },
     /// Point lookup for archive-only proof servers. No QMDB inclusion path is needed.
     ReadBeacon(
         [u8; 32],
@@ -1304,6 +1316,10 @@ where
                             limit,
                         )
                         .await;
+                    reply.send_lossy(Some(res));
+                }
+                ArchiveRequest::ProveArchiveRetrievability { challenge, reply } => {
+                    let res = store.build_archive_retrievability_proof(&challenge).await;
                     reply.send_lossy(Some(res));
                 }
                 ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {

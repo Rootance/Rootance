@@ -421,6 +421,39 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             total_paged_beacon_entries,
         })
     }
+
+    /// Builds a [`StatelessBlockWitness`] against the parent `StateDb::root()` and embeds its
+    /// canonical CBOR directly into [`rta_core::block::DetachedWitnessBundle::stateless_state_witness`]
+    /// (`Phase 4A`) so `PrunableAuthArchive` prunes it automatically after 24h (`AUTH_HOT_RETENTION_BLOCKS`)
+    /// with zero permanent `ColdCanonicalArchive` bloat.
+    pub async fn attach_stateless_witness_to_bundle(
+        &self,
+        parent_chain: &Chain,
+        canonical: &StoredCanonicalBlock,
+        bundle: &mut rta_core::block::DetachedWitnessBundle,
+    ) -> Result<StatelessBlockWitness, String> {
+        let witness = self
+            .build_stateless_block_witness(parent_chain, canonical)
+            .await?;
+        let raw = cbor2::to_canonical_vec(&witness)
+            .map_err(|e| format!("encode StatelessBlockWitness: {e}"))?;
+        bundle.stateless_state_witness = Some(serde_bytes::ByteBuf::from(raw));
+        Ok(witness)
+    }
+}
+
+/// Portable CBOR envelope for offline/CLI stateless block transition verification
+/// (`rta-validator --verify-stateless-bundle`, `Phase 4A`).
+#[derive(Clone, Debug, Cbor)]
+pub struct StatelessVerificationEnvelope {
+    #[cbor(key = 1)]
+    pub checkpoint_snapshot: rta_core::chain_kernel::ChainLedgerSnapshot,
+    #[cbor(key = 2)]
+    pub initial_state_root: ByteArray<32>,
+    #[cbor(key = 3)]
+    pub canonical_block: StoredCanonicalBlock,
+    #[cbor(key = 4)]
+    pub detached_witnesses: rta_core::block::DetachedWitnessBundle,
 }
 
 /// Zero-index stateless validator backed by Commonware's peak-only
@@ -847,6 +880,29 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
         self.head_state_root = external_commitments.state_root;
 
         Ok((blk, rec))
+    }
+
+    /// Verifies and applies `canonical` using the [`StatelessBlockWitness`] embedded inside
+    /// `bundle.stateless_state_witness` (`Phase 4A`), committing the compact transition record
+    /// into peak-only `CompactDb` with `0` `StateDb` partitions.
+    pub async fn verify_and_apply_canonical_with_detached_bundle(
+        &mut self,
+        canonical: &StoredCanonicalBlock,
+        bundle: &rta_core::block::DetachedWitnessBundle,
+    ) -> Result<(FinalizedPublicBlock, StatelessTransitionRecord), String> {
+        let raw = bundle
+            .stateless_state_witness
+            .as_ref()
+            .ok_or_else(|| "STATELESS_BUNDLE_MISSING_STATE_WITNESS".to_string())?;
+        let witness: StatelessBlockWitness = cbor2::from_slice(raw)
+            .map_err(|e| format!("STATELESS_BUNDLE_INVALID_CBOR: {e}"))?;
+        let external_commitments = ExternalBlockCommitments {
+            state_root: *canonical.header.state_root,
+            block_mmb_root: *canonical.header.parent_header_log_root,
+            ct_mmb_root: *canonical.header.ct_mmb_root,
+        };
+        self.verify_and_apply_block(&witness, canonical, external_commitments)
+            .await
     }
 
     pub async fn sync(&mut self) -> Result<(), String> {

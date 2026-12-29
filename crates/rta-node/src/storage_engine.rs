@@ -1640,6 +1640,7 @@ mod landmarks;
 mod pending;
 mod proofs;
 mod recovery;
+pub mod retrievability;
 pub mod state_sync;
 pub mod tile_blobs;
 pub mod value_store;

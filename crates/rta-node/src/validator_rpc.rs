@@ -1515,6 +1515,10 @@ fn handle_validator_rpc_connection(
         ("GET", p) if p.starts_with("/rpc/app-list/") || p.starts_with("/chain/app-list/") => {
             state_proofs::app_list(stream, &req, state, archive, app_anchors, p)
         }
+        (
+            "POST",
+            "/rpc/archive/retrievability-proof" | "/chain/archive/retrievability-proof",
+        ) => state_proofs::archive_retrievability(stream, &req, archive),
         ("GET", p) if p.starts_with("/rpc/state/proof/") => {
             state_proofs::state_proof(stream, &req, state, archive, p)
         }
