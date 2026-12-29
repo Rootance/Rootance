@@ -1836,7 +1836,7 @@ impl Chain {
             } else if !self.is_paged_mode() {
                 self.beacon_entries.contains_key(k)
             } else if pc_opt.is_some_and(|pc| pc.total_paged_beacon_entries == 0)
-                || opt.as_ref().is_none_or(|e| {
+                || opt.as_ref().is_some_and(|e| {
                     paged_cache::is_resident_core_beacon_entry(e, self.latest_strong_beacon_round)
                 })
             {

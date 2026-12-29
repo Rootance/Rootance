@@ -30,7 +30,7 @@ use commonware_runtime::{Spawner, Supervisor};
 use commonware_storage::Context as StorageContext;
 use rta_core::{
     account_id::AccountId,
-    block::{compute_tx_subtree_root, verify_canonical_sysops_root},
+    block::{compute_tx_subtree_root, verify_canonical_sysops_root, SimplexHeader},
     chain_kernel::SignedPasskeyTx,
     light_client::encode_fixed_state_leaf_v1,
     mtc_plants::{evaluate_subtree_inclusion_proof, l1_header_leaf_hash},
@@ -151,6 +151,89 @@ pub struct ArchiveRetrievabilityProof {
     pub state_samples: Vec<ArchiveStateSampleProof>,
 }
 
+/// Decodes and validates a canonical, witness-free cold `SimplexBlock` CBOR payload against
+/// `(expected_chain_id, expected_height)` and its own `SimplexHeader` tx/sysop subtree roots.
+pub(super) fn verify_cold_simplex_block_body(
+    raw_cbor: &[u8],
+    expected_chain_id: &str,
+    expected_height: u64,
+) -> Result<SimplexHeader, String> {
+    let blk: crate::consensus_node::SimplexBlock = cbor2::from_slice(raw_cbor).map_err(|e| {
+        format!("ARCHIVE_POR_INVALID_COLD_SIMPLEX_BLOCK at #{expected_height}: {e}")
+    })?;
+    if blk.detached_witnesses.is_some() {
+        return Err(format!(
+            "ARCHIVE_POR_UNSTRIPPED_DETACHED_WITNESSES at #{expected_height}"
+        ));
+    }
+    let reencoded = cbor2::to_canonical_vec(&blk)
+        .map_err(|e| format!("ARCHIVE_POR_REENCODE_FAILED at #{expected_height}: {e}"))?;
+    if reencoded != raw_cbor {
+        return Err(format!(
+            "ARCHIVE_POR_NONCANONICAL_COLD_BLOCK_CBOR at #{expected_height}"
+        ));
+    }
+    let hdr = blk.effective_simplex_header();
+    if let Some(ref inner_hdr) = blk.header {
+        if blk.epoch != inner_hdr.epoch
+            || blk.view != inner_hdr.view
+            || blk.parent_view != inner_hdr.parent_view
+            || blk.parent_digest != inner_hdr.parent_digest
+            || blk.proposer_account != inner_hdr.proposer_account
+            || blk.height != inner_hdr.height
+            || blk.timestamp_unix_ms != inner_hdr.timestamp_unix_ms
+            || blk.block_entropy != inner_hdr.block_entropy
+            || blk.expected_block_state_root != inner_hdr.block_state_root
+            || blk.expected_header_hash != inner_hdr.header_hash
+            || blk.randao_reveal != inner_hdr.randao_reveal
+            || blk.next_randao_commit != inner_hdr.next_randao_commit
+            || blk.latest_strong_beacon != inner_hdr.latest_strong_beacon
+            || blk.latest_strong_beacon_round != inner_hdr.latest_strong_beacon_round
+            || blk.settled_strong_beacon != inner_hdr.settled_strong_beacon
+            || blk.chain_id != inner_hdr.chain_id
+            || !blk.txs.is_empty()
+            || !blk.system_ops.is_empty()
+        {
+            return Err(format!(
+                "ARCHIVE_POR_OUTER_SIMPLEX_BLOCK_ENVELOPE_MISMATCH at #{expected_height}"
+            ));
+        }
+    }
+    if hdr.chain_id != expected_chain_id || hdr.height != expected_height {
+        return Err(format!(
+            "ARCHIVE_POR_BLOCK_HEADER_MISMATCH at #{expected_height}"
+        ));
+    }
+    let tx_ids: Vec<[u8; 32]> = if !blk.canonical_txs.is_empty() || blk.txs.is_empty() {
+        if blk.header.is_some() && blk.canonical_txs.len() != hdr.tx_count as usize {
+            return Err(format!(
+                "ARCHIVE_POR_TX_COUNT_MISMATCH at #{expected_height}"
+            ));
+        }
+        blk.canonical_txs.iter().map(|c| c.tx_id()).collect()
+    } else {
+        blk.txs.iter().map(SignedPasskeyTx::signing_digest).collect()
+    };
+    if compute_tx_subtree_root(&tx_ids) != *hdr.tx_subtree_root {
+        return Err(format!(
+            "ARCHIVE_POR_TX_SUBTREE_MISMATCH at #{expected_height}"
+        ));
+    }
+    if !blk.canonical_sys_ops.is_empty() || blk.system_ops.is_empty() {
+        if blk.header.is_some() && blk.canonical_sys_ops.len() != hdr.system_op_count as usize {
+            return Err(format!(
+                "ARCHIVE_POR_SYSOP_COUNT_MISMATCH at #{expected_height}"
+            ));
+        }
+        if !verify_canonical_sysops_root(&blk.canonical_sys_ops, &hdr.system_ops_subtree_root) {
+            return Err(format!(
+                "ARCHIVE_POR_SYSOP_SUBTREE_MISMATCH at #{expected_height}"
+            ));
+        }
+    }
+    Ok(hdr)
+}
+
 impl ArchiveRetrievabilityProof {
     /// Cryptographically verifies all challenged historical cold blocks and all challenged
     /// `StateDb` + `ExternalValueStore` (`Freezer`) keyspace probes against an independently
@@ -192,79 +275,15 @@ impl ArchiveRetrievabilityProof {
                 || sample.header_inclusion_proof.tree_size != expected_header_log_leaves
                 || sample.header_inclusion_proof.leaf_idx != expected_h - 1
             {
-                return Err(format!("ARCHIVE_POR_BLOCK_SAMPLE_COORDINATE_MISMATCH at #{expected_h}"));
-            }
-            let blk: crate::consensus_node::SimplexBlock =
-                cbor2::from_slice(&sample.cold_simplex_block_cbor).map_err(|e| {
-                    format!("ARCHIVE_POR_INVALID_COLD_SIMPLEX_BLOCK at #{expected_h}: {e}")
-                })?;
-            if blk.detached_witnesses.is_some() {
                 return Err(format!(
-                    "ARCHIVE_POR_UNSTRIPPED_DETACHED_WITNESSES at #{expected_h}"
+                    "ARCHIVE_POR_BLOCK_SAMPLE_COORDINATE_MISMATCH at #{expected_h}"
                 ));
             }
-            let reencoded = cbor2::to_canonical_vec(&blk)
-                .map_err(|e| format!("ARCHIVE_POR_REENCODE_FAILED at #{expected_h}: {e}"))?;
-            if reencoded != sample.cold_simplex_block_cbor.as_slice() {
-                return Err(format!(
-                    "ARCHIVE_POR_NONCANONICAL_COLD_BLOCK_CBOR at #{expected_h}"
-                ));
-            }
-            let hdr = blk.effective_simplex_header();
-            if let Some(ref inner_hdr) = blk.header {
-                if blk.epoch != inner_hdr.epoch
-                    || blk.view != inner_hdr.view
-                    || blk.parent_view != inner_hdr.parent_view
-                    || blk.parent_digest != inner_hdr.parent_digest
-                    || blk.proposer_account != inner_hdr.proposer_account
-                    || blk.height != inner_hdr.height
-                    || blk.timestamp_unix_ms != inner_hdr.timestamp_unix_ms
-                    || blk.block_entropy != inner_hdr.block_entropy
-                    || blk.expected_block_state_root != inner_hdr.block_state_root
-                    || blk.expected_header_hash != inner_hdr.header_hash
-                    || blk.randao_reveal != inner_hdr.randao_reveal
-                    || blk.next_randao_commit != inner_hdr.next_randao_commit
-                    || blk.latest_strong_beacon != inner_hdr.latest_strong_beacon
-                    || blk.latest_strong_beacon_round != inner_hdr.latest_strong_beacon_round
-                    || blk.settled_strong_beacon != inner_hdr.settled_strong_beacon
-                    || blk.chain_id != inner_hdr.chain_id
-                    || !blk.txs.is_empty()
-                    || !blk.system_ops.is_empty()
-                {
-                    return Err(format!(
-                        "ARCHIVE_POR_OUTER_SIMPLEX_BLOCK_ENVELOPE_MISMATCH at #{expected_h}"
-                    ));
-                }
-            }
-            if hdr.chain_id != challenge.chain_id || hdr.height != expected_h {
-                return Err(format!("ARCHIVE_POR_BLOCK_HEADER_MISMATCH at #{expected_h}"));
-            }
-            // Verify full canonical tx & sysop body commitments inside `SimplexHeader` so a
-            // header-only node can never forge cold block bodies!
-            let tx_ids: Vec<[u8; 32]> = if !blk.canonical_txs.is_empty() || blk.txs.is_empty() {
-                if blk.header.is_some() && blk.canonical_txs.len() != hdr.tx_count as usize {
-                    return Err(format!("ARCHIVE_POR_TX_COUNT_MISMATCH at #{expected_h}"));
-                }
-                blk.canonical_txs.iter().map(|c| c.tx_id()).collect()
-            } else {
-                blk.txs.iter().map(SignedPasskeyTx::signing_digest).collect()
-            };
-            if compute_tx_subtree_root(&tx_ids) != *hdr.tx_subtree_root {
-                return Err(format!("ARCHIVE_POR_TX_SUBTREE_MISMATCH at #{expected_h}"));
-            }
-            if !blk.canonical_sys_ops.is_empty() || blk.system_ops.is_empty() {
-                if blk.header.is_some()
-                    && blk.canonical_sys_ops.len() != hdr.system_op_count as usize
-                {
-                    return Err(format!("ARCHIVE_POR_SYSOP_COUNT_MISMATCH at #{expected_h}"));
-                }
-                if !verify_canonical_sysops_root(
-                    &blk.canonical_sys_ops,
-                    &hdr.system_ops_subtree_root,
-                ) {
-                    return Err(format!("ARCHIVE_POR_SYSOP_SUBTREE_MISMATCH at #{expected_h}"));
-                }
-            }
+            let hdr = verify_cold_simplex_block_body(
+                &sample.cold_simplex_block_cbor,
+                &challenge.chain_id,
+                expected_h,
+            )?;
 
             let leaf_hash = l1_header_leaf_hash(&hdr.simplex_digest());
             let computed_hdr_root = evaluate_subtree_inclusion_proof(

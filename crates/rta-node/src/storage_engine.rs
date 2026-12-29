@@ -1631,6 +1631,7 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     paged_index_journal: Option<VariableJournal<E, Vec<u8>>>,
     paged_index_dirty: bool,
     collection_index: Option<collection_index::SecondaryCollectionIndex<E>>,
+    mirrored_header_tree_size: u64,
 }
 
 pub mod collection_index;

@@ -38,14 +38,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     }
 
     /// Mirrors newly sealed `8,192 B` `L1HeaderTiledLog` full tiles into Commonware `Storage`
-    /// `Blob`s (`{prefix}-l1-header-tiles`), writing each immutable tile atomically and syncing
-    /// before returning (`F-05`).
-    pub async fn mirror_sealed_header_tiles_to_blobs(&self) -> Result<u64, String> {
+    /// `Blob`s (`{prefix}-l1-header-tiles`), writing each newly sealed tile atomically and syncing
+    /// before returning (`F-05`). Tracks `self.mirrored_header_tree_size` so periodic 256-block
+    /// commits mirror only newly sealed tiles in `O(1)` instead of re-opening all historical tiles.
+    pub async fn mirror_sealed_header_tiles_to_blobs(&mut self) -> Result<u64, String> {
         let part = self.header_tile_blob_partition();
+        let cur_size = self.header_log.tree_size();
+        let prev_size = self.mirrored_header_tree_size.min(cur_size);
         let mut written = 0u64;
         for lvl in 0..=5u8 {
-            let sealed = (self.header_log.tree_size() >> (usize::from(lvl) * 8)) / 256;
-            for idx in 0..sealed {
+            let start_idx = (prev_size >> (usize::from(lvl) * 8)) / 256;
+            let sealed = (cur_size >> (usize::from(lvl) * 8)) / 256;
+            for idx in start_idx..sealed {
                 let name = header_tile_blob_name(lvl, idx);
                 let (blob, len) = self
                     .storage_ctx
@@ -73,6 +77,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 written += 1;
             }
         }
+        self.mirrored_header_tree_size = cur_size;
         Ok(written)
     }
 
@@ -117,26 +122,28 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         Ok(arr)
     }
 
-    /// Verifies all present Commonware `Storage` header tile blobs against `self.header_log`.
+    /// Verifies all present Commonware `Storage` header tile blobs against `self.header_log`,
+    /// using `Storage::scan` so missing tiles do not create empty 0-byte files and any 0-byte
+    /// truncated blob is rejected instead of silently skipped (`F-05`).
     pub async fn verify_mirrored_header_tile_blobs(&self) -> Result<u64, String> {
         let part = self.header_tile_blob_partition();
+        let names = match self.storage_ctx.scan(&part).await {
+            Ok(list) => list,
+            Err(commonware_runtime::Error::PartitionMissing(_)) => return Ok(0),
+            Err(e) => return Err(format!("scan header tile blobs partition {part}: {e}")),
+        };
         let mut verified = 0u64;
-        for lvl in 0..=5u8 {
-            let sealed = (self.header_log.tree_size() >> (usize::from(lvl) * 8)) / 256;
-            for idx in 0..sealed {
-                let name = header_tile_blob_name(lvl, idx);
-                let (blob, len) = self
-                    .storage_ctx
-                    .open(&part, &name)
-                    .await
-                    .map_err(|e| format!("open header tile blob L{lvl}/{idx}: {e}"))?;
-                drop(blob);
-                if len == 0 {
-                    continue;
-                }
-                let _ = self.read_verified_header_tile_blob(lvl, idx).await?;
-                verified += 1;
+        for name in names {
+            if name.len() != 9 {
+                return Err(format!(
+                    "CORRUPT_HEADER_TILE_BLOB_NAME_LEN: {} != 9",
+                    name.len()
+                ));
             }
+            let lvl = name[0];
+            let idx = u64::from_be_bytes(name[1..9].try_into().unwrap());
+            let _ = self.read_verified_header_tile_blob(lvl, idx).await?;
+            verified += 1;
         }
         Ok(verified)
     }

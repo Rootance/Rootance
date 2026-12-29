@@ -229,13 +229,19 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
         };
 
         // Replay persisted frames up to `anchor.height`:
-        let mut replayed: Option<(u64, [u8; 32], BTreeMap<Vec<u8>, [u8; 32]>)> = None;
+        let mut replayed: Option<(
+            u64,
+            [u8; 32],
+            BTreeMap<Vec<u8>, [u8; 32]>,
+            HashMap<[u8; 32], Vec<u8>>,
+        )> = None;
         let mut pending_snap: Option<(
             u64,
             [u8; 32],
             u32,
             u32,
             BTreeMap<Vec<u8>, [u8; 32]>,
+            HashMap<[u8; 32], Vec<u8>>,
         )> = None;
         let bounds = journal.bounds();
         if bounds.start < bounds.end {
@@ -258,6 +264,7 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
                                     chunk_count,
                                     0,
                                     BTreeMap::new(),
+                                    HashMap::new(),
                                 ));
                             }
                             Ok(CollectionIndexJournalFrame::SnapshotChunk {
@@ -265,15 +272,28 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
                                 chunk_idx,
                                 entries,
                             }) => {
-                                if let Some((h, _, total_chunks, ref mut next_idx, ref mut map)) =
-                                    pending_snap
+                                if let Some((
+                                    h,
+                                    _,
+                                    total_chunks,
+                                    ref mut next_idx,
+                                    ref mut map,
+                                    ref mut rev,
+                                )) = pending_snap
                                 {
                                     if h == height
                                         && chunk_idx == *next_idx
                                         && chunk_idx < total_chunks
                                     {
                                         for (sk_buf, state_k) in entries {
-                                            map.insert(sk_buf.into_vec(), *state_k);
+                                            let sk = sk_buf.into_vec();
+                                            if let Some(prev_sk) = rev.insert(*state_k, sk.clone())
+                                            {
+                                                if prev_sk != sk {
+                                                    map.remove(&prev_sk);
+                                                }
+                                            }
+                                            map.insert(sk, *state_k);
                                         }
                                         *next_idx += 1;
                                     } else {
@@ -286,7 +306,7 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
                                 state_root,
                                 total_entries,
                             }) => {
-                                if let Some((h, sr, total_chunks, next_idx, map)) =
+                                if let Some((h, sr, total_chunks, next_idx, map, rev)) =
                                     pending_snap.take()
                                 {
                                     if h == height
@@ -294,7 +314,7 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
                                         && next_idx == total_chunks
                                         && map.len() as u64 == total_entries
                                     {
-                                        replayed = Some((h, sr, map));
+                                        replayed = Some((h, sr, map, rev));
                                     }
                                 }
                             }
@@ -305,15 +325,24 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
                                 deletes,
                             }) => {
                                 pending_snap = None;
-                                if let Some((ref mut h, ref mut sr, ref mut map)) = replayed {
+                                if let Some((ref mut h, ref mut sr, ref mut map, ref mut rev)) =
+                                    replayed
+                                {
                                     if height == *h + 1 && height <= anchor.height {
-                                        if !deletes.is_empty() {
-                                            let del_set: std::collections::HashSet<[u8; 32]> =
-                                                deletes.into_iter().map(|b| *b).collect();
-                                            map.retain(|_, v| !del_set.contains(v));
+                                        for del_k in deletes {
+                                            if let Some(old_sk) = rev.remove(del_k.as_ref()) {
+                                                map.remove(&old_sk);
+                                            }
                                         }
                                         for (sk_buf, state_k) in upserts {
-                                            map.insert(sk_buf.into_vec(), *state_k);
+                                            let sk = sk_buf.into_vec();
+                                            if let Some(prev_sk) = rev.insert(*state_k, sk.clone())
+                                            {
+                                                if prev_sk != sk {
+                                                    map.remove(&prev_sk);
+                                                }
+                                            }
+                                            map.insert(sk, *state_k);
                                         }
                                         *h = height;
                                         *sr = *state_root;
@@ -327,13 +356,9 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
             }
         }
 
-        if let Some((h, sr, by_sort_key)) =
-            replayed.filter(|(h, sr, _)| *h == anchor.height && *sr == *anchor.state_root)
+        if let Some((h, sr, by_sort_key, by_state_key)) =
+            replayed.filter(|(h, sr, _, _)| *h == anchor.height && *sr == *anchor.state_root)
         {
-            let by_state_key = by_sort_key
-                .iter()
-                .map(|(sk, state_k)| (*state_k, sk.clone()))
-                .collect();
             return Ok(Self {
                 height: h,
                 state_root: sr,
@@ -445,7 +470,10 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
 
         if compact_snapshot {
             self.write_compacted_snapshot(true).await?;
-        } else if !upserts.is_empty() || !deletes.is_empty() {
+        } else {
+            // Append a compact frame on every block (even when no records changed, ~45 B) so
+            // `open_and_align` replays contiguously across non-record blocks without falling back
+            // to a full `StateDb::stream_range(..)` rebuild on restart.
             let frame = CollectionIndexJournalFrame::Delta {
                 height,
                 state_root: ByteArray::new(state_root),
@@ -454,6 +482,12 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
             };
             let raw = cbor2::to_canonical_vec(&frame)
                 .map_err(|e| format!("encode CollectionIndex Delta: {e}"))?;
+            if raw.len() > MAX_MTC_AUX_BYTES {
+                return Err(format!(
+                    "CollectionIndex Delta frame ({} B) exceeds MAX_MTC_AUX_BYTES ({MAX_MTC_AUX_BYTES} B)",
+                    raw.len()
+                ));
+            }
             let journal = self
                 .journal
                 .take()

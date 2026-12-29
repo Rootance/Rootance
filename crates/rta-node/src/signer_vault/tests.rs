@@ -1242,3 +1242,149 @@ fn wal_frame_mac_rejects_forgery_or_downgrade_and_high_water_fences_snapshot_rol
         );
     });
 }
+
+#[test]
+fn scoped_runtime_wal_supersedes_legacy_metadata_and_zero_floor_allows_id_zero() {
+    let cfg = deterministic::Config::default().with_seed(0xF07B_u64);
+    let executor = deterministic::Runner::new(cfg);
+    executor.start(|context| async move {
+        let data = SignerVaultData::generate_fresh(
+            1,
+            ThresholdKeySlot::Tkd,
+            1,
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mut vault = IsolatedSignerVault::create_with_rounds(
+            context.child("rt_create"),
+            "signer-rt-wal",
+            data,
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+
+        // Regression 1a: fresh ICA vault (`fenced_bundle_floor == 0`) must NOT reject `Reserve`
+        // with `primary_id == 0`, while `fenced_bundle_floor > 0` fences `<= floor`.
+        let ica_data = SignerVaultData::generate_fresh(
+            1,
+            ThresholdKeySlot::Ica,
+            1,
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mut ica_vault = IsolatedSignerVault::create_with_rounds(
+            context.child("ica_zero"),
+            "signer-ica-zero",
+            ica_data,
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+        let zero_reserve = ConsumedNonceFrame {
+            kind: NonceTombstoneKind::Reserve,
+            key_slot: ThresholdKeySlot::Ica,
+            epoch: 1,
+            primary_id: 0,
+            sub_slot: 0,
+            bitmap: 0,
+            key_id: [0x10; 32],
+            request_digest: [0x20; 32],
+            binding_digest: [0x30; 32],
+        };
+        ica_vault.record_authorized(zero_reserve).await.unwrap();
+        ica_vault.fence_attested_high_water(10, 0).await.unwrap();
+        let fenced_reserve = ConsumedNonceFrame {
+            primary_id: 9,
+            ..zero_reserve
+        };
+        let ica_err = ica_vault.record_authorized(fenced_reserve).await.unwrap_err();
+        assert!(
+            ica_err.contains("NONCE_ROLLBACK_FENCED"),
+            "expected bundle fence error, got: {ica_err}"
+        );
+
+        // Regression 1b: fresh TKD vault (`fenced_tkd_floor == 0`) must NOT reject `primary_id == 0`
+        // with `TKD_ROLLBACK_FENCED`, while `fenced_tkd_floor > 0` fences `<= floor`.
+        let legacy_zero =
+            ConsumedNonceFrame::tkd_session(ThresholdKeySlot::Tkd, 1, 0, *b"RTA-TKD");
+        let legacy_err = vault.record_authorized(legacy_zero).await.unwrap_err();
+        assert!(
+            !legacy_err.contains("TKD_ROLLBACK_FENCED"),
+            "fresh vault must not fence session_id == 0: {legacy_err}"
+        );
+        vault.fence_attested_high_water(0, 10).await.unwrap();
+        let fenced_tkd =
+            ConsumedNonceFrame::tkd_session(ThresholdKeySlot::Tkd, 1, 9, *b"RTA-TKD");
+        let err = vault.record_authorized(fenced_tkd).await.unwrap_err();
+        assert!(
+            err.contains("TKD_ROLLBACK_FENCED"),
+            "expected TKD session fence error, got: {err}"
+        );
+
+        // Regression 2: WAL updates and deletes MUST supersede legacy `scoped_runtime_meta`
+        // even if a crash left stale entries in `scoped_runtime_meta`!
+        let k_upd = crate::signer_vault::slots::SlotKey::new([0xA1; 49]);
+        let k_del = crate::signer_vault::slots::SlotKey::new([0xB2; 49]);
+        vault
+            .scoped_runtime_meta
+            .as_mut()
+            .unwrap()
+            .put(k_upd.clone(), b"legacy-old".to_vec());
+        vault
+            .scoped_runtime_meta
+            .as_mut()
+            .unwrap()
+            .put(k_del.clone(), b"legacy-zombie".to_vec());
+        crate::signer_vault::slots::sync(&mut vault.scoped_runtime_meta)
+            .await
+            .unwrap();
+        // Append WAL PUT for k_upd and DEL for k_del, then simulate crash leaving stale legacy meta:
+        vault
+            .apply_scoped_runtime_mutations(
+                &[(k_upd.clone(), b"wal-new".to_vec())],
+                std::slice::from_ref(&k_del),
+                false,
+            )
+            .await
+            .unwrap();
+        // Re-inject stale legacy copies directly into `scoped_runtime_meta` to simulate crash
+        // between `scoped_runtime_wal.sync()` and legacy `scoped_runtime_meta.sync()`.
+        vault
+            .scoped_runtime_meta
+            .as_mut()
+            .unwrap()
+            .put(k_upd.clone(), b"legacy-old".to_vec());
+        vault
+            .scoped_runtime_meta
+            .as_mut()
+            .unwrap()
+            .put(k_del.clone(), b"legacy-zombie".to_vec());
+        crate::signer_vault::slots::sync(&mut vault.scoped_runtime_meta)
+            .await
+            .unwrap();
+        drop(vault);
+
+        let reopened = IsolatedSignerVault::open_with_rounds(
+            context.child("rt_reopen"),
+            "signer-rt-wal",
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened.scoped_runtime_records.get(&k_upd).map(Vec::as_slice),
+            Some(&b"wal-new"[..]),
+            "WAL PUT must not be overwritten by stale legacy scoped_runtime_meta on reopen"
+        );
+        assert!(
+            !reopened.scoped_runtime_records.contains_key(&k_del),
+            "WAL DEL must not be resurrected by stale legacy scoped_runtime_meta on reopen"
+        );
+    });
+}

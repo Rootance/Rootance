@@ -19,12 +19,14 @@ use commonware_p2p::{
 };
 use commonware_parallel::{rayon::ThreadPoolBuilder, Rayon};
 use commonware_runtime::{
-    buffer::paged::CacheRef, tokio as cw_tokio, Quota, Runner as _, Supervisor as _,
+    buffer::paged::CacheRef, tokio as cw_tokio, Clock, Metrics, Network, Quota, Resolver,
+    Runner as _, Spawner, Storage, Supervisor,
 };
 use commonware_utils::{
     ordered::{Map, Set},
     NZUsize, TryCollect, NZU32,
 };
+use rand::CryptoRng;
 use rta_node::genesis::LoadPublicGenesis as _;
 use rta_core::{
     account_id::AccountId,
@@ -771,20 +773,111 @@ fn main() {
     );
 
     let data_dir_display = data_dir.display().to_string();
+    let runtime_args = ValidatorRuntimeArgs {
+        sk,
+        p2p_bind,
+        participants_len: participants.len(),
+        peer_map,
+        data_dir_display,
+        rayon,
+        storage_profile,
+        mtc_trust,
+        genesis_digest_bytes,
+        genesis_chain,
+        template,
+        state,
+        app_cache_mb,
+        epoch,
+        epoch_start,
+        archive_tx,
+        archive_rx,
+        landmark_cfg,
+        scheme,
+    };
     #[cfg(target_os = "linux")]
     if use_iouring_runtime {
         println!("[rta-validator] Linux io_uring runtime selected (--runtime iouring)");
+        let rt_cfg = commonware_runtime::iouring::Config::default().with_storage_directory(data_dir);
+        let runner = commonware_runtime::iouring::Runner::new(rt_cfg);
+        runner.start(|context| run_validator_runtime(context, runtime_args));
+        return;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = use_iouring_runtime;
     let rt_cfg = cw_tokio::Config::default().with_storage_directory(data_dir);
     let runner = cw_tokio::Runner::new(rt_cfg);
-    runner.start(|context| async move {
+    runner.start(|context| run_validator_runtime(context, runtime_args));
+}
+
+struct ValidatorRuntimeArgs {
+    sk: MlDsa65PrivateKey,
+    p2p_bind: SocketAddr,
+    participants_len: usize,
+    peer_map: Map<MlDsa65PublicKey, Address>,
+    data_dir_display: String,
+    rayon: Rayon,
+    storage_profile: StorageProfile,
+    mtc_trust: BTreeMap<
+        rta_core::mtc_plants::MtcCaTrack,
+        (
+            rta_core::mtc_plants::MtcVerifierContext,
+            rta_node::storage_engine::MtcValidatorLandmarkPolicy,
+        ),
+    >,
+    genesis_digest_bytes: [u8; 32],
+    genesis_chain: Box<rta_core::chain_kernel::Chain>,
+    template: GenesisTemplate,
+    state: Arc<Mutex<ConsensusState>>,
+    app_cache_mb: usize,
+    epoch: u64,
+    epoch_start: rta_node::genesis::EpochStart,
+    archive_tx: rta_node::consensus_node::ArchiveSender,
+    archive_rx: futures::channel::mpsc::UnboundedReceiver<rta_node::consensus_node::ArchiveRequest>,
+    landmark_cfg: Option<LandmarkWotsNodeConfig>,
+    scheme: MlDsa65SimplexScheme,
+}
+
+async fn run_validator_runtime<E>(context: E, args: ValidatorRuntimeArgs)
+where
+    E: Spawner
+        + Supervisor
+        + Clock
+        + Network
+        + Resolver
+        + Storage
+        + Metrics
+        + CryptoRng
+        + Send
+        + Sync
+        + 'static,
+{
+    let ValidatorRuntimeArgs {
+        sk,
+        p2p_bind,
+        participants_len,
+        peer_map,
+        data_dir_display,
+        rayon,
+        storage_profile,
+        mtc_trust,
+        genesis_digest_bytes,
+        genesis_chain,
+        template,
+        state,
+        app_cache_mb,
+        epoch,
+        epoch_start,
+        archive_tx,
+        archive_rx,
+        landmark_cfg,
+        scheme,
+    } = args;
+    {
         let p2p_cfg = LookupConfig::local(
             pq_hybrid_upgrader(sk),
             b"RTA-P2P-VALIDATOR-V21",
             p2p_bind,
-            NZUsize!(participants.len().max(4)),
+            NZUsize!(participants_len.max(4)),
             4 * 1024 * 1024,
             NZUsize!(256),
         );
@@ -983,5 +1076,5 @@ fn main() {
             "FATAL: the {stopped} task stopped, so the validator exits. Check the disk and the messages above. After a restart it continues from what is on disk."
         );
         std::process::exit(1);
-    });
+    }
 }

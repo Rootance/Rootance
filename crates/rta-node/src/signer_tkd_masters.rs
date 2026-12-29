@@ -454,19 +454,21 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if let Some(v) = self.scoped_runtime_records.get(key) {
             return Ok(Some(v));
         }
-        if let Some(ref meta) = self.scoped_runtime_meta {
-            if let Some(v) = meta.get(key) {
-                return Ok(Some(v));
-            }
-        }
         Ok(self.scoped_store()?.get(key))
     }
 
-    /// Replays the append-only `scoped_runtime_wal` (`F-11`) and merges any legacy
-    /// `scoped_runtime_meta` keys into `self.scoped_runtime_records`.
+    /// Loads any legacy `scoped_runtime_meta` keys first and then replays the append-only
+    /// `scoped_runtime_wal` (`F-11`) so WAL puts and deletes always supersede legacy metadata.
     pub(in crate::signer_vault) async fn replay_scoped_runtime_wal(&mut self) -> Result<(), String> {
         self.scoped_runtime_records.clear();
         self.scoped_runtime_wal_dead_ops = 0;
+        if let Some(ref meta) = self.scoped_runtime_meta {
+            for k in meta.keys() {
+                if let Some(v) = meta.get(k) {
+                    self.scoped_runtime_records.insert(k.clone(), v.clone());
+                }
+            }
+        }
         let wal = self
             .scoped_runtime_wal
             .take()
@@ -517,14 +519,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             }
         }
         self.scoped_runtime_wal = Some(wal);
-        // Merge any legacy or crash-residual entries from `scoped_runtime_meta`.
-        if let Some(ref meta) = self.scoped_runtime_meta {
-            for k in meta.keys() {
-                if let Some(v) = meta.get(k) {
-                    self.scoped_runtime_records.insert(k.clone(), v.clone());
-                }
-            }
-        }
         Ok(())
     }
 
@@ -632,18 +626,16 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.scoped_runtime_wal = Some(wal);
 
         // Also clear any legacy/crash-residual copies from `scoped_runtime_meta` when present.
-        if !deletes.is_empty() {
-            let mut meta_dirty = false;
-            if let Some(ref mut meta) = self.scoped_runtime_meta {
-                for k in deletes {
-                    if meta.remove(k).is_some() {
-                        meta_dirty = true;
-                    }
+        let mut meta_dirty = false;
+        if let Some(ref mut meta) = self.scoped_runtime_meta {
+            for k in deletes.iter().chain(puts.iter().map(|(k, _)| k)) {
+                if meta.remove(k).is_some() {
+                    meta_dirty = true;
                 }
             }
-            if meta_dirty {
-                slots::sync(&mut self.scoped_runtime_meta).await?;
-            }
+        }
+        if meta_dirty {
+            slots::sync(&mut self.scoped_runtime_meta).await?;
         }
         self.poisoned = was_poisoned;
         Ok(())

@@ -2068,12 +2068,15 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         if frame.key_slot != self.data.key_slot || frame.epoch != self.data.epoch {
             return Err("wrong WAL epoch or slot".into());
         }
-        if matches!(
-            frame.kind,
-            NonceTombstoneKind::OfflineStart
-                | NonceTombstoneKind::Prepare
-                | NonceTombstoneKind::Reserve
-        ) && frame.primary_id <= self.fenced_bundle_floor
+        if self.fenced_bundle_floor > 0
+            && frame.key_slot != ThresholdKeySlot::Tkd
+            && matches!(
+                frame.kind,
+                NonceTombstoneKind::OfflineStart
+                    | NonceTombstoneKind::Prepare
+                    | NonceTombstoneKind::Reserve
+            )
+            && frame.primary_id <= self.fenced_bundle_floor
             && !self.journal_index.reservations.contains_key(&(
                 frame.key_slot,
                 frame.key_id,
@@ -2087,7 +2090,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             ));
         }
         if frame.kind == NonceTombstoneKind::TkdSession {
-            if frame.primary_id <= self.fenced_tkd_floor {
+            if self.fenced_tkd_floor > 0 && frame.primary_id <= self.fenced_tkd_floor {
                 return Err(format!(
                     "TKD_ROLLBACK_FENCED: session_id {} <= attested fence {}",
                     frame.primary_id, self.fenced_tkd_floor

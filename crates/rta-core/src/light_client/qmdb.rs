@@ -24,12 +24,13 @@ pub const FIXED_STATE_INLINE_MAX_BYTES: usize = 63;
 const FIXED_STATE_EXTERNAL_BIT: u8 = 0x80;
 const FIXED_COMMIT_ZERO_PAD: [u8; 55] = [0u8; 55];
 
+use crate::state_delta::{TAG_APP_COLLECTION, TAG_APP_RECORD};
+
 #[inline]
 fn external_leaf_flags(raw_value: &[u8]) -> u8 {
     match raw_value.first().copied().unwrap_or(0) {
-        18 => 0x01, // TAG_APP_COLLECTION
-        19 => 0x02, // TAG_APP_RECORD
-        20 => 0x04, // TAG_APP_STAGED
+        TAG_APP_COLLECTION => 0x01,
+        TAG_APP_RECORD => 0x02,
         _ => 0x00,
     }
 }
@@ -41,7 +42,7 @@ fn external_leaf_flags(raw_value: &[u8]) -> u8 {
 ///   `leaf[1..1 + len] = raw_value`, `leaf[1 + len..64] = 0`.
 /// - **External (`raw_value.len() >= 64`)**:
 ///   `leaf[0] = 0x80 | (raw_value[0] & 0x7F)`,
-///   `leaf[1] = deterministic_flags` (`0x01` collection, `0x02` record, `0x04` staged),
+///   `leaf[1] = deterministic_flags` (`0x01` `TAG_APP_COLLECTION`, `0x02` `TAG_APP_RECORD`),
 ///   `leaf[2..6] = (raw_value.len() as u32).to_be_bytes()`,
 ///   `leaf[6..14] = 0u64.to_be_bytes()` (reserved deterministic field),
 ///   `leaf[14..46] = Sha256(raw_value)` (`32 B` content address),
@@ -585,7 +586,7 @@ mod tests {
                 assert!(decode_fixed_state_leaf_v1(&bad_pad).is_err());
             }
         }
-        let mut ext = vec![19u8; 512]; // TAG_APP_RECORD = 19
+        let mut ext = vec![TAG_APP_RECORD; 512]; // TAG_APP_RECORD = 0x16 (22)
         for (i, b) in ext.iter_mut().enumerate().skip(1) {
             *b = (i as u8).wrapping_add(3);
         }
@@ -598,13 +599,21 @@ mod tests {
                 value_sha256,
                 prefix18,
             } => {
-                assert_eq!(tag7, 19);
+                assert_eq!(tag7, TAG_APP_RECORD);
                 assert_eq!(flags, 0x02);
                 assert_eq!(value_len, 512);
                 assert_eq!(value_sha256, Hash256::from(Sha256::digest(&ext)));
                 assert_eq!(&prefix18, &ext[1..19]);
             }
             other => panic!("expected External leaf, got {other:?}"),
+        }
+        let col = vec![TAG_APP_COLLECTION; 96];
+        match decode_fixed_state_leaf_v1(&encode_fixed_state_leaf_v1(&col)).unwrap() {
+            DecodedFixedStateLeaf::External { tag7, flags, .. } => {
+                assert_eq!(tag7, TAG_APP_COLLECTION);
+                assert_eq!(flags, 0x01);
+            }
+            other => panic!("expected External collection leaf, got {other:?}"),
         }
         verify_external_value_against_fixed_leaf(&leaf, &ext).unwrap();
         let mut tampered = ext.clone();

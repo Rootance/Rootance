@@ -413,6 +413,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             return Err("STATE_SYNC_TIP_BLOCK_RECORD_HEADER_MISMATCH".into());
         }
         manifest.tip_cold_block_record.validate_encoded_size()?;
+        let tip_blk_hdr = super::retrievability::verify_cold_simplex_block_body(
+            &manifest.tip_cold_block_record.simplex_block,
+            &manifest.target_header.chain_id,
+            target_height,
+        )
+        .map_err(|e| format!("STATE_SYNC_TIP_BLOCK_BODY_INVALID: {e}"))?;
+        if tip_blk_hdr != manifest.target_header {
+            return Err("STATE_SYNC_TIP_BLOCK_BODY_HEADER_MISMATCH".into());
+        }
 
         // 3. CRITICAL: Authenticate `manifest.sync_target.root` (`ops_root`) against
         //    `manifest.target_header.state_root` via `OpsRootWitness` BEFORE syncing a single op!
@@ -664,6 +673,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 return Err("STATE_SYNC_TRUNCATED_MTC_JOURNAL_BATCH".into());
             }
             for f in frames {
+                if f.len() > RTA_STATE_MAX_VALUE_BYTES {
+                    return Err(format!(
+                        "STATE_SYNC_MTC_JOURNAL_FRAME_TOO_LARGE: {} B > {RTA_STATE_MAX_VALUE_BYTES} B",
+                        f.len()
+                    ));
+                }
                 let (next_mj, _) = mtc_journal
                     .append(&f)
                     .await
@@ -774,7 +789,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if let Some(aux_raw) = peer.fetch_mtc_aux_bytes().await? {
             let aux: PersistedEngineMtcAux = cbor2::from_slice(&aux_raw)
                 .map_err(|e| format!("STATE_SYNC_INVALID_MTC_AUX: {e}"))?;
-            if aux.committed_height <= target_height && aux.journal_ordinals <= target_mtc_ordinals
+            if aux.committed_height == target_height
+                && aux.journal_ordinals == target_mtc_ordinals
+                && (*aux.post_ct_mmb_root != *wm.ct_mmb_root
+                    || aux.post_ct_mmb_leaves != wm.ct_mmb_leaves)
+            {
+                return Err("STATE_SYNC_MTC_AUX_ROOT_MISMATCH".into());
+            }
+            // Never seed a disk-only `MTDA` anchor onto a fresh `mtc_tile_dir` (which has no
+            // pre-existing tile files yet; let `open_with_mtc_dir` rebuild tiles from `mtc_journal`
+            // and verify against `wm.ct_mmb_root`).
+            let usable_for_target =
+                !(mtc_tile_dir.is_some() && aux.portable_store_bytes.starts_with(b"MTDA"));
+            if usable_for_target
+                && aux.committed_height <= target_height
+                && aux.journal_ordinals <= target_mtc_ordinals
             {
                 write_mtc_aux(&mut head_meta, aux_raw)?;
             }
@@ -837,6 +866,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             mtc_tile_dir,
         )
         .await?;
+        let opened_anchor = engine
+            .commit_anchor()
+            .ok_or("STATE_SYNC_OPENED_ENGINE_MISSING_COMMIT_ANCHOR")?;
+        if opened_anchor.height != target_height
+            || *opened_anchor.state_root != *manifest.target_header.state_root
+            || *opened_anchor.ct_mmb_root != *manifest.target_header.ct_mmb_root
+            || *opened_anchor.block_mmb_root != post_header_log_root
+        {
+            return Err("STATE_SYNC_OPENED_ENGINE_ANCHOR_MISMATCH".into());
+        }
 
         Ok((
             engine,
