@@ -474,6 +474,60 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
         }
     }
 
+    #[inline]
+    pub fn ops_root(&self) -> Sha256Digest {
+        match self {
+            Self::P16mFourCap(db) => db.ops_root(),
+            Self::P64kFourCap(db) => db.ops_root(),
+        }
+    }
+
+    pub fn ops_root_witness_encoded(&self) -> Vec<u8> {
+        match self {
+            Self::P16mFourCap(db) => db.ops_root_witness().encode().to_vec(),
+            Self::P64kFourCap(db) => db.ops_root_witness().encode().to_vec(),
+        }
+    }
+
+    pub fn sync_target(
+        &self,
+    ) -> commonware_storage::qmdb::sync::Target<mmb::Family, Sha256Digest> {
+        use commonware_storage::qmdb::sync::Database as _;
+        match self {
+            Self::P16mFourCap(db) => db.target(),
+            Self::P64kFourCap(db) => db.target(),
+        }
+    }
+
+    pub async fn serve(
+        &self,
+        request: commonware_storage::qmdb::sync::Request<mmb::Family>,
+    ) -> Result<
+        (
+            commonware_storage::qmdb::sync::Response<
+                mmb::Family,
+                state_sync::StateDbSyncOp,
+                Sha256Digest,
+            >,
+            Option<
+                commonware_storage::qmdb::sync::Feedback<
+                    commonware_storage::qmdb::sync::Response<
+                        mmb::Family,
+                        state_sync::StateDbSyncOp,
+                        Sha256Digest,
+                    >,
+                >,
+            >,
+        ),
+        QmdbError<mmb::Family>,
+    > {
+        use commonware_storage::qmdb::sync::Source as _;
+        match self {
+            Self::P16mFourCap(db) => db.serve(request).await,
+            Self::P64kFourCap(db) => db.serve(request).await,
+        }
+    }
+
     pub async fn get(
         &self,
         key: &FixedBytes<32>,
@@ -1576,14 +1630,17 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     paged_core_index: Option<PersistedPagedCoreIndex>,
     paged_index_journal: Option<VariableJournal<E, Vec<u8>>>,
     paged_index_dirty: bool,
+    collection_index: Option<collection_index::SecondaryCollectionIndex<E>>,
 }
 
+pub mod collection_index;
 mod commit;
 mod journal;
 mod landmarks;
 mod pending;
 mod proofs;
 mod recovery;
+pub mod state_sync;
 pub mod tile_blobs;
 pub mod value_store;
 
@@ -1660,6 +1717,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
     /// Flush the recoverable mirror when the queue drains or closes.
     pub async fn flush_head(&mut self) -> Result<(), String> {
+        if self
+            .collection_index
+            .as_ref()
+            .is_some_and(|idx| idx.is_dirty())
+        {
+            if let Some(ref mut idx) = self.collection_index {
+                if let Err(e) = idx.flush().await {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            }
+        }
         if self.paged_index_dirty {
             let journal = self.take_paged_index_journal()?;
             self.paged_index_journal = Some(journal.sync().await.map_err(|e| {
@@ -1992,6 +2061,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         };
         let state_root_arr: [u8; 32] = db.root().into();
         self.db = Some(db);
+        if let Some(mut col_idx) = self.collection_index.take() {
+            let res = col_idx
+                .apply_finalized_delta(genesis_chain.height, state_root_arr, &full_delta, true)
+                .await;
+            self.collection_index = Some(col_idx);
+            if let Err(e) = res {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
 
         let block_mmb_root_arr: [u8; 32] = self.block_mmb_root()?.into();
         let anchor = CommitAnchor {

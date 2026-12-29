@@ -1098,3 +1098,794 @@ fn phase2_fixed_leaf_qmdb_external_freezer_exclusion_compactness_and_tamper_dete
         );
     });
 }
+
+#[test]
+fn phase3a_secondary_collection_prefix_index_pagination_deletes_and_cold_restart() {
+    use rta_core::records::{
+        AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
+        MutationMode, NamespaceOwner, RecordAction, RecordInput, RecordRequest, ScalarAttr,
+        VerifyGuard, FORMAL_SLOT, MAX_APP_RECORD_WIRE_BYTES,
+    };
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let mut chain = make_small_chain(905);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x73; 32]);
+        let cred = PasskeyCredential {
+            cred_id: "p3a-rec".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk.into_bytes().to_vec().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let user = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred.public_key_bytes,
+            0,
+        );
+        chain.genesis_unix_ms = 1_750_000_000_000;
+        chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
+            })
+            .unwrap();
+        chain.clear_genesis_system_ops();
+        let mut snap = chain.export_ledger_snapshot();
+        snap.set_target_gas_per_window(100_000).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
+        chain.restore_ledger_snapshot(snap).unwrap();
+
+        let mut store = StorageEngine::open_simulation(context.child("p3a_run1"), "val-p3a")
+            .await
+            .unwrap();
+        let gen_digest = [0x33; 32];
+        store
+            .seed_genesis_if_empty(&chain, gen_digest)
+            .await
+            .unwrap();
+
+        let ns_owner = NamespaceOwner::Account {
+            owner_account: user,
+        };
+
+        // Block 1: Mint Gas, create two collections ("alpha" & "beta"), and insert 4 unsorted
+        // records into "alpha" + 1 record into "beta":
+        let mut txs1 = vec![
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p3a-rec",
+                1,
+                SystemPrimitivePayload::BurnRtaForGas {
+                    recipient: user,
+                    gas_amount: 10_000,
+                    max_burn_urta: 300_000 * MICRO_RTA,
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p3a-rec",
+                2,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "alpha".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: RecordAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![
+                                    CollectionDraft {
+                                        slug: "alpha".into(),
+                                        mutation_mode: MutationMode::MonotonicSeq,
+                                        bond_mode: BondAccountingMode::CollectionVault,
+                                        initial_vault_gas: 2_000,
+                                        max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                        policy: CollectionPolicy {
+                                            write: VerifyGuard::owner(user),
+                                            revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                            veto: None,
+                                            tkd_read_guard: None,
+                                        },
+                                    },
+                                    CollectionDraft {
+                                        slug: "beta".into(),
+                                        mutation_mode: MutationMode::MonotonicSeq,
+                                        bond_mode: BondAccountingMode::CollectionVault,
+                                        initial_vault_gas: 2_000,
+                                        max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                        policy: CollectionPolicy {
+                                            write: VerifyGuard::owner(user),
+                                            revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                            veto: None,
+                                            tkd_read_guard: None,
+                                        },
+                                    },
+                                ],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 5_000,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+        ];
+        let mut nonce = 3u64;
+        for (slug, inst, rkey) in [
+            ("alpha", 1u64, &b"z-99"[..]),
+            ("alpha", 1u64, &b"a-01"[..]),
+            ("beta", 2u64, &b"beta-only"[..]),
+            ("alpha", 1u64, &b"m-50"[..]),
+            ("alpha", 1u64, &b"b-02"[..]),
+        ] {
+            txs1.push(sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p3a-rec",
+                nonce,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: slug.into(),
+                            expected_instance_id: inst,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: rkey.to_vec().into(),
+                                expected_seq_no: 0,
+                                schema_id: [0x3A; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val: nonce }],
+                                body: vec![0x3Au8; 256].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 100,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ));
+            nonce += 1;
+        }
+        let prep1 = chain
+            .prepare_simplex_block_speculative(
+                proposer,
+                1,
+                chain.last_block_timestamp_ms + 2_000,
+                1,
+                [0x41; 32],
+                vec![],
+                txs1,
+                false,
+            )
+            .unwrap();
+        let (tok1, comm1) = store
+            .prepare_speculative_block(gen_digest, 1, prep1.state_delta())
+            .await
+            .unwrap();
+        let (blk1, delta1) = chain
+            .finalize_prepared_simplex_block(prep1, Some(comm1))
+            .unwrap();
+        chain
+            .commit_finalized_state_delta(&delta1, blk1.header_hash(), blk1.to_summary("b1"))
+            .unwrap();
+        let sd1 = [0xA1; 32];
+        store
+            .register_speculative_block(tok1, sd1, blk1.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: sd1,
+                    simplex_block: b"p3a-b1",
+                    certificate: b"qc",
+                    certified_digest: sd1,
+                },
+                &delta1,
+            )
+            .await
+            .unwrap();
+
+        // Block 2: Delete "b-02" from "alpha" so active sorted keys in "alpha" become
+        // `["a-01", "m-50", "z-99"]` while "beta" retains `["beta-only"]`!
+        let del_tx = sign_passkey_tx_for_chain(
+            &chain.chain_id,
+            user,
+            "p3a-rec",
+            nonce,
+            SystemPrimitivePayload::Records {
+                request: Box::new(RecordRequest {
+                    target: CollectionRef {
+                        ns_owner: ns_owner.clone(),
+                        collection_slug: "alpha".into(),
+                        expected_instance_id: 1,
+                        expected_policy_seq: 1,
+                    },
+                    action: RecordAction::DeleteOrSweepAppRecord {
+                        record_key: b"b-02".to_vec().into(),
+                        expected_seq_no: 1,
+                    },
+                    projection: Default::default(),
+                    read_collections: vec![],
+                    max_debit_gas: 50,
+                }),
+            },
+            Some(&sk),
+            None,
+        );
+        let prep2 = chain
+            .prepare_simplex_block_speculative(
+                proposer,
+                2,
+                chain.last_block_timestamp_ms + 2_000,
+                2,
+                [0x42; 32],
+                vec![],
+                vec![del_tx],
+                false,
+            )
+            .unwrap();
+        let (tok2, comm2) = store
+            .prepare_speculative_block(sd1, 2, prep2.state_delta())
+            .await
+            .unwrap();
+        let (blk2, delta2) = chain
+            .finalize_prepared_simplex_block(prep2, Some(comm2))
+            .unwrap();
+        chain
+            .commit_finalized_state_delta(&delta2, blk2.header_hash(), blk2.to_summary("b2"))
+            .unwrap();
+        let sd2 = [0xA2; 32];
+        store
+            .register_speculative_block(tok2, sd2, blk2.header_hash())
+            .unwrap();
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk2,
+                    simplex_digest: sd2,
+                    simplex_block: b"p3a-b2",
+                    certificate: b"qc",
+                    certified_digest: sd2,
+                },
+                &delta2,
+            )
+            .await
+            .unwrap();
+        store.flush_head().await.unwrap();
+
+        // Paginate `alpha` with `limit = 2`, then cold-restart and verify journal replay!
+        for pass in 0..2 {
+            let target_store = if pass == 0 {
+                &store
+            } else {
+                // Handled after reopen below
+                break;
+            };
+            let page1 = target_store
+                .list_collection_records_verified(&ns_owner, "alpha", FORMAL_SLOT, None, 2)
+                .await
+                .unwrap();
+            let keys1: Vec<&[u8]> = page1
+                .items
+                .iter()
+                .map(|it| it.record_key.as_slice())
+                .collect();
+            assert_eq!(keys1, vec![&b"a-01"[..], &b"m-50"[..]]);
+            assert_eq!(
+                page1.next_cursor.as_ref().map(|b| b.as_slice()),
+                Some(&b"m-50"[..])
+            );
+            let root_digest = Sha256Digest::from(*page1.anchor.state_root);
+            for it in &page1.items {
+                assert!(it.proof.verify(&it.state_key, &root_digest).unwrap().is_some());
+            }
+
+            let page2 = target_store
+                .list_collection_records_verified(
+                    &ns_owner,
+                    "alpha",
+                    FORMAL_SLOT,
+                    page1.next_cursor.as_ref().map(|b| b.as_slice()),
+                    2,
+                )
+                .await
+                .unwrap();
+            let keys2: Vec<&[u8]> = page2
+                .items
+                .iter()
+                .map(|it| it.record_key.as_slice())
+                .collect();
+            assert_eq!(keys2, vec![&b"z-99"[..]]);
+            assert!(page2.next_cursor.is_none());
+        }
+
+        drop(store);
+        let reopened = StorageEngine::open_simulation(context.child("p3a_run2"), "val-p3a")
+            .await
+            .unwrap();
+        let all_alpha = reopened
+            .list_collection_records_verified(&ns_owner, "alpha", FORMAL_SLOT, None, 10)
+            .await
+            .unwrap();
+        let alpha_keys: Vec<&[u8]> = all_alpha
+            .items
+            .iter()
+            .map(|it| it.record_key.as_slice())
+            .collect();
+        assert_eq!(alpha_keys, vec![&b"a-01"[..], &b"m-50"[..], &b"z-99"[..]]);
+        let all_beta = reopened
+            .list_collection_records_verified(&ns_owner, "beta", FORMAL_SLOT, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(all_beta.items.len(), 1);
+        assert_eq!(all_beta.items[0].record_key.as_slice(), b"beta-only");
+    });
+}
+
+#[test]
+fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_rejection() {
+    use crate::storage_engine::state_sync::{SharedEngineQmdbSource, StateSyncPeer};
+    use rta_core::{
+        block::{L1LandmarkAuthProof, L1LandmarkRecord, SimplexHeader, SIMPLEX_HEADER_VERSION},
+        committee::{rta_mldsa65_namespaced_payload, RTA_COMMONWARE_MLDSA65_CTX, RTA_SIMPLEX_BASE_NAMESPACE},
+        records::{
+            AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
+            MutationMode, NamespaceOwner, RecordAction, RecordInput, RecordRequest, ScalarAttr,
+            VerifyGuard, FORMAL_SLOT, MAX_APP_RECORD_WIRE_BYTES,
+        },
+        ring::PK_BYTES,
+    };
+    use fips204::traits::Signer as _;
+
+    struct CorruptingValuePeer<P>(P);
+    impl<P: StateSyncPeer> StateSyncPeer for CorruptingValuePeer<P> {
+        type QmdbSource = P::QmdbSource;
+        fn qmdb_source(&self) -> Self::QmdbSource {
+            self.0.qmdb_source()
+        }
+        async fn fetch_external_value(
+            &self,
+            value_sha256: &[u8; 32],
+        ) -> Result<Option<Vec<u8>>, String> {
+            let mut opt = self.0.fetch_external_value(value_sha256).await?;
+            if let Some(ref mut v) = opt {
+                let last = v.len() - 1;
+                v[last] ^= 0x55;
+            }
+            Ok(opt)
+        }
+        async fn fetch_header_digests(
+            &self,
+            range: std::ops::Range<u64>,
+        ) -> Result<Vec<[u8; 32]>, String> {
+            self.0.fetch_header_digests(range).await
+        }
+        async fn fetch_mtc_journal_frames(
+            &self,
+            range: std::ops::Range<u64>,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            self.0.fetch_mtc_journal_frames(range).await
+        }
+        async fn fetch_mtc_aux_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+            self.0.fetch_mtc_aux_bytes().await
+        }
+    }
+
+    fn encode_varint(mut val: u64, out: &mut Vec<u8>) {
+        while val >= 0x80 {
+            out.push(((val as u8) & 0x7F) | 0x80);
+            val >>= 7;
+        }
+        out.push(val as u8);
+    }
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let (val_pk, val_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x81; 32]);
+        let val_pk_arr: [u8; PK_BYTES] = val_pk.into_bytes();
+        let validator_pks = vec![val_pk_arr];
+
+        let mut src_chain = make_small_chain(906);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (upk, usk) = ml_dsa_65::KG::keygen_from_seed(&[0x82; 32]);
+        let cred = PasskeyCredential {
+            cred_id: "p3b-u".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: upk.into_bytes().to_vec().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let user = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred.public_key_bytes,
+            0,
+        );
+        src_chain.genesis_unix_ms = 1_750_000_000_000;
+        src_chain.last_block_timestamp_ms = src_chain.genesis_unix_ms;
+        src_chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
+            })
+            .unwrap();
+        src_chain.clear_genesis_system_ops();
+        let mut snap = src_chain.export_ledger_snapshot();
+        snap.set_target_gas_per_window(100_000).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
+        src_chain.restore_ledger_snapshot(snap).unwrap();
+
+        let mut src_store = StorageEngine::open_simulation(context.child("src_node"), "src-p3b")
+            .await
+            .unwrap();
+        let gen_digest = [0x44; 32];
+        src_store
+            .seed_genesis_if_empty(&src_chain, gen_digest)
+            .await
+            .unwrap();
+
+        let ns_owner = NamespaceOwner::Account {
+            owner_account: user,
+        };
+        let txs1 = vec![
+            sign_passkey_tx_for_chain(
+                &src_chain.chain_id,
+                user,
+                "p3b-u",
+                1,
+                SystemPrimitivePayload::BurnRtaForGas {
+                    recipient: user,
+                    gas_amount: 8_000,
+                    max_burn_urta: 300_000 * MICRO_RTA,
+                },
+                Some(&usk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &src_chain.chain_id,
+                user,
+                "p3b-u",
+                2,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "synced-docs".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: RecordAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: "synced-docs".into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 2_500,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(user),
+                                        revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                        veto: None,
+                                        tkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 3_000,
+                    }),
+                },
+                Some(&usk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &src_chain.chain_id,
+                user,
+                "p3b-u",
+                3,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "synced-docs".into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: b"doc-001".to_vec().into(),
+                                expected_seq_no: 0,
+                                schema_id: [0x3B; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val: 777 }],
+                                body: vec![0x7Bu8; 2_800].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 150,
+                    }),
+                },
+                Some(&usk),
+                None,
+            ),
+        ];
+
+        let mut parent_digest = gen_digest;
+        let mut tip_header: Option<SimplexHeader> = None;
+        let mut prev_peaks: Vec<ByteArray<32>> = Vec::new();
+        for h in 1..=3u64 {
+            let cur_txs = if h == 1 { txs1.clone() } else { Vec::new() };
+            let ts = src_chain.last_block_timestamp_ms + 2_000;
+            let parent_hdr_frontier = src_store.header_tiled_log().frontier();
+            if h == 3 {
+                prev_peaks = parent_hdr_frontier.active_peaks();
+            }
+            let prep = src_chain
+                .prepare_simplex_block_speculative(
+                    proposer,
+                    h,
+                    ts,
+                    h,
+                    [h as u8; 32],
+                    vec![],
+                    cur_txs,
+                    false,
+                )
+                .unwrap();
+            let (tok, comm) = src_store
+                .prepare_speculative_block(parent_digest, h, prep.state_delta())
+                .await
+                .unwrap();
+            let (blk, delta) = src_chain
+                .finalize_prepared_simplex_block(prep, Some(comm))
+                .unwrap();
+            src_chain
+                .commit_finalized_state_delta(&delta, blk.header_hash(), blk.to_summary("sync"))
+                .unwrap();
+            let hdr = SimplexHeader {
+                version: SIMPLEX_HEADER_VERSION,
+                chain_id: src_chain.chain_id.clone(),
+                epoch: 1,
+                view: h,
+                parent_view: h - 1,
+                parent_digest: ByteArray::new(parent_digest),
+                proposer_validator_idx: 0,
+                proposer_account: proposer,
+                height: h,
+                timestamp_unix_ms: blk.timestamp_unix_ms,
+                block_state_root: ByteArray::new(blk.block_state_root),
+                header_hash: ByteArray::new(blk.header_hash()),
+                state_root: ByteArray::new(blk.state_root),
+                parent_header_log_root: ByteArray::new(parent_hdr_frontier.root_hash()),
+                ct_mmb_root: ByteArray::new(blk.ct_mmb_root),
+                tx_subtree_root: ByteArray::new(blk.tx_merkle_root),
+                system_ops_subtree_root: ByteArray::new(blk.system_ops_root),
+                receipts_subtree_root: ByteArray::new(blk.receipts_root),
+                witness_subtree_root: ByteArray::new([0u8; 32]),
+                tx_count: blk.tx_count as u32,
+                system_op_count: blk.system_ops.len() as u32,
+                block_entropy: ByteArray::new([h as u8; 32]),
+                randao_reveal: blk.pos_seal.randao_reveal,
+                next_randao_commit: blk.pos_seal.next_randao_commit,
+                latest_strong_beacon: ByteArray::new(src_chain.latest_strong_beacon),
+                latest_strong_beacon_round: src_chain.latest_strong_beacon_round,
+                settled_strong_beacon: None,
+            };
+            let sd = hdr.simplex_digest();
+            src_store
+                .register_speculative_block(tok, sd, blk.header_hash())
+                .unwrap();
+            src_store
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk,
+                        simplex_digest: sd,
+                        simplex_block: b"p3b-blk",
+                        certificate: b"p3b-qc",
+                        certified_digest: sd,
+                    },
+                    &delta,
+                )
+                .await
+                .unwrap();
+            parent_digest = sd;
+            tip_header = Some(hdr);
+        }
+        src_store.sync().await.unwrap();
+
+        let tip_hdr = tip_header.unwrap();
+        let tip_sd = tip_hdr.simplex_digest();
+        let mut finalize_ns = RTA_SIMPLEX_BASE_NAMESPACE.to_vec();
+        finalize_ns.extend_from_slice(b"_FINALIZE");
+        let mut msg = Vec::new();
+        encode_varint(1, &mut msg);
+        encode_varint(3, &mut msg);
+        encode_varint(2, &mut msg);
+        msg.extend_from_slice(&tip_sd);
+        let payload = rta_mldsa65_namespaced_payload(&finalize_ns, &msg);
+        let sig = val_sk
+            .try_sign(&payload, RTA_COMMONWARE_MLDSA65_CTX)
+            .unwrap();
+
+        let landmark = L1LandmarkRecord {
+            landmark_id: 1,
+            epoch: 1,
+            epoch_landmark_idx: 0,
+            tree_size: 3,
+            post_header_log_root: ByteArray::new(src_store.header_tiled_log().root_hash()),
+            header: tip_hdr.clone(),
+            prev_frontier_peaks: prev_peaks,
+            auth: L1LandmarkAuthProof::QuorumCert {
+                certified_epoch: 1,
+                certified_view: 3,
+                certified_parent_view: 2,
+                certified_digest: ByteArray::new(tip_sd),
+                ancestry_proof: None,
+                signatures: vec![(0u16, ByteBuf::from(sig.to_vec()))],
+            },
+        };
+
+        let manifest = src_store
+            .export_landmark_state_sync_manifest(&landmark, tip_hdr.clone())
+            .await
+            .unwrap();
+        let peer = std::sync::Arc::new(src_store);
+        let _: SharedEngineQmdbSource<_, _> = peer.qmdb_source();
+
+        // 1. Tampered `ops_root` in `sync_target` MUST be rejected BEFORE `qmdb::sync::sync`!
+        let mut bad_ops_manifest = manifest.clone();
+        bad_ops_manifest.sync_target.root = Sha256Digest::from([0xDE; 32]);
+        let ops_err = match StorageEngine::bootstrap_from_landmark_state_sync(
+            context.child("dst_bad_ops"),
+            "dst-bad-ops",
+            Sequential,
+            StorageProfile::simulation_default(),
+            None,
+            &landmark,
+            Some(&validator_pks),
+            None,
+            &bad_ops_manifest,
+            &peer,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected tampered ops_root rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            ops_err.contains("STATE_SYNC_OPS_ROOT_WITNESS_MISMATCH"),
+            "unexpected ops_root error: {ops_err}"
+        );
+
+        // 2. Malicious peer serving corrupted external value blobs MUST be rejected via SHA-256 leaf check!
+        let bad_val_peer = CorruptingValuePeer(std::sync::Arc::clone(&peer));
+        let val_err = match StorageEngine::bootstrap_from_landmark_state_sync(
+            context.child("dst_bad_val"),
+            "dst-bad-val",
+            Sequential,
+            StorageProfile::simulation_default(),
+            None,
+            &landmark,
+            Some(&validator_pks),
+            None,
+            &manifest,
+            &bad_val_peer,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected tampered external value rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            val_err.contains("CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH"),
+            "unexpected external value tamper error: {val_err}"
+        );
+
+        // 3. Honest Landmark state sync succeeds, reconstructs StateDb + Freezer + CollectionIndex,
+        //    restores paged Chain state at #3, AND commits Block #4 cleanly!
+        let (mut dst_store, summary) = StorageEngine::bootstrap_from_landmark_state_sync(
+            context.child("dst_ok"),
+            "dst-ok",
+            Sequential,
+            StorageProfile::simulation_default(),
+            None,
+            &landmark,
+            Some(&validator_pks),
+            None,
+            &manifest,
+            &peer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.synced_height, 3);
+        assert_eq!(summary.state_root, *tip_hdr.state_root);
+        assert!(summary.external_values_synced >= 2);
+        assert_eq!(dst_store.committed_height(), 3);
+        assert_eq!(
+            <[u8; 32]>::from(dst_store.state_root()),
+            *tip_hdr.state_root
+        );
+
+        let synced_docs = dst_store
+            .list_collection_records_verified(&ns_owner, "synced-docs", FORMAL_SLOT, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(synced_docs.items.len(), 1);
+        assert_eq!(synced_docs.items[0].record_key.as_slice(), b"doc-001");
+
+        let mut dst_chain = make_small_chain(906);
+        let (_, used_fast) = dst_store
+            .restore_chain_paged(&mut dst_chain, 64 * 1024, true, true)
+            .await
+            .unwrap();
+        assert!(!used_fast);
+        assert_eq!(dst_chain.height, 3);
+
+        // Advance Block #4 directly on top of the Landmark-synced `dst_store`!
+        let prep4 = src_chain
+            .prepare_simplex_block_speculative(
+                proposer,
+                4,
+                src_chain.last_block_timestamp_ms + 2_000,
+                4,
+                [0x44; 32],
+                vec![],
+                vec![],
+                false,
+            )
+            .unwrap();
+        let (tok4, comm4) = dst_store
+            .prepare_speculative_block(tip_sd, 4, prep4.state_delta())
+            .await
+            .unwrap();
+        let (blk4, delta4) = src_chain
+            .finalize_prepared_simplex_block(prep4, Some(comm4))
+            .unwrap();
+        let sd4 = [0xD4; 32];
+        dst_store
+            .register_speculative_block(tok4, sd4, blk4.header_hash())
+            .unwrap();
+        let sum4 = dst_store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk4,
+                    simplex_digest: sd4,
+                    simplex_block: b"p3b-blk4",
+                    certificate: b"p3b-qc4",
+                    certified_digest: sd4,
+                },
+                &delta4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum4.height, 4);
+    });
+}

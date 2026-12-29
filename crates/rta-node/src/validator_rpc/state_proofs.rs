@@ -382,6 +382,195 @@ pub(super) fn app(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct CollectionListWireItem {
+    #[cbor(key = 1)]
+    record_key: ByteBuf,
+    #[cbor(key = 2)]
+    state_key: ByteArray<32>,
+    #[cbor(key = 3)]
+    proof: rta_core::light_client::QmdbStateProof,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+struct CollectionListWireResponse {
+    #[cbor(key = 1)]
+    anchor: rta_core::records::AppAnchor,
+    #[cbor(key = 2)]
+    slot: u8,
+    #[cbor(key = 3)]
+    items: Vec<CollectionListWireItem>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<ByteBuf>,
+}
+
+pub(super) fn app_list(
+    stream: &mut TcpStream,
+    req: &SimpleHttpRequest,
+    state: &Arc<Mutex<ConsensusState>>,
+    archive: Option<&ArchiveSender>,
+    app_anchors: &TipAppAnchorCache,
+    p: &str,
+) {
+    use rta_core::records::{AppAnchor, NamespaceOwner, FORMAL_SLOT};
+    let Some(fmt) = negotiate_or_406(stream, req) else {
+        return;
+    };
+    let tail = p.split_once("/app-list/").unwrap().1;
+    let Some((owner_str, slug_str)) = tail.split_once('/') else {
+        return write_wire_error(
+            stream,
+            fmt,
+            400,
+            "Bad Request",
+            "expected /app-list/{owner}/{collection_slug}",
+        );
+    };
+    if slug_str.contains('/') || slug_str.is_empty() {
+        return write_wire_error(stream, fmt, 400, "Bad Request", "invalid collection_slug");
+    }
+    let ns_owner = if let Some(auth_slug) = owner_str.strip_prefix("sys:") {
+        NamespaceOwner::SystemAuthority {
+            authority_slug: auth_slug.to_string(),
+        }
+    } else {
+        match AccountId::from_base64url(owner_str) {
+            Ok(owner_account) => NamespaceOwner::Account { owner_account },
+            Err(e) => {
+                return write_wire_error(
+                    stream,
+                    fmt,
+                    400,
+                    "Bad Request",
+                    format!("invalid namespace owner: {e}"),
+                )
+            }
+        }
+    };
+    let slot = match parse_query_u64(&req.query, "slot") {
+        Ok(Some(s)) if s <= 1 => s as u8,
+        Ok(Some(_)) => {
+            return write_wire_error(stream, fmt, 400, "Bad Request", "slot must be 0 or 1")
+        }
+        Ok(None) => FORMAL_SLOT,
+        Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
+    };
+    let limit = match parse_query_usize(&req.query, "limit") {
+        Ok(Some(n)) => n.clamp(1, 256),
+        Ok(None) => 32,
+        Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
+    };
+    let cursor_after = match parse_query_str(&req.query, "after_hex") {
+        Some(hex_str) if !hex_str.is_empty() => match hex::decode(hex_str) {
+            Ok(bytes) if bytes.len() <= 128 => Some(bytes),
+            Ok(_) => {
+                return write_wire_error(
+                    stream,
+                    fmt,
+                    400,
+                    "Bad Request",
+                    "after_hex exceeds 128 bytes",
+                )
+            }
+            Err(e) => {
+                return write_wire_error(
+                    stream,
+                    fmt,
+                    400,
+                    "Bad Request",
+                    format!("invalid after_hex: {e}"),
+                )
+            }
+        },
+        _ => None,
+    };
+    let known = match parse_query_u64(&req.query, "known_landmark") {
+        Ok(v) => v,
+        Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
+    };
+    let omit_pks = wants_omit_pks(req);
+
+    let Some(page_res) = query_archive_blocking(archive, |tx| {
+        ArchiveRequest::ListCollectionRecords {
+            ns_owner: ns_owner.clone(),
+            collection_slug: slug_str.to_string(),
+            slot,
+            cursor_after: cursor_after.clone(),
+            limit,
+            reply: tx,
+        }
+    }) else {
+        return write_wire_error(
+            stream,
+            fmt,
+            503,
+            "Service Unavailable",
+            "storage collection index unavailable",
+        );
+    };
+    let page = match page_res {
+        Ok(p) => p,
+        Err(e) => return write_wire_error(stream, fmt, 400, "Bad Request", e),
+    };
+    let a = &page.anchor;
+    let cache_key = AppAnchorCacheKey {
+        height: a.height,
+        simplex_digest: *a.simplex_digest,
+        state_root: *a.state_root,
+        known_landmark: known,
+        omit_pks,
+    };
+    let anchor = if let Some(hit) = app_anchors.get(&cache_key) {
+        (*hit).clone()
+    } else {
+        let Some((header, auth)) = build_simplex_header_and_auth_with_tip(
+            state,
+            archive,
+            a.height,
+            known,
+            omit_pks,
+            true,
+            true,
+        )
+        .filter(|(h, _)| {
+            h.height == a.height
+                && h.state_root == a.state_root
+                && h.simplex_digest() == *a.simplex_digest
+        }) else {
+            return write_wire_error(
+                stream,
+                fmt,
+                503,
+                "Service Unavailable",
+                "records finality unavailable",
+            );
+        };
+        let built = AppAnchor::Simplex {
+            header: Box::new(header),
+            auth: Box::new(auth),
+        };
+        app_anchors.insert(cache_key, Arc::new(built.clone()));
+        built
+    };
+    let items = page
+        .items
+        .into_iter()
+        .map(|it| CollectionListWireItem {
+            record_key: it.record_key,
+            state_key: it.state_key,
+            proof: it.proof.to_qmdb_proof(),
+        })
+        .collect();
+    let resp = CollectionListWireResponse {
+        anchor,
+        slot: page.slot,
+        items,
+        next_cursor: page.next_cursor,
+    };
+    write_wire(stream, fmt, 200, "OK", &resp);
+}
+
 pub(super) fn state_proof(
     stream: &mut TcpStream,
     req: &SimpleHttpRequest,

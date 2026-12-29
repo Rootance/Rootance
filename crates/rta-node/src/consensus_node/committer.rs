@@ -56,6 +56,22 @@ pub enum ArchiveRequest {
             )>,
         >,
     ),
+    /// Paginated collection record enumeration with `StateDb` inclusion proofs (`/rpc/app-list/*`, `Phase 3A`).
+    ListCollectionRecords {
+        ns_owner: rta_core::records::NamespaceOwner,
+        collection_slug: String,
+        slot: u8,
+        cursor_after: Option<Vec<u8>>,
+        limit: usize,
+        reply: oneshot::Sender<
+            Option<
+                Result<
+                    crate::storage_engine::collection_index::VerifiedCollectionRecordPage,
+                    String,
+                >,
+            >,
+        >,
+    },
     /// Point lookup for archive-only proof servers. No QMDB inclusion path is needed.
     ReadBeacon(
         [u8; 32],
@@ -1270,6 +1286,25 @@ where
                     if let Some(e) = fatal_err {
                         return Err(e);
                     }
+                }
+                ArchiveRequest::ListCollectionRecords {
+                    ns_owner,
+                    collection_slug,
+                    slot,
+                    cursor_after,
+                    limit,
+                    reply,
+                } => {
+                    let res = store
+                        .list_collection_records_verified(
+                            &ns_owner,
+                            &collection_slug,
+                            slot,
+                            cursor_after.as_deref(),
+                            limit,
+                        )
+                        .await;
+                    reply.send_lossy(Some(res));
                 }
                 ArchiveRequest::ProveBlockMmb(leaf_idx, reply) => {
                     reply.send_lossy(store.prove_block_inclusion_anchored(leaf_idx).await.ok());

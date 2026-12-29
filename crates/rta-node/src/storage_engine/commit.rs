@@ -786,6 +786,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         self.prepared_batches.retain(|_, b| b.height > height);
         self.prune_pending_blocks(height).await?;
 
+        if let Some(mut col_idx) = self.collection_index.take() {
+            let res = col_idx
+                .apply_finalized_delta(height, state_root_arr, delta, do_periodic_maintenance)
+                .await;
+            self.collection_index = Some(col_idx);
+            if let Err(e) = res {
+                self.poisoned = true;
+                return Err(e);
+            }
+        }
+
         let block_mmb_root_arr: [u8; 32] = block_mmb_root.into();
         let anchor = CommitAnchor {
             height,

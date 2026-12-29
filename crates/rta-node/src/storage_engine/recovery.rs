@@ -840,11 +840,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 replay_buffer: replay_buf,
                 compression: None,
                 codec_config: ((0..=MAX_MTC_AUX_BYTES).into(), ()),
-                page_cache,
+                page_cache: page_cache.clone(),
             },
         )
         .await
         .map_err(|e| format!("PagedIndex journal init failed: {e}"))?;
+        let collection_index = collection_index::SecondaryCollectionIndex::open_and_align(
+            context.child("collection_index"),
+            partition_prefix,
+            archive_items_per_section,
+            write_buf,
+            replay_buf,
+            page_cache,
+            commit_anchor.as_ref(),
+            &db,
+            &value_store,
+        )
+        .await?;
         let mut landmarks: BTreeMap<u64, landmarks::LandmarkIndex> = BTreeMap::new();
         let lm_bounds = landmark_journal.bounds();
         if lm_bounds.start < lm_bounds.end {
@@ -943,6 +955,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             paged_core_index: None,
             paged_index_journal: Some(paged_index_journal),
             paged_index_dirty: false,
+            collection_index: Some(collection_index),
         };
         engine.prune_block_archive(committed_h).await?;
         if repair_mtc {

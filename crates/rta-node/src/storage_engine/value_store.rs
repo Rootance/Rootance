@@ -395,6 +395,22 @@ impl<E: StorageContext> ExternalValueStore<E> {
         Ok(out)
     }
 
+    /// Serves a raw external value blob by its `32 B` `SHA-256` content digest to a state-sync
+    /// peer (`Phase 3B`; the receiving node independently verifies the returned bytes against its
+    /// authenticated `StateDb` `64 B` leaf).
+    pub async fn get_raw_external_blob_by_sha256(
+        &self,
+        value_sha256: &[u8; 32],
+    ) -> Result<Option<Vec<u8>>, String> {
+        let freezer = self.freezer.as_ref().ok_or_else(|| {
+            "ExternalValueStore poisoned: Freezer handle missing".to_string()
+        })?;
+        freezer
+            .get(FreezerIdentifier::Key(&FixedBytes::new(*value_sha256)))
+            .await
+            .map_err(|e| format!("ExternalValueStore Freezer::get failed: {e}"))
+    }
+
     #[cfg(test)]
     pub(crate) async fn inject_unverified_blob_for_test(
         &mut self,
