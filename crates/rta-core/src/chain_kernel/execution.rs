@@ -45,7 +45,6 @@ struct BlockContext<'a> {
     simplex: bool,
     witness_free_replay: bool,
     active_rate: u64,
-    active_tkd_shards: usize,
 }
 
 struct BeaconProgress {
@@ -312,7 +311,6 @@ impl Chain {
         }
         // Block time: stamped into revocation dates (never taken from transaction payloads).
         let block_time_utc = format_x509_time_from_unix(timestamp_unix_ms / 1_000);
-        let mut staged_ema = self.emission_ema.clone();
         // A skipped terminal slot settles before rate rollover and before
         // any candidate transaction can observe the payer or the serial.
         if simplex {
@@ -404,18 +402,13 @@ impl Chain {
                             } else {
                                 0
                             });
-                    if e.context.enqueued_height >= open_h {
-                        staged.gas_rate.window_gas_consumed = staged
+                    if e.context.enqueued_height >= open_h
+                        && matches!(call, QueuedThresholdSyscall::ThresholdX509Sign { .. })
+                    {
+                        staged.gas_rate.window_x509_gas_consumed = staged
                             .gas_rate
-                            .window_gas_consumed
-                            .checked_sub(refund)
-                            .ok_or("refund exceeds window consumption")?;
-                        if matches!(call, QueuedThresholdSyscall::ThresholdX509Sign { .. }) {
-                            staged.gas_rate.window_x509_gas_consumed = staged
-                                .gas_rate
-                                .window_x509_gas_consumed
-                                .saturating_sub(refund);
-                        }
+                            .window_x509_gas_consumed
+                            .saturating_sub(refund);
                     }
                     tx_dirty.accounts.insert(payer);
                 }
@@ -477,18 +470,10 @@ impl Chain {
             }
         }
         let vote_median = self.current_reserve_vote_median_urta();
-        let active_tkd_shards = self.active_tkd_shard_count();
         staged
             .gas_rate
-            .advance_to_slot_at_height_with_reserve_for_shards(
-                effective_slot,
-                new_height,
-                crate::records::liquid_gas_supply(staged.total_gas_supply, self.records),
-                vote_median,
-                active_tkd_shards,
-            );
-        let active_rate = staged.gas_rate.mint_rate_urta;
-        let active_reserve = staged.gas_rate.reserve_rate_urta;
+            .advance_to_slot_at_height(effective_slot, new_height, vote_median);
+        let active_rate = staged.gas_rate.gas_price_urta;
 
         let block = BlockContext {
             proposer_account,
@@ -502,7 +487,6 @@ impl Chain {
             simplex,
             witness_free_replay,
             active_rate,
-            active_tkd_shards,
         };
         let mut beacon = BeaconProgress {
             latest: staged_latest_strong_beacon,
@@ -792,15 +776,15 @@ impl Chain {
         let accounting = staged.accounting;
 
         // =========================================================================
-        // STAGE 3: E-RoT 5-Pool PoS Split (35/40/15/7/3) + 30d EMA Burn Recycling + staking rewards
+        // STAGE 3: E-RoT 5-Pool PoS Split (35/40/15/7/3) + cap-at-mint pools + staking rewards
         // =========================================================================
         let settlement = match self.settle_five_pools_on(
             &mut staged.maps.accounts,
-            &mut staged_ema,
             &mut staged.maps.rewards,
             staged.records,
             proposer_account,
             staged.amounts.gas_consumed,
+            active_rate,
             Some(&mut tx_dirty.accounts),
             effective_slot,
             emission_slots,
@@ -937,7 +921,6 @@ impl Chain {
             let prev_next_call_id = std::mem::replace(&mut self.next_call_id, next_call_id);
             let prev_accounting = std::mem::replace(&mut self.threshold_accounting, accounting);
             let prev_gas_rate = std::mem::replace(&mut self.gas_rate, gas_rate);
-            let prev_ema = std::mem::replace(&mut self.emission_ema, staged_ema);
             let reserve_votes_undo =
                 reserve_votes_delta.apply_reversible(&mut self.reserve_rate_votes);
             let prev_total_gas = std::mem::replace(&mut self.total_gas_supply, total_gas_supply);
@@ -1025,7 +1008,6 @@ impl Chain {
                 prev_next_call_id,
                 prev_accounting,
                 prev_gas_rate,
-                prev_ema,
                 reserve_votes_undo,
                 prev_total_gas,
                 prev_cum_minted,
@@ -1080,7 +1062,6 @@ impl Chain {
             self.next_call_id = next_call_id;
             self.threshold_accounting = accounting;
             self.gas_rate = gas_rate;
-            self.emission_ema = staged_ema;
             reserve_votes_delta.apply(&mut self.reserve_rate_votes);
             self.total_gas_supply = total_gas_supply;
             self.cumulative_gas_minted = new_cum_gas_minted;
@@ -1152,8 +1133,7 @@ impl Chain {
             gas_consumed: amounts.gas_consumed,
             gas_refunded: amounts.gas_refunded,
             gas_mint_burned_urta: amounts.gas_mint_burned_urta,
-            gas_mint_rate_urta: active_rate,
-            reserve_rate_urta: active_reserve,
+            gas_price_urta: active_rate,
             emission_slots,
             settlement,
             randao_reveal,

@@ -178,13 +178,14 @@ fn simplex_track_b_checks_uri_authority_and_preserves_account_case() {
                 subject_pk: pk.into(),
                 dacme_attestations: vec![],
                 shortlived: false,
+                max_gas: 960,
             },
             Some(&sk),
             None,
         )
     };
     // The hour is already congested, so this order pays the surged 121 Gas instead of 120.
-    chain.gas_rate.window_x509_gas_consumed = chain.gas_rate.target_gas_per_window + 1;
+    chain.gas_rate.window_x509_gas_consumed = chain.gas_rate.x509_target_gas_per_window + 1;
     let h = chain.height + 1;
     let ts = chain.last_block_timestamp_ms.max(1_780_000_000_000) + 2000;
     let parent = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
@@ -522,6 +523,7 @@ fn simplex_threshold_authorization_is_persistent_and_expires_once_without_l2() {
             subject_pk: subject_pk.into(),
             dacme_attestations: atts,
             shortlived: false,
+            max_gas: 960,
         },
         Some(&sk),
         None,

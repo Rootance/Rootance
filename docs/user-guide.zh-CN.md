@@ -477,9 +477,8 @@ sleep 3
 | `rta_presig_refills_total`                                                       | counter         | 累计自动补充预签名包数量                           |
 | `rta_total_supply_urta` / `rta_active_stake_urta`                                | gauge           | 总供应量 / 活跃质押+委托量（`uRTA`）               |
 | `rta_cumulative_burned_urta`                                                     | counter         | 累计永久销毁量（`uRTA`）                           |
-| `rta_gas_mint_rate_urta` / `rta_gas_reserve_rate_urta`                           | gauge           | 当前 `RTA→Gas` 汇率 / BFT 验证者保留底价 `r_reserve` |
-| `rta_base_block_reward_urta` / `rta_burn_recycled_per_block_urta`                | gauge           | 当前平滑基础块奖励 / 30d EMA 每块销毁回收奖励        |
-| `rta_ema_daily_burned_urta` / `rta_gas_supply_total`                             | gauge           | 30 天 EMA 日销毁量（`uRTA`）/ 全网未消耗 `Gas` 总量  |
+| `rta_gas_price_urta` / `rta_gas_mint_rate_urta`                                  | gauge           | 当前生效的质押法定人数门控 `RTA→Gas` 单价（`uRTA / Gas`） |
+| `rta_base_block_reward_urta` / `rta_gas_supply_total`                            | gauge           | 当前平滑基础槽奖励（`uRTA`）/ 全网未消耗 `Gas` 总量  |
 | `rta_gas_minted_total` / `rta_gas_consumed_total`                                | counter         | 累计铸造 / 累计消耗 `Gas` 总量                     |
 | `rta_accounts_total` / `rta_http_requests_total`                                 | gauge / counter | 链上账户数 / HTTP 请求总数                         |
 | `rta_certs_issued_total` / `rta_certs_revoked_total` / `rta_tkd_derived_total` | counter         | 签发 / 吊销 / `TKD` 派生计数                     |
@@ -501,12 +500,12 @@ sleep 3
 
 ### 分源质押、转委托与归属期锁仓
 
-[分源质押记账](verifiable-records-reference.zh-CN.md#分源质押)自创世第 0 块原生启用。每项质押交易收 `1 Gas`，金额单位为 `RTA`（支持小数）：`bond` 与 `unbond` 操作 L1 验证者自绑（`14 天`物理冷却），`bond-l2` 与 `unbond-l2` 操作 L2 门限签名者自绑（`28 天`物理冷却），`redelegate` 在不损失原入账日期的前提下转移委托份额并登记 14 天原验证者锁定期。
+[分源质押记账](verifiable-records-reference.zh-CN.md#分源质押)自创世第 0 块原生启用。每项质押交易收 `1 Gas`，金额单位为 `RTA`（支持小数）：`bond` 与 `unbond` 操作 L1 验证者自绑（`14 天`物理冷却），`bond-l2` 与 `unbond-l2` 操作 L2 门限签名者自绑（`28 天`物理冷却），`delegate` 与 `redelegate` 通过签名参数 `--max-commission-bps`（默认 `2000`）锁定最高可接受佣金率，并在活跃 L1 验证者名册内无冷却即时转委托、完整保留原入账治理成熟日期。
 
 ```bash
 rta-cli tx bond-l2 --key key.json --amount 100
 rta-cli tx unbond-l2 --key key.json --amount 1
-rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
+rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1 --max-commission-bps 1000
 ```
 
 通过 `rta-cli account`（`GET /chain/account/{id}`）查看 `stake`（以及可选 `vesting` / `spendable_liquid_urta`）中各批次的解锁截止时间与 `l2_reward_active` 状态。`tx claim` 领取已到期冷却份额，`tx claim-rewards` 提取已累积的整单位 `uRTA` 奖励（即便本金处于 `VestingSchedule` 锁仓期，领取的奖励也可立即自由支配）。

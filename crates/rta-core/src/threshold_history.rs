@@ -240,6 +240,9 @@ pub enum EvidenceRecord {
         #[cbor(key = 23)]
         #[serde(default)]
         enqueued_height: u64,
+        #[cbor(key = 24)]
+        #[serde(default, skip_serializing_if = "crate::records::zero")]
+        response_deadline_unix_ms: u64,
     },
 }
 

@@ -149,6 +149,7 @@ pub(super) fn delegate(v: AccountId, amount: u64) -> P {
     P::DelegateStake {
         validator_account: v,
         amount_urta: amount,
+        max_commission_bps: 2_000,
     }
 }
 
@@ -164,6 +165,7 @@ pub(super) fn switch(from: AccountId, to: AccountId, amount: u64) -> P {
         validator_account: from,
         new_validator_account: to,
         amount_urta: amount,
+        max_commission_bps: 2_000,
     }
 }
 
@@ -296,8 +298,9 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
     // keep `b` at 20 L1 and add 10 L2; give `standby` 10 L2 outside the committee.
     c.move_genesis_l1_bond_to_l2_signer(a.0, 10 * MICRO_RTA)
         .unwrap();
-    c.seed_genesis_l2_signer_bond(b.0, 10 * MICRO_RTA).unwrap();
-    c.seed_genesis_l2_signer_bond(standby.0, 10 * MICRO_RTA)
+    c.seed_genesis_l2_signer_bond(a.0, 100 * MICRO_RTA).unwrap();
+    c.seed_genesis_l2_signer_bond(b.0, 110 * MICRO_RTA).unwrap();
+    c.seed_genesis_l2_signer_bond(standby.0, 110 * MICRO_RTA)
         .unwrap();
     for (idx, acct) in [a.0, b.0, standby.0].into_iter().enumerate() {
         let (ek, _) =
@@ -369,7 +372,7 @@ fn records_g0_two_sources_rewards_and_independent_unbond_deadlines() {
     let first = c.last_block_timestamp_ms;
     assert_eq!(c.accounts[&a.0].total_gas(), 497);
     let acct = &c.accounts[&a.0];
-    assert_eq!(acct.signer_bond(), 7 * MICRO_RTA);
+    assert_eq!(acct.signer_bond(), 107 * MICRO_RTA);
     assert_eq!(acct.validator_bond(), 7 * MICRO_RTA);
     assert_eq!(acct.unbonding_total(), 8 * MICRO_RTA);
     assert_eq!(acct.stake.as_ref().unwrap().unbonding.len(), 2);
@@ -464,23 +467,17 @@ fn records_g0_redelegation_original_dates_and_liability_no_snapshot_reassignment
             .slots,
         vec![(DAY as u32, 20), ((DAY + 8) as u32, 77)]
     );
-    let original = c.delegated_position(d.0, w).unwrap().lots[0]
-        .previous
-        .unwrap();
-    assert_eq!(original.validator, v);
-    assert_eq!(original.until_unix_ms, start + UNBOND_COOLDOWN_MS);
+    assert_eq!(c.delegated_position(d.0, w).unwrap().amount_urta, 70);
     let withdraw_moved = tx(&c, d, 4, withdraw(w, 20));
     replay(&mut c, &mut r, vec![withdraw_moved]);
     let s = c.accounts[&d.0].stake.as_ref().unwrap();
-    assert!(s
-        .unbonding
-        .iter()
-        .any(|t| t.previous == Some(original) && t.amount_urta == 20));
-    let root = c.v8_state_root();
-    let locked = tx(&c, d, 5, switch(w, v, 50));
-    assert!(at(&mut c, start + UNBOND_COOLDOWN_MS - 1, vec![locked.clone()]).is_err());
-    assert_eq!(root, c.v8_state_root());
-    at(&mut c, start + UNBOND_COOLDOWN_MS, vec![locked]).unwrap();
+    assert!(s.unbonding.iter().any(|t| {
+        t.source == crate::stake::UnbondSource::Delegated { validator: w } && t.amount_urta == 20
+    }));
+    // Instant multi-hop RedelegateStake succeeds immediately without a 14-day redelegation lock!
+    let instant_switch = tx(&c, d, 5, switch(w, v, 50));
+    at(&mut c, start + UNBOND_COOLDOWN_MS - 1, vec![instant_switch]).unwrap();
+    at(&mut c, start + UNBOND_COOLDOWN_MS, vec![]).unwrap();
     assert!(c.delegated_position(d.0, w).is_none());
     assert!(c.stake_at(before.id, src).is_err());
     assert!(c.staking_rewards.header.windows.is_empty());
@@ -529,6 +526,7 @@ fn records_g0_split_penalties_and_gateway_rollback() {
     let a = &users[0];
     c.move_genesis_l1_bond_to_l2_signer(a.0, 10 * MICRO_RTA)
         .unwrap();
+    c.seed_genesis_l2_signer_bond(a.0, 100 * MICRO_RTA).unwrap();
     seed_active_ica_committee(&mut c, &[a.0, users[1].0], 0);
     step(&mut c, vec![]).unwrap();
     let w = window(1, c.height, 0);
@@ -578,7 +576,7 @@ fn records_g0_split_penalties_and_gateway_rollback() {
     let mut rows = crate::mtc_plants::OverlayMap::new(&c.stake_rows);
     assert_eq!(
         signer.slashable(true).unwrap(),
-        (7 * MICRO_RTA, 10 * MICRO_RTA)
+        (107 * MICRO_RTA, 110 * MICRO_RTA)
     );
     signer
         .apply_slash(
@@ -586,8 +584,9 @@ fn records_g0_split_penalties_and_gateway_rollback() {
             &mut rows,
             now,
             true,
-            7 * MICRO_RTA,
+            107 * MICRO_RTA,
             2 * MICRO_RTA,
+            &std::collections::BTreeSet::new(),
         )
         .unwrap();
     assert_eq!(signer.signer_cooldown().0, MICRO_RTA);
@@ -598,7 +597,7 @@ fn records_g0_split_penalties_and_gateway_rollback() {
         .unwrap();
     let acct = &c.accounts[&a.0];
     assert_eq!(acct.validator_bond(), 37);
-    assert_eq!(acct.signer_bond(), 7 * MICRO_RTA);
+    assert_eq!(acct.signer_bond(), 107 * MICRO_RTA);
     assert_eq!(acct.signer_cooldown().0, 3 * MICRO_RTA);
     assert_eq!(acct.outbound_delegated(), 10);
     assert_eq!(c.stake_at(w.id, obj).unwrap(), old);
@@ -613,7 +612,7 @@ fn records_g0_action_wire_and_signing_vectors() {
     for (payload, wire, digest) in [
         (P::BondL2SignerStake { amount_urta:42 },"a171426f6e644c325369676e65725374616b65a10d182a","c730fd4dc1fa73b0eac6438ab71857027a020cab09a5e527bebb008fba06fc31"),
         (P::InitiateL2Unbond { amount_urta:42 },"a170496e6974696174654c32556e626f6e64a10d182a","c974542cb796b5ecdcff7193f48648b1712a55fdb36a695a5e24ea33dd195f22"),
-        (switch(AccountId::from_u128(2 << 64),AccountId::from_u128(3 << 64),42),"a16f526564656c65676174655374616b65a30d182a0e500000000000000002000000000000000018695000000000000000030000000000000000","ef4b589ed4c5234ba88c1b903f9ceeca888e7e1127d6410850afaa73f5303c61"),
+        (switch(AccountId::from_u128(2 << 64),AccountId::from_u128(3 << 64),42),"a16f526564656c65676174655374616b65a40d182a0e500000000000000002000000000000000018695000000000000000030000000000000000189c1907d0","34b04a7855abb1860dae5a28446b3b19f937080af09efb908b5d8542a60b4d08"),
     ] {
         let tx = SignedPasskeyTx {
             chain_id:"g0".into(),
@@ -750,7 +749,7 @@ fn records_g0_vesting_allows_staking_blocks_unvested_debits_clamps_on_slash_and_
         .unwrap_err()
         .contains("VESTING_LOCKED"));
 
-    let rate = c.gas_rate.mint_rate_urta;
+    let rate = c.gas_rate.gas_price_urta;
     let over_gas_burn = tx(
         &c,
         founder,

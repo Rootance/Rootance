@@ -6,7 +6,6 @@ pub(super) struct FeePlan {
     pub(super) gas_cost: u64,
     pub(super) next_block_gas: u64,
     pub(super) active_rate: u64,
-    pub(super) active_tkd_shards: usize,
     pub(super) timestamp_unix_ms: u64,
 }
 
@@ -112,6 +111,7 @@ impl FeePlan {
                 validity_days_override,
                 org_claim_ref,
                 profile,
+                max_gas,
                 ..
             } => {
                 let days = crate::records::certificate_days(
@@ -128,9 +128,20 @@ impl FeePlan {
                     return Err("organization issuance requires Q3 signed Simplex genesis".into());
                 }
                 let base_gas = crate::records::certificate_gas(days)?;
-                staged
-                    .gas_rate
-                    .quote_x509_gas(base_gas, staged.gas_rate.target_gas_per_window)?
+                if *max_gas < base_gas {
+                    return Err(format!(
+                        "X509_MAX_GAS_BELOW_BASE: max_gas {} < base certificate Gas {}",
+                        max_gas, base_gas
+                    ));
+                }
+                let quoted = staged.gas_rate.quote_x509_gas(base_gas)?;
+                if quoted > *max_gas {
+                    return Err(format!(
+                        "X509_MAX_GAS_EXCEEDED: surge quote {} Gas > caller max_gas {} Gas",
+                        quoted, max_gas
+                    ));
+                }
+                quoted
             }
         };
         Ok(gas_cost)
@@ -147,7 +158,6 @@ impl FeePlan {
             gas_cost,
             next_block_gas,
             active_rate,
-            active_tkd_shards,
             timestamp_unix_ms,
         } = self;
         // Pure BME one-hop `Gas` debit (`received_gas` is always spent before `minted_gas`;
@@ -182,12 +192,12 @@ impl FeePlan {
                 .window_gas_minted
                 .checked_add(total_minted)
                 .ok_or("window gas mint overflow")?;
-            if new_win_minted > staged.gas_rate.max_mint_per_window_for_shards(active_tkd_shards) {
+            if new_win_minted > staged.gas_rate.max_mint_per_window() {
                 return Err(format!(
                     "GAS_WINDOW_MINT_CAP_EXCEEDED: requested {} Gas (incl. {} auto-fee), remaining window capacity {} Gas",
                     total_minted,
                     fee_auto_mint,
-                    staged.gas_rate.remaining_mint_capacity_for_shards(active_tkd_shards)
+                    staged.gas_rate.remaining_mint_capacity()
                 ));
             }
             let burn_urta = staged.gas_rate.quote_burn_urta(total_minted)?;
@@ -205,11 +215,6 @@ impl FeePlan {
             }
             staged.maps.accounts[&tx.sender]
                 .ensure_unlocked_liquid(burn_urta, timestamp_unix_ms)?;
-            let new_win_consumed = staged
-                .gas_rate
-                .window_gas_consumed
-                .checked_add(gas_cost)
-                .ok_or("window gas consumed overflow")?;
             let new_total_gas = staged
                 .total_gas_supply
                 .checked_add(total_minted)
@@ -243,7 +248,6 @@ impl FeePlan {
             recip_acct.minted_gas = new_recip_minted;
 
             staged.gas_rate.window_gas_minted = new_win_minted;
-            staged.gas_rate.window_gas_consumed = new_win_consumed;
             staged.total_gas_supply = new_total_gas;
             staged.amounts.gas_minted = new_block_minted;
             staged.amounts.gas_consumed = next_block_gas;
@@ -293,11 +297,6 @@ impl FeePlan {
             if outbound_vesting_checked && extra_rta_debit > 0 {
                 acct.ensure_unlocked_liquid(extra_rta_debit, timestamp_unix_ms)?;
             }
-            staged.gas_rate.window_gas_consumed = staged
-                .gas_rate
-                .window_gas_consumed
-                .checked_add(gas_cost)
-                .ok_or("window gas consumed overflow")?;
             if matches!(tx.payload, SystemPrimitivePayload::RequestThresholdX509Cert { .. }) {
                 staged.gas_rate.window_x509_gas_consumed = staged
                     .gas_rate

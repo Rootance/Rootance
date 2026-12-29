@@ -477,9 +477,8 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 | `rta_presig_refills_total`                                                       | counter         | Presignature bundles refilled so far               |
 | `rta_total_supply_urta` / `rta_active_stake_urta`                                | gauge           | Total supply / active bonded + delegated stake (`uRTA`) |
 | `rta_cumulative_burned_urta`                                                     | counter         | Cumulative permanent burns (`uRTA`)                |
-| `rta_gas_mint_rate_urta` / `rta_gas_reserve_rate_urta`                           | gauge           | Current `RTA→Gas` rate / BFT validator reserve floor `r_reserve` |
-| `rta_base_block_reward_urta` / `rta_burn_recycled_per_block_urta`                | gauge           | Current smooth base block reward / 30d-EMA burn recycling per block |
-| `rta_ema_daily_burned_urta` / `rta_gas_supply_total`                             | gauge           | 30-day EMA of daily burns (`uRTA`) / unconsumed network `Gas` |
+| `rta_gas_price_urta` / `rta_gas_mint_rate_urta`                                  | gauge           | Active quorum-gated `RTA→Gas` price (`uRTA` per `1 Gas`) |
+| `rta_base_block_reward_urta` / `rta_gas_supply_total`                            | gauge           | Current smooth base slot reward (`uRTA`) / unconsumed network `Gas` |
 | `rta_gas_minted_total` / `rta_gas_consumed_total`                                | counter         | Cumulative minted / consumed `Gas`                 |
 | `rta_accounts_total` / `rta_http_requests_total`                                 | gauge / counter | On-chain accounts / HTTP requests                  |
 | `rta_certs_issued_total` / `rta_certs_revoked_total` / `rta_tkd_derived_total` | counter         | Issuance / revocation / `TKD` derivation counts  |
@@ -501,12 +500,12 @@ The current codebase cleanly distinguishes **three deployment & security tiers**
 
 ### Per-source staking, redelegation & vesting
 
-[Per-source stake accounting](verifiable-records-reference.md#stake-accounting) is active natively from genesis block 0. Each staking transaction costs `1 Gas` and takes decimal `RTA` amounts. `bond` and `unbond` manage L1 validator self-bond (`14-day` physical cooldown), `bond-l2` and `unbond-l2` manage L2 threshold signer self-bond (`28-day` physical cooldown), and `redelegate` moves delegated lots while preserving original deposit dates and recording a 14-day former-validator lock.
+[Per-source stake accounting](verifiable-records-reference.md#stake-accounting) is active natively from genesis block 0. Each staking transaction costs `1 Gas` and takes decimal `RTA` amounts. `bond` and `unbond` manage L1 validator self-bond (`14-day` physical cooldown), `bond-l2` and `unbond-l2` manage L2 threshold signer self-bond (`28-day` physical cooldown), and `delegate` / `redelegate` enforce a signed `--max-commission-bps` ceiling (default `2000`) while moving delegated stake instantly among active L1 roster validators with original deposit dates preserved.
 
 ```bash
 rta-cli tx bond-l2 --key key.json --amount 100
 rta-cli tx unbond-l2 --key key.json --amount 1
-rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1
+rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --amount 1 --max-commission-bps 1000
 ```
 
 Inspect `stake` (and optional `vesting` / `spendable_liquid_urta`) on `rta-cli account` (`GET /chain/account/{id}`) for individual tranche deadlines and `l2_reward_active` status. `tx claim` releases matured tranches and `tx claim-rewards` withdraws accrued whole `uRTA` rewards (which remain spendable immediately even while principal is under a `VestingSchedule`).

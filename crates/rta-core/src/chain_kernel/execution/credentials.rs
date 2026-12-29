@@ -496,6 +496,10 @@ impl Chain {
                     },
                 );
                 if initial_bond_urta != 0 {
+                    let active_roster = staged
+                        .next_beacon
+                        .as_deref()
+                        .unwrap_or(&self.beacon_l1_validators);
                     let a = staged.maps.accounts.get_mut(&new_account_id).unwrap();
                     staged.maps.rewards.header.bond(
                         &mut staged.maps.stake,
@@ -503,6 +507,7 @@ impl Chain {
                         initial_bond_urta,
                         false,
                         stake_time,
+                        active_roster,
                     )?;
                 }
             }
@@ -564,6 +569,10 @@ impl Chain {
                         },
                     );
                     if item.initial_bond_urta != 0 {
+                        let active_roster = staged
+                            .next_beacon
+                            .as_deref()
+                            .unwrap_or(&self.beacon_l1_validators);
                         let a = staged.maps.accounts.get_mut(&item.new_account_id).unwrap();
                         staged.maps.rewards.header.bond(
                             &mut staged.maps.stake,
@@ -571,6 +580,7 @@ impl Chain {
                             item.initial_bond_urta,
                             false,
                             stake_time,
+                            active_roster,
                         )?;
                     }
                 }

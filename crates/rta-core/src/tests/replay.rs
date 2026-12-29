@@ -297,7 +297,7 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
 
     // 2. Transaction block: Gas burn, an identity record (serial derived from the block
     //    entropy), a threshold X.509 syscall and a transfer.
-    let rate = chain.gas_rate.mint_rate_urta;
+    let rate = chain.gas_rate.gas_price_urta;
     let dom = "replay.dmsg.net".to_string();
     let (c_pk, _) = keygen_ml_dsa_65(&mut rng);
     let c_pk_b = c_pk.into_bytes();
@@ -355,6 +355,7 @@ fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
                         subject_pk: c_pk_b.into(),
                         dacme_attestations: atts,
                         shortlived: false,
+                        max_gas: 960,
                     },
                 ),
                 tx(
@@ -579,7 +580,7 @@ fn gateway_block_charges_every_payer_and_replays() {
     let (blk, receipts) = chain
         .settle_gateway_fees(proposer, fees, vec![], None)
         .unwrap();
-    let rate = blk.gas_mint_rate_urta;
+    let rate = blk.gas_price_urta;
     assert_eq!((blk.gas_consumed, blk.gas_minted, blk.tx_count), (6, 2, 3));
     assert_eq!(blk.gas_mint_burned_urta, 2 * rate);
     let summary: Vec<_> = receipts

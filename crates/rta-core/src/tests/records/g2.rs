@@ -223,7 +223,7 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
         );
         step(&mut c, vec![pre_tx]).unwrap();
     }
-    let original = c.gas_rate.target_gas_per_window;
+    let original = c.gas_rate.x509_target_gas_per_window;
     let next_target = original + original / 4;
     let p = open(
         &mut c,
@@ -235,6 +235,7 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
             beacon_window_slots: None,
             treasury_pool_bps: None,
             min_l2_signer_bond_urta: None,
+            max_l2_unit_reward_per_slot_urta: None,
         },
     );
     let early = tx(&c, a, close(p.clone()));
@@ -244,7 +245,7 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
     let after = create_table(&c, "after", nonce(&c, a) + 1);
     at(&mut c, ms, vec![t, after]).unwrap();
     assert_eq!(runtime(&c).storage_bytes_per_gas, 32);
-    assert_eq!(c.gas_rate.target_gas_per_window, next_target);
+    assert_eq!(c.gas_rate.x509_target_gas_per_window, next_target);
     let mut peer = cold(&c);
     for name in ["before", "after"] {
         let key = a.request(name, 0, create(0)).target.key().unwrap();

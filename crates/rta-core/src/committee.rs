@@ -110,6 +110,64 @@ pub const RTA_COMMONWARE_MLDSA65_CTX: &[u8] = b"rta-commonware-mldsa65-v1";
 /// Protocol bytes shared by the MPC sender and the on-chain evidence verifier.
 pub const MPC_DISPUTE_FRAME_CTX: &[u8] = b"rta-mpc-dispute-frame-v3";
 
+/// Domain-separated FIPS 204 `ML-DSA-65` context string for `RegisterL2Signer` liveness heartbeats.
+pub const L2_LIVENESS_SIG_CTX: &[u8] = b"rta-l2-liveness-v1";
+
+/// Computes the beacon-bound 32-byte digest signed by an L2 signer's `auth_pk` when proving
+/// operational key possession (`RegisterL2Signer` reactivation after missed-duty strikes).
+pub fn compute_l2_liveness_digest(
+    chain_id: &str,
+    account: AccountId,
+    beacon_round: u64,
+    beacon_output: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"RTA-L2-LIVENESS-V1|");
+    h.update((chain_id.len() as u32).to_be_bytes());
+    h.update(chain_id.as_bytes());
+    h.update(account.as_bytes());
+    h.update(beacon_round.to_be_bytes());
+    h.update(beacon_output);
+    h.finalize().into()
+}
+
+/// Signs a `RegisterL2Signer` liveness heartbeat under `auth_sk`.
+pub fn sign_l2_liveness_heartbeat(
+    chain_id: &str,
+    account: AccountId,
+    beacon_round: u64,
+    beacon_output: &[u8; 32],
+    auth_sk: &ml_dsa_65::PrivateKey,
+) -> Result<[u8; SIG_BYTES], String> {
+    let digest = compute_l2_liveness_digest(chain_id, account, beacon_round, beacon_output);
+    auth_sk
+        .try_sign(&digest, L2_LIVENESS_SIG_CTX)
+        .map_err(|e| format!("L2_LIVENESS_SIGN_FAILED: {e}"))
+}
+
+/// Verifies a `RegisterL2Signer` liveness heartbeat signature against `auth_pk_bytes`.
+pub fn verify_l2_liveness_signature(
+    chain_id: &str,
+    account: AccountId,
+    beacon_round: u64,
+    beacon_output: &[u8; 32],
+    auth_pk_bytes: &[u8; PK_BYTES],
+    sig_bytes: &[u8],
+) -> Result<(), String> {
+    let raw_sig: &[u8; SIG_BYTES] = sig_bytes
+        .try_into()
+        .map_err(|_| "INVALID_L2_LIVENESS_SIG: signature must be 3,309 bytes".to_string())?;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(*auth_pk_bytes)
+        .map_err(|_| "INVALID_L2_AUTH_PK: malformed ML-DSA-65 public key".to_string())?;
+    let digest = compute_l2_liveness_digest(chain_id, account, beacon_round, beacon_output);
+    if !pk.verify(&digest, raw_sig, L2_LIVENESS_SIG_CTX) {
+        return Err(
+            "INVALID_L2_LIVENESS_SIG: ML-DSA-65 heartbeat verification failed".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Base Commonware Simplex namespace used by RTA L1 validators.
 pub const RTA_SIMPLEX_BASE_NAMESPACE: &[u8] = b"RTA-SIMPLEX-V1";
 

@@ -7,7 +7,7 @@ use rta_core::acme_server::{
 use rta_core::chain_kernel::{
     compute_kernel_tkd_scope, derive_account_id, sign_passkey_tx, verify_finalized_block,
     CosePasskeyAlg, PasskeyCredential, SystemPrimitivePayload, ThresholdSyscallReceipt,
-    ACCOUNT_STAKE_BOND_URTA, MICRO_RTA,
+    ACCOUNT_STAKE_BOND_URTA, GAS_COST_THRESHOLD_X509, MICRO_RTA, X509_MAX_SURGE_MULTIPLIER,
 };
 use rta_core::mtc_plants::{
     assemble_landmark_relative_mtc_x509_der, assemble_standalone_mtc_x509_der,
@@ -505,6 +505,7 @@ fn run_v4_simulation() {
                 subject_pk: sub_pk_bytes.into(),
                 dacme_attestations: atts,
                 shortlived: false,
+                max_gas: GAS_COST_THRESHOLD_X509 * X509_MAX_SURGE_MULTIPLIER,
             },
             Some(&ent_sk),
             None,
@@ -576,12 +577,11 @@ fn run_v4_simulation() {
             ms
         );
         println!(
-            "  Txs: {} | Gas: +{} minted / -{} used (rate={:.4}, floor={:.4} RTA/Gas) | Burned: {:.2} RTA | Val: +{:.2} | Signers: +{:.2} | Treas: +{:.2} | Ins: +{:.2} | Receipts: {}",
+            "  Txs: {} | Gas: +{} minted / -{} used (price={:.4} RTA/Gas) | Burned: {:.2} RTA | Val: +{:.2} | Signers: +{:.2} | Treas: +{:.2} | Ins: +{:.2} | Receipts: {}",
             blk.tx_count,
             blk.gas_minted,
             blk.gas_consumed,
-            blk.gas_mint_rate_urta as f64 / 1e6,
-            blk.reserve_rate_urta as f64 / 1e6,
+            blk.gas_price_urta as f64 / 1e6,
             blk.burned_urta as f64 / 1e6,
             blk.validator_pool_urta as f64 / 1e6,
             blk.signer_pool_urta as f64 / 1e6,
@@ -642,15 +642,14 @@ fn run_v4_simulation() {
         chain.insurance_pool_cap_urta() as f64 / 1e6
     );
     println!(
-        "  Cumulative RTA Burned         : {:.2} RTA (100% pure-BME Gas mint burn + insurance overflow)",
+        "  Cumulative RTA Burned         : {:.2} RTA (100% pure-BME Gas mint burn)",
         chain.cumulative_burned_urta as f64 / 1e6
     );
     println!(
-        "  Gas Supply / Mint Rate        : {} unspent Gas | {:.4} RTA/Gas (r_reserve={:.4}, target={} Gas/window)",
+        "  Gas Supply / Price            : {} unspent Gas | {:.4} RTA/Gas (x509_target={} Gas/window)",
         chain.total_gas_supply,
-        chain.gas_rate.mint_rate_urta as f64 / 1e6,
-        chain.gas_rate.reserve_rate_urta as f64 / 1e6,
-        chain.gas_rate.target_gas_per_window,
+        chain.gas_rate.gas_price_urta as f64 / 1e6,
+        chain.gas_rate.x509_target_gas_per_window,
     );
     println!("  ZK-TKD Ciphertext (packed)  : {} B | AggShare (packed): {} B", sealed_ct.compact_wire_bytes(), aggregated_share.compact_wire_bytes());
     println!("  Min PoS Bond Reference        : {:.0} RTA (14-day cooldown; earns R_base, zero free Gas)", ACCOUNT_STAKE_BOND_URTA as f64 / 1e6);
@@ -790,11 +789,7 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
                 let val: u64 = s
                     .parse()
                     .map_err(|_| format!("invalid --target-gas-per-window '{s}'"))?;
-                if val == 0
-                    || val
-                        .checked_mul(rta_core::chain_kernel::GAS_OVERHANG_BUFFER_WINDOWS)
-                        .is_none()
-                {
+                if val == 0 {
                     return Err(format!("out-of-range --target-gas-per-window '{val}'"));
                 }
                 cfg.target_gas_per_window = Some(val);

@@ -612,7 +612,7 @@ fn allow_unpinned_tofu_still_rejects_forged_or_empty_stark_landmarks() {
 
 #[test]
 fn verify_tkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
-    use rta_core::chain_kernel::{EmissionEmaState, GasRateState};
+    use rta_core::chain_kernel::GasRateState;
     use rta_core::light_client::{
         test_single_leaf_qmdb_inclusion_proof, test_stark_landmark, SimplexProofAuthCbor,
     };
@@ -649,7 +649,6 @@ fn verify_tkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,
             gas_rate: GasRateState::genesis(header.height),
-            emission_ema: EmissionEmaState::genesis(header.height),
             validator_reward_carry_urta: 0,
             signer_reward_carry_urta: 0,
             next_call_id: 1,

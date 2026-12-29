@@ -1110,11 +1110,12 @@ pub(in crate::acme_server) fn finalize(
         ca_issuers_url: Some(aia_url),
     });
 
-    let finalize_gas = if order.profile_name == "shortlived" {
+    let base_gas = if order.profile_name == "shortlived" {
         GAS_COST_THRESHOLD_X509_SHORTLIVED
     } else {
         GAS_COST_THRESHOLD_X509
     };
+    let finalize_gas = st.chain.next_block_x509_gas(base_gas).unwrap_or(base_gas);
     if let Err(e) = st
         .chain
         .preflight_gateway_fee(acct.account_id, sponsor.clone(), finalize_gas)

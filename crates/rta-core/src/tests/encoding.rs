@@ -87,6 +87,7 @@ fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
             subject_pk: ByteArray::new(sub_pk_b),
             dacme_attestations: vec![att],
             shortlived: false,
+            max_gas: 960,
         },
         Some(&sender_sk),
         None,

@@ -2231,7 +2231,8 @@ fn collect_active_challenge_disputes(
             continue;
         }
         let deadline = ch["response_deadline_height"].as_u64().unwrap_or(0);
-        if deadline > 0 && height >= deadline {
+        let deadline_ms = ch["response_deadline_unix_ms"].as_u64().unwrap_or(0);
+        if deadline_ms == 0 && deadline > 0 && height >= deadline {
             continue;
         }
         let proven: std::collections::BTreeSet<u32> = ch["proven_signers"]

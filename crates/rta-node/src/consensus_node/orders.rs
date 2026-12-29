@@ -117,6 +117,7 @@ impl ConsensusState {
                 let rta_core::threshold_history::EvidenceRecord::TkdDelivery {
                     derivation_anchor,
                     response_deadline_height,
+                    response_deadline_unix_ms,
                     proven_signers,
                     resolved,
                     ..
@@ -124,10 +125,14 @@ impl ConsensusState {
                 else {
                     return None;
                 };
-                if *resolved
-                    || *response_deadline_height == 0
-                    || cur_h > *response_deadline_height
+                let expired = if self.canonical_chain.genesis_unix_ms > 0
+                    && *response_deadline_unix_ms > 0
                 {
+                    self.canonical_chain.last_block_timestamp_ms >= *response_deadline_unix_ms
+                } else {
+                    cur_h > *response_deadline_height
+                };
+                if *resolved || *response_deadline_height == 0 || expired {
                     return None;
                 }
                 let signers = self
@@ -144,6 +149,7 @@ impl ConsensusState {
                 Some(serde_json::json!({
                     "delivery_anchor_hex": hex::encode(**anchor_id),
                     "response_deadline_height": response_deadline_height,
+                    "response_deadline_unix_ms": response_deadline_unix_ms,
                     "signers": signers,
                     "proven_signers": proven_signers,
                 }))

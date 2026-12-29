@@ -78,11 +78,11 @@ Production `StateDb` (`TenBillionScaleStateDb`) routes keys by their leading 3 b
 
 | Namespace (`<NS>`) | Canonical Key Preimage (`canonical_id`) | Value Type | Light-Client Proof Semantics |
 | :--- | :--- | :--- | :--- |
-| `GLOBAL` | Empty `b""` | Bounded `GlobalEconomicsState` (height, timestamp, supply, burn/slash totals, dual-layer `GasRateState`, `EmissionEmaState`, reward rounding carries) | Proves live network economics and `RTA -> Gas` rates with $O(1)$ per-block write cost |
+| `GLOBAL` | Empty `b""` | Bounded `GlobalEconomicsState` (height, timestamp, supply, burn/slash totals, quorum-gated `GasRateState`, `StakeHeader`, reward rounding carries) | Proves live network economics and `RTA -> Gas` price with $O(1)$ per-block write cost |
 | `ACCT` | `AccountId` (`16 B`) | `AccountState` (`1..=15`) | `KeyValueProof` proves liquid balance, Gas, credentials, and optional `stake` (`12`), `vesting` (`13`), `recovery` (`14`), and `validator_consensus` (`15`) extensions. `ExclusionProof` proves absence. For [PQ-Auth](verifiable-records-reference.md#pq-auth-device-login-and-recovery), credential key `4` pins the RP, account key `14` commits guardian/policy recovery, and account key `6` commits the optional compact `InlinePqAuthAnchor` (zero-table Mode-0 root anchor). Proofs of possession stay in the detached witness. |
-| `DELEG` | delegator16 ‖ validator16 | `0x17` dated delegation edge | Each lot (`1..=8`) carries its principal, deposit days and any 14-day former validator liability. Deleted at zero. |
+| `DELEG` | delegator16 ‖ validator16 | `0x17` single-row delegation edge | Stores principal, deposit days (`WarmupRing16`), and blended `locked_commission_urta`. Deleted at zero. |
 | `STKCP` | canonical CBOR `[window_id, object]` | `0x18` checkpoint | Proves old principal and mature weight, including zero. Absence for an active window requires a live object proof. |
-| `RVOTE` | `validator_account (16B)` | `u64` (`delete` when cleared) | Proves a validator's active `r_reserve` floor vote |
+| `RVOTE` | `validator_account (16B)` | `u64` (`delete` when cleared) | Proves an active L1 validator's `gas_price_urta` vote |
 | `CERT` | `cert_smt_key(issuer_ski, serial_be)` (`32 B`) | `PersistedCertState { owner, record, revocation_date }` | Unifies ownership & CT status: `KeyValueProof` proves currently `Active` or `Revoked`; `ExclusionProof` proves never issued |
 | `IDENT` | `uri.as_bytes()` | `IdentityRegistration` | Proves current `dns:` / SPIFFE / `PQ-ICCSA` binding or non-existence |
 | `DACME` | `attestation_digest` (`32 B`), or empty `b""` | `u64` (`expires_at_height`; physically `delete`d upon expiry), or `0x19` + the governed roster | Prevents `dACME` challenge replay with automatic active-set reclamation. The empty preimage proves the public keys of the governed attestors. |

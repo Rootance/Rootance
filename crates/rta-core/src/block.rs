@@ -73,19 +73,13 @@ pub struct FinalizedBlockSummary {
     #[cbor(key = 10)]
     pub gas_consumed: u64,
     #[cbor(key = 11)]
-    pub gas_mint_rate_urta: u64,
+    pub gas_price_urta: u64,
     #[cbor(key = 12)]
     pub total_gas_supply: u64,
-    #[cbor(key = 13)]
-    pub reserve_rate_urta: u64,
     #[cbor(key = 14)]
     pub gas_mint_burned_urta: u64,
-    #[cbor(key = 15)]
-    pub insurance_overflow_burned_urta: u64,
     #[cbor(key = 16)]
     pub burned_urta: u64,
-    #[cbor(key = 17)]
-    pub burn_recycled_urta: u64,
     #[cbor(key = 18)]
     pub validator_pool_urta: u64,
     #[cbor(key = 19)]
@@ -126,10 +120,6 @@ pub struct FinalizedBlockSummary {
     #[cbor(key = 33)]
     #[serde(default)]
     pub system_op_kinds: Vec<String>,
-    /// `ARCHIVE_POOL` overflow auto-burned above the `2%` supply cap.
-    #[cbor(key = 34)]
-    #[serde(default, skip_serializing_if = "crate::records::zero")]
-    pub archive_overflow_burned_urta: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -150,14 +140,10 @@ pub struct FinalizedPublicBlock {
     pub tx_count: usize,
     pub gas_minted: u64,
     pub gas_consumed: u64,
-    pub gas_mint_rate_urta: u64,
-    pub reserve_rate_urta: u64,
+    pub gas_price_urta: u64,
     pub total_gas_supply: u64,
     pub gas_mint_burned_urta: u64,
-    pub archive_overflow_burned_urta: u64,
-    pub insurance_overflow_burned_urta: u64,
     pub burned_urta: u64,
-    pub burn_recycled_urta: u64,
     pub validator_pool_urta: u64,
     pub signer_pool_urta: u64,
     pub archive_pool_urta: u64,
@@ -187,6 +173,19 @@ pub struct FinalizedPublicBlock {
     pub block_entropy: Hash256,
 }
 
+impl FinalizedPublicBlock {
+    /// Total `uRTA` actually minted into the five Proof-of-Service pools in this block
+    /// (reflecting cap-at-mint reductions on `SIGNER_POOL`, `ARCHIVE_POOL`, and `INSURANCE_POOL`).
+    #[inline]
+    pub fn net_minted_urta(&self) -> u64 {
+        self.validator_pool_urta
+            + self.signer_pool_urta
+            + self.archive_pool_urta
+            + self.treasury_pool_urta
+            + self.insurance_pool_urta
+    }
+}
+
 /// Per-block PoS seal and Gas / burn / five-pool accounting fields hashed into
 /// [`FinalizedPublicBlock::compute_accounting_root`] so light clients reject tampered headers.
 pub struct BlockAccountingInputs<'a> {
@@ -195,10 +194,7 @@ pub struct BlockAccountingInputs<'a> {
     pub gas_minted: u64,
     pub gas_consumed: u64,
     pub gas_mint_burned_urta: u64,
-    pub archive_overflow_burned_urta: u64,
-    pub insurance_overflow_burned_urta: u64,
     pub burned_urta: u64,
-    pub burn_recycled_urta: u64,
     pub validator_pool_urta: u64,
     pub signer_pool_urta: u64,
     pub archive_pool_urta: u64,
@@ -221,8 +217,7 @@ pub struct StateRootInputs<'a> {
     pub total_supply_urta: u64,
     pub cumulative_burned_urta: u64,
     pub total_gas_supply: u64,
-    pub gas_mint_rate_urta: u64,
-    pub reserve_rate_urta: u64,
+    pub gas_price_urta: u64,
     pub gas_refunded: u64,
     pub emission_slots: u64,
     pub system_ops_root: &'a Hash256,
@@ -246,10 +241,7 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, a.gas_minted.to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_consumed.to_be_bytes());
         sha3::Digest::update(&mut h, a.gas_mint_burned_urta.to_be_bytes());
-        sha3::Digest::update(&mut h, a.archive_overflow_burned_urta.to_be_bytes());
-        sha3::Digest::update(&mut h, a.insurance_overflow_burned_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.burned_urta.to_be_bytes());
-        sha3::Digest::update(&mut h, a.burn_recycled_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.validator_pool_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.signer_pool_urta.to_be_bytes());
         sha3::Digest::update(&mut h, a.archive_pool_urta.to_be_bytes());
@@ -266,10 +258,7 @@ impl FinalizedPublicBlock {
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
-            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
-            burn_recycled_urta: self.burn_recycled_urta,
             validator_pool_urta: self.validator_pool_urta,
             signer_pool_urta: self.signer_pool_urta,
             archive_pool_urta: self.archive_pool_urta,
@@ -295,8 +284,7 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, i.total_supply_urta.to_be_bytes());
         sha3::Digest::update(&mut h, i.cumulative_burned_urta.to_be_bytes());
         sha3::Digest::update(&mut h, i.total_gas_supply.to_be_bytes());
-        sha3::Digest::update(&mut h, i.gas_mint_rate_urta.to_be_bytes());
-        sha3::Digest::update(&mut h, i.reserve_rate_urta.to_be_bytes());
+        sha3::Digest::update(&mut h, i.gas_price_urta.to_be_bytes());
         sha3::Digest::update(&mut h, i.gas_refunded.to_be_bytes());
         sha3::Digest::update(&mut h, i.emission_slots.to_be_bytes());
         sha3::Digest::update(&mut h, i.system_ops_root);
@@ -322,8 +310,7 @@ impl FinalizedPublicBlock {
             total_supply_urta: self.total_supply_urta,
             cumulative_burned_urta: self.cumulative_burned_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_urta: self.gas_mint_rate_urta,
-            reserve_rate_urta: self.reserve_rate_urta,
+            gas_price_urta: self.gas_price_urta,
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
             system_ops_root: &self.system_ops_root,
@@ -354,14 +341,10 @@ impl FinalizedPublicBlock {
             tx_count: self.tx_count,
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
-            gas_mint_rate_urta: self.gas_mint_rate_urta,
-            reserve_rate_urta: self.reserve_rate_urta,
+            gas_price_urta: self.gas_price_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
-            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
-            burn_recycled_urta: self.burn_recycled_urta,
             validator_pool_urta: self.validator_pool_urta,
             signer_pool_urta: self.signer_pool_urta,
             archive_pool_urta: self.archive_pool_urta,
@@ -528,37 +511,46 @@ pub fn verify_block_body_and_invariants_with_clock(
     }
     let expected_mint_burn = block
         .gas_minted
-        .checked_mul(block.gas_mint_rate_urta)
+        .checked_mul(block.gas_price_urta)
         .ok_or("BME gas mint burn overflow")?;
     if block.gas_mint_burned_urta != expected_mint_burn {
         return Err("BME gas mint burn invariant violated".into());
     }
-    let expected_burned = block
-        .gas_mint_burned_urta
-        .checked_add(block.archive_overflow_burned_urta)
-        .and_then(|b| b.checked_add(block.insurance_overflow_burned_urta))
-        .ok_or("block burn breakdown overflow")?;
-    if block.burned_urta != expected_burned {
+    if block.burned_urta != block.gas_mint_burned_urta {
         return Err("block burn breakdown invariant violated".into());
     }
-    if block.gas_mint_rate_urta < block.reserve_rate_urta {
-        return Err("gas_mint_rate_urta below reserve_rate_urta floor".into());
+    if block.gas_price_urta < crate::chain_kernel::MIN_GAS_MINT_RATE_URTA
+        || block.gas_price_urta > crate::chain_kernel::MAX_GAS_MINT_RATE_URTA
+    {
+        return Err("gas_price_urta out of protocol bounds".into());
     }
-    let gross_emission = block
-        .pos_seal
-        .base_emission_urta
-        .checked_add(block.burn_recycled_urta)
-        .ok_or("gross emission overflow")?;
+    let base_emission = block.pos_seal.base_emission_urta;
+    let raw_validator_hi = ((base_emission as u128
+        * crate::chain_kernel::POOL_SHARE_VALIDATOR_BPS as u128)
+        / 10_000u128) as u64;
+    let raw_validator_lo = raw_validator_hi.saturating_sub(block.emission_slots);
+    let raw_signer = ((base_emission as u128
+        * crate::chain_kernel::POOL_SHARE_SIGNER_BPS as u128)
+        / 10_000u128) as u64;
+    let raw_archive = ((base_emission as u128
+        * crate::chain_kernel::POOL_SHARE_ARCHIVE_BPS as u128)
+        / 10_000u128) as u64;
+    let max_treasury = ((base_emission as u128
+        * crate::chain_kernel::TREASURY_POOL_MAX_BPS as u128)
+        / 10_000u128) as u64;
     let distributed = block
         .validator_pool_urta
         .checked_add(block.signer_pool_urta)
         .and_then(|x| x.checked_add(block.archive_pool_urta))
-        .and_then(|x| x.checked_add(block.archive_overflow_burned_urta))
         .and_then(|x| x.checked_add(block.treasury_pool_urta))
         .and_then(|x| x.checked_add(block.insurance_pool_urta))
-        .and_then(|x| x.checked_add(block.insurance_overflow_burned_urta))
         .ok_or("five-pool emission sum overflow")?;
-    if distributed != gross_emission {
+    if !(raw_validator_lo..=raw_validator_hi).contains(&block.validator_pool_urta)
+        || block.signer_pool_urta > raw_signer
+        || block.archive_pool_urta > raw_archive
+        || block.treasury_pool_urta > max_treasury
+        || distributed > base_emission
+    {
         return Err("five-pool emission conservation invariant violated".into());
     }
     Ok(())
@@ -1085,6 +1077,8 @@ pub enum CanonicalTxPayload {
         #[cbor(key = 35)]
         #[serde(default)]
         shortlived: bool,
+        #[cbor(key = 66)]
+        max_gas: u64,
     },
 }
 
@@ -1095,15 +1089,19 @@ impl CanonicalTxPayload {
             validity_days_override,
             shortlived,
             profile,
+            max_gas,
             ..
         } = self
         {
-            crate::records::certificate_days(
+            let days = crate::records::certificate_days(
                 *shortlived,
                 *validity_days_override,
                 org_claim_ref.as_ref(),
                 *profile,
             )?;
+            if *max_gas < crate::records::certificate_gas(days)? {
+                return Err("X509_MAX_GAS_BELOW_BASE".into());
+            }
         }
         if let Self::DeriveTkdIdentityKey {
             scope,
@@ -1336,6 +1334,7 @@ impl SignedPasskeyTx {
                 subject_pk,
                 dacme_attestations,
                 shortlived,
+                max_gas,
             } => (
                 CanonicalTxPayload::RequestThresholdX509Cert {
                     org_claim_ref: org_claim_ref.clone(),
@@ -1351,6 +1350,7 @@ impl SignedPasskeyTx {
                         .map(|a| a.strip_signature())
                         .collect(),
                     shortlived: *shortlived,
+                    max_gas: *max_gas,
                 },
                 None,
                 dacme_attestations
@@ -1551,6 +1551,7 @@ impl CanonicalTxEntry {
                 subject_pk,
                 dacme_attestations,
                 shortlived,
+                max_gas,
             } => {
                 if w.initial_pop.is_some() {
                     return Err("TX_WITNESS_MISMATCH: unexpected initial_pop".into());
@@ -1566,6 +1567,7 @@ impl CanonicalTxEntry {
                     subject_pk: *subject_pk,
                     dacme_attestations: reattach_dacme(dacme_attestations, &w.dacme_signatures)?,
                     shortlived: *shortlived,
+                    max_gas: *max_gas,
                 }
             }
         };
@@ -1662,6 +1664,7 @@ impl CanonicalTxEntry {
                 subject_pk,
                 dacme_attestations,
                 shortlived,
+                max_gas,
             } => SystemPrimitivePayload::RequestThresholdX509Cert {
                 org_claim_ref: org_claim_ref.clone(),
                 validity_days_override: *validity_days_override,
@@ -1677,6 +1680,7 @@ impl CanonicalTxEntry {
                     .map(|a| a.into_witness_free_attestation())
                     .collect(),
                 shortlived: *shortlived,
+                max_gas: *max_gas,
             },
         };
         Ok(SignedPasskeyTx {
@@ -2036,14 +2040,10 @@ impl StoredCanonicalBlock {
             tx_count: s.tx_count,
             gas_minted: s.gas_minted,
             gas_consumed: s.gas_consumed,
-            gas_mint_rate_urta: s.gas_mint_rate_urta,
-            reserve_rate_urta: s.reserve_rate_urta,
+            gas_price_urta: s.gas_price_urta,
             total_gas_supply: s.total_gas_supply,
             gas_mint_burned_urta: s.gas_mint_burned_urta,
-            archive_overflow_burned_urta: s.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: s.insurance_overflow_burned_urta,
             burned_urta: s.burned_urta,
-            burn_recycled_urta: s.burn_recycled_urta,
             validator_pool_urta: s.validator_pool_urta,
             signer_pool_urta: s.signer_pool_urta,
             archive_pool_urta: s.archive_pool_urta,
@@ -2158,7 +2158,7 @@ pub(crate) fn replay_mismatch(
     a: &FinalizedPublicBlock,
     b: &FinalizedPublicBlock,
 ) -> Option<&'static str> {
-    let checks: [(&'static str, bool); 24] = [
+    let checks: [(&'static str, bool); 21] = [
         ("state_root", a.state_root == b.state_root),
         ("block_mmb_root", a.block_mmb_root == b.block_mmb_root),
         ("ct_mmb_root", a.ct_mmb_root == b.ct_mmb_root),
@@ -2182,18 +2182,6 @@ pub(crate) fn replay_mismatch(
             a.gas_mint_burned_urta == b.gas_mint_burned_urta,
         ),
         ("burned_urta", a.burned_urta == b.burned_urta),
-        (
-            "burn_recycled_urta",
-            a.burn_recycled_urta == b.burn_recycled_urta,
-        ),
-        (
-            "archive_overflow_burned_urta",
-            a.archive_overflow_burned_urta == b.archive_overflow_burned_urta,
-        ),
-        (
-            "insurance_overflow_burned_urta",
-            a.insurance_overflow_burned_urta == b.insurance_overflow_burned_urta,
-        ),
         (
             "validator_pool_urta",
             a.validator_pool_urta == b.validator_pool_urta,

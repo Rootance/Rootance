@@ -130,6 +130,14 @@ impl StakeHeader {
         self.signer.change(old[1], new[1])
     }
 
+    pub(crate) fn reweight_units(&mut self, old_units: u8, new_units: u8) -> Result<(), String> {
+        self.active_l2_workload_units = add(
+            sub(self.active_l2_workload_units, u64::from(old_units))?,
+            u64::from(new_units),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn collapse_account_if_empty(
         &mut self,
         a: &mut AccountState,
@@ -193,6 +201,14 @@ impl StakeHeader {
                     weights
                 }
             };
+            let new_units = a.l2_workload_units();
+            let old_units = chain
+                .accounts
+                .get(id)
+                .map_or(0, AccountState::l2_workload_units);
+            if old_units != new_units {
+                self.reweight_units(old_units, new_units)?;
+            }
             if old != new {
                 let acct = accounts.get_mut(id).unwrap();
                 acct.ensure_stake(self).settle(self, old)?;
@@ -207,8 +223,8 @@ impl StakeHeader {
                 self.collapse_account_if_empty(acct, validator_carry, signer_carry)?;
             }
         }
-        if self.validator.weight != self.global.principal {
-            return Err("validator total stake weight mismatch".into());
+        if self.validator.weight > self.global.principal {
+            return Err("validator total stake weight exceeds global principal".into());
         }
         Ok(())
     }

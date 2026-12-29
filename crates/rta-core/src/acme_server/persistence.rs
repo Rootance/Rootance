@@ -785,19 +785,13 @@ struct PersistedWalBlockCbor {
     #[cbor(key = 13)]
     gas_consumed: u64,
     #[cbor(key = 14)]
-    gas_mint_rate_urta: u64,
-    #[cbor(key = 15)]
-    reserve_rate_urta: u64,
+    gas_price_urta: u64,
     #[cbor(key = 16)]
     total_gas_supply: u64,
     #[cbor(key = 17)]
     gas_mint_burned_urta: u64,
-    #[cbor(key = 18)]
-    insurance_overflow_burned_urta: u64,
     #[cbor(key = 19)]
     burned_urta: u64,
-    #[cbor(key = 20)]
-    burn_recycled_urta: u64,
     #[cbor(key = 21)]
     validator_pool_urta: u64,
     #[cbor(key = 22)]
@@ -838,9 +832,6 @@ struct PersistedWalBlockCbor {
     #[cbor(key = 39)]
     #[serde(default)]
     next_bundle_id: u64,
-    #[cbor(key = 40)]
-    #[serde(default)]
-    archive_overflow_burned_urta: u64,
 }
 
 impl PersistedWalBlockCbor {
@@ -864,14 +855,10 @@ impl PersistedWalBlockCbor {
             tx_count: b.tx_count as u64,
             gas_minted: b.gas_minted,
             gas_consumed: b.gas_consumed,
-            gas_mint_rate_urta: b.gas_mint_rate_urta,
-            reserve_rate_urta: b.reserve_rate_urta,
+            gas_price_urta: b.gas_price_urta,
             total_gas_supply: b.total_gas_supply,
             gas_mint_burned_urta: b.gas_mint_burned_urta,
-            archive_overflow_burned_urta: b.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: b.insurance_overflow_burned_urta,
             burned_urta: b.burned_urta,
-            burn_recycled_urta: b.burn_recycled_urta,
             validator_pool_urta: b.validator_pool_urta,
             signer_pool_urta: b.signer_pool_urta,
             archive_pool_urta: b.archive_pool_urta,
@@ -914,14 +901,10 @@ impl PersistedWalBlockCbor {
             tx_count: self.tx_count as usize,
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
-            gas_mint_rate_urta: self.gas_mint_rate_urta,
-            reserve_rate_urta: self.reserve_rate_urta,
+            gas_price_urta: self.gas_price_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
-            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
-            burn_recycled_urta: self.burn_recycled_urta,
             validator_pool_urta: self.validator_pool_urta,
             signer_pool_urta: self.signer_pool_urta,
             archive_pool_urta: self.archive_pool_urta,

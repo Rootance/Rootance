@@ -14,8 +14,9 @@ pub(in crate::acme_server) fn status(
     };
     let st = shared_state.lock().unwrap();
     let c = &st.chain;
-    let vote_median = c.current_reserve_vote_median_urta();
-    let next_reserve = c.gas_rate.next_epoch_reserve_rate(vote_median);
+    let (eligible_vote_stake, participating_vote_stake, vote_median) =
+        c.current_gas_price_vote_quorum_summary();
+    let next_price = c.gas_rate.next_epoch_gas_price(vote_median);
     let active_slot = if c.genesis_unix_ms > 0 {
         crate::clock::wall_slot(
             c.genesis_unix_ms,
@@ -25,7 +26,8 @@ pub(in crate::acme_server) fn status(
         c.height.saturating_add(1)
     };
     let next_window_slot = (c.gas_rate.window_index + 1).saturating_mul(GAS_RATE_WINDOW_BLOCKS);
-    let projected = c.projected_gas_rate();
+    let next_price_epoch_slot = (c.gas_rate.price_epoch + 1).saturating_mul(GAS_PRICE_STEP_BLOCKS);
+    let next_block_price = c.next_block_gas_price_urta();
     let gas_costs_json = json!({
         "lightState": GAS_COST_LIGHT_STATE,
         "submitBeaconSeed": crate::chain_kernel::GAS_COST_BEACON_SEED,
@@ -43,18 +45,21 @@ pub(in crate::acme_server) fn status(
             .unwrap_or(GAS_COST_THRESHOLD_X509),
     });
     let mut gas_json = json!({
-        "mintRateUrta": c.gas_rate.mint_rate_urta,
-        "nextBlockMintRateUrta": c.next_block_gas_mint_rate_urta(),
+        "gasPriceUrta": c.gas_rate.gas_price_urta,
+        "nextBlockGasPriceUrta": next_block_price,
+        "mintRateUrta": c.gas_rate.gas_price_urta,
+        "nextBlockMintRateUrta": next_block_price,
         "quotedAtSlot": active_slot,
-        "projectedNextWindowRateUrta": projected.next_window_rate(c.liquid_gas_supply()),
-        "reserveRateUrta": c.gas_rate.reserve_rate_urta,
         "currentVoteMedianUrta": vote_median,
-        "projectedNextReserveRateUrta": next_reserve,
-        "reserveEpoch": c.gas_rate.reserve_epoch,
-        "reserveStepBlocks": RESERVE_RATE_STEP_BLOCKS,
-        "nextReserveEpochSlot": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
-        "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
-        "reserveVoteCount": c.reserve_rate_votes.len(),
+        "projectedNextGasPriceUrta": next_price,
+        "priceEpoch": c.gas_rate.price_epoch,
+        "priceStepBlocks": GAS_PRICE_STEP_BLOCKS,
+        "nextPriceEpochSlot": next_price_epoch_slot,
+        "nextPriceEpochHeight": next_price_epoch_slot,
+        "gasPriceVoteQuorumBps": GAS_PRICE_VOTE_QUORUM_BPS,
+        "eligibleVoteStakeUrta": eligible_vote_stake.to_string(),
+        "participatingVoteStakeUrta": participating_vote_stake.to_string(),
+        "voteCount": c.reserve_rate_votes.len(),
         "minMintRateUrta": MIN_GAS_MINT_RATE_URTA,
         "maxMintRateUrta": MAX_GAS_MINT_RATE_URTA,
         "windowIndex": c.gas_rate.window_index,
@@ -63,15 +68,12 @@ pub(in crate::acme_server) fn status(
         "nextWindowHeight": next_window_slot,
     });
     let mut gas_supply_json = json!({
-        "targetGasPerWindow": projected.target_gas_per_window,
-        "maxMintPerWindow": projected.max_mint_per_window(),
-        "remainingMintCapacity": projected.remaining_mint_capacity(),
+        "x509TargetGasPerWindow": c.gas_rate.x509_target_gas_per_window,
+        "targetGasPerWindow": c.gas_rate.x509_target_gas_per_window,
+        "maxMintPerWindow": c.gas_rate.max_mint_per_window(),
+        "remainingMintCapacity": c.gas_rate.remaining_mint_capacity(),
         "windowGasMinted": c.gas_rate.window_gas_minted,
-        "windowGasConsumed": c.gas_rate.window_gas_consumed,
         "windowX509GasConsumed": c.gas_rate.window_x509_gas_consumed,
-        "overhangBufferGas": projected.overhang_buffer_gas(),
-        "overhangPressureGas": projected.overhang_pressure_gas(c.liquid_gas_supply()),
-        "overhangBrakeActive": c.liquid_gas_supply() > projected.overhang_buffer_gas(),
         "totalGasSupply": c.total_gas_supply,
         "liquidGasSupply": c.liquid_gas_supply(),
         "lockedGovernanceGasSupply": c.records_economics().map_or(0, |q| q.locked_governance_gas_supply),
@@ -88,13 +90,11 @@ pub(in crate::acme_server) fn status(
     let emission_json = json!({
         "baseBlockRewardUrta": block_base_emission_urta(active_slot),
         "baseEmissionPerSlotUrta": block_base_emission_urta(active_slot),
-        "burnRecycledPerBlockUrta": c.emission_ema.per_block_recycle_urta(),
         "initialBlockRewardUrta": INITIAL_BLOCK_REWARD_URTA,
         "tailBlockRewardUrta": TAIL_BLOCK_REWARD_URTA,
         "decayStepBlocks": EMISSION_DECAY_STEP_BLOCKS,
-        "burnRecycleBps": BURN_RECYCLE_BPS,
-        "emaDailyBurnedUrta": c.emission_ema.ema_daily_burned_urta,
-        "epochBurnedUrta": c.emission_ema.epoch_burned_urta,
+        "activeL2WorkloadUnits": c.staking_rewards.header.active_l2_workload_units,
+        "maxL2UnitRewardPerSlotUrta": c.effective_max_l2_unit_reward_per_slot_urta(),
         "poolSharesBps": {
             "validator": POOL_SHARE_VALIDATOR_BPS,
             "signer": POOL_SHARE_SIGNER_BPS,
@@ -192,27 +192,35 @@ pub(in crate::acme_server) fn reserve_votes(
     };
     let st = shared_state.lock().unwrap();
     let c = &st.chain;
-    let vote_median = c.current_reserve_vote_median_urta();
-    let next_reserve = c.gas_rate.next_epoch_reserve_rate(vote_median);
+    let (eligible_vote_stake, participating_vote_stake, vote_median) =
+        c.current_gas_price_vote_quorum_summary();
+    let next_price = c.gas_rate.next_epoch_gas_price(vote_median);
     let votes: Vec<Value> = c
         .reserve_rate_votes
         .iter()
         .map(|(validator, &vote_urta)| {
+            let active_roster_eligible =
+                c.beacon_l1_validators.is_empty() || c.beacon_l1_validators.contains(validator);
             json!({
                 "validator": validator,
                 "voteUrta": vote_urta,
+                "activeRosterEligible": active_roster_eligible,
                 "effectiveStakeUrta": c.effective_validator_stake_urta(validator),
             })
         })
         .collect();
+    let next_epoch_slot = (c.gas_rate.price_epoch + 1).saturating_mul(GAS_PRICE_STEP_BLOCKS);
     let payload = json!({
-        "reserveRateUrta": c.gas_rate.reserve_rate_urta,
-        "reserveEpoch": c.gas_rate.reserve_epoch,
-        "reserveStepBlocks": RESERVE_RATE_STEP_BLOCKS,
-        "nextReserveEpochSlot": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
-        "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(RESERVE_RATE_STEP_BLOCKS),
+        "gasPriceUrta": c.gas_rate.gas_price_urta,
+        "priceEpoch": c.gas_rate.price_epoch,
+        "priceStepBlocks": GAS_PRICE_STEP_BLOCKS,
+        "nextPriceEpochSlot": next_epoch_slot,
+        "nextPriceEpochHeight": next_epoch_slot,
+        "gasPriceVoteQuorumBps": GAS_PRICE_VOTE_QUORUM_BPS,
+        "eligibleVoteStakeUrta": eligible_vote_stake.to_string(),
+        "participatingVoteStakeUrta": participating_vote_stake.to_string(),
         "currentVoteMedianUrta": vote_median,
-        "projectedNextReserveRateUrta": next_reserve,
+        "projectedNextGasPriceUrta": next_price,
         "minMintRateUrta": MIN_GAS_MINT_RATE_URTA,
         "maxMintRateUrta": MAX_GAS_MINT_RATE_URTA,
         "voteCount": votes.len(),

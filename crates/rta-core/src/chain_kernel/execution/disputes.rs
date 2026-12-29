@@ -430,6 +430,10 @@ impl Chain {
                     tx_dirty.new_fraud_slashes.insert(fkey);
                 }
                 let l2 = !is_l1_equivocation;
+                let active_roster = staged
+                    .next_beacon
+                    .as_deref()
+                    .unwrap_or(&self.beacon_l1_validators);
                 Self::slash_account_on_staged(
                     &mut staged.maps.rewards.header,
                     &mut staged.maps.stake,
@@ -442,6 +446,7 @@ impl Chain {
                     SLASH_BPS_SIGNING_FRAUD,
                     &mut staged.amounts.slashed_urta,
                     &mut staged.amounts.slash_burned_urta,
+                    active_roster,
                 )?;
                 tx_dirty.accounts.insert(culprit_account);
                 tx_dirty.accounts.insert(self.insurance_pool_account);
@@ -480,6 +485,7 @@ impl Chain {
                     .unwrap();
                 dispute.exonerated.insert(node_id);
                 dispute.submitted_openings.insert(node_id, pairwise_opening);
+                Self::record_l2_duty(staged, tx_dirty, tx.sender, true)?;
             }
             SystemPrimitivePayload::FinalizeSigningDispute {
                 key_slot,

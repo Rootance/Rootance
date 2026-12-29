@@ -259,10 +259,12 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                     .map_err(|_| "invalid --slippage-bps integer")?;
                 let st_raw = get_view(base_url, "/chain/status", fmt)?;
                 let st_v = status_value(fmt, &st_raw)?;
-                let rate = st_v["gas"]["nextBlockMintRateUrta"]
+                let rate = st_v["gas"]["nextBlockGasPriceUrta"]
                     .as_u64()
+                    .or_else(|| st_v["gas"]["gasPriceUrta"].as_u64())
+                    .or_else(|| st_v["gas"]["nextBlockMintRateUrta"].as_u64())
                     .or_else(|| st_v["gas"]["mintRateUrta"].as_u64())
-                    .ok_or("missing gas.nextBlockMintRateUrta in /chain/status")?;
+                    .ok_or("missing gas.nextBlockGasPriceUrta in /chain/status")?;
                 let ac_raw = get_view(base_url, &format!("/chain/account/{}", kf.account_id), fmt)?;
                 let ac_v: ChainAccountView = fmt.decode(&ac_raw)?;
                 let cur_gas = ac_v.total_gas;
@@ -323,6 +325,13 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
             amount_urta: parse_rta_to_urta(
                 &get_opt(args, "--amount").ok_or("delegate requires --amount")?,
             )?,
+            max_commission_bps: get_opt_checked(args, "--max-commission-bps")?
+                .map(|s| {
+                    s.parse::<u16>()
+                        .map_err(|_| "invalid --max-commission-bps integer".to_string())
+                })
+                .transpose()?
+                .unwrap_or(2_000),
         },
         "undelegate" => SystemPrimitivePayload::UndelegateStake {
             validator_account: parse_account_id(
@@ -402,10 +411,18 @@ fn parse_l2_or_redelegate_action(
             {
                 return Err("expected two distinct non-reserved validators".into());
             }
+            let max_commission_bps = get_opt_checked(args, "--max-commission-bps")?
+                .map(|s| {
+                    s.parse::<u16>()
+                        .map_err(|_| "invalid --max-commission-bps integer".to_string())
+                })
+                .transpose()?
+                .unwrap_or(2_000);
             Ok(SystemPrimitivePayload::RedelegateStake {
                 validator_account,
                 new_validator_account,
                 amount_urta,
+                max_commission_bps,
             })
         }
         _ => Err("unknown stake action".into()),
@@ -431,7 +448,8 @@ fn cli_stake_exact_amounts_and_explicit_targets() {
         SystemPrimitivePayload::RedelegateStake {
             validator_account: from,
             new_validator_account: to,
-            amount_urta: MICRO_RTA + 1
+            amount_urta: MICRO_RTA + 1,
+            max_commission_bps: 2_000,
         }
     );
     args[7] = from.to_string();

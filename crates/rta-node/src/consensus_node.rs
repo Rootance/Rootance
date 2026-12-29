@@ -1273,6 +1273,7 @@ fn transient_proposal_error(err: &str) -> bool {
         "BLOCK_GAS_LIMIT_EXCEEDED",
         "BLOCK_THRESHOLD_BUCKET_EXCEEDED",
         "GAS_WINDOW_MINT_CAP_EXCEEDED",
+        "X509_MAX_GAS_EXCEEDED",
         "BLOCK_RATE_LIMITED",
         "SIGNING_DISPUTE_STILL_OPEN",
         "UNBOND_COOLDOWN_ACTIVE",

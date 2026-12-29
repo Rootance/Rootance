@@ -66,6 +66,7 @@ fn test_dacme_attestor_quorum_is_independent_of_the_ica_signing_committee() {
                 subject_pk: sub_pk_b.into(),
                 dacme_attestations: atts,
                 shortlived: false,
+                max_gas: 960,
             },
             Some(&alice_sk),
             None,

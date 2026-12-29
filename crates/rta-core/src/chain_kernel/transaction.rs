@@ -146,6 +146,8 @@ pub enum SystemPrimitivePayload {
         new_validator_account: AccountId,
         #[cbor(key = 13)]
         amount_urta: u64,
+        #[cbor(key = 156)]
+        max_commission_bps: u16,
     },
     /// Unidirectional pure-BME `RTA -> Gas` burn-and-mint primitive.
     /// Permanently burns `RTA` at the active capacity-anchored `mint_rate_urta` to credit
@@ -170,18 +172,20 @@ pub enum SystemPrimitivePayload {
         amount: u64,
     },
     /// Updates the validator's delegation commission rate (`0..=2_000 bps` = `0%..=20%`).
-    /// Snapshotted onto newly delegated `StakeLot`s (never retroactively taxes existing delegators;
-    /// upward hikes while `inbound_delegated_urta > 0` are capped at `+100 bps` once per UTC day).
+    /// Blended onto new deposits in `DelegatedStake::locked_commission_urta` (existing delegator
+    /// principal is never retroactively hiked; callers bind `max_commission_bps` against front-running).
     SetValidatorCommission {
         #[cbor(key = 155)]
         commission_bps: u16,
     },
-    /// Delegates liquid `RTA` to an L1 PoS-BFT validator account.
+    /// Delegates liquid `RTA` to an active certified L1 PoS-BFT validator account.
     DelegateStake {
         #[cbor(key = 14)]
         validator_account: AccountId,
         #[cbor(key = 13)]
         amount_urta: u64,
+        #[cbor(key = 156)]
+        max_commission_bps: u16,
     },
     /// Undelegates stake from a validator into the 14-day unbonding cooldown queue.
     UndelegateStake {
@@ -311,10 +315,14 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 35)]
         #[serde(default)]
         shortlived: bool,
+        #[cbor(key = 66)]
+        max_gas: u64,
     },
     /// Registers or updates an L2 threshold signer account with its persistent `ML-DSA-65`
     /// identity key and canonical FIPS 203 `ML-KEM-768` encapsulation key (`1,184 B`).
-    /// Requires the L2 minimum (`l2_signer_bond_urta` only; L1 self-bond does not count).
+    /// Requires the L2 minimum (`l2_signer_bond_urta` only; L1 self-bond does not count), and
+    /// requires a fresh `ML-DSA-65` `liveness_sig` over the latest `StrongBeacon` round whenever
+    /// clearing `l2_missed_duties > 0`.
     RegisterL2Signer {
         #[cbor(key = 36)]
         auth_pk: ByteArray<PK_BYTES>,
@@ -322,6 +330,9 @@ pub enum SystemPrimitivePayload {
         kem_ek: ByteBuf,
         #[cbor(key = 38)]
         endpoint_hint: String,
+        #[cbor(key = 157)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        liveness_sig: Option<ByteBuf>,
     },
     /// Proposes a committee rotation (`t-of-n -> t'-of-n'`) for `key_slot` (`Root`, `Ica`, `Tkd`),
     /// entering Phase 1 (`Dealing`). Caller must be an active member of the current committee.
@@ -777,6 +788,7 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             subject_pk,
             dacme_attestations,
             shortlived,
+            max_gas,
         } => hash_x509_request(
             &mut h,
             org_claim_ref,
@@ -789,6 +801,7 @@ pub(crate) fn canonical_tx_digest(tx: &CanonicalTxEntry) -> Hash256 {
             subject_pk,
             dacme_attestations.iter().map(|att| att.digest()),
             shortlived,
+            max_gas,
         ),
     }
     sha3::Digest::finalize(h).into()
@@ -910,6 +923,7 @@ fn hash_x509_request(
     subject_pk: &ByteArray<PK_BYTES>,
     dacme_attestations: impl ExactSizeIterator<Item = Hash256>,
     shortlived: &bool,
+    max_gas: &u64,
 ) {
     sha3::Digest::update(h, [0x09]);
     // Definite arrays of strings and a profile (at most a single
@@ -927,6 +941,7 @@ fn hash_x509_request(
         sha3::Digest::update(h, att);
     }
     sha3::Digest::update(h, [u8::from(*shortlived)]);
+    sha3::Digest::update(h, max_gas.to_be_bytes());
     if org_claim_ref.is_some() || validity_days_override.is_some() {
         hash_ordered_cbor(h, &(org_claim_ref, validity_days_override));
     }
@@ -1040,11 +1055,13 @@ fn signed_payload_digest(
             validator_account,
             new_validator_account,
             amount_urta,
+            max_commission_bps,
         } => {
             sha3::Digest::update(&mut h, [0x31]);
             sha3::Digest::update(&mut h, validator_account.as_bytes());
             sha3::Digest::update(&mut h, new_validator_account.as_bytes());
             sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
+            sha3::Digest::update(&mut h, max_commission_bps.to_be_bytes());
         }
         SystemPrimitivePayload::BondStake { amount_urta } => {
             sha3::Digest::update(&mut h, [0x0D]);
@@ -1072,10 +1089,12 @@ fn signed_payload_digest(
         SystemPrimitivePayload::DelegateStake {
             validator_account,
             amount_urta,
+            max_commission_bps,
         } => {
             sha3::Digest::update(&mut h, [0x0E]);
             sha3::Digest::update(&mut h, validator_account);
             sha3::Digest::update(&mut h, amount_urta.to_be_bytes());
+            sha3::Digest::update(&mut h, max_commission_bps.to_be_bytes());
         }
         SystemPrimitivePayload::UndelegateStake {
             validator_account,
@@ -1165,6 +1184,7 @@ fn signed_payload_digest(
             subject_pk,
             dacme_attestations,
             shortlived,
+            max_gas,
         } => hash_x509_request(
             &mut h,
             org_claim_ref,
@@ -1177,16 +1197,24 @@ fn signed_payload_digest(
             subject_pk,
             dacme_attestations.iter().map(|att| att.digest()),
             shortlived,
+            max_gas,
         ),
         SystemPrimitivePayload::RegisterL2Signer {
             auth_pk,
             kem_ek,
             endpoint_hint,
+            liveness_sig,
         } => {
             sha3::Digest::update(&mut h, [0x15]);
             sha3::Digest::update(&mut h, &**auth_pk);
             hash_bytes(&mut h, kem_ek);
             hash_str(&mut h, endpoint_hint);
+            if let Some(sig) = liveness_sig {
+                sha3::Digest::update(&mut h, [1u8]);
+                hash_bytes(&mut h, sig);
+            } else {
+                sha3::Digest::update(&mut h, [0u8]);
+            }
         }
         SystemPrimitivePayload::ProposeCommitteeRotation {
             consent,
@@ -2427,15 +2455,23 @@ impl ChainAuthSnapshot {
             shortlived,
             org_claim_ref,
             validity_days_override,
+            max_gas,
             ..
         } = &tx.payload
         {
-            crate::records::certificate_days(
+            let days = crate::records::certificate_days(
                 *shortlived,
                 *validity_days_override,
                 org_claim_ref.as_ref(),
                 *profile,
             )?;
+            let base_gas = crate::records::certificate_gas(days)?;
+            if *max_gas < base_gas {
+                return Err(format!(
+                    "X509_MAX_GAS_BELOW_BASE: max_gas {} < base certificate Gas {}",
+                    max_gas, base_gas
+                ));
+            }
             if org_claim_ref.is_some()
                 && !self
                     .records

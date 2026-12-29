@@ -969,7 +969,6 @@ impl Chain {
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             gas_rate: self.gas_rate,
-            emission_ema: self.emission_ema.clone(),
             validator_carry_urta: self.staking_rewards.validator_carry_urta,
             signer_carry_urta: self.staking_rewards.signer_carry_urta,
             next_call_id: self.next_call_id,
@@ -1224,7 +1223,6 @@ impl Chain {
         self.cumulative_gas_consumed = g.cumulative_gas_consumed;
         self.cumulative_gas_refunded = g.cumulative_gas_refunded;
         self.gas_rate = g.gas_rate;
-        self.emission_ema = g.emission_ema.clone();
         self.staking_rewards.validator_carry_urta = g.validator_reward_carry_urta;
         self.staking_rewards.signer_carry_urta = g.signer_reward_carry_urta;
         self.next_call_id = g.next_call_id;

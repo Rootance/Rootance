@@ -575,6 +575,12 @@ fn add_governance_action_target_keys(
                     }
                 }
             }
+            SystemGovAction::UpdateDacmeOrBeaconRoster {
+                next_beacon_l1_validators: Some(ids),
+                ..
+            } => {
+                account_ids.extend(ids.iter().copied());
+            }
             _ => {}
         },
         _ => {}
@@ -1181,12 +1187,40 @@ impl Chain {
                 account_ids.insert(payer);
             }
         }
+        for anchor_id in self.threshold_history.open_tkd_challenge_ids() {
+            if let Some(rec) = self.threshold_history.get(anchor_id) {
+                if let crate::threshold_history::EvidenceRecord::TkdDelivery {
+                    derivation_anchor,
+                    ..
+                } = &rec.body
+                {
+                    if let Some(crec) = self
+                        .threshold_history
+                        .get(derivation_anchor)
+                        .and_then(|drec| match &drec.body {
+                            crate::threshold_history::EvidenceRecord::Derivation {
+                                roster, ..
+                            } => self.threshold_history.get(roster),
+                            _ => None,
+                        })
+                    {
+                        if let crate::threshold_history::EvidenceRecord::Committee {
+                            state, ..
+                        } = &crec.body
+                        {
+                            account_ids.extend(state.members.values().copied());
+                        }
+                    }
+                }
+            }
+        }
         for state in self.committee_epochs.values() {
             account_ids.extend(state.members.values().copied());
             if let Some(ref reshare) = state.pending_reshare {
                 account_ids.extend(reshare.target_members.values().copied());
             }
         }
+        account_ids.extend(self.beacon_l1_validators.iter().copied());
         for op in self.pending_system_ops.iter().chain(extra_sys_ops.iter()) {
             match op {
                 SystemOp::FaucetCredit { account, .. }

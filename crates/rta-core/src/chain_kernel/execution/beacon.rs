@@ -260,6 +260,7 @@ impl Chain {
                     derivation_anchor,
                     output_digests,
                     response_deadline_height,
+                    response_deadline_unix_ms,
                     proven_signers,
                     resolved,
                     ..
@@ -270,7 +271,7 @@ impl Chain {
                 if *resolved || *response_deadline_height == 0 {
                     return Err("TKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
                 }
-                if new_height > *response_deadline_height {
+                if stake_time.overdue(*response_deadline_height, *response_deadline_unix_ms) {
                     return Err("TKD_DELIVERY_RESPONSE_WINDOW_EXPIRED".into());
                 }
                 if proven_signers.contains(&contribution.node) {
@@ -300,6 +301,7 @@ impl Chain {
                     derivation_anchor,
                     aggregate_digest,
                     response_deadline_height,
+                    response_deadline_unix_ms,
                     resolved,
                     ..
                 } = &rec.body
@@ -309,7 +311,7 @@ impl Chain {
                 if *resolved || *response_deadline_height == 0 {
                     return Err("TKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
                 }
-                if new_height <= *response_deadline_height {
+                if !stake_time.overdue(*response_deadline_height, *response_deadline_unix_ms) {
                     return Err("TKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN".into());
                 }
                 if let Some(rp) = refund_proof {
@@ -505,12 +507,14 @@ impl Chain {
                 let mut rec = staged.history.get(&delivery_anchor).unwrap().clone();
                 if let EvidenceRecord::TkdDelivery {
                     response_deadline_height,
+                    response_deadline_unix_ms,
                     ..
                 } = &mut rec.body
                 {
-                    *response_deadline_height = new_height.saturating_add(
-                        crate::threshold_history::TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS,
-                    );
+                    (*response_deadline_height, *response_deadline_unix_ms) = stake_time
+                        .duty_deadline(
+                            crate::threshold_history::TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS,
+                        )?;
                 }
                 tx_dirty.threshold_history.insert(rec.id);
                 staged.history.put(rec);
@@ -535,45 +539,81 @@ impl Chain {
                 delivery_anchor, ..
             } => {
                 let mut rec = staged.history.get(&delivery_anchor).unwrap().clone();
-                let (call_id, requester_acct, refund_acct, paid_gas_amt, enqueued_h) =
-                    match &rec.body {
-                        EvidenceRecord::TkdDelivery {
-                            call_id,
-                            requester,
-                            debited_account,
-                            paid_gas,
-                            enqueued_height,
-                            ..
-                        } => (
-                            *call_id,
-                            *requester,
-                            debited_account.unwrap_or(*requester),
-                            *paid_gas,
-                            *enqueued_height,
-                        ),
-                        _ => unreachable!(),
-                    };
+                let (
+                    derivation_anchor_id,
+                    call_id,
+                    requester_acct,
+                    refund_acct,
+                    paid_gas_amt,
+                    enqueued_h,
+                    proven_set,
+                    selected_nodes,
+                ) = match &rec.body {
+                    EvidenceRecord::TkdDelivery {
+                        derivation_anchor,
+                        call_id,
+                        requester,
+                        debited_account,
+                        paid_gas,
+                        enqueued_height,
+                        proven_signers,
+                        output_digests,
+                        ..
+                    } => (
+                        *derivation_anchor,
+                        *call_id,
+                        *requester,
+                        debited_account.unwrap_or(*requester),
+                        *paid_gas,
+                        *enqueued_height,
+                        proven_signers.clone(),
+                        output_digests.keys().copied().collect::<Vec<u32>>(),
+                    ),
+                    _ => unreachable!(),
+                };
                 // Protocol 21 silence rule (`FinalizeSigningDispute`): no authenticated
                 // contradiction can be inferred from silence, so signer bonds are never
                 // slashed on timeout; `paid_gas` is refunded as 0-hop `received_gas` iff
-                // `verified_tkd_refund_due` proved the delivered aggregate invalid.
-                if verified_tkd_refund_due && paid_gas_amt > 0 {
-                    Self::credit_tkd_challenge_refund_received_gas(
-                        self.genesis_unix_ms,
-                        new_height,
-                        call_id,
-                        requester_acct,
-                        "TKD_CHALLENGE_INVALID_DELIVERY",
-                        &mut staged.maps.accounts,
-                        &mut staged.gas_rate,
-                        &mut staged.total_gas_supply,
-                        &mut staged.amounts.gas_refunded,
-                        &mut staged.delivered,
-                        &mut tx_dirty.accounts,
-                        refund_acct,
-                        paid_gas_amt,
-                        enqueued_h,
-                    )?;
+                // `verified_tkd_refund_due` proved the delivered aggregate invalid, and
+                // silent signers on a proven-invalid delivery accrue missed-duty strikes.
+                if verified_tkd_refund_due {
+                    if paid_gas_amt > 0 {
+                        Self::credit_tkd_challenge_refund_received_gas(
+                            self.genesis_unix_ms,
+                            new_height,
+                            call_id,
+                            requester_acct,
+                            "TKD_CHALLENGE_INVALID_DELIVERY",
+                            &mut staged.maps.accounts,
+                            &mut staged.gas_rate,
+                            &mut staged.total_gas_supply,
+                            &mut staged.amounts.gas_refunded,
+                            &mut staged.delivered,
+                            &mut tx_dirty.accounts,
+                            refund_acct,
+                            paid_gas_amt,
+                            enqueued_h,
+                        )?;
+                    }
+                    let member_map = staged
+                        .history
+                        .get(&derivation_anchor_id)
+                        .and_then(|drec| match &drec.body {
+                            EvidenceRecord::Derivation { roster, .. } => staged.history.get(roster),
+                            _ => None,
+                        })
+                        .and_then(|crec| match &crec.body {
+                            EvidenceRecord::Committee { state, .. } => Some(state.members.clone()),
+                            _ => None,
+                        });
+                    if let Some(members) = member_map {
+                        for nid in selected_nodes {
+                            if let Some(&signer_acct) = members.get(&nid) {
+                                let answered = proven_set.contains(&nid);
+                                Self::record_l2_duty(staged, tx_dirty, signer_acct, answered)?;
+                            }
+                        }
+                    }
                 }
                 if let EvidenceRecord::TkdDelivery { resolved, .. } = &mut rec.body {
                     *resolved = true;
@@ -622,6 +662,7 @@ impl Chain {
                 enqueued_height,
                 output_digests,
                 response_deadline_height,
+                response_deadline_unix_ms,
                 proven_signers,
                 resolved,
                 ..
@@ -632,7 +673,8 @@ impl Chain {
                         if *resolved || *response_deadline_height == 0 {
                             return Err("TKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
                         }
-                        if new_height > *response_deadline_height {
+                        if stake_time.overdue(*response_deadline_height, *response_deadline_unix_ms)
+                        {
                             return Err("TKD_DELIVERY_RESPONSE_WINDOW_EXPIRED".into());
                         }
                         if proven_signers.contains(&contribution.node) {
@@ -663,6 +705,10 @@ impl Chain {
         };
         if let Some(v) = verdict {
             let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
+            let active_roster = staged
+                .next_beacon
+                .as_deref()
+                .unwrap_or(&self.beacon_l1_validators);
             Self::slash_account_on_staged(
                 &mut staged.maps.rewards.header,
                 &mut staged.maps.stake,
@@ -675,6 +721,7 @@ impl Chain {
                 v.bps,
                 &mut staged.amounts.slashed_urta,
                 &mut staged.amounts.slash_burned_urta,
+                active_roster,
             )?;
             tx_dirty
                 .accounts
@@ -704,14 +751,27 @@ impl Chain {
                 *resolved = true;
             }
         } else {
-            let total_signers = staged
+            let (total_signers, signer_acct_opt) = staged
                 .history
                 .get(&derivation_anchor_id)
                 .and_then(|r| match &r.body {
-                    EvidenceRecord::Derivation { derivation, .. } => Some(derivation.signers.len()),
+                    EvidenceRecord::Derivation {
+                        derivation, roster, ..
+                    } => {
+                        let acct = staged.history.get(roster).and_then(|crec| match &crec.body {
+                            EvidenceRecord::Committee { state, .. } => {
+                                state.members.get(&contribution.node).copied()
+                            }
+                            _ => None,
+                        });
+                        Some((derivation.signers.len(), acct))
+                    }
                     _ => None,
                 })
-                .unwrap_or(0);
+                .unwrap_or((0, None));
+            if let Some(signer_acct) = signer_acct_opt {
+                Self::record_l2_duty(staged, tx_dirty, signer_acct, true)?;
+            }
             if let EvidenceRecord::TkdDelivery {
                 proven_signers,
                 resolved,

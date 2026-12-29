@@ -559,7 +559,6 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             amount_urta: rta_core::chain_kernel::MIN_L2_SIGNER_BOND_URTA,
             unlock_height: u64::MAX,
             unlock_unix_ms: u64::MAX,
-            previous: None,
         }];
     }
     let (_, outgoing_sk) = ml_dsa_65::KG::keygen_from_seed(&l2_seeds[&1]);
@@ -597,6 +596,7 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             auth_pk: replacement.auth_pk,
             kem_ek: replacement.kem_ek.clone(),
             endpoint_hint: replacement.endpoint_hint.clone(),
+            liveness_sig: None,
         },
         Some(&outgoing_sk),
         None,
@@ -626,7 +626,6 @@ fn multi_master_directory_lifecycle_batch_handover_light_client_and_replay() {
             amount_urta: bond,
             unlock_height: 0,
             unlock_unix_ms: 0,
-            previous: None,
         }];
     }
     let pending_exit = handover.clone();

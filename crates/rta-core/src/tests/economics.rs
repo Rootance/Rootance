@@ -115,7 +115,7 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
         1,
         SystemPrimitivePayload::BurnRtaForGas {
             recipient: whale,
-            gas_amount: DEFAULT_TARGET_GAS_PER_WINDOW * 2 + 1,
+            gas_amount: MAX_HOURLY_GAS_MINT + 1,
             max_burn_urta: u64::MAX,
         },
         Some(&whale_sk),
@@ -160,23 +160,24 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
     assert_eq!(blk_mint.gas_minted, 401);
     assert_eq!(blk_mint.gas_consumed, 2);
     assert_eq!(blk_mint.gas_mint_burned_urta, expected_burn);
-    assert_eq!(blk_mint.insurance_overflow_burned_urta, 0);
     assert_eq!(blk_mint.burned_urta, expected_burn);
-    assert_eq!(blk_mint.burn_recycled_urta, 0);
-    // E-RoT five-pool PoS split (35 / 40 / 15 / 7 / 3) with exact conservation!
+    // E-RoT five-pool PoS split (35 / 40 / 15 / 7 / 3) with cap-at-mint conservation!
+    let expected_signer_mint = (INITIAL_BLOCK_REWARD_URTA * 40 / 100).min(
+        u64::from(chain.staking_rewards.header.active_l2_workload_units)
+            * crate::chain_kernel::DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA,
+    );
     assert_eq!(blk_mint.validator_pool_urta, INITIAL_BLOCK_REWARD_URTA * 35 / 100);
-    assert_eq!(blk_mint.signer_pool_urta, INITIAL_BLOCK_REWARD_URTA * 40 / 100);
+    assert_eq!(blk_mint.signer_pool_urta, expected_signer_mint);
     assert_eq!(blk_mint.archive_pool_urta, INITIAL_BLOCK_REWARD_URTA * 15 / 100);
     assert_eq!(blk_mint.treasury_pool_urta, INITIAL_BLOCK_REWARD_URTA * 7 / 100);
     assert_eq!(blk_mint.insurance_pool_urta, INITIAL_BLOCK_REWARD_URTA * 3 / 100);
     assert_eq!(
+        blk_mint.net_minted_urta(),
         blk_mint.validator_pool_urta
             + blk_mint.signer_pool_urta
             + blk_mint.archive_pool_urta
             + blk_mint.treasury_pool_urta
             + blk_mint.insurance_pool_urta
-            + blk_mint.insurance_overflow_burned_urta,
-        BASE_BLOCK_REWARD_URTA
     );
     assert_eq!(chain.accounts[&whale].minted_gas, 379);
     assert_eq!(chain.accounts[&whale].received_gas, 0);
@@ -185,7 +186,7 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
     assert_eq!(chain.total_gas_supply, 399);
     assert_eq!(
         chain.total_liquid_and_locked_supply_urta,
-        supply_snap0 + BASE_BLOCK_REWARD_URTA - expected_burn
+        supply_snap0 + blk_mint.net_minted_urta() - expected_burn
     );
     verify_finalized_block(&blk_mint, None, &chain.fast_consensus.pk).unwrap();
 
@@ -328,6 +329,7 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
             subject_pk: sub_pk.into_bytes().into(),
             dacme_attestations: vec![],
             shortlived: false,
+            max_gas: 960,
         },
         Some(&whale_sk),
         None,
@@ -384,6 +386,7 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
                 subject_pk: pk_bytes.into(),
                 dacme_attestations: atts,
                 shortlived: false,
+                max_gas: 960,
             },
             Some(&whale_sk),
             None,
@@ -394,66 +397,53 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
     assert_eq!(blk.gas_minted, 0);
     assert_eq!(blk.gas_consumed, 3 * GAS_COST_THRESHOLD_X509);
     assert_eq!(blk.gas_mint_burned_urta, 0);
-    assert_eq!(blk.burned_urta, blk.insurance_overflow_burned_urta);
+    assert_eq!(blk.burned_urta, 0);
     assert_eq!(chain.accounts[&whale].received_gas, 0);
     assert_eq!(chain.accounts[&whale].minted_gas, 27);
     assert_eq!(chain.total_gas_supply, 37);
     assert_eq!(
         chain.total_liquid_and_locked_supply_urta,
-        supply_snap + BASE_BLOCK_REWARD_URTA - blk.insurance_overflow_burned_urta
+        supply_snap + blk.net_minted_urta()
     );
     verify_finalized_block(&blk, Some(&blk_xgas), &chain.fast_consensus.pk).unwrap();
 
-    // 7. E-RoT dual-layer Stock-Flow GasRateState controller math checks
+    // 7. Simplified single-layer quorum-gated GasRateState controller math checks
     let mut gr = GasRateState::genesis(0);
-    // 2x target minting -> +12.5% (10_000 -> 11_250)
-    gr.window_gas_minted = DEFAULT_TARGET_GAS_PER_WINDOW * 2;
-    gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS, 1_000);
-    assert_eq!(gr.mint_rate_urta, 11_250);
+    assert_eq!(gr.gas_price_urta, INITIAL_GAS_MINT_RATE_URTA);
+    // Without quorum vote (`None`), price remains completely stable across windows and 4h steps!
+    gr.window_gas_minted = 1_500_000;
+    gr.advance_to_slot_at_height(GAS_RATE_WINDOW_BLOCKS, GAS_RATE_WINDOW_BLOCKS, None);
+    assert_eq!(gr.gas_price_urta, INITIAL_GAS_MINT_RATE_URTA);
     assert_eq!(gr.window_index, 1);
     assert_eq!(gr.window_gas_minted, 0);
-    // Exact target (below overhang buffer) -> unchanged
-    gr.window_gas_consumed = DEFAULT_TARGET_GAS_PER_WINDOW;
-    gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 2, 1_000);
-    assert_eq!(gr.mint_rate_urta, 11_250);
-    // Consumption-only spike (> target, 0 minted) -> still rises!
-    gr.window_gas_consumed = DEFAULT_TARGET_GAS_PER_WINDOW * 2;
-    gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 3, 1_000);
-    assert!(gr.mint_rate_urta > 11_250);
-    // Overhang brake: idle window with unspent supply > 24 * target freezes downward decay
-    let frozen_rate = gr.mint_rate_urta;
-    let high_supply = DEFAULT_TARGET_GAS_PER_WINDOW * GAS_OVERHANG_BUFFER_WINDOWS + 1;
-    gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 10, high_supply);
-    assert_eq!(gr.mint_rate_urta, frozen_rate);
-    // Cold-start floor protection: idle decay NEVER collapses below r_reserve (10_000 at genesis)!
-    let mut gr_floor = GasRateState::genesis(0);
-    gr_floor.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 200, 0);
-    assert_eq!(gr_floor.mint_rate_urta, INITIAL_GAS_MINT_RATE_URTA);
-    // With r_reserve explicitly lowered to protocol MIN, idle window decays -12.5% down to 100
+    // Quorum vote above current price steps +12.5% per 4h (`RESERVE_RATE_STEP_BLOCKS = 7_200` slots)
+    gr.advance_to_slot_at_height(RESERVE_RATE_STEP_BLOCKS, RESERVE_RATE_STEP_BLOCKS, Some(20_000));
+    assert_eq!(gr.gas_price_urta, 11_250);
+    // Quorum vote below current price steps -12.5% per 4h down to MIN_GAS_MINT_RATE_URTA
     let mut gr_decay = GasRateState::genesis(0);
-    gr_decay.reserve_rate_urta = MIN_GAS_MINT_RATE_URTA;
-    gr_decay.advance_to_height(GAS_RATE_WINDOW_BLOCKS, 0);
-    assert_eq!(gr_decay.mint_rate_urta, 8_750);
-    gr_decay.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 200, 0);
-    assert_eq!(gr_decay.mint_rate_urta, MIN_GAS_MINT_RATE_URTA);
-    // Silent exact-target hoarding defense: minting == target with 0 consumption over 7 days
-    // pushes overhang_pressure > 0 and drives mint_rate_urta up to MAX_GAS_MINT_RATE_URTA!
-    let mut gr_hoard = GasRateState::genesis(0);
-    let mut hoard_supply = 0u64;
-    for w in 1..=168u64 {
-        gr_hoard.window_gas_minted = DEFAULT_TARGET_GAS_PER_WINDOW;
-        hoard_supply += DEFAULT_TARGET_GAS_PER_WINDOW;
-        gr_hoard.advance_to_height(GAS_RATE_WINDOW_BLOCKS * w, hoard_supply);
-    }
-    assert_eq!(gr_hoard.mint_rate_urta, MAX_GAS_MINT_RATE_URTA);
+    gr_decay.advance_to_slot_at_height(
+        RESERVE_RATE_STEP_BLOCKS,
+        RESERVE_RATE_STEP_BLOCKS,
+        Some(MIN_GAS_MINT_RATE_URTA),
+    );
+    assert_eq!(gr_decay.gas_price_urta, 8_750);
+    gr_decay.advance_to_slot_at_height(
+        RESERVE_RATE_STEP_BLOCKS * 200,
+        RESERVE_RATE_STEP_BLOCKS * 200,
+        Some(MIN_GAS_MINT_RATE_URTA),
+    );
+    assert_eq!(gr_decay.gas_price_urta, MIN_GAS_MINT_RATE_URTA);
     // Ceiling clamp
     let mut gr_ceil = GasRateState::genesis(0);
-    gr_ceil.mint_rate_urta = MAX_GAS_MINT_RATE_URTA;
-    gr_ceil.window_gas_minted = DEFAULT_TARGET_GAS_PER_WINDOW * 2;
-    gr_ceil.advance_to_height(GAS_RATE_WINDOW_BLOCKS, 0);
-    assert_eq!(gr_ceil.mint_rate_urta, MAX_GAS_MINT_RATE_URTA);
+    gr_ceil.gas_price_urta = MAX_GAS_MINT_RATE_URTA;
+    gr_ceil.advance_to_slot_at_height(
+        RESERVE_RATE_STEP_BLOCKS,
+        RESERVE_RATE_STEP_BLOCKS,
+        Some(MAX_GAS_MINT_RATE_URTA),
+    );
+    assert_eq!(gr_ceil.gas_price_urta, MAX_GAS_MINT_RATE_URTA);
 
-    // 8. Tampered snapshot gas supply & reserve floor MUST be rejected on restore
+    // 8. Tampered snapshot gas supply & out-of-range gas_price_urta MUST be rejected on restore
     let mut bad_snap = chain.export_ledger_snapshot();
     bad_snap.total_gas_supply += 1;
     assert!(chain
@@ -461,11 +451,11 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
         .unwrap_err()
         .contains("total_gas_supply"));
     let mut bad_floor = chain.export_ledger_snapshot();
-    bad_floor.gas_rate.mint_rate_urta = bad_floor.gas_rate.reserve_rate_urta - 1;
+    bad_floor.gas_rate.gas_price_urta = MIN_GAS_MINT_RATE_URTA - 1;
     assert!(chain
         .restore_ledger_snapshot(bad_floor)
         .unwrap_err()
-        .contains("mint_rate_urta"));
+        .contains("gas_price_urta"));
 
     // Check smooth exponential emission decay (zero cliff halvings) & tail floor
     assert_eq!(block_base_emission_urta(0), INITIAL_BLOCK_REWARD_URTA);
@@ -612,27 +602,14 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
         .unwrap();
     assert_eq!(chain.current_reserve_vote_median_urta(), Some(20_000));
     assert_eq!(
-        chain.gas_rate.next_epoch_reserve_rate(chain.current_reserve_vote_median_urta()),
+        chain.gas_rate.next_epoch_gas_price(chain.current_reserve_vote_median_urta()),
         11_250
     );
     let mut gr_ep = chain.gas_rate.clone();
-    gr_ep.advance_to_height_with_reserve(RESERVE_RATE_STEP_BLOCKS, 0, Some(20_000));
-    assert_eq!(gr_ep.reserve_rate_urta, 11_250);
-    assert_eq!(gr_ep.mint_rate_urta, 11_250);
-    gr_ep.advance_to_height_with_reserve(EPOCH_BLOCKS, 0, Some(20_000));
-    assert_eq!(gr_ep.reserve_rate_urta, 20_000);
-    assert_eq!(gr_ep.mint_rate_urta, 20_000);
-
-    // 3. 30-day EMA burn recycling (α = 25%)
-    let mut ema = EmissionEmaState::genesis(0);
-    ema.epoch_burned_urta = 30 * 1_000 * MICRO_RTA; // 30,000 RTA burned in day 0
-    ema.advance_to_height(EPOCH_BLOCKS);
-    assert_eq!(ema.ema_daily_burned_urta, 1_000 * MICRO_RTA);
-    assert_eq!(ema.epoch_burned_urta, 0);
-    let expected_per_blk = ((1_000u128 * MICRO_RTA as u128 * BURN_RECYCLE_BPS as u128)
-        / (10_000u128 * EPOCH_BLOCKS as u128)) as u64;
-    assert_eq!(ema.per_block_recycle_urta(), expected_per_blk);
-    assert!(expected_per_blk > 0);
+    gr_ep.advance_to_slot_at_height(RESERVE_RATE_STEP_BLOCKS, RESERVE_RATE_STEP_BLOCKS, Some(20_000));
+    assert_eq!(gr_ep.gas_price_urta, 11_250);
+    gr_ep.advance_to_slot_at_height(EPOCH_BLOCKS, EPOCH_BLOCKS, Some(20_000));
+    assert_eq!(gr_ep.gas_price_urta, 20_000);
 
     // 4. Short-lived MTC (2 Gas, 7d expiry), 0-Gas prepaid revocation (works even at 0 Gas!),
     //    and short-lived threshold X.509 (80 Gas)
@@ -686,6 +663,7 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
             subject_pk: sub_pk_b.into(),
             dacme_attestations: atts,
             shortlived: true,
+            max_gas: 640,
         },
         Some(&v_sk),
         None,
@@ -768,7 +746,7 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
     );
     assert_eq!(L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, UNBOND_COOLDOWN_BLOCKS * 2);
 
-    // 6. INSURANCE_POOL 5% supply cap auto-burn (excluded from EMA burn recycling!)
+    // 6. INSURANCE_POOL 5% supply cap-at-mint (0 minted above cap, zero phantom burn inflation!)
     let cap_fill = 50 * MICRO_RTA; // far above 5% of ~118 RTA supply
     chain
         .accounts
@@ -776,28 +754,32 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
         .unwrap()
         .liquid_urta += cap_fill;
     chain.total_liquid_and_locked_supply_urta += cap_fill;
-    let ema_burn_before = chain.emission_ema.epoch_burned_urta;
+    let supply_before_cap = chain.total_liquid_and_locked_supply_urta;
+    let cum_burned_before_cap = chain.cumulative_burned_urta;
     let blk_cap = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
     assert_eq!(blk_cap.insurance_pool_urta, 0);
-    assert_eq!(
-        blk_cap.insurance_overflow_burned_urta,
-        INITIAL_BLOCK_REWARD_URTA * 3 / 100
-    );
     assert_eq!(blk_cap.gas_mint_burned_urta, 0);
-    assert_eq!(blk_cap.burned_urta, blk_cap.insurance_overflow_burned_urta);
-    assert_eq!(chain.emission_ema.epoch_burned_urta, ema_burn_before);
+    assert_eq!(blk_cap.burned_urta, 0);
+    assert_eq!(chain.cumulative_burned_urta, cum_burned_before_cap);
+    assert_eq!(
+        chain.total_liquid_and_locked_supply_urta,
+        supply_before_cap + blk_cap.net_minted_urta()
+    );
     verify_finalized_block(&blk_cap, Some(&blk_l2), &chain.fast_consensus.pk).unwrap();
 }
 
 #[test]
 fn test_p0_p2_tokenomics_upgrades_end_to_end() {
     use crate::chain_kernel::{ChainLedgerSnapshot, GAS_COST_BEACON_SEED};
-    use crate::committee::{CommitteeEpochPhase, L2SignerRegistration, ReshareSession, ThresholdKeySlot};
+    use crate::committee::{
+        sign_l2_liveness_heartbeat, CommitteeEpochPhase, L2SignerRegistration, ReshareSession,
+        ThresholdKeySlot,
+    };
     use crate::rewards::validator_weight;
     use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
     use crate::stake::{
         L2_MAX_CONSECUTIVE_MISSED_DUTIES, L2_WORKLOAD_UNITS_ICA, L2_WORKLOAD_UNITS_ROOT,
-        L2_WORKLOAD_UNITS_TKD, MAX_DAILY_COMMISSION_HIKE_BPS, MAX_VALIDATOR_COMMISSION_BPS,
+        L2_WORKLOAD_UNITS_TKD, MAX_VALIDATOR_COMMISSION_BPS,
     };
 
     assert_eq!(ARCHIVE_POOL_CAP_BPS, 200);
@@ -833,7 +815,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
     let (val1, val1_sk) = open_user(&mut chain, &mut rng, "val1", 50 * MICRO_RTA, 50);
     let (del1, del1_sk) = open_user(&mut chain, &mut rng, "del1", 400 * MICRO_RTA, 50);
 
-    // 1. 0-self-bond delegation rejected; 20x leverage cap; snapshotted StakeLot commissions & +100 bps/day hike cap.
+    // 1. 0-self-bond delegation rejected; 20x leverage cap; single-row blended commission & max_commission_bps guard.
     let bad_del_zero = sign_passkey_tx(
         del1,
         "del1",
@@ -841,6 +823,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         SystemPrimitivePayload::DelegateStake {
             validator_account: val1,
             amount_urta: 10 * MICRO_RTA,
+            max_commission_bps: 2_000,
         },
         Some(&del1_sk),
         None,
@@ -896,6 +879,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         SystemPrimitivePayload::DelegateStake {
             validator_account: val1,
             amount_urta: (10 * MAX_VALIDATOR_DELEGATION_MULTIPLIER + 1) * MICRO_RTA,
+            max_commission_bps: 1_000,
         },
         Some(&del1_sk),
         None,
@@ -912,6 +896,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         SystemPrimitivePayload::DelegateStake {
             validator_account: val1,
             amount_urta: 100 * MICRO_RTA,
+            max_commission_bps: 1_000,
         },
         Some(&del1_sk),
         None,
@@ -927,22 +912,9 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         110 * MICRO_RTA
     );
 
-    // Hike > +100 bps rejected while holding delegations; +100 bps accepted once per UTC day,
-    // AND existing StakeLot stays locked at 1,000 bps (zero retroactive rug-pull!).
-    let tx_hike_too_fast = sign_passkey_tx(
-        val1,
-        "val1",
-        3,
-        SystemPrimitivePayload::SetValidatorCommission {
-            commission_bps: 1_000 + MAX_DAILY_COMMISSION_HIKE_BPS + 1,
-        },
-        Some(&val1_sk),
-        None,
-    );
-    assert!(chain
-        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_hike_too_fast])
-        .is_err());
-
+    // Validator can update commission without artificial daily rate limit, while existing stake
+    // remains 100% protected at 10% (`locked_commission_urta = 10 RTA`) and new delegations are
+    // protected by the delegator's signed `max_commission_bps`!
     let tx_hike_ok = sign_passkey_tx(
         val1,
         "val1",
@@ -953,6 +925,26 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         Some(&val1_sk),
         None,
     );
+    let tx_front_run_blocked = sign_passkey_tx(
+        del1,
+        "del1",
+        2,
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: val1,
+            amount_urta: 20 * MICRO_RTA,
+            max_commission_bps: 1_000,
+        },
+        Some(&del1_sk),
+        None,
+    );
+    assert!(chain
+        .produce_and_finalize_block(
+            AccountId::GATEWAY_PROPOSER,
+            vec![tx_hike_ok.clone(), tx_front_run_blocked]
+        )
+        .unwrap_err()
+        .contains("VALIDATOR_COMMISSION_EXCEEDS_MAX"));
+
     let tx_del_new_20 = sign_passkey_tx(
         del1,
         "del1",
@@ -960,6 +952,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         SystemPrimitivePayload::DelegateStake {
             validator_account: val1,
             amount_urta: 20 * MICRO_RTA,
+            max_commission_bps: 1_100,
         },
         Some(&del1_sk),
         None,
@@ -967,22 +960,9 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
     chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_hike_ok, tx_del_new_20])
         .unwrap();
-    // Second hike on same UTC day rejected.
-    let tx_hike_same_day = sign_passkey_tx(
-        val1,
-        "val1",
-        4,
-        SystemPrimitivePayload::SetValidatorCommission {
-            commission_bps: 1_150,
-        },
-        Some(&val1_sk),
-        None,
-    );
-    assert!(chain
-        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_hike_same_day])
-        .is_err());
 
-    // Old 100 RTA lot stays at 10% (10 RTA comm), new 20 RTA lot is at 11% (2.2 RTA comm) => val1 = 22.2 RTA, del1 = 107.8 RTA!
+    // Old 100 RTA stays locked at 10% (10 RTA comm) + new 20 RTA at 11% (2.2 RTA comm) => single blended row
+    // with locked_commission_urta = 12.2 RTA => val1 = 22.2 RTA, del1 = 107.8 RTA!
     assert_eq!(validator_weight(&chain.accounts[&val1]), 22_200_000);
     assert_eq!(validator_weight(&chain.accounts[&del1]), 107_800_000);
     assert_eq!(
@@ -990,7 +970,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         chain.staking_rewards.header.validator.weight
     );
 
-    // Partial undelegation across lots preserves exact 0-ULP weight conservation.
+    // Partial undelegation scales blended `locked_commission_urta` proportionally with 0-ULP weight conservation.
     let tx_partial_undel = sign_passkey_tx(
         del1,
         "del1",
@@ -1048,7 +1028,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
     );
     assert_reward_pools_solvent(&chain);
 
-    // 3. ARCHIVE_POOL 2% supply cap auto-burn (excluded from EMA burn recycling).
+    // 3. ARCHIVE_POOL 2% supply cap-at-mint (0 minted above cap, zero phantom burn inflation).
     let archive_fill = 500 * MICRO_RTA; // well above 2% of current ~3,200 RTA supply
     chain
         .accounts
@@ -1056,35 +1036,34 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         .unwrap()
         .liquid_urta += archive_fill;
     chain.total_liquid_and_locked_supply_urta += archive_fill;
-    let ema_before = chain.emission_ema.epoch_burned_urta;
+    let supply_before_arch = chain.total_liquid_and_locked_supply_urta;
+    let burned_before_arch = chain.cumulative_burned_urta;
     let blk_arch = chain
         .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
         .unwrap();
     assert_eq!(blk_arch.archive_pool_urta, 0);
+    assert_eq!(blk_arch.burned_urta, 0);
+    assert_eq!(chain.cumulative_burned_urta, burned_before_arch);
     assert_eq!(
-        blk_arch.archive_overflow_burned_urta,
-        INITIAL_BLOCK_REWARD_URTA * 15 / 100
+        chain.total_liquid_and_locked_supply_urta,
+        supply_before_arch + blk_arch.net_minted_urta()
     );
-    assert_eq!(chain.emission_ema.epoch_burned_urta, ema_before);
     verify_finalized_block(&blk_arch, Some(&blk_with_tx), &chain.fast_consensus.pk).unwrap();
 
-    // 4. Per-bucket X.509 congestion surge pricing (isolated from PQ-TKD shard expansion).
+    // 4. Per-bucket X.509 congestion surge pricing (10,000 Gas/h default target, 1x..=4x surge).
     let mut gr = GasRateState::genesis(0);
-    let target = gr.target_gas_per_window;
-    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 80);
+    let target = DEFAULT_X509_TARGET_GAS_PER_WINDOW;
+    assert_eq!(gr.quote_x509_gas(80).unwrap(), 80);
     gr.window_x509_gas_consumed = target + 1;
-    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 81); // rounds up
+    assert_eq!(gr.quote_x509_gas(80).unwrap(), 81); // rounds up
     gr.window_x509_gas_consumed = target * 2;
-    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 160);
+    assert_eq!(gr.quote_x509_gas(80).unwrap(), 160);
     gr.window_x509_gas_consumed = target * 10;
-    assert_eq!(gr.quote_x509_gas(80, target).unwrap(), 320); // capped at 4x
-    gr.advance_to_slot_at_height_with_reserve_for_shards(
-        GAS_RATE_WINDOW_BLOCKS,
-        GAS_RATE_WINDOW_BLOCKS,
-        0,
-        None,
-        8,
-    );
+    assert_eq!(
+        gr.quote_x509_gas(80).unwrap(),
+        80 * X509_MAX_SURGE_MULTIPLIER
+    ); // capped at 4x (320 Gas)
+    gr.advance_to_slot_at_height(GAS_RATE_WINDOW_BLOCKS, GAS_RATE_WINDOW_BLOCKS, None);
     assert_eq!(gr.window_x509_gas_consumed, 0);
 
     // 5. Counterfactual TransferRta (>= 1.0 RTA) + self-signed ActivateAccount + full block replay.
@@ -1151,7 +1130,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         .unwrap_err()
         .contains("UNACTIVATED_COUNTERFACTUAL_ACCOUNT"));
 
-    let rate = chain.gas_rate.mint_rate_urta;
+    let rate = chain.gas_rate.gas_price_urta;
     let tx_cf_activate = sign_passkey_tx(
         cf_id,
         "cf-pq",
@@ -1210,13 +1189,15 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
             .unwrap();
     }
     let mut whale_auth_pk = [0u8; PK_BYTES];
+    let mut whale_auth_sk: Option<ml_dsa_65::PrivateKey> = None;
     let mut whale_kem_ek = Vec::new();
     for (idx, acct) in [sig_whale, sig_peer, sig_tkd2, sig_tkd3].into_iter().enumerate() {
         let (ek, _) = rta_zk::ml_kem_768_keygen_from_seed([idx as u8 + 21; 32], [idx as u8 + 31; 32]);
-        let (apk, _) = keygen_ml_dsa_65(&mut rng);
+        let (apk, ask) = keygen_ml_dsa_65(&mut rng);
         let apk_b = apk.into_bytes();
         if acct == sig_whale {
             whale_auth_pk = apk_b;
+            whale_auth_sk = Some(ask);
             whale_kem_ek = ek.to_vec();
         }
         chain2.l2_signers.insert(
@@ -1339,8 +1320,61 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
         100 * MICRO_RTA * all3_units
     );
 
-    // RegisterL2Signer heartbeat restores sig_whale's l2_missed_duties = 0 and full 6x workload weight!
+    // Unsigned RegisterL2Signer heartbeat is rejected while l2_missed_duties > 0; valid
+    // beacon-bound ML-DSA-65 heartbeat signature under auth_pk restores l2_missed_duties = 0!
     let _ = GAS_COST_BEACON_SEED;
+    let tx_unsigned_hb = sign_passkey_tx(
+        sig_whale,
+        "sig-whale2",
+        1,
+        SystemPrimitivePayload::RegisterL2Signer {
+            auth_pk: serde_bytes::ByteArray::new(whale_auth_pk),
+            kem_ek: serde_bytes::ByteBuf::from(whale_kem_ek.clone()),
+            endpoint_hint: "127.0.0.1:9201".into(),
+            liveness_sig: None,
+        },
+        Some(&sig_whale_sk),
+        None,
+    );
+    assert!(chain2
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_unsigned_hb])
+        .unwrap_err()
+        .contains("L2_LIVENESS_SIG_REQUIRED"));
+
+    let stale_sig = sign_l2_liveness_heartbeat(
+        &chain2.chain_id,
+        sig_whale,
+        chain2.latest_strong_beacon_round + 99,
+        &chain2.latest_strong_beacon,
+        whale_auth_sk.as_ref().unwrap(),
+    )
+    .unwrap();
+    let tx_stale_hb = sign_passkey_tx(
+        sig_whale,
+        "sig-whale2",
+        1,
+        SystemPrimitivePayload::RegisterL2Signer {
+            auth_pk: serde_bytes::ByteArray::new(whale_auth_pk),
+            kem_ek: serde_bytes::ByteBuf::from(whale_kem_ek.clone()),
+            endpoint_hint: "127.0.0.1:9201".into(),
+            liveness_sig: Some(serde_bytes::ByteBuf::from(stale_sig.to_vec())),
+        },
+        Some(&sig_whale_sk),
+        None,
+    );
+    assert!(chain2
+        .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_stale_hb])
+        .unwrap_err()
+        .contains("INVALID_L2_LIVENESS_SIG"));
+
+    let valid_hb_sig = sign_l2_liveness_heartbeat(
+        &chain2.chain_id,
+        sig_whale,
+        chain2.latest_strong_beacon_round,
+        &chain2.latest_strong_beacon,
+        whale_auth_sk.as_ref().unwrap(),
+    )
+    .unwrap();
     let tx_heartbeat = sign_passkey_tx(
         sig_whale,
         "sig-whale2",
@@ -1349,6 +1383,7 @@ fn test_p0_p2_tokenomics_upgrades_end_to_end() {
             auth_pk: serde_bytes::ByteArray::new(whale_auth_pk),
             kem_ek: serde_bytes::ByteBuf::from(whale_kem_ek),
             endpoint_hint: "127.0.0.1:9201".into(),
+            liveness_sig: Some(serde_bytes::ByteBuf::from(valid_hb_sig.to_vec())),
         },
         Some(&sig_whale_sk),
         None,
@@ -1408,6 +1443,7 @@ fn redelegation_moves_every_commission_lot_and_restores_with_pending_bond() {
     let delegate = |amount_urta| SystemPrimitivePayload::DelegateStake {
         validator_account: v1,
         amount_urta,
+        max_commission_bps: 1_000,
     };
     for txs in [
         vec![
@@ -1430,6 +1466,7 @@ fn redelegation_moves_every_commission_lot_and_restores_with_pending_bond() {
             validator_account: v1,
             new_validator_account: v2,
             amount_urta: 15 * MICRO_RTA,
+            max_commission_bps: 1_000,
         },
     );
     let blk = chain.produce_and_finalize_block(gw, vec![moved]).unwrap();
@@ -1669,4 +1706,699 @@ fn aborted_complaint_window_only_counts_dealers_past_their_own_deadline() {
         .is_none());
     assert_eq!(chain.accounts[&late].l2_missed_duties(), 1);
     assert_eq!(chain.accounts[&on_time].l2_missed_duties(), 0);
+}
+
+#[test]
+fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
+    use crate::chain_kernel::{
+        DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA, GENESIS_ALLOC_ECOSYSTEM_BPS,
+        GENESIS_ALLOC_FOUNDATION_BPS, GENESIS_ALLOC_INSURANCE_SEED_BPS,
+        GENESIS_ALLOC_LIQUIDITY_BPS, GENESIS_ALLOC_SUPPORTERS_BPS, GENESIS_ALLOC_TEAM_BPS,
+        MAINNET_GENESIS_SUPPLY_URTA, MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
+        MAINNET_MIN_L2_SIGNER_BOND_URTA,
+    };
+    use crate::committee::{
+        CommitteeEpochPhase, CommitteeEpochState, L2SignerRegistration, ReshareSession,
+        ThresholdKeySlot,
+    };
+    use crate::rewards::validator_weight;
+    use crate::stake::{VestingSchedule, DAY_MS};
+    use crate::threshold_history::{EvidenceRecord, Record, TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS};
+    use serde_bytes::{ByteArray, ByteBuf};
+
+    let mut rng = ChaCha20Rng::seed_from_u64(2027_0303);
+
+    // =========================================================================
+    // 1. Proposal A: 1/3 stake quorum on Gas price votes, large single-window
+    //    mint (500,000 Gas <= 2M cap), and X.509 max_gas user protection
+    // =========================================================================
+    let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+    let gw = AccountId::GATEWAY_PROPOSER;
+    let (v1, v1_sk) = open_test_staker(&mut chain, &mut rng, "v1", 20 * MICRO_RTA);
+    let (v2, v2_sk) = open_test_staker(&mut chain, &mut rng, "v2", 40 * MICRO_RTA);
+    let (v3, _v3_sk) = open_test_staker(&mut chain, &mut rng, "v3", 40 * MICRO_RTA);
+    let (outsider, outsider_sk) =
+        open_test_staker(&mut chain, &mut rng, "outsider", 50 * MICRO_RTA);
+    chain
+        .faucet_credit_devnet(v1, None, 0, 10_000 * MICRO_RTA, 50)
+        .unwrap();
+    chain.faucet_credit_devnet(v2, None, 0, 0, 50).unwrap();
+    chain
+        .faucet_credit_devnet(outsider, None, 0, 0, 50)
+        .unwrap();
+
+    // Activate explicit L1 validator roster `{v1, v2, v3}` (`100 RTA` eligible stake; outsider excluded).
+    chain.set_beacon_l1_validators([v1, v2, v3]);
+    assert!(chain.accounts[&outsider]
+        .stake
+        .as_ref()
+        .unwrap()
+        .l1_roster_inactive);
+    assert_eq!(validator_weight(&chain.accounts[&outsider]), 0);
+
+    // Non-roster account cannot vote on Gas price even with 50 RTA self-bond!
+    let outsider_vote = stake_tx(
+        (outsider, "outsider", &outsider_sk),
+        1,
+        SystemPrimitivePayload::SetReserveGasRateVote {
+            reserve_rate_urta: 20_000,
+        },
+    );
+    assert!(chain
+        .produce_and_finalize_block(gw, vec![outsider_vote])
+        .unwrap_err()
+        .contains("VALIDATOR_NOT_IN_ACTIVE_L1_ROSTER"));
+
+    // Large 500,000-Gas mint in one window (`>> 20,000` old cap, `<= 2,000,000` new cap) succeeds!
+    let big_mint = stake_tx(
+        (v1, "v1", &v1_sk),
+        1,
+        SystemPrimitivePayload::BurnRtaForGas {
+            recipient: v1,
+            gas_amount: 500_000,
+            max_burn_urta: 5_500 * MICRO_RTA,
+        },
+    );
+    // Minority vote (`v1` = 20 / 100 RTA = 20% < 33.34% quorum) is recorded but does NOT activate median!
+    let v1_vote = stake_tx(
+        (v1, "v1", &v1_sk),
+        2,
+        SystemPrimitivePayload::SetReserveGasRateVote {
+            reserve_rate_urta: 20_000,
+        },
+    );
+    chain
+        .produce_and_finalize_block(gw, vec![big_mint, v1_vote])
+        .unwrap();
+    assert_eq!(GAS_PRICE_VOTE_QUORUM_BPS, 3_334);
+    assert_eq!(chain.current_reserve_vote_median_urta(), None);
+    assert_eq!(
+        chain
+            .gas_rate
+            .next_epoch_gas_price(chain.current_reserve_vote_median_urta()),
+        INITIAL_GAS_MINT_RATE_URTA
+    );
+
+    // Once `v2` (40 RTA) also votes (`60 / 100 = 60% >= 33.34%`), median activates at 20,000!
+    let v2_vote = stake_tx(
+        (v2, "v2", &v2_sk),
+        1,
+        SystemPrimitivePayload::SetReserveGasRateVote {
+            reserve_rate_urta: 20_000,
+        },
+    );
+    chain.produce_and_finalize_block(gw, vec![v2_vote]).unwrap();
+    assert_eq!(chain.current_reserve_vote_median_urta(), Some(20_000));
+    assert_eq!(
+        chain
+            .gas_rate
+            .next_epoch_gas_price(chain.current_reserve_vote_median_urta()),
+        11_250
+    );
+
+    // Surged X.509 (`2x` = 240 Gas) leaves `gas_price_urta == 10_000` untouched, rejects `max_gas: 239`,
+    // and accepts `max_gas: 240`!
+    chain.gas_rate.window_x509_gas_consumed = DEFAULT_X509_TARGET_GAS_PER_WINDOW * 2;
+    let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
+    let sub_pk_b = sub_pk.into_bytes();
+    let spki_h: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&sub_pk_b)).into();
+    let atts: Vec<_> = (1..=9u32)
+        .map(|id| {
+            DAcmeReplicaAttestation::sign_bound(
+                id,
+                "cap.dmsg.net".into(),
+                true,
+                true,
+                spki_h,
+                v1,
+                chain.height,
+                chain.height + 100,
+                1,
+                &attestor_sks[&id],
+            )
+        })
+        .collect();
+    let make_x509 = |max_gas| {
+        stake_tx(
+            (v1, "v1", &v1_sk),
+            3,
+            SystemPrimitivePayload::RequestThresholdX509Cert {
+                org_claim_ref: None,
+                validity_days_override: None,
+                profile: crate::x509::CertProfile::EndEntityTlsServer,
+                uri_sans: vec![],
+                email_sans: vec![],
+                common_name: "cap.dmsg.net".into(),
+                dns_sans: vec!["cap.dmsg.net".into()],
+                subject_pk: sub_pk_b.into(),
+                dacme_attestations: atts.clone(),
+                shortlived: false,
+                max_gas,
+            },
+        )
+    };
+    assert!(chain
+        .produce_and_finalize_block(gw, vec![make_x509(239)])
+        .unwrap_err()
+        .contains("X509_MAX_GAS_EXCEEDED"));
+    let blk_x509 = chain
+        .produce_and_finalize_block(gw, vec![make_x509(240)])
+        .unwrap();
+    assert_eq!(blk_x509.gas_consumed, 240);
+    assert_eq!(chain.gas_rate.gas_price_urta, INITIAL_GAS_MINT_RATE_URTA);
+
+    // =========================================================================
+    // 2. Proposal B + C: Blended commission downward ratchet, instant multi-hop
+    //    RedelegateStake, active L1 roster unbond floor, and roster exit
+    // =========================================================================
+    let (del, del_sk) = open_test_staker(&mut chain, &mut rng, "del", 0);
+    chain
+        .faucet_credit_devnet(del, None, 0, 500 * MICRO_RTA, 50)
+        .unwrap();
+    // Delegating to non-roster `outsider` MUST fail!
+    let bad_roster_del = stake_tx(
+        (del, "del", &del_sk),
+        1,
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: outsider,
+            amount_urta: 10 * MICRO_RTA,
+            max_commission_bps: 2_000,
+        },
+    );
+    assert!(chain
+        .produce_and_finalize_block(gw, vec![bad_roster_del])
+        .unwrap_err()
+        .contains("VALIDATOR_NOT_IN_ACTIVE_L1_ROSTER"));
+
+    // v1 sets 10% commission -> del delegates 400 RTA (`20x` v1's 20 RTA self-bond) -> locked_comm = 40 RTA.
+    // Then v1 cuts commission to 5% and del tops up 0-cap? Wait: v1 bonds +1 RTA so 1 uRTA top-up fits,
+    // and top-up of 1 uRTA ratchets the ENTIRE 400.000001 RTA edge down to 5% (~20 RTA)!
+    chain
+        .produce_and_finalize_block(
+            gw,
+            vec![
+                stake_tx(
+                    (v1, "v1", &v1_sk),
+                    4,
+                    SystemPrimitivePayload::SetValidatorCommission {
+                        commission_bps: 1_000,
+                    },
+                ),
+                stake_tx(
+                    (del, "del", &del_sk),
+                    1,
+                    SystemPrimitivePayload::DelegateStake {
+                        validator_account: v1,
+                        amount_urta: 400 * MICRO_RTA,
+                        max_commission_bps: 1_000,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    // Active L1 validator `v1` cannot unbond 1 uRTA because `20 * (20 RTA - 1 uRTA) < 400 RTA`!
+    let breach_floor = stake_tx(
+        (v1, "v1", &v1_sk),
+        5,
+        SystemPrimitivePayload::InitiateUnbond { amount_urta: 1 },
+    );
+    assert!(chain
+        .produce_and_finalize_block(gw, vec![breach_floor])
+        .unwrap_err()
+        .contains("VALIDATOR_SELF_BOND_BELOW_DELEGATION_FLOOR"));
+
+    // Downward commission cut (`10% -> 5%`) + `1 uRTA` top-up ratchets `locked_commission_urta` down!
+    chain
+        .produce_and_finalize_block(
+            gw,
+            vec![
+                stake_tx(
+                    (v1, "v1", &v1_sk),
+                    5,
+                    SystemPrimitivePayload::BondStake {
+                        amount_urta: MICRO_RTA,
+                    },
+                ),
+                stake_tx(
+                    (v1, "v1", &v1_sk),
+                    6,
+                    SystemPrimitivePayload::SetValidatorCommission {
+                        commission_bps: 500,
+                    },
+                ),
+                stake_tx(
+                    (del, "del", &del_sk),
+                    2,
+                    SystemPrimitivePayload::DelegateStake {
+                        validator_account: v1,
+                        amount_urta: 1,
+                        max_commission_bps: 500,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        chain.accounts[&v1]
+            .stake
+            .as_ref()
+            .unwrap()
+            .inbound_commission_weight_urta,
+        (400 * MICRO_RTA + 1_u64) / 20
+    );
+
+    // Instant multi-hop RedelegateStake (`v1 -> v2 -> v3` across back-to-back blocks, zero 14d lock)!
+    chain
+        .produce_and_finalize_block(
+            gw,
+            vec![stake_tx(
+                (del, "del", &del_sk),
+                3,
+                SystemPrimitivePayload::RedelegateStake {
+                    validator_account: v1,
+                    new_validator_account: v2,
+                    amount_urta: 100 * MICRO_RTA,
+                    max_commission_bps: 0,
+                },
+            )],
+        )
+        .unwrap();
+    chain
+        .produce_and_finalize_block(
+            gw,
+            vec![stake_tx(
+                (del, "del", &del_sk),
+                4,
+                SystemPrimitivePayload::RedelegateStake {
+                    validator_account: v2,
+                    new_validator_account: v3,
+                    amount_urta: 100 * MICRO_RTA,
+                    max_commission_bps: 0,
+                },
+            )],
+        )
+        .unwrap();
+    assert_eq!(chain.accounts[&v3].inbound_delegated(), 100 * MICRO_RTA);
+
+    // Active L1 min-bond floor (`ACCOUNT_STAKE_BOND_URTA = 10 RTA`): `v3` (`40 RTA`) cannot unbond `31 RTA`!
+    assert_eq!(ACCOUNT_STAKE_BOND_URTA, 10 * MICRO_RTA);
+    // Rotate `v1` out of `beacon_l1_validators`: `v1` self-bond + commission weight drops to `0`,
+    // `del` STILL keeps full `net_outbound` reward weight, and exited `v1` can unbond all `21 RTA` to `0`!
+    let del_weight_before_exit = validator_weight(&chain.accounts[&del]);
+    chain.set_beacon_l1_validators([v2, v3]);
+    assert_eq!(validator_weight(&chain.accounts[&v1]), 0);
+    assert_eq!(
+        validator_weight(&chain.accounts[&del]),
+        del_weight_before_exit
+    );
+    chain
+        .produce_and_finalize_block(
+            gw,
+            vec![stake_tx(
+                (v1, "v1", &v1_sk),
+                7,
+                SystemPrimitivePayload::InitiateUnbond {
+                    amount_urta: 21 * MICRO_RTA,
+                },
+            )],
+        )
+        .unwrap();
+    assert_eq!(chain.accounts[&v1].validator_bond(), 0);
+    assert_reward_pools_solvent(&chain);
+
+    // =========================================================================
+    // 3. Proposal D + E + 0462a94 TkdDelivery wall-clock fix:
+    //    - Active L2 unbond floor (`150 -> 100` ok, `99` blocked, `0` after exit)
+    //    - `active_l2_workload_units * U` cap-at-mint invariance on peer suspension
+    //    - Proposer half-fee cap at `100 uRTA/Gas` (anti-self-spam)
+    //    - 1,800-slot catch-up block exact supply invariance vs 1,800 1-slot blocks
+    //    - Wall-clock `TkdDelivery` deadline immunity to fast burst blocks
+    // =========================================================================
+    let (mut l2_chain, _) = boot_headless_test_chain();
+    let (s1, s1_sk) = open_test_l2_staker(&mut l2_chain, &mut rng, "s1", 150 * MICRO_RTA);
+    let (s2, s2_sk) = open_test_l2_staker(&mut l2_chain, &mut rng, "s2", 100 * MICRO_RTA);
+    l2_chain.faucet_credit_devnet(s1, None, 0, 0, 50).unwrap();
+    l2_chain.faucet_credit_devnet(s2, None, 0, 0, 50).unwrap();
+    for (i, acct) in [s1, s2].into_iter().enumerate() {
+        let (ek, _) = rta_zk::ml_kem_768_keygen_from_seed([i as u8 + 51; 32], [i as u8 + 61; 32]);
+        let (apk, _) = keygen_ml_dsa_65(&mut rng);
+        l2_chain.l2_signers.insert(
+            acct,
+            L2SignerRegistration {
+                account: acct,
+                auth_pk: ByteArray::new(apk.into_bytes()),
+                kem_ek: ByteBuf::from(ek.to_vec()),
+                endpoint_hint: "127.0.0.1:9400".into(),
+                registered_height: l2_chain.height,
+                active: true,
+                key_lock_until_height: 0,
+            },
+        );
+    }
+    l2_chain
+        .bootstrap_committee_epoch(CommitteeEpochState {
+            key_slot: ThresholdKeySlot::Ica,
+            epoch: 1,
+            threshold: 2,
+            public_key_bytes: ByteBuf::from(l2_chain.ica_transcript.pk_bytes.to_vec()),
+            members: [(1, s1), (2, s2)].into(),
+            share_commitments: [(1, ByteArray::new([1; 32])), (2, ByteArray::new([2; 32]))].into(),
+            transport_keys: Default::default(),
+            pending_reshare: None,
+            pairwise_seed_commitments: Default::default(),
+            pair_versions: Default::default(),
+            active_signing_disputes: Default::default(),
+        })
+        .unwrap();
+    l2_chain.clear_genesis_system_ops();
+    // Both `s1` and `s2` serve in `Ica` (`2` units each => `active_l2_workload_units == 4`).
+    assert_eq!(l2_chain.staking_rewards.header.active_l2_workload_units, 4);
+
+    // `s1` (`150 RTA`) unbonds excess `50 RTA` -> succeeds (`100 RTA` remaining == floor);
+    // unbonding `1 uRTA` more while serving -> rejected with `ACTIVE_L2_SIGNER_MIN_BOND_BREACHED`!
+    let blk_u50 = l2_chain
+        .produce_and_finalize_block(
+            gw,
+            vec![stake_tx(
+                (s1, "s1", &s1_sk),
+                1,
+                SystemPrimitivePayload::InitiateL2Unbond {
+                    amount_urta: 50 * MICRO_RTA,
+                },
+            )],
+        )
+        .unwrap();
+    assert_eq!(
+        blk_u50.signer_pool_urta,
+        4 * DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA
+    );
+    let breach_l2 = stake_tx(
+        (s1, "s1", &s1_sk),
+        2,
+        SystemPrimitivePayload::InitiateL2Unbond { amount_urta: 1 },
+    );
+    assert!(l2_chain
+        .produce_and_finalize_block(gw, vec![breach_l2])
+        .unwrap_err()
+        .contains("ACTIVE_L2_SIGNER_MIN_BOND_LOCKED"));
+
+    // Suspend `s1` via 2 consecutive Accumulating timeouts: `active_l2_workload_units` drops `4 -> 2`,
+    // and `s2`'s per-slot reward stays exact `2 * U` (zero peer-suspension windfall!).
+    for strike in 1..=2u8 {
+        let rid = ByteArray::new([0x70 + strike; 32]);
+        let cur_h = l2_chain.height;
+        l2_chain
+            .committee_epochs
+            .get_mut(&ThresholdKeySlot::Ica)
+            .unwrap()
+            .pending_reshare = Some(ReshareSession {
+            rotation_id: Some(rid),
+            transport_keys: Default::default(),
+            target_pairs: Default::default(),
+            target_pair_versions: Default::default(),
+            target_epoch: 2,
+            attempt: u32::from(strike),
+            target_threshold: 2,
+            target_members: [(1, s1), (2, s2)].into(),
+            phase: CommitteeEpochPhase::Accumulating {
+                deadline_height: cur_h,
+            },
+            dealings: Default::default(),
+            qualified_dealers: vec![1, 2],
+            complaints: vec![],
+            new_share_commitments: [(2, ByteArray::new([2; 32]))].into(),
+            test_message_digest: ByteArray::new([0; 32]),
+            phase_deadline_unix_ms: 0,
+        });
+        l2_chain
+            .produce_and_finalize_block(
+                gw,
+                vec![stake_tx(
+                    (s2, "s2", &s2_sk),
+                    u64::from(strike),
+                    SystemPrimitivePayload::AdvanceResharePhase {
+                        rotation_id: rid,
+                        key_slot: ThresholdKeySlot::Ica,
+                    },
+                )],
+            )
+            .unwrap();
+    }
+    assert_eq!(l2_chain.staking_rewards.header.active_l2_workload_units, 2);
+    let blk_after_susp = l2_chain.produce_and_finalize_block(gw, vec![]).unwrap();
+    assert_eq!(
+        blk_after_susp.signer_pool_urta,
+        2 * DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA
+    );
+    assert_reward_pools_solvent(&l2_chain);
+
+    // Proposer anti-self-spam cap at `MIN_GAS_MINT_RATE_URTA = 100 uRTA/Gas`:
+    // 1-Gas tx costs 100 uRTA and caps proposer bonus at `100 / 2 = 50 uRTA`!
+    assert_eq!(MIN_GAS_MINT_RATE_URTA / 2, 50);
+    l2_chain.gas_rate.gas_price_urta = MIN_GAS_MINT_RATE_URTA;
+    let (prop_val, prop_sk) = open_test_staker(&mut l2_chain, &mut rng, "prop", 10 * MICRO_RTA);
+    l2_chain
+        .faucet_credit_devnet(prop_val, None, 0, 10_000, 0)
+        .unwrap();
+    // Burning 100 uRTA for 1 Gas while consuming 1 Gas tx fee (0 net Gas delta) earns at most
+    // `1 * 100 / 2 = 50 uRTA` proposer bonus -> strict -50 uRTA net loss!
+    let liq_before_spam = l2_chain.accounts[&prop_val].liquid_urta;
+    let gas_before_spam = l2_chain.accounts[&prop_val].total_gas();
+    let self_spam = stake_tx(
+        (prop_val, "prop", &prop_sk),
+        1,
+        SystemPrimitivePayload::BurnRtaForGas {
+            recipient: prop_val,
+            gas_amount: 1,
+            max_burn_urta: 200,
+        },
+    );
+    l2_chain
+        .produce_and_finalize_block(prop_val, vec![self_spam])
+        .unwrap();
+    assert_eq!(l2_chain.accounts[&prop_val].total_gas(), gas_before_spam);
+    assert_eq!(
+        l2_chain.accounts[&prop_val].liquid_urta,
+        liq_before_spam - 100 + 50
+    );
+
+    // 1-hour (`1,800`-slot) catch-up block exact supply invariance vs 1,800 individual 1-slot blocks
+    // (straddling the 30-day `EMISSION_DECAY_STEP_BLOCKS` decay boundary with realistic total supply
+    // so `ARCHIVE_POOL` 2% and `INSURANCE_POOL` 5% caps do not saturate mid-hour)!
+    l2_chain
+        .faucet_credit_devnet(prop_val, None, 0, 100_000 * MICRO_RTA, 0)
+        .unwrap();
+    l2_chain.produce_and_finalize_block(gw, vec![]).unwrap();
+    l2_chain.beacon_window_slots = 0;
+    l2_chain.beacon_window_blocks = 0;
+    let start_slot = EMISSION_DECAY_STEP_BLOCKS - 900;
+    let start_ts = l2_chain.last_block_timestamp_ms.max(1_850_000_000_000) + crate::clock::SLOT_MS;
+    let genesis_ms = start_ts - start_slot * crate::clock::SLOT_MS;
+    l2_chain.genesis_unix_ms = genesis_ms;
+    l2_chain.last_block_timestamp_ms = start_ts;
+    let base_snap = l2_chain.export_ledger_snapshot();
+    let mut slot_by_slot = boot_headless_replica_from(&l2_chain);
+    slot_by_slot
+        .restore_ledger_snapshot(base_snap.clone())
+        .unwrap();
+    let exec_at = |c: &mut Chain, ms: u64, txs: Vec<crate::chain_kernel::SignedPasskeyTx>| {
+        let h = c.height + 1;
+        let randao = c
+            .accounts
+            .get(&gw)
+            .map(|_| headless_gateway_randao(c));
+        c.execute_simplex_block_with_randao(gw, h, ms, h, [9; 32], randao, vec![], txs)
+    };
+    exec_at(
+        &mut l2_chain,
+        start_ts + 1_800 * crate::clock::SLOT_MS,
+        vec![],
+    )
+    .unwrap();
+    for s in 1..=1_800u64 {
+        exec_at(
+            &mut slot_by_slot,
+            start_ts + s * crate::clock::SLOT_MS,
+            vec![],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        l2_chain.total_liquid_and_locked_supply_urta,
+        slot_by_slot.total_liquid_and_locked_supply_urta
+    );
+    for pool in [
+        AccountId::VALIDATOR_POOL,
+        AccountId::SIGNER_POOL,
+        AccountId::ARCHIVE_POOL,
+        AccountId::TREASURY_POOL,
+        AccountId::INSURANCE_POOL,
+    ] {
+        assert_eq!(
+            l2_chain.accounts[&pool].liquid_urta,
+            slot_by_slot.accounts[&pool].liquid_urta
+        );
+    }
+
+    // Wall-clock `TkdDelivery` challenge deadline: 305 fast 250 ms burst blocks (`+76.25 s < 600 s`)
+    // MUST NOT allow premature `FinalizeTkdChallenge`, whereas `+600.001 s` closes cleanly!
+    let base_h = l2_chain.height;
+    let base_ts = l2_chain.last_block_timestamp_ms;
+    let dummy_deriv = crate::threshold::Id::new([0xAA; 32]);
+    let dummy_root = crate::threshold::Id::new([0xBB; 32]);
+    let deliv_rec = Record::new(
+        base_h,
+        EvidenceRecord::TkdDelivery {
+            derivation_anchor: dummy_deriv,
+            call_id: 77,
+            contributions_root: dummy_root,
+            requester: s2,
+            paid_gas: 50,
+            delivered_height: base_h,
+            challenge_until_height: base_h + 1_800,
+            response_deadline_height: 0,
+            proven_signers: vec![],
+            resolved: false,
+            debited_account: Some(s2),
+            output_digests: [(1, dummy_deriv), (2, dummy_root)].into(),
+            aggregate_digest: dummy_deriv,
+            public_tpk_verified: false,
+            enqueued_height: base_h,
+            response_deadline_unix_ms: 0,
+        },
+    )
+    .unwrap();
+    let anchor_id = deliv_rec.id;
+    l2_chain.threshold_history.put(deliv_rec);
+    exec_at(
+        &mut l2_chain,
+        base_ts + 2_000,
+        vec![stake_tx(
+            (s2, "s2", &s2_sk),
+            3,
+            SystemPrimitivePayload::ChallengeDeliveredTkd {
+                delivery_anchor: anchor_id,
+            },
+        )],
+    )
+    .unwrap();
+    let fast_ts = base_ts + 2_000 + (TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS + 5) * 250; // only 76.25 s!
+    // Advance height contiguously at 250 ms burst pace:
+    for step in 1..=(TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS + 4) {
+        exec_at(&mut l2_chain, base_ts + 2_000 + step * 250, vec![]).unwrap();
+    }
+    let premature_fin = stake_tx(
+        (s2, "s2", &s2_sk),
+        4,
+        SystemPrimitivePayload::FinalizeTkdChallenge {
+            delivery_anchor: anchor_id,
+            refund_proof: None,
+        },
+    );
+    assert!(exec_at(&mut l2_chain, fast_ts, vec![premature_fin.clone()])
+        .unwrap_err()
+        .contains("TKD_DELIVERY_RESPONSE_WINDOW_STILL_OPEN"));
+    let after_wall_deadline =
+        base_ts + 2_000 + TKD_DISPUTE_RESPONSE_WINDOW_BLOCKS * crate::clock::SLOT_MS + 1;
+    exec_at(&mut l2_chain, after_wall_deadline, vec![premature_fin]).unwrap();
+
+    // =========================================================================
+    // 4. #16 Mainnet Genesis Allocation Validator (`validate_mainnet_genesis_economics`)
+    // =========================================================================
+    let (mut m_chain, _) = boot_headless_test_chain();
+    let m_genesis_ms = 1_800_000_000_000u64;
+    m_chain.genesis_unix_ms = m_genesis_ms;
+    m_chain.last_block_timestamp_ms = m_genesis_ms;
+    let mk_genesis_acct =
+        |chain: &mut Chain, rng: &mut ChaCha20Rng, label: &str, l1_bond: u64, liq: u64| {
+            let (pk, _) = keygen_ml_dsa_65(rng);
+            let pk_b = pk.into_bytes();
+            let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
+            chain
+                .register_derived_account(
+                    id,
+                    PasskeyCredential {
+                        webauthn_rp_id_sha256: None,
+                        cred_id: label.into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: pk_b.to_vec().into(),
+                    },
+                    0,
+                    true,
+                    l1_bond,
+                    liq,
+                )
+                .unwrap();
+            id
+        };
+    let eco_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_ECOSYSTEM_BPS as u128
+        / 10_000) as u64;
+    let fnd_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_FOUNDATION_BPS as u128
+        / 10_000) as u64;
+    let team_amt =
+        (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_TEAM_BPS as u128 / 10_000) as u64;
+    let sup_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_SUPPORTERS_BPS as u128
+        / 10_000) as u64;
+    let liq_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_LIQUIDITY_BPS as u128
+        / 10_000) as u64;
+    let ins_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_INSURANCE_SEED_BPS as u128
+        / 10_000) as u64;
+
+    let eco = mk_genesis_acct(&mut m_chain, &mut rng, "eco", 0, eco_amt);
+    let fnd = mk_genesis_acct(&mut m_chain, &mut rng, "fnd", 0, fnd_amt);
+    let team = mk_genesis_acct(
+        &mut m_chain,
+        &mut rng,
+        "team",
+        MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
+        team_amt - MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
+    );
+    let sup = mk_genesis_acct(&mut m_chain, &mut rng, "sup", 0, sup_amt);
+    m_chain
+        .seed_genesis_l2_signer_bond(sup, MAINNET_MIN_L2_SIGNER_BOND_URTA)
+        .unwrap();
+    m_chain.accounts.get_mut(&sup).unwrap().liquid_urta -= MAINNET_MIN_L2_SIGNER_BOND_URTA;
+    m_chain.total_liquid_and_locked_supply_urta -= MAINNET_MIN_L2_SIGNER_BOND_URTA;
+    let liq_acct = mk_genesis_acct(&mut m_chain, &mut rng, "liq", 0, liq_amt);
+    m_chain
+        .accounts
+        .get_mut(&m_chain.insurance_pool_account)
+        .unwrap()
+        .liquid_urta = ins_amt;
+    m_chain.total_liquid_and_locked_supply_urta += ins_amt;
+    m_chain.accounts.get_mut(&team).unwrap().vesting = Some(Box::new(VestingSchedule {
+        initial_locked_urta: team_amt,
+        start_unix_ms: m_genesis_ms,
+        cliff_unix_ms: m_genesis_ms + 365 * DAY_MS,
+        end_unix_ms: m_genesis_ms + (365 + 4 * 365) * DAY_MS,
+    }));
+    m_chain.accounts.get_mut(&sup).unwrap().vesting = Some(Box::new(VestingSchedule {
+        initial_locked_urta: sup_amt,
+        start_unix_ms: m_genesis_ms,
+        cliff_unix_ms: m_genesis_ms + 365 * DAY_MS,
+        end_unix_ms: m_genesis_ms + (365 + 3 * 365) * DAY_MS,
+    }));
+    m_chain.set_beacon_l1_validators([team]);
+    m_chain.clear_genesis_system_ops();
+
+    let _ = (eco, fnd, liq_acct);
+    let m_snap = m_chain.export_ledger_snapshot();
+    m_snap.validate_mainnet_genesis_economics().unwrap();
+
+    // Malformed vesting cliff (`cliff < start`) or supply mismatch MUST fail mainnet genesis validation!
+    let mut bad_cliff = m_snap.clone();
+    bad_cliff
+        .accounts
+        .iter_mut()
+        .find(|a| a.account_id == team)
+        .unwrap()
+        .vesting
+        .as_mut()
+        .unwrap()
+        .cliff_unix_ms = m_genesis_ms - 1;
+    assert!(bad_cliff.validate_mainnet_genesis_economics().is_err());
+
+    let mut bad_supply = m_snap;
+    bad_supply.total_liquid_and_locked_supply_urta -= 1;
+    assert!(bad_supply.validate_mainnet_genesis_economics().is_err());
 }

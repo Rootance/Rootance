@@ -566,6 +566,7 @@ fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_tkd() {
         SystemPrimitivePayload::DelegateStake {
             validator_account: AccountId::SIGNER_POOL,
             amount_urta: MICRO_RTA,
+            max_commission_bps: 2_000,
         },
         Some(&a_sk),
         None,

@@ -488,6 +488,7 @@ impl Chain {
                 subject_pk,
                 shortlived,
                 dacme_attestations,
+                ..
             } => {
                 let validity_days = crate::records::certificate_days(
                     shortlived,

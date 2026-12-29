@@ -100,12 +100,9 @@ fn check_restart(wave: u8) {
                     owner: d,
                     validator: v,
                     stake: DelegatedStake {
-                        lots: vec![StakeLot {
-                            amount_urta: 100,
-                            warmup: Default::default(),
-                            previous: None,
-                            commission_bps: 0,
-                        }],
+                        amount_urta: 100,
+                        warmup: Default::default(),
+                        locked_commission_urta: 0,
                     },
                 }
                 .encode()
@@ -265,6 +262,7 @@ fn check_restart(wave: u8) {
                             beacon_window_slots: None,
                             treasury_pool_bps: None,
                             min_l2_signer_bond_urta: None,
+                            max_l2_unit_reward_per_slot_urta: None,
                         }),
                     }),
                 }

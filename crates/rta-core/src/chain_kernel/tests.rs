@@ -31,7 +31,6 @@ fn handover_reserve_expires_and_never_holds_surplus() {
         amount_urta: MIN_L2_SIGNER_BOND_URTA + 1,
         unlock_height: 17,
         unlock_unix_ms: 50,
-        previous: None,
     });
     acct.stake = Some(Box::new(stake));
     let reserve = Chain::handover_reserve;
@@ -59,7 +58,7 @@ fn handover_reserve_expires_per_l2_tranche() {
             clocked: true,
         };
         stake
-            .queue(UnbondSource::L2SignerSelf, amount, now, None)
+            .queue(UnbondSource::L2SignerSelf, amount, now)
             .unwrap();
     }
     acct.stake = Some(Box::new(stake));
@@ -106,15 +105,10 @@ fn handover_reserve_locks_latest_grace_tranche_first_when_overlapping() {
         clocked: true,
     };
     stake
-        .queue(UnbondSource::L2SignerSelf, 7_000_000, t1, None)
+        .queue(UnbondSource::L2SignerSelf, 7_000_000, t1)
         .unwrap();
     stake
-        .queue(
-            UnbondSource::L2SignerSelf,
-            MIN_L2_SIGNER_BOND_URTA,
-            t2,
-            None,
-        )
+        .queue(UnbondSource::L2SignerSelf, MIN_L2_SIGNER_BOND_URTA, t2)
         .unwrap();
     assert_eq!(stake.unbonding.len(), 2);
     let newer_unlock_ms = stake.unbonding[1].unlock_unix_ms;
@@ -201,7 +195,6 @@ fn handover_reserve_locks_latest_grace_tranche_first_when_overlapping() {
                 timestamp_ms: 0,
                 clocked: false,
             },
-            None,
         )
         .unwrap();
     clockless_stake
@@ -213,7 +206,6 @@ fn handover_reserve_locks_latest_grace_tranche_first_when_overlapping() {
                 timestamp_ms: 0,
                 clocked: false,
             },
-            None,
         )
         .unwrap();
     assert_eq!(clockless_stake.unbonding.len(), 2);
@@ -302,6 +294,7 @@ fn l2_slash_with_zero_slashed_amount_still_disables_l2_reward_active() {
         SLASH_BPS_COMPLAINT_FAULT,
         &mut slashed,
         &mut burned,
+        &BTreeSet::new(),
     )
     .unwrap();
     assert_eq!(amt, 0);
@@ -408,6 +401,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             validator_account: id,
             new_validator_account: AccountId::from_u128(2 << 40),
             amount_urta: 42,
+            max_commission_bps: 1_000,
         },
         P::BurnRtaForGas {
             recipient: id,
@@ -426,6 +420,7 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
         P::DelegateStake {
             validator_account: id,
             amount_urta: 42,
+            max_commission_bps: 1_000,
         },
         P::UndelegateStake {
             validator_account: id,
@@ -478,11 +473,13 @@ fn block_canonical_transaction_ids_cover_all_payloads() {
             subject_pk: ByteArray::new([2; PK_BYTES]),
             dacme_attestations: vec![att.clone()],
             shortlived: true,
+            max_gas: 640,
         },
         P::RegisterL2Signer {
             auth_pk: ByteArray::new([2; PK_BYTES]),
             kem_ek: vec![1, 2, 3].into(),
             endpoint_hint: "example.test".into(),
+            liveness_sig: Some(vec![7, 8, 9].into()),
         },
         P::ProposeCommitteeRotation {
             consent: Default::default(),

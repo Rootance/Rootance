@@ -21,8 +21,8 @@ use crate::acme_server::{
     GatewayPersistentSnapshot, IssuedMtcCertMeta, SettledMtcOrderProgress,
 };
 use crate::chain_kernel::{
-    AccountState, ChainLedgerSnapshot, CosePasskeyAlg, EmissionEmaState, FinalizedBlockSummary,
-    GasRateState, PasskeyCredential, QueuedThresholdSyscall, ThresholdSyscallReceipt,
+    AccountState, ChainLedgerSnapshot, CosePasskeyAlg, FinalizedBlockSummary, GasRateState,
+    PasskeyCredential, QueuedThresholdSyscall, ThresholdSyscallReceipt,
 };
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
@@ -573,24 +573,16 @@ pub struct FinalizedBlockSummaryRepr {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub gas_consumed: u64,
     #[cbor(key = 11)]
-    pub gas_mint_rate_urta: u64,
+    pub gas_price_urta: u64,
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub total_gas_supply: u64,
-    #[cbor(key = 13)]
-    pub reserve_rate_urta: u64,
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub gas_mint_burned_urta: u64,
-    #[cbor(key = 15)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub insurance_overflow_burned_urta: u64,
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub burned_urta: u64,
-    #[cbor(key = 17)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub burn_recycled_urta: u64,
     #[cbor(key = 18)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub validator_pool_urta: u64,
@@ -637,9 +629,6 @@ pub struct FinalizedBlockSummaryRepr {
     #[cbor(key = 33)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub system_op_kinds: Vec<String>,
-    #[cbor(key = 34)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub archive_overflow_burned_urta: u64,
 }
 
 impl StableCodec for FinalizedBlockSummary {
@@ -666,14 +655,10 @@ impl StableCodec for FinalizedBlockSummary {
             tx_count: self.tx_count as u64,
             gas_minted: self.gas_minted,
             gas_consumed: self.gas_consumed,
-            gas_mint_rate_urta: self.gas_mint_rate_urta,
+            gas_price_urta: self.gas_price_urta,
             total_gas_supply: self.total_gas_supply,
-            reserve_rate_urta: self.reserve_rate_urta,
             gas_mint_burned_urta: self.gas_mint_burned_urta,
-            archive_overflow_burned_urta: self.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: self.insurance_overflow_burned_urta,
             burned_urta: self.burned_urta,
-            burn_recycled_urta: self.burn_recycled_urta,
             validator_pool_urta: self.validator_pool_urta,
             signer_pool_urta: self.signer_pool_urta,
             archive_pool_urta: self.archive_pool_urta,
@@ -714,14 +699,10 @@ impl StableCodec for FinalizedBlockSummary {
             tx_count: u64_to_usize(repr.tx_count, "tx_count")?,
             gas_minted: repr.gas_minted,
             gas_consumed: repr.gas_consumed,
-            gas_mint_rate_urta: repr.gas_mint_rate_urta,
+            gas_price_urta: repr.gas_price_urta,
             total_gas_supply: repr.total_gas_supply,
-            reserve_rate_urta: repr.reserve_rate_urta,
             gas_mint_burned_urta: repr.gas_mint_burned_urta,
-            archive_overflow_burned_urta: repr.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: repr.insurance_overflow_burned_urta,
             burned_urta: repr.burned_urta,
-            burn_recycled_urta: repr.burn_recycled_urta,
             validator_pool_urta: repr.validator_pool_urta,
             signer_pool_urta: repr.signer_pool_urta,
             archive_pool_urta: repr.archive_pool_urta,
@@ -1187,20 +1168,15 @@ pub struct GasRateStateRepr {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub window_index: u64,
     #[cbor(key = 2)]
-    pub mint_rate_urta: u64,
+    pub gas_price_urta: u64,
     #[cbor(key = 3)]
-    pub target_gas_per_window: u64,
+    pub x509_target_gas_per_window: u64,
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub window_gas_minted: u64,
-    #[cbor(key = 5)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub window_gas_consumed: u64,
     #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub reserve_epoch: u64,
-    #[cbor(key = 7)]
-    pub reserve_rate_urta: u64,
+    pub price_epoch: u64,
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub window_open_height: u64,
@@ -1215,12 +1191,10 @@ impl StableCodec for GasRateState {
     fn to_repr(&self) -> Result<Self::Repr, String> {
         Ok(GasRateStateRepr {
             window_index: self.window_index,
-            mint_rate_urta: self.mint_rate_urta,
-            target_gas_per_window: self.target_gas_per_window,
+            gas_price_urta: self.gas_price_urta,
+            x509_target_gas_per_window: self.x509_target_gas_per_window,
             window_gas_minted: self.window_gas_minted,
-            window_gas_consumed: self.window_gas_consumed,
-            reserve_epoch: self.reserve_epoch,
-            reserve_rate_urta: self.reserve_rate_urta,
+            price_epoch: self.price_epoch,
             window_open_height: self.window_open_height,
             window_x509_gas_consumed: self.window_x509_gas_consumed,
         })
@@ -1229,47 +1203,12 @@ impl StableCodec for GasRateState {
     fn from_repr(repr: Self::Repr) -> Result<Self, String> {
         Ok(Self {
             window_index: repr.window_index,
-            mint_rate_urta: repr.mint_rate_urta,
-            target_gas_per_window: repr.target_gas_per_window,
+            gas_price_urta: repr.gas_price_urta,
+            x509_target_gas_per_window: repr.x509_target_gas_per_window,
             window_gas_minted: repr.window_gas_minted,
-            window_gas_consumed: repr.window_gas_consumed,
-            reserve_epoch: repr.reserve_epoch,
-            reserve_rate_urta: repr.reserve_rate_urta,
+            price_epoch: repr.price_epoch,
             window_open_height: repr.window_open_height,
             window_x509_gas_consumed: repr.window_x509_gas_consumed,
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct EmissionEmaStateRepr {
-    #[cbor(key = 1)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub ema_epoch: u64,
-    #[cbor(key = 2)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub epoch_burned_urta: u64,
-    #[cbor(key = 3)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub ema_daily_burned_urta: u64,
-}
-
-impl StableCodec for EmissionEmaState {
-    type Repr = EmissionEmaStateRepr;
-
-    fn to_repr(&self) -> Result<Self::Repr, String> {
-        Ok(EmissionEmaStateRepr {
-            ema_epoch: self.ema_epoch,
-            epoch_burned_urta: self.epoch_burned_urta,
-            ema_daily_burned_urta: self.ema_daily_burned_urta,
-        })
-    }
-
-    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
-        Ok(Self {
-            ema_epoch: repr.ema_epoch,
-            epoch_burned_urta: repr.epoch_burned_urta,
-            ema_daily_burned_urta: repr.ema_daily_burned_urta,
         })
     }
 }
@@ -1326,8 +1265,6 @@ pub struct ChainLedgerSnapshotRepr {
     pub cumulative_gas_consumed: u64,
     #[cbor(key = 19)]
     pub gas_rate: GasRateStateRepr,
-    #[cbor(key = 20)]
-    pub emission_ema: EmissionEmaStateRepr,
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reserve_rate_votes: BTreeMap<AccountId, u64>,
@@ -1473,7 +1410,6 @@ impl StableCodec for ChainLedgerSnapshot {
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             gas_rate: self.gas_rate.to_repr()?,
-            emission_ema: self.emission_ema.to_repr()?,
             reserve_rate_votes: self.reserve_rate_votes.iter().cloned().collect(),
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             identity_registry: self.identity_registry.iter().cloned().collect(),
@@ -1546,7 +1482,6 @@ impl StableCodec for ChainLedgerSnapshot {
             cumulative_gas_minted: repr.cumulative_gas_minted,
             cumulative_gas_consumed: repr.cumulative_gas_consumed,
             gas_rate: GasRateState::from_repr(repr.gas_rate)?,
-            emission_ema: EmissionEmaState::from_repr(repr.emission_ema)?,
             reserve_rate_votes: repr.reserve_rate_votes.into_iter().collect(),
             cumulative_gas_refunded: repr.cumulative_gas_refunded,
             identity_registry: repr.identity_registry.into_iter().collect(),

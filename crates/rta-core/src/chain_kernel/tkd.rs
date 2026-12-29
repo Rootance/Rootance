@@ -1273,13 +1273,20 @@ impl Chain {
                     .is_none_or(|r| match &r.body {
                         crate::threshold_history::EvidenceRecord::TkdDelivery {
                             response_deadline_height,
+                            response_deadline_unix_ms,
                             proven_signers,
                             resolved,
                             ..
                         } => {
+                            let expired =
+                                if self.genesis_unix_ms > 0 && *response_deadline_unix_ms > 0 {
+                                    self.last_block_timestamp_ms >= *response_deadline_unix_ms
+                                } else {
+                                    next_h > *response_deadline_height
+                                };
                             *resolved
                                 || *response_deadline_height == 0
-                                || next_h > *response_deadline_height
+                                || expired
                                 || proven_signers.contains(&contribution.node)
                         }
                         _ => true,
@@ -1532,6 +1539,7 @@ impl Chain {
                     derivation_anchor,
                     output_digests,
                     response_deadline_height,
+                    response_deadline_unix_ms,
                     proven_signers,
                     resolved,
                     ..
@@ -1542,7 +1550,12 @@ impl Chain {
                 if *resolved || *response_deadline_height == 0 {
                     return Err("TKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
                 }
-                if next_height > *response_deadline_height {
+                let expired = if self.genesis_unix_ms > 0 && *response_deadline_unix_ms > 0 {
+                    self.last_block_timestamp_ms >= *response_deadline_unix_ms
+                } else {
+                    next_height > *response_deadline_height
+                };
+                if expired {
                     return Err("TKD_DELIVERY_RESPONSE_WINDOW_EXPIRED".into());
                 }
                 if proven_signers.contains(&contribution.node) {
@@ -2398,6 +2411,7 @@ impl Chain {
             derivation_anchor,
             output_digests,
             response_deadline_height,
+            response_deadline_unix_ms,
             proven_signers,
             resolved,
             ..
@@ -2408,7 +2422,12 @@ impl Chain {
         if *resolved || *response_deadline_height == 0 {
             return Err("TKD_DELIVERY_CHALLENGE_NOT_OPEN".into());
         }
-        if next_height > *response_deadline_height {
+        let expired = if self.genesis_unix_ms > 0 && *response_deadline_unix_ms > 0 {
+            self.last_block_timestamp_ms >= *response_deadline_unix_ms
+        } else {
+            next_height > *response_deadline_height
+        };
+        if expired {
             return Err("TKD_DELIVERY_RESPONSE_WINDOW_EXPIRED".into());
         }
         if proven_signers.contains(&contribution.node) {

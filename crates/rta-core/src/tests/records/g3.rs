@@ -560,6 +560,7 @@ fn records_g3_system_upgrade_freezes_both_chambers_and_rejects_class_one() {
             beacon_window_slots: None,
             treasury_pool_bps: None,
             min_l2_signer_bond_urta: None,
+            max_l2_unit_reward_per_slot_urta: None,
         },
         200,
     );
@@ -744,10 +745,10 @@ fn records_phase1_security_and_governance_invariants() {
         assert!(snap.set_target_gas_per_window(u64::MAX / 10).is_err());
         snap.set_target_gas_per_window(250_000).unwrap();
         fresh.restore_ledger_snapshot(snap).unwrap();
-        assert_eq!(fresh.gas_rate.target_gas_per_window, 250_000);
+        assert_eq!(fresh.gas_rate.x509_target_gas_per_window, 250_000);
     }
     let sys_target = c.records_economics().unwrap().g2.unwrap().config();
-    let base_target = c.gas_rate.target_gas_per_window;
+    let base_target = c.gas_rate.x509_target_gas_per_window;
     // > 200% rejected, == 200% accepted!
     let too_high = g2::tx(
         &c,
@@ -761,6 +762,7 @@ fn records_phase1_security_and_governance_invariants() {
                     beacon_window_slots: None,
                     treasury_pool_bps: None,
                     min_l2_signer_bond_urta: None,
+                    max_l2_unit_reward_per_slot_urta: None,
                 }),
             }),
             deposit_gas: 200,
@@ -779,6 +781,7 @@ fn records_phase1_security_and_governance_invariants() {
                     beacon_window_slots: None,
                     treasury_pool_bps: None,
                     min_l2_signer_bond_urta: None,
+                    max_l2_unit_reward_per_slot_urta: None,
                 }),
             }),
             deposit_gas: 200,
@@ -804,7 +807,7 @@ fn records_phase1_security_and_governance_invariants() {
     let unlock = g2::proposal(&c, 1).executable_after_unix_ms;
     let exec_double = g2::tx(&c, &u[6], Cmd::ExecuteGovernanceProposal { proposal: p1 });
     at(&mut c, unlock, vec![exec_double]).unwrap();
-    assert_eq!(c.gas_rate.target_gas_per_window, base_target * 2);
+    assert_eq!(c.gas_rate.x509_target_gas_per_window, base_target * 2);
 
     // 2. C-03: Permissionless third-party (`u[6] != g.sponsor u[0]`) executes `ManageSystemCollection`
     //    to create and later delete `sys:gov/bulletins` via `sys:gov/config` vault transfer.
@@ -1498,6 +1501,7 @@ fn records_phase5_strict_prefetch_covers_all_tx_families_with_zero_misses() {
         SystemPrimitivePayload::DelegateStake {
             validator_account: u[0].0,
             amount_urta: 5_000_000,
+            max_commission_bps: 2_000,
         },
     );
     step_strict_prefetch(&mut c, t2 + 2_000, vec![set_m1, submit_prop, deleg]);

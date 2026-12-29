@@ -242,7 +242,11 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
         alice,
         "a1",
         99,
-        SystemPrimitivePayload::DelegateStake { validator_account: alice, amount_urta: 0 },
+        SystemPrimitivePayload::DelegateStake {
+            validator_account: alice,
+            amount_urta: 0,
+            max_commission_bps: 0,
+        },
         Some(&alice_sk),
         None,
     ).signing_digest();
@@ -454,7 +458,7 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
             )
         })
         .collect();
-    let win_before = chain.gas_rate.window_gas_consumed;
+    let win_before = chain.gas_rate.window_x509_gas_consumed;
     let req_tx = sign_passkey_tx(
         alice,
         "a1",
@@ -470,12 +474,13 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
             subject_pk: sub_pk_b.into(),
             dacme_attestations: atts,
             shortlived: false,
+            max_gas: 960,
         },
         Some(&alice_sk),
         None,
     );
     let _ = chain.produce_and_finalize_block(proposer, vec![req_tx]).unwrap();
-    assert_eq!(chain.gas_rate.window_gas_consumed, win_before + GAS_COST_THRESHOLD_X509);
+    assert_eq!(chain.gas_rate.window_x509_gas_consumed, win_before + GAS_COST_THRESHOLD_X509);
     let serial_be = match &chain.pending_syscalls[0] {
         crate::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign {
             serial_be, ..
@@ -509,8 +514,8 @@ fn test_audit_fixes_snapshot_pools_rewards_slash_replay_and_syscall_cleanup() {
         "failed ThresholdX509Sign must not leave a ghost Active record"
     );
     assert_eq!(
-        chain.gas_rate.window_gas_consumed, win_before,
-        "same-window SyscallFailed refund must revert window_gas_consumed"
+        chain.gas_rate.window_x509_gas_consumed, win_before,
+        "same-window SyscallFailed refund must revert window_x509_gas_consumed"
     );
 
     // 10. RevokeCertRecord is exempt from MAX_PENDING_SYSTEM_OPS backlog cap.
@@ -579,7 +584,7 @@ fn test_audit_fixes_gateway_genesis_tamper_and_crl_persistence() {
     // 1. Simulate a clock rollback. Check each refresh against the prior
     // persisted counter, independent of elapsed time during signing.
     let bumped_crl_num = {
-        let (_addr, shared, handle) = start_gateway_with_config(make_cfg(1)).unwrap();
+        let (_addr, shared, handle) = start_gateway_with_config(make_cfg(2)).unwrap();
         let n = {
             let mut st = shared.lock().unwrap();
             st.last_crl_number = crate::time_util::unix_now_secs() + 3_600;

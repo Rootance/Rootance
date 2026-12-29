@@ -41,21 +41,15 @@ pub(in crate::acme_server) fn render(
          # HELP rta_cumulative_burned_urta Total permanently burned micro-RTA\n\
          # TYPE rta_cumulative_burned_urta counter\n\
          rta_cumulative_burned_urta {}\n\
-         # HELP rta_gas_mint_rate_urta Active pure-BME RTA-to-Gas burn rate (uRTA per 1 Gas)\n\
+         # HELP rta_gas_price_urta Active quorum-gated pure-BME RTA-to-Gas burn price (uRTA per 1 Gas)\n\
+         # TYPE rta_gas_price_urta gauge\n\
+         rta_gas_price_urta {}\n\
+         # HELP rta_gas_mint_rate_urta Active pure-BME RTA-to-Gas burn rate alias (uRTA per 1 Gas)\n\
          # TYPE rta_gas_mint_rate_urta gauge\n\
          rta_gas_mint_rate_urta {}\n\
-         # HELP rta_gas_reserve_rate_urta Active BFT validator-median reserve floor rate (uRTA per 1 Gas)\n\
-         # TYPE rta_gas_reserve_rate_urta gauge\n\
-         rta_gas_reserve_rate_urta {}\n\
          # HELP rta_base_block_reward_urta Current smooth exponential base block reward (uRTA)\n\
          # TYPE rta_base_block_reward_urta gauge\n\
          rta_base_block_reward_urta {}\n\
-         # HELP rta_burn_recycled_per_block_urta Additional per-block reward from 30d EMA burn recycling (uRTA)\n\
-         # TYPE rta_burn_recycled_per_block_urta gauge\n\
-         rta_burn_recycled_per_block_urta {}\n\
-         # HELP rta_ema_daily_burned_urta Smoothed 30-day EMA daily Gas-mint burned uRTA\n\
-         # TYPE rta_ema_daily_burned_urta gauge\n\
-         rta_ema_daily_burned_urta {}\n\
          # HELP rta_gas_supply_total Total unspent Gas supply (minted_gas + received_gas)\n\
          # TYPE rta_gas_supply_total gauge\n\
          rta_gas_supply_total {}\n\
@@ -94,11 +88,9 @@ pub(in crate::acme_server) fn render(
         st.chain.presig_bundles_generated,
         st.chain.total_liquid_and_locked_supply_urta,
         st.chain.cumulative_burned_urta,
-        st.chain.gas_rate.mint_rate_urta,
-        st.chain.gas_rate.reserve_rate_urta,
+        st.chain.gas_rate.gas_price_urta,
+        st.chain.gas_rate.gas_price_urta,
         block_base_emission_urta(st.chain.height.saturating_add(1)),
-        st.chain.emission_ema.per_block_recycle_urta(),
-        st.chain.emission_ema.ema_daily_burned_urta,
         st.chain.total_gas_supply,
         st.chain.cumulative_gas_minted,
         st.chain.cumulative_gas_consumed,

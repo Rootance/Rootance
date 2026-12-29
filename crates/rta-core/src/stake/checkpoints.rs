@@ -169,12 +169,10 @@ impl StakeRow {
             } => {
                 if owner.is_system_reserved()
                     || validator.is_system_reserved()
-                    || !(1..=MAX_UNBOND_TRANCHES).contains(&stake.lots.len())
-                    || stake.lots.iter().any(|l| {
-                        l.amount_urta == 0
-                            || l.commission_bps > MAX_VALIDATOR_COMMISSION_BPS
-                            || l.warmup.validate(l.amount_urta, u32::MAX).is_err()
-                    })
+                    || stake.amount_urta == 0
+                    || stake.locked_commission_urta
+                        > DelegatedStake::max_allowed_commission(stake.amount_urta)
+                    || stake.warmup.validate(stake.amount_urta, u32::MAX).is_err()
                 {
                     return Err("invalid stake delegation".into());
                 }
@@ -235,6 +233,11 @@ pub struct StakeHeader {
     #[cbor(key = 4)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<StakeWindow>,
+    /// Exact `O(1)` sum of `AccountState::l2_workload_units()` across all active, unjailed,
+    /// non-suspended L2 committee seats (caps per-slot `SIGNER_POOL` inflow at `units * U`).
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub active_l2_workload_units: u64,
 }
 
 impl StakeHeader {
@@ -421,7 +424,7 @@ impl StakeHeader {
     }
 
     pub(crate) fn validate(&self, height: u64, now: u64) -> Result<(), String> {
-        if self.global.principal != self.validator.weight
+        if self.validator.weight > self.global.principal
             || self.windows.len() > MAX_STAKE_WINDOWS
             || encode(self)?.len() > MAX_STAKE_ROW
         {
@@ -520,7 +523,7 @@ fn validate_tranches(
         if t.amount_urta == 0
             || t.unlock_height == 0
             || (clocked && t.unlock_unix_ms == 0)
-            || !seen_buckets.insert((t.source, t.previous, bucket))
+            || !seen_buckets.insert((t.source, bucket))
         {
             return Err("invalid or duplicate-day unbond tranche".into());
         }
@@ -530,19 +533,6 @@ fn validate_tranches(
             {
                 return Err("invalid unbond validator".into());
             }
-            if let Some(p) = t.previous {
-                if p.validator == validator
-                    || p.validator.is_system_reserved()
-                    || (!skip_paged_accounts && !accounts.contains_key(&p.validator))
-                    || p.until_height != add(p.moved_height, UNBOND_COOLDOWN_BLOCKS)?
-                    || p.until_height > t.unlock_height
-                    || (clocked && (p.until_unix_ms == 0 || p.until_unix_ms > t.unlock_unix_ms))
-                {
-                    return Err("invalid former validator".into());
-                }
-            }
-        } else if t.previous.is_some() {
-            return Err("invalid self liability".into());
         }
     }
     Ok(())
@@ -571,6 +561,7 @@ impl ChainLedgerSnapshot {
             self.committee_epochs.iter().cloned().collect();
         let l2_regs: BTreeMap<AccountId, L2SignerRegistration> =
             self.l2_signers.iter().cloned().collect();
+        let l1_roster: BTreeSet<AccountId> = self.beacon_l1_validators.iter().copied().collect();
 
         let mut totals = StakeHeader::default();
         let mut debts = [
@@ -602,22 +593,11 @@ impl ChainLedgerSnapshot {
                         if !accounts.contains_key(owner) || !accounts.contains_key(validator) {
                             return Err("orphan stake edge".into());
                         }
-                        for lot in &stake.lots {
-                            if let Some(p) = lot.previous {
-                                if p.validator == *validator
-                                    || p.validator.is_system_reserved()
-                                    || !accounts.contains_key(&p.validator)
-                                    || p.moved_height > self.height
-                                    || p.until_height
-                                        != add(p.moved_height, UNBOND_COOLDOWN_BLOCKS)?
-                                    || (self.genesis_unix_ms != 0
-                                        && (p.until_unix_ms < UNBOND_COOLDOWN_MS
-                                            || p.until_unix_ms - UNBOND_COOLDOWN_MS
-                                                > self.last_block_timestamp_ms))
-                                {
-                                    return Err("bad redelegation liability".into());
-                                }
-                            }
+                        if stake.amount_urta == 0
+                            || stake.locked_commission_urta
+                                > DelegatedStake::max_allowed_commission(stake.amount_urta)
+                        {
+                            return Err("invalid stake edge commission bound".into());
                         }
                         let w = stake.weight(day)?;
                         let comm = stake.total_commission_weight()?;
@@ -685,8 +665,15 @@ impl ChainLedgerSnapshot {
             if s.commission_bps > MAX_VALIDATOR_COMMISSION_BPS
                 || s.outbound_commission_deduction_urta > s.outbound_delegated_urta
                 || s.inbound_commission_weight_urta > s.inbound_delegated_urta
+                || s.l1_roster_inactive
+                    != expected_l1_roster_inactive(
+                        id,
+                        &l1_roster,
+                        s.l1_self_bond_urta,
+                        s.inbound_delegated_urta,
+                    )
             {
-                return Err("invalid validator commission accounting".into());
+                return Err("invalid validator commission or L1 roster accounting".into());
             }
             if s.is_collapsible() {
                 return Err("non-canonical collapsible AccountStakeState".into());
@@ -724,8 +711,13 @@ impl ChainLedgerSnapshot {
                     .filter(|(d, _)| *d == day)
                     .map_or(0, |(_, n)| *n);
                 // `parent_l1` is the commission-adjusted weight; only the self bond can have moved.
+                let active_self_l1 = if s.l1_roster_inactive {
+                    0
+                } else {
+                    s.l1_self_bond_urta
+                };
                 if pending.new_bond > today
-                    || pending.parent_l1 < sub(s.weights()?[0], s.l1_self_bond_urta)?
+                    || pending.parent_l1 < sub(s.weights()?[0], active_self_l1)?
                     || self.pending_system_ops.is_empty()
                 {
                     return Err("invalid pending system stake weight change".into());
@@ -736,6 +728,8 @@ impl ChainLedgerSnapshot {
                 .adjust(s.l1_self_bond_urta, &s.l1_self_warmup, day, true)?;
             let weights = s.weights()?;
             totals.reweight([0, 0], weights)?;
+            totals.active_l2_workload_units =
+                add(totals.active_l2_workload_units, u64::from(a.l2_workload_units()))?;
             for (j, (mut cursor, pool)) in [(s.validator, &h.validator), (s.signer, &h.signer)]
                 .into_iter()
                 .enumerate()
@@ -760,6 +754,12 @@ impl ChainLedgerSnapshot {
             }
         } else if supply != self.total_liquid_and_locked_supply_urta {
             return Err("native token supply conservation failed".into());
+        }
+        if totals.active_l2_workload_units != h.active_l2_workload_units {
+            return Err(format!(
+                "active_l2_workload_units mismatch: summed {} != header {}",
+                totals.active_l2_workload_units, h.active_l2_workload_units
+            ));
         }
         for (j, (expected, pool)) in [(totals.validator, h.validator), (totals.signer, h.signer)]
             .into_iter()

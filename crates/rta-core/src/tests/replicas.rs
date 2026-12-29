@@ -74,6 +74,7 @@ fn test_ica_threshold_signing_routes_around_unreachable_replicas() {
             subject_pk: sub_pk_b.into(),
             dacme_attestations: atts,
             shortlived: false,
+            max_gas: 960,
         },
         Some(&alice_sk),
         None,

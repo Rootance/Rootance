@@ -174,12 +174,14 @@ impl Execution<'_, '_> {
                 beacon_window_slots,
                 treasury_pool_bps,
                 min_l2_signer_bond_urta,
+                max_l2_unit_reward_per_slot_urta,
             } => {
                 if target_gas_per_window.is_none()
                     && storage_bond_bytes_per_gas.is_none()
                     && beacon_window_slots.is_none()
                     && treasury_pool_bps.is_none()
                     && min_l2_signer_bond_urta.is_none()
+                    && max_l2_unit_reward_per_slot_urta.is_none()
                 {
                     return Err("empty parameter change".into());
                 }
@@ -187,7 +189,6 @@ impl Execution<'_, '_> {
                     if n == 0
                         || u128::from(n) * 2 < u128::from(ctx.gas_target)
                         || u128::from(n) > u128::from(ctx.gas_target) * 2
-                        || n.checked_mul(24).is_none()
                     {
                         return Err("Gas target adjustment outside [50%, 200%] envelope".into());
                     }
@@ -219,6 +220,15 @@ impl Execution<'_, '_> {
                         return Err("invalid governed L2 minimum signer bond".into());
                     }
                     rt.min_l2_signer_bond_urta = min_bond;
+                }
+                if let Some(unit_cap) = *max_l2_unit_reward_per_slot_urta {
+                    if !(crate::chain_kernel::MIN_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA
+                        ..=crate::chain_kernel::MAX_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA)
+                        .contains(&unit_cap)
+                    {
+                        return Err("invalid governed L2 unit reward cap".into());
+                    }
+                    rt.max_l2_unit_reward_per_slot_urta = unit_cap;
                 }
             }
             DisburseSystemPool {

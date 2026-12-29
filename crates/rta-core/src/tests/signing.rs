@@ -59,6 +59,7 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
                 auth_pk: ByteArray::new(pk_bytes),
                 kem_ek: ByteBuf::from(ek.to_vec()),
                 endpoint_hint: format!("signer-{idx}.rta.test:1930{idx}"),
+                liveness_sig: None,
             },
             Some(&sk),
             None,

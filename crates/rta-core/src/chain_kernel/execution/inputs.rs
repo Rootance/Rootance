@@ -408,7 +408,7 @@ impl Chain {
                                         db::signer_state_key,
                                         db::signer_wire_len,
                                     ),
-                                    gas_target: staged.gas_rate.target_gas_per_window,
+                                    gas_target: staged.gas_rate.x509_target_gas_per_window,
                                     beacon_busy: staged.maps.beacon_buffer.iter().next().is_some()
                                         || self.frozen_ephemeral_beacon().is_some()
                                         || self.pending_syscalls.iter().any(|x| {
@@ -725,7 +725,6 @@ impl Chain {
                         gas_cost,
                         next_block_gas,
                         active_rate,
-                        active_tkd_shards: block.active_tkd_shards,
                         timestamp_unix_ms,
                     }
                     .settle(staged, &tx, &mut tx_dirty)?;
@@ -1121,12 +1120,49 @@ impl Chain {
             ActionPlan::Records(mut plan) => {
                 let changes = plan.take_protocol();
                 if let Some(target) = changes.target_gas {
-                    staged.gas_rate.target_gas_per_window = target;
+                    staged.gas_rate.x509_target_gas_per_window = target;
                 }
                 if let Some(d) = changes.dacme {
                     staged.next_dacme = Some(Arc::new(d));
                 }
                 if let Some(v) = changes.beacon {
+                    let prev_roster = staged
+                        .next_beacon
+                        .as_deref()
+                        .unwrap_or(&self.beacon_l1_validators);
+                    let affected: Vec<AccountId> = if prev_roster.is_empty() {
+                        staged
+                            .maps
+                            .accounts
+                            .iter()
+                            .filter_map(|(&id, a)| {
+                                (!id.is_system_reserved()
+                                    && (a.validator_bond() > 0 || a.inbound_delegated() > 0)
+                                    && !v.contains(&id))
+                                .then_some(id)
+                            })
+                            .collect()
+                    } else {
+                        prev_roster.symmetric_difference(&v).copied().collect()
+                    };
+                    for id in affected {
+                        if let Some(acct) = staged.maps.accounts.get_mut(&id) {
+                            if let Some(s) = acct.stake.as_mut() {
+                                let expected = crate::stake::expected_l1_roster_inactive(
+                                    id,
+                                    &v,
+                                    s.l1_self_bond_urta,
+                                    s.inbound_delegated_urta,
+                                );
+                                if s.l1_roster_inactive != expected {
+                                    let cur_w = s.weights()?;
+                                    s.settle(&staged.maps.rewards.header, cur_w)?;
+                                    s.l1_roster_inactive = expected;
+                                    tx_dirty.accounts.insert(id);
+                                }
+                            }
+                        }
+                    }
                     staged.next_beacon = Some(Arc::new(v));
                 }
                 if let Some(n) = changes.window {
@@ -1146,11 +1182,6 @@ impl Chain {
                         .total_gas_supply
                         .checked_sub(burned)
                         .ok_or("governance burn underflow")?;
-                    staged.gas_rate.window_gas_consumed = staged
-                        .gas_rate
-                        .window_gas_consumed
-                        .checked_add(burned)
-                        .ok_or("window gas overflow")?;
                 }
                 plan.settle(
                     &mut staged.maps.accounts,
@@ -1161,6 +1192,10 @@ impl Chain {
             }
             ActionPlan::Fraud(v) => {
                 let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;
+                let active_roster = staged
+                    .next_beacon
+                    .as_deref()
+                    .unwrap_or(&self.beacon_l1_validators);
                 Self::slash_account_on_staged(
                     &mut staged.maps.rewards.header,
                     &mut staged.maps.stake,
@@ -1173,6 +1208,7 @@ impl Chain {
                     v.bps,
                     &mut staged.amounts.slashed_urta,
                     &mut staged.amounts.slash_burned_urta,
+                    active_roster,
                 )?;
                 tx_dirty
                     .accounts

@@ -262,6 +262,10 @@ impl Chain {
                                 None => decoded[i].is_none(),
                             };
                             if invalid {
+                                let active_roster = staged
+                                    .next_beacon
+                                    .as_deref()
+                                    .unwrap_or(&self.beacon_l1_validators);
                                 Self::slash_validator_stake_on_staged(
                                     &mut staged.maps.rewards.header,
                                     &mut staged.maps.stake,
@@ -273,6 +277,7 @@ impl Chain {
                                     SLASH_BPS_BEACON_GARBAGE,
                                     &mut staged.amounts.slashed_urta,
                                     &mut staged.amounts.slash_burned_urta,
+                                    active_roster,
                                 )?;
                                 tx_dirty.accounts.insert(rec.contributor);
                                 tx_dirty.accounts.insert(self.insurance_pool_account);
@@ -457,18 +462,13 @@ impl Chain {
                             } else {
                                 0
                             });
-                    if call.enqueued_height() >= open_h {
-                        staged.gas_rate.window_gas_consumed = staged
+                    if call.enqueued_height() >= open_h
+                        && matches!(call, QueuedThresholdSyscall::ThresholdX509Sign { .. })
+                    {
+                        staged.gas_rate.window_x509_gas_consumed = staged
                             .gas_rate
-                            .window_gas_consumed
-                            .checked_sub(refunded)
-                            .ok_or("refund exceeds window consumption")?;
-                        if matches!(call, QueuedThresholdSyscall::ThresholdX509Sign { .. }) {
-                            staged.gas_rate.window_x509_gas_consumed = staged
-                                .gas_rate
-                                .window_x509_gas_consumed
-                                .saturating_sub(refunded);
-                        }
+                            .window_x509_gas_consumed
+                            .saturating_sub(refunded);
                     }
                 }
                 // Keep the serial reserved. Never publish unissued serials

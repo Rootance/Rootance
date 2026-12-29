@@ -1451,7 +1451,7 @@ mod tests {
     #[test]
     fn outgoing_beacon_round_guard_protects_seeded_unfrozen_and_frozen_outgoing_holders() {
         use rta_core::beacon_pke::{BeaconPkBatchManifest, BeaconPkBatchRecord};
-        use rta_core::chain_kernel::{EmissionEmaState, GasRateState};
+        use rta_core::chain_kernel::GasRateState;
         use rta_core::state_delta::GlobalEconomicsState;
         use rta_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
 
@@ -1468,7 +1468,6 @@ mod tests {
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,
             gas_rate: GasRateState::genesis(0),
-            emission_ema: EmissionEmaState::genesis(0),
             validator_reward_carry_urta: 0,
             signer_reward_carry_urta: 0,
             next_call_id: 1,

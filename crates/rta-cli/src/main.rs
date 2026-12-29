@@ -1947,7 +1947,7 @@ fn run_genesis_cli(args: &[String]) -> Result<(), String> {
     let raw = fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
     let mut snap: rta_core::chain_kernel::ChainLedgerSnapshot =
         rta_core::stable_codec::from_compact_slice(&raw)?;
-    let previous = snap.gas_rate.target_gas_per_window;
+    let previous = snap.gas_rate.x509_target_gas_per_window;
     snap.set_target_gas_per_window(target)?;
     let encoded = rta_core::stable_codec::to_canonical_compact_vec(&snap)?;
     if let Some(parent) = Path::new(&output).parent() {
@@ -1963,7 +1963,7 @@ fn run_genesis_cli(args: &[String]) -> Result<(), String> {
         json!({
             "chainId": snap.chain_id,
             "previousTargetGasPerWindow": previous,
-            "targetGasPerWindow": snap.gas_rate.target_gas_per_window,
+            "targetGasPerWindow": snap.gas_rate.x509_target_gas_per_window,
             "out": output,
             "bytes": encoded.len(),
         })
@@ -2096,6 +2096,6 @@ fn genesis_cli_sets_target_gas_and_protects_source_snapshot() {
     assert_eq!(fs::read(&in_path).unwrap(), in_bytes);
     let updated: rta_core::chain_kernel::ChainLedgerSnapshot =
         rta_core::stable_codec::from_compact_slice(&fs::read(&out_path).unwrap()).unwrap();
-    assert_eq!(updated.gas_rate.target_gas_per_window, 250_000);
+    assert_eq!(updated.gas_rate.x509_target_gas_per_window, 250_000);
     let _ = fs::remove_dir_all(&dir);
 }

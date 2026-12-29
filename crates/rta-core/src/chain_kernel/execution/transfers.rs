@@ -69,6 +69,16 @@ impl Chain {
                         reserve_rate_urta, MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA
                     ));
                 }
+                let active_roster = staged
+                    .next_beacon
+                    .as_deref()
+                    .unwrap_or(&self.beacon_l1_validators);
+                if !active_roster.is_empty() && !active_roster.contains(&tx.sender) {
+                    return Err(
+                        "VALIDATOR_NOT_IN_ACTIVE_L1_ROSTER: sender must be in the active certified L1 validator roster to vote on Gas price"
+                            .into(),
+                    );
+                }
                 let eff_stake =
                     Self::effective_validator_stake_on(&staged.maps.accounts, &tx.sender);
                 if eff_stake == 0 {

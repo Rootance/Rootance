@@ -134,7 +134,6 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
                 .faucet_credit_devnet(u_acct, Some(u_open), 40 * MICRO_RTA, 25 * MICRO_RTA, 50)
                 .unwrap();
             st.chain.reserve_rate_votes.insert(u_acct, 12_500);
-            st.chain.emission_ema.epoch_burned_urta = 777_000;
             st.chain
                 .settle_gateway_operation(
                     AccountId::GATEWAY_PROPOSER,
@@ -208,10 +207,8 @@ fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
             assert_eq!(st.chain.total_gas_supply, 45);
             assert_eq!(st.chain.cumulative_gas_minted, 50);
             assert_eq!(st.chain.cumulative_gas_consumed, GAS_COST_MTC_ENTRY);
-            assert_eq!(st.chain.gas_rate.mint_rate_urta, INITIAL_GAS_MINT_RATE_URTA);
-            assert_eq!(st.chain.gas_rate.reserve_rate_urta, INITIAL_GAS_MINT_RATE_URTA);
+            assert_eq!(st.chain.gas_rate.gas_price_urta, INITIAL_GAS_MINT_RATE_URTA);
             assert_eq!(st.chain.reserve_rate_votes.get(&u_acct), Some(&12_500));
-            assert_eq!(st.chain.emission_ema.epoch_burned_urta, 777_000);
             // Check replicas actually loaded WAL mode
             let health = st.chain.p2p_cluster.query_cluster_health();
             assert!(health.iter().all(|h| h.persistent_tombstone_wal));

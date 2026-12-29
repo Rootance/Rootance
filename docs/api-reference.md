@@ -249,7 +249,7 @@ A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator
           "prev_block_hash": "…", "state_root": "…", "block_mmb_root": "…", "ct_mmb_root": "…",
           "tx_merkle_root": "…", "pending_syscalls_root": "…", "receipts_root": "…",
           "total_supply_urta": 0, "cumulative_burned_urta": 0, "total_gas_supply": 0,
-          "gas_mint_rate_urta": 10000, "reserve_rate_urta": 10000, "gas_refunded": 0, "emission_slots": 1,
+          "gas_mint_rate_urta": 10000, "gas_refunded": 0, "emission_slots": 1,
           "system_ops_root": "…", "block_entropy": "…", "accounting_root": "…", "block_state_root": "…"
         },
         "consensus_public_key": { "..." : "..." },
@@ -301,7 +301,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (record-payload), 101..=104 (recovery-action), 105 (RedelegateStake new validator), 147 (app_read_deps), 148 (org_claim_ref), 149 (validity_days_override), 150 (from_recovery) and 151 (periods), plus 152–154 for PQ-Auth anchors and batch registration: BurnRtaForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveTkdIdentityKey uses key 80 = TkdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SystemPrimitivePayload::SubmitBeaconSeed uses keys 83 and 17 (50 Gas), while CanonicalTxPayload::SubmitBeaconSeed uses keys 83 and 84 with ciphertext at detached witness key 5; AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (record-payload), 101..=104 (recovery-action), 105 (RedelegateStake new validator), 147 (app_read_deps), 148 (org_claim_ref), 149 (validity_days_override), 150 (from_recovery), 151 (periods), 152–154 (PQ-Auth anchors & batch registration), 155 (SetValidatorCommission commission_bps), 156 (DelegateStake / RedelegateStake max_commission_bps), and 157 (RegisterL2Signer optional liveness_sig), plus key 66 (max_gas on RequestThresholdX509Cert & AuthorizeThresholdFee): BurnRtaForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveTkdIdentityKey uses key 80 = TkdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SystemPrimitivePayload::SubmitBeaconSeed uses keys 83 and 17 (50 Gas), while CanonicalTxPayload::SubmitBeaconSeed uses keys 83 and 84 with ciphertext at detached witness key 5; AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
   6 => bstr,            ; signature (COSE_Sign1 or Q4 assertion bytes)
   ? 7 => record-witness   ; only for extra signers or device PoPs
 }
@@ -368,8 +368,9 @@ gov-action = { "Signaling": { 1 => bstr .size 32 } }
            / { "System": { 22 => gov-system } }
            / { "SignalingOrDecryptGrant": { 1 => bstr .size 32, 2 => account, 3 => tstr } }
            / { "AccountRotateCredentials": { 18 => bstr .size 32, 19 => bool, 20 => 86400000..604800000 } }
-gov-system = { "UpdateProtocolParams": { 1 => uint / null, 2 => 32..1024 / null, 3 => 1..43200 / null } }
-           / { "DisburseSystemPool": { 4 => 1 / 2, 5 => account, 6 => uint, 7 => bstr .size 32 } }
+gov-system = { "UpdateProtocolParams": { 1 => uint / null, 2 => 32..1024 / null, 3 => 1..43200 / null,
+                 ? 27 => 0..1000 / null, ? 28 => uint / null, ? 29 => 100..50000 / null } }
+           / { "DisburseSystemPool": { 4 => 1..3, 5 => account, 6 => uint, 7 => bstr .size 32 } }
            / { "AuthorizeCommitteeMandate": { 8 => "Root" / "Ica" / "Tkd", 9 => {+ uint => account},
                  10 => uint, 11 => 86400000..1209600000, 26 => uint } }
            / { "UpdateDacmeOrBeaconRoster": { 12 => bstr .size 32 / null, 13 => [1*64 account] / null, 24 => uint } }
@@ -599,7 +600,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; AccountStateRepr keys 1..=15 (1 = account_id, 2 = credentials, 3 = pq_lock, 4 = key_epoch, 5 = tx_nonce,
 ; 6 = inline_pq_auth_anchor, 7 = liquid_urta, 8 = minted_gas, 9 = received_gas, 10 = locked_storage_gas,
 ; 11 = locked_governance_gas, 12 = stake, 13 = vesting, 14 = recovery, 15 = validator_consensus), AcmeAuthzRepr key 12 = caa_checked_unix,
-; GasRateStateRepr keys 1..=8 (reserve_epoch = 6, reserve_rate_urta = 7, window_open_height = 8),
+; GasRateStateRepr keys 1..=9 (window_index = 1, window_gas_minted = 2, window_gas_consumed = 3, gas_price_urta = 4, target_gas_per_window = 5, price_epoch = 6, window_open_height = 8, window_x509_gas_consumed = 9),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
 ; SimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
 ; TkdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon), AppStateGuarded (record-app-scope),
@@ -607,7 +608,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; key 7 = block_state_root, 28 = timestamp_unix_ms, 29 = gas_refunded, 30 = emission_slots,
 ; 31 = ct_mmb_root, 32 = system_ops_root, 33 = system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=54
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
-; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
+; cumulative_gas_consumed = 18, gas_rate = 19, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
 ; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27,
 ; used_dacme_attestations = 28, l2_signers = 29 (L2SignerRegistration keys 1..=7, key_lock_until_height = 7),
@@ -669,44 +670,45 @@ tkd-ibe-ciphertext = {
 
 ### Native per-source stake, F1 rewards & vesting
 
-[Per-source stake accounting and cliff/linear vesting](verifiable-records-reference.md#stake-accounting) are active natively from genesis block 0. Each staking action costs `1 Gas`. Amounts on the wire are positive `uRTA` (`1 RTA = 1_000_000 uRTA`). `BondL2SignerStake`, `InitiateL2Unbond`, and `RedelegateStake` continue the passkey signing prefix with `0x2f || amount_be64`, `0x30 || amount_be64`, and `0x31 || from16 || to16 || amount_be64` respectively.
+[Per-source stake accounting and cliff/linear vesting](verifiable-records-reference.md#stake-accounting) are active natively from genesis block 0. Each staking action costs `1 Gas`. Amounts on the wire are positive `uRTA` (`1 RTA = 1_000_000 uRTA`). `BondL2SignerStake`, `InitiateL2Unbond`, and `RedelegateStake` continue the passkey signing prefix with `0x2f || amount_be64`, `0x30 || amount_be64`, and `0x31 || from16 || to16 || amount_be64 || max_commission_bps_be16` (`DelegateStake` signs `0x05 || validator16 || amount_be64 || max_commission_bps_be16`).
 
 ```cddl
 stake-action = { "BondL2SignerStake": { 13 => uint } }
              / { "InitiateL2Unbond": { 13 => uint } }
-             / { "RedelegateStake": { 13 => uint, 14 => account, 105 => account } }
+             / { "DelegateStake": { 13 => uint, 14 => account, 156 => 0..2000 } }
+             / { "RedelegateStake": { 13 => uint, 14 => account, 105 => account, 156 => 0..2000 } }
 warmup-ring = { ? 1 => [1*16 [uint, uint]] }
 unbond-source = "L1ValidatorSelf" / "L2SignerSelf" / { "Delegated": { 1 => account } }
-liability = { 1 => account, 2 => uint, 3 => uint, 4 => uint }
-unbond-tranche = { 1 => unbond-source, 2 => uint, 3 => uint, 4 => uint, ? 5 => liability }
+unbond-tranche = { 1 => unbond-source, 2 => uint, 3 => uint, 4 => uint }
 reward-cursor = { 1 => [uint, uint], 2 => uint, 3 => uint }
 stake-state = { ? 1 => uint, ? 2 => warmup-ring, ? 3 => uint, ? 4 => uint, ? 5 => uint,
-                ? 6 => warmup-ring, ? 7 => [*8 unbond-tranche], ? 10 => reward-cursor,
-                ? 11 => reward-cursor, ? 12 => { 1 => uint, 2 => uint }, ? 13 => bool }
+                ? 6 => warmup-ring, ? 7 => [*8 unbond-tranche], ? 8 => 0..2000, ? 9 => uint,
+                ? 10 => reward-cursor, ? 11 => reward-cursor, ? 12 => { 1 => uint, 2 => uint },
+                ? 13 => bool, ? 14 => bool, ? 15 => uint, ? 16 => 0..6, ? 17 => uint, ? 18 => uint }
 vesting-schedule = { 1 => uint, 2 => uint, 3 => uint, 4 => uint }
 recovery-state = { ? 1 => account, ? 2 => any, ? 3 => any, ? 4 => uint }
 validator-consensus = { ? 1 => uint, ? 2 => bstr .size 32 }
-stake-lot = { 1 => uint, 2 => warmup-ring, ? 3 => liability }
+delegated-stake = { 1 => uint, 2 => warmup-ring, ? 3 => uint }
 stake-window-id = { 1 => uint, 2 => uint }
 stake-observation = { 1 => stake-window-id, 2 => uint, 3 => uint, 4 => 1..604800000 }
 stake-object = "Global" / { "SelfBond": { 1 => account } } / { "Inbound": { 1 => account } }
              / { "Edge": { 2 => account, 3 => account } }
-stake-row = { "Delegation": { 1 => account, 2 => account, 3 => { 1 => [1*8 stake-lot] } } }
+stake-row = { "Delegation": { 1 => account, 2 => account, 3 => delegated-stake } }
           / { "Checkpoint": { 4 => stake-window-id, 5 => stake-object, 6 => { 1 => uint, 2 => uint } } }
 f1-pool = { 1 => [uint, uint], 2 => uint, 3 => uint, 4 => uint, 5 => uint }
 stake-window = { 1 => stake-observation, 2 => uint, 3 => uint, 4 => uint, 5 => uint, 6 => uint }
 stake-header = { 1 => { 1 => uint, 2 => warmup-ring }, 2 => f1-pool, 3 => f1-pool,
-                 ? 4 => [*16 stake-window] }
+                 ? 4 => [*16 stake-window], ? 5 => uint }
 ```
 
 | Record | Integer keys in order |
 | --- | --- |
-| `ACCT` key `12` (`stake`) | `1` L1 self-bond, `2` L1 daily warmup slots, `3` L2 signer bond, `4` outbound delegated, `5` inbound delegated, `6` inbound warmup slots, `7` cooling tranches (keys `8–9` reserved), `10` validator `Q64.64` reward cursor, `11` signer `Q64.64` reward cursor (each `[high, low]`, `fraction`, `earned_urta`), `12` transient journaled `pending_system`, `13` `l2_reward_active` (`true` only for active, unjailed committee members). Omitted when collapsed to `None`. |
+| `ACCT` key `12` (`stake`) | `1` L1 self-bond, `2` L1 daily warmup slots, `3` L2 signer bond, `4` outbound delegated, `5` inbound delegated, `6` inbound warmup slots, `7` cooling tranches, `8` `commission_bps`, `9` `inbound_commission_weight_urta`, `10` validator `Q64.64` reward cursor, `11` signer `Q64.64` reward cursor (each `[high, low]`, `fraction`, `earned_urta`), `12` transient journaled `pending_system`, `13` `l2_reward_active`, `14` `l1_roster_inactive`, `15` `outbound_commission_deduction_urta`, `16` `l2_workload_units`, `17` `l2_missed_duties`, `18` `l2_key_lock_until_unix_ms`. Omitted when collapsed to `None`. |
 | `ACCT` key `13` (`vesting`) | `1` `initial_locked_urta`, `2` `start_unix_ms`, `3` `cliff_unix_ms`, `4` `end_unix_ms`. Enforces `post_tx_own_total >= unvested_floor(now_ms)` (`VESTING_LOCKED`) on outbound debits and auto-clears at `now >= end_unix_ms`. |
 | `ACCT` keys `14–15` (`recovery`, `validator_consensus`) | `recovery`: `1` `guardian_account`, `2` `guardian_policy_ref`, `3` `pending_recovery`, `4` `recovery_frozen_until_unix_ms`. `validator_consensus`: `1` `randao_nonce`, `2` `randao_commit`. Both omitted when inactive. |
-| Tranche and predecessor | `1` source, `2` amount, `3` unlock milliseconds, `4` unlock height, `5` optional former liability (`validator`, `moved_height`, `until_height`, `until_unix_ms`). Warmup pairs are strictly ascending `(utc_day, amount)`. |
-| `GLOBAL` key `41` (`stake_header`) & reward ledger key `3` | `1` global L1 weight and warmup history, `2` validator `F1Pool`, `3` signer `F1Pool`, `4` active governance checkpoint windows. Each `F1Pool` commits `index` `[high, low]`, `division_remainder`, `outstanding_urta`, `weight`, and `holders`. |
-| `DELEG` (`0x17`) & `STKCP` (`0x18`) | `DELEG` hashes `delegator16 \|\| validator16` and stores `1..=8` dated lots (deleted at zero). `STKCP` hashes canonical `[window-id, object]` and freezes `(principal, mature)`. Tagged rows are bounded to `4,096` bytes. |
+| Tranche | `1` source, `2` amount, `3` unlock milliseconds, `4` unlock height. Warmup pairs are strictly ascending `(utc_day, amount)`. |
+| `GLOBAL` key `41` (`stake_header`) & reward ledger key `3` | `1` global L1 weight and warmup history, `2` validator `F1Pool`, `3` signer `F1Pool`, `4` active governance checkpoint windows, `5` `active_l2_workload_units`. Each `F1Pool` commits `index` `[high, low]`, `division_remainder`, `outstanding_urta`, `weight`, and `holders`. |
+| `DELEG` (`0x17`) & `STKCP` (`0x18`) | `DELEG` hashes `delegator16 \|\| validator16` and stores a single `DelegatedStake` row `{ amount_urta, warmup, locked_commission_urta }` (deleted at zero). `STKCP` hashes canonical `[window-id, object]` and freezes `(principal, mature)`. Tagged rows are bounded to `4,096` bytes. |
 
 `stake-state` field `12` (`pending_system`) exists only while journaled system stake changes await block sealing, recording `(parent_l1, new_bond)` so elapsed rewards settle against opening positions before weights switch. `AccountState::canonical_hash()` (`RTA-ACCT-V6|`) prefixes each extension with a presence byte. Present `stake`, `vesting` and `recovery` values use length-prefixed CBOR. A present `validator_consensus` contributes the big-endian 8-byte `randao_nonce` followed by the 32-byte `randao_commit`. Verify indexed reward entitlement with matching `ACCT` and `GLOBAL` proofs at one finalized height (`UNBOND_SLOTS_FULL` rolls back atomically).
 

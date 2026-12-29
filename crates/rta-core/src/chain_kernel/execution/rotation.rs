@@ -30,6 +30,7 @@ impl Chain {
                 auth_pk,
                 kem_ek,
                 endpoint_hint,
+                liveness_sig,
             } => {
                 let min_l2_bond = Self::min_l2_signer_bond_for_records(staged.records);
                 let acct = &staged.maps.accounts[&tx.sender];
@@ -102,6 +103,19 @@ impl Chain {
                     .map_err(|_| "INVALID_L2_AUTH_PK: malformed ML-DSA-65 public key")?;
                 validate_ml_kem_768_ek(kem_ek)?;
                 validate_endpoint_hint(endpoint_hint)?;
+                if acct.l2_missed_duties() > 0 || liveness_sig.is_some() {
+                    let sig = liveness_sig.as_deref().ok_or(
+                        "L2_LIVENESS_SIG_REQUIRED: clearing L2 missed-duty strikes requires an ML-DSA-65 heartbeat signature under auth_pk over the latest StrongBeacon",
+                    )?;
+                    crate::committee::verify_l2_liveness_signature(
+                        &self.chain_id,
+                        tx.sender,
+                        ctx.beacon.round,
+                        &ctx.beacon.latest,
+                        auth_pk,
+                        sig,
+                    )?;
+                }
             }
             SystemPrimitivePayload::ProposeCommitteeRotation {
                 consent,
@@ -657,6 +671,7 @@ impl Chain {
                 auth_pk,
                 kem_ek,
                 endpoint_hint,
+                ..
             } => {
                 tx_dirty.l2_signers.insert(tx.sender);
                 let (registered_height, key_lock_until_height) = staged
@@ -765,6 +780,7 @@ impl Chain {
                     session.phase = CommitteeEpochPhase::ComplaintWindow { deadline_height };
                     session.phase_deadline_unix_ms = deadline_ms;
                 }
+                Self::record_l2_duty(staged, tx_dirty, tx.sender, true)?;
             }
             SystemPrimitivePayload::FileReshareComplaint {
                 key_slot,
@@ -796,6 +812,10 @@ impl Chain {
                 let answered = verified_complaint_replay.ok_or("missing complaint verdict")?;
                 if !answered {
                     let culprit_acct = tx.sender;
+                    let active_roster = staged
+                        .next_beacon
+                        .as_deref()
+                        .unwrap_or(&self.beacon_l1_validators);
                     Self::slash_account_on_staged(
                         &mut staged.maps.rewards.header,
                         &mut staged.maps.stake,
@@ -808,6 +828,7 @@ impl Chain {
                         SLASH_BPS_COMPLAINT_FAULT,
                         &mut staged.amounts.slashed_urta,
                         &mut staged.amounts.slash_burned_urta,
+                        active_roster,
                     )?;
                     tx_dirty.accounts.insert(culprit_acct);
                     tx_dirty.accounts.insert(self.insurance_pool_account);

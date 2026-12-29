@@ -217,6 +217,7 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
                         subject_pk: users[1].1.into(),
                         dacme_attestations: vec![],
                         shortlived: true,
+                        max_gas: 640,
                     },
                     Some(&users[1].2),
                     None,

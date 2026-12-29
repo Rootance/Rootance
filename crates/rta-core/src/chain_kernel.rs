@@ -3,31 +3,29 @@
 //! ## Equilibrium Root-of-Trust (E-RoT) Tokenomics & Architecture
 //! 1. **Service-Staked PoS-BFT (Five-Pool Proof-of-Service)**: Block production and finality are
 //!    secured by `RTA`-staked L1 validators & L2 threshold-HSM signers performing useful PKI work.
-//!    Block emission `R_base(h) + α · EMA_30d(burn)` splits **35% L1 Validators & dACME / 40% L2
-//!    Threshold-HSM Signers & `PQ-TKD` / 15% MTC-CT Archive & Independent Mirrors / 7% Compliance
-//!    Audit Treasury (`TREASURY_POOL`, hard cap `<= 10%`) / 3% PKI Misissuance Insurance Pool
-//!    (`INSURANCE_POOL`, capped at `5%` of total supply — overflow is auto-burned!)**, plus
-//!    on-chain validator **slashing** (50% burned, 50% `INSURANCE_POOL`).
-//! 2. **Dual-Layer Zero-Oracle One-Hop `Gas` Engine**:
+//!    Block emission `R_base(h)` splits **35% L1 Validators & dACME / 40% L2 Threshold-HSM Signers
+//!    & `PQ-TKD` (capped at `active_l2_workload_units × U` per slot) / 15% MTC-CT Archive &
+//!    Independent Mirrors (cap-at-mint `<= 2%` supply) / 7% Compliance Audit Treasury
+//!    (`TREASURY_POOL`, hard cap `<= 10%`) / 3% PKI Misissuance Insurance Pool
+//!    (`INSURANCE_POOL`, cap-at-mint `<= 5%` supply)**, plus on-chain validator **slashing**
+//!    (50% burned, 50% `INSURANCE_POOL`).
+//! 2. **Single-Layer Quorum-Gated One-Hop `Gas` Engine**:
 //!    - **Symmetric Account Balances**: **`minted_gas`** (1-hop transferable, minted via 100%
 //!      permanent `RTA` burn in `BurnRtaForGas`) and **`received_gas`** (0-hop consume-only,
 //!      received via `TransferGas`; spent **before** `minted_gas`). Zero reverse `Gas -> RTA`
 //!      redemption and zero privileged `Sponsor` role.
-//!    - **Lower Layer (`r_reserve`)**: BFT validator stake-weighted 50% median reserve price
-//!      (`SetReserveGasRateVote` — Passkey-signed on-chain tx usable directly from a mobile
-//!      operator app with zero SSH / zero daemon restart!), clamped `±12.5%` per 24h epoch.
-//!    - **Dynamic Layer (Stock-Flow Dual-Pressure)**: Every 1h window (`1,800` blocks), effective
-//!      demand adds liquid `Gas` overhang pressure `max(0, liquid_gas - 24 × target) / 8` to
-//!      `max(minted, consumed)`, eliminating exact-target silent hoarding attacks; `mint_rate_urta`
-//!      is bounded by `[r_reserve, MAX_GAS_MINT_RATE_URTA]`, `±12.5%` per window, and a `2×`
-//!      per-window mint cap.
+//!    - **Quorum-Gated Price (`gas_price_urta`)**: Active L1 validator stake-weighted 50% median
+//!      price (`SetReserveGasRateVote` — Passkey-signed on-chain tx, active once `>= 33.34%` of
+//!      eligible active L1 stake has voted), clamped `±12.5%` per 4h step (`7,200` slots) within
+//!      `[MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA]`, with `MAX_HOURLY_GAS_MINT = 2_000_000`
+//!      per 1h window.
 //!    - **Security-Aligned Pricing Matrix**: `1` light state, `2` short-lived (7d) MTC, `5` 90d
-//!      MTC / `PQ-ICCSA`, **`0` revocation (prepaid at issuance!)**, `50` `PQ-TKD`, `80` 7d
-//!      threshold X.509, `120` 90d threshold X.509.
-//! 3. **Smooth Exponential Emission + Elastic Burn Recycling + Tiered Staking**:
-//!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 RTA/block`, `T_½ ≈ 2.5 years`, zero
-//!      halving-day cliffs) plus `α = 25%` 30-day EMA burn recycling (75% net permanently burned;
-//!      strictly anti-self-dealing). Long-run supply is dynamically bounded by burn vs low tail.
+//!      MTC / `PQ-ICCSA`, **`0` revocation (prepaid at issuance!)**, `50` `PQ-TKD`, `80` 7d/45d
+//!      threshold X.509, `120` 90d threshold X.509 (with local 1h X.509 surge multiplier `1×..=8×`
+//!      and user `max_gas` protection).
+//! 3. **Smooth Exponential Emission + Cap-at-Mint Pools + Tiered Staking**:
+//!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 RTA/slot`, `T_½ ≈ 2.5 years`, zero
+//!      halving-day cliffs) with pure 100% Gas-mint & slash burn (`0%` burn recycling).
 //!    - Tiered unbonding cooldowns: **14 days** for L1/delegated stake, **28 days** for L2
 //!      threshold-HSM signer bonds (`l2_signer_bond_urta`). Fiat / USDC billing lives strictly off-chain.
 //!
@@ -300,8 +298,7 @@ struct BlockSealInputs {
     gas_consumed: u64,
     gas_refunded: u64,
     gas_mint_burned_urta: u64,
-    gas_mint_rate_urta: u64,
-    reserve_rate_urta: u64,
+    gas_price_urta: u64,
     emission_slots: u64,
     settlement: PoolSettlement,
     randao_reveal: Hash256,
@@ -345,11 +342,9 @@ pub struct Chain {
     pub cumulative_gas_consumed: u64,
     /// Cumulative prepaid `Gas` refunded by `SyscallFailed` receipts since genesis.
     pub cumulative_gas_refunded: u64,
-    /// Dual-layer zero-oracle dynamic `RTA -> Gas` burn-rate controller (`r_reserve` + Stock-Flow).
+    /// Quorum-gated single-layer `RTA -> Gas` burn-rate & local X.509 surge controller.
     pub gas_rate: GasRateState,
-    /// Rolling 30-day EMA tracker for demand-elastic burn recycling (`α = 25%`).
-    pub emission_ema: EmissionEmaState,
-    /// On-chain Passkey-signed validator `r_reserve` votes (`validator_account -> uRTA/Gas`).
+    /// On-chain Passkey-signed active L1 validator `gas_price_urta` votes (`validator -> uRTA/Gas`).
     pub reserve_rate_votes: BTreeMap<AccountId, u64>,
     pub accounts: IndexedAccounts,
     pub signer_pool_account: AccountId,
@@ -526,7 +521,6 @@ impl Chain {
             cumulative_gas_consumed: 0,
             cumulative_gas_refunded: 0,
             gas_rate: GasRateState::genesis(start_height),
-            emission_ema: EmissionEmaState::genesis(start_height),
             reserve_rate_votes: BTreeMap::new(),
             accounts,
             validator_pool_account,
@@ -755,6 +749,7 @@ impl Chain {
             if let Some(acct) = self.accounts.get_mut(&acct_id) {
                 let active = units > 0;
                 if acct.l2_reward_active() != active || acct.l2_workload_units() != units {
+                    let old_units = acct.l2_workload_units();
                     let old = acct
                         .stake
                         .as_ref()
@@ -767,6 +762,12 @@ impl Chain {
                     s.l2_workload_units = units;
                     s.l2_reward_bond_cap_urta = if active { bond_cap } else { 0 };
                     let new = s.weights()?;
+                    let new_units = acct.l2_workload_units();
+                    if old_units != new_units {
+                        self.staking_rewards
+                            .header
+                            .reweight_units(old_units, new_units)?;
+                    }
                     if old != new {
                         self.staking_rewards.header.reweight(old, new)?;
                     }
@@ -831,10 +832,7 @@ impl Chain {
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
-            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
-            burn_recycled_urta: st.burn_recycled_urta,
             validator_pool_urta: st.validator_pool_urta,
             signer_pool_urta: st.signer_pool_urta,
             archive_pool_urta: st.archive_pool_urta,
@@ -855,8 +853,7 @@ impl Chain {
             total_supply_urta: st.new_total_supply,
             cumulative_burned_urta: st.new_cum_burned,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_urta: i.gas_mint_rate_urta,
-            reserve_rate_urta: i.reserve_rate_urta,
+            gas_price_urta: i.gas_price_urta,
             gas_refunded: i.gas_refunded,
             emission_slots: i.emission_slots,
             system_ops_root: &system_ops_root,
@@ -916,14 +913,10 @@ impl Chain {
             tx_count: tx_digests.len(),
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
-            gas_mint_rate_urta: i.gas_mint_rate_urta,
-            reserve_rate_urta: i.reserve_rate_urta,
+            gas_price_urta: i.gas_price_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
-            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
-            burn_recycled_urta: st.burn_recycled_urta,
             validator_pool_urta: st.validator_pool_urta,
             signer_pool_urta: st.signer_pool_urta,
             archive_pool_urta: st.archive_pool_urta,
@@ -1120,20 +1113,20 @@ impl Chain {
 
     #[allow(clippy::too_many_arguments)]
     fn credit_tkd_challenge_refund_received_gas(
-        genesis_unix_ms: u64,
+        _genesis_unix_ms: u64,
         new_height: u64,
         call_id: u64,
         caller_account: AccountId,
         error: &'static str,
         staged_accounts: &mut OverlayMap<'_, AccountId, PasskeyAccountState>,
-        staged_gas_rate: &mut GasRateState,
+        _staged_gas_rate: &mut GasRateState,
         staged_total_gas_supply: &mut u64,
         block_gas_refunded: &mut u64,
         delivered_receipts: &mut Vec<ThresholdSyscallReceipt>,
         dirty_accounts: &mut BTreeSet<AccountId>,
         payer: AccountId,
         refunded: u64,
-        enqueued_height: u64,
+        _enqueued_height: u64,
     ) -> Result<(), String> {
         let acct = staged_accounts
             .get_mut(&payer)
@@ -1160,20 +1153,10 @@ impl Chain {
             refunded_gas: refunded,
         });
         dirty_accounts.insert(payer);
-        let open_h = staged_gas_rate.window_open_height.max(if genesis_unix_ms == 0 {
-            staged_gas_rate.window_index * GAS_RATE_WINDOW_BLOCKS
-        } else {
-            0
-        });
-        if enqueued_height > 0 && enqueued_height >= open_h {
-            staged_gas_rate.window_gas_consumed = staged_gas_rate
-                .window_gas_consumed
-                .checked_sub(refunded)
-                .ok_or("refund exceeds window consumption")?;
-        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn slash_validator_stake_on_staged<A: MapWrite<AccountId, PasskeyAccountState>>(
         header: &mut StakeHeader,
         rows: &mut StakeRows<'_>,
@@ -1185,6 +1168,7 @@ impl Chain {
         bps: u64,
         block_slashed_urta: &mut u64,
         block_slash_burned_urta: &mut u64,
+        active_roster: &BTreeSet<AccountId>,
     ) -> Result<u64, String> {
         let Some(acct) = staged_accounts.map_get(&culprit) else {
             return Ok(0);
@@ -1207,7 +1191,7 @@ impl Chain {
             .checked_add(burned)
             .ok_or("block slash burn overflow")?;
         if let Some(a) = staged_accounts.map_get_mut(&culprit) {
-            a.apply_slash(header, rows, now, l2, from_bond, from_unbonding)?;
+            a.apply_slash(header, rows, now, l2, from_bond, from_unbonding, active_roster)?;
         }
         staged_accounts
             .map_get_mut(&insurance_pool_account)
@@ -1222,6 +1206,7 @@ impl Chain {
     /// staged block state (50% permanently burned, 50% credited to `INSURANCE_POOL`) and marks its
     /// `L2SignerRegistration` inactive (disabling `l2_reward_active` while preserving the 28-day
     /// `UnbondSource::L2SignerSelf` cooldown).
+    #[allow(clippy::too_many_arguments)]
     fn slash_account_on_staged<
         A: MapWrite<AccountId, PasskeyAccountState>,
         S: MapWrite<AccountId, L2SignerRegistration>,
@@ -1237,6 +1222,7 @@ impl Chain {
         bps: u64,
         block_slashed_urta: &mut u64,
         block_slash_burned_urta: &mut u64,
+        active_roster: &BTreeSet<AccountId>,
     ) -> Result<u64, String> {
         if l2 {
             if let Some(reg) = staged_l2_signers.map_get_mut(&culprit) {
@@ -1254,6 +1240,7 @@ impl Chain {
             bps,
             block_slashed_urta,
             block_slash_burned_urta,
+            active_roster,
         )?;
         if l2
             && staged_accounts
@@ -1595,10 +1582,7 @@ impl PreparedSimplexBlock {
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
-            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
-            burn_recycled_urta: st.burn_recycled_urta,
             validator_pool_urta: st.validator_pool_urta,
             signer_pool_urta: st.signer_pool_urta,
             archive_pool_urta: st.archive_pool_urta,
@@ -1619,8 +1603,7 @@ impl PreparedSimplexBlock {
             total_supply_urta: st.new_total_supply,
             cumulative_burned_urta: st.new_cum_burned,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_urta: i.gas_mint_rate_urta,
-            reserve_rate_urta: i.reserve_rate_urta,
+            gas_price_urta: i.gas_price_urta,
             gas_refunded: i.gas_refunded,
             emission_slots: i.emission_slots,
             system_ops_root: &system_ops_root,
@@ -1652,14 +1635,10 @@ impl PreparedSimplexBlock {
             tx_count: tx_digests.len(),
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
-            gas_mint_rate_urta: i.gas_mint_rate_urta,
-            reserve_rate_urta: i.reserve_rate_urta,
+            gas_price_urta: i.gas_price_urta,
             total_gas_supply: self.total_gas_supply,
             gas_mint_burned_urta: i.gas_mint_burned_urta,
-            archive_overflow_burned_urta: st.archive_overflow_burned_urta,
-            insurance_overflow_burned_urta: st.insurance_overflow_burned_urta,
             burned_urta: st.burned_urta,
-            burn_recycled_urta: st.burn_recycled_urta,
             validator_pool_urta: st.validator_pool_urta,
             signer_pool_urta: st.signer_pool_urta,
             archive_pool_urta: st.archive_pool_urta,
@@ -1706,7 +1685,6 @@ struct Stage4OverlayUndo {
     prev_next_call_id: u64,
     prev_accounting: crate::threshold::Accounting,
     prev_gas_rate: GasRateState,
-    prev_ema: EmissionEmaState,
     reserve_votes_undo: crate::mtc_plants::OverlayMapDelta<AccountId, u64>,
     prev_total_gas: u64,
     prev_cum_minted: u64,
@@ -1759,7 +1737,6 @@ impl Stage4OverlayUndo {
         c.next_call_id = self.prev_next_call_id;
         c.threshold_accounting = self.prev_accounting;
         c.gas_rate = self.prev_gas_rate;
-        c.emission_ema = self.prev_ema;
         self.reserve_votes_undo.apply(&mut c.reserve_rate_votes);
         c.total_gas_supply = self.prev_total_gas;
         c.cumulative_gas_minted = self.prev_cum_minted;
@@ -1810,7 +1787,6 @@ struct SimplexScalarUndo {
     cumulative_gas_consumed: u64,
     cumulative_gas_refunded: u64,
     gas_rate: GasRateState,
-    emission_ema: EmissionEmaState,
     validator_carry_urta: u64,
     signer_carry_urta: u64,
     next_call_id: u64,
@@ -2047,7 +2023,6 @@ impl SimplexStateUndo {
         c.cumulative_gas_consumed = s.cumulative_gas_consumed;
         c.cumulative_gas_refunded = s.cumulative_gas_refunded;
         c.gas_rate = s.gas_rate;
-        c.emission_ema = s.emission_ema;
         c.staking_rewards.validator_carry_urta = s.validator_carry_urta;
         c.staking_rewards.signer_carry_urta = s.signer_carry_urta;
         c.next_call_id = s.next_call_id;

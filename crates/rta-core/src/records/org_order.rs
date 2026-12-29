@@ -318,6 +318,7 @@ pub fn organization_request_from_csr(
     )?;
     let common_name =
         crate::orders::subject_common_name(&csr.subject.common_name, &csr.dns_sans, &csr.uri_sans)?;
+    let max_gas = certificate_gas(u64::from(days))? * crate::chain_kernel::X509_MAX_SURGE_MULTIPLIER;
     Ok(SystemPrimitivePayload::RequestThresholdX509Cert {
         org_claim_ref: Some(claim),
         validity_days_override: Some(days),
@@ -329,6 +330,7 @@ pub fn organization_request_from_csr(
         dns_sans: csr.dns_sans,
         subject_pk: csr.subject_pk.into(),
         dacme_attestations,
+        max_gas,
     })
 }
 

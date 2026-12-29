@@ -28,10 +28,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for native validator delegation commissions, L2 workload units & reward bond caps,
-/// `ARCHIVE_POOL` overflow auto-burn, X.509 surge window tracking, counterfactual activation,
-/// and wall-clock resharing deadlines.
-pub const STORAGE_SCHEMA_VERSION: u32 = 50;
+/// Bumped for single-layer quorum-gated `GasRateState`, cap-at-mint pool settlement,
+/// single-row `DelegatedStake` with `max_commission_bps`, L1 active validator roster binding,
+/// L2 `liveness_sig` heartbeat, `active_l2_workload_units` reward caps, and `TkdDelivery` wall-clock deadlines.
+pub const STORAGE_SCHEMA_VERSION: u32 = 51;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

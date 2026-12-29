@@ -375,6 +375,7 @@ impl Chain {
                                             aggregate_digest,
                                             public_tpk_verified: is_public_tpk,
                                             enqueued_height: call.enqueued_height(),
+                                            response_deadline_unix_ms: 0,
                                         },
                                     )?;
                                     for entry in [members, deriv_rec, delivery_rec] {

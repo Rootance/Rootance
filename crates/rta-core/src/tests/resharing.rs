@@ -55,6 +55,7 @@ fn test_tkd_dual_modulus_plonky3_resharing_and_sign_dispute_air() {
                 auth_pk: ByteArray::new(s.3),
                 kem_ek: ByteBuf::from(s.5.clone()),
                 endpoint_hint: format!("10.2.0.{}:9300", i + 1),
+                liveness_sig: None,
             },
             Some(&s.2),
             None,

@@ -165,6 +165,7 @@ fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_acco
         SystemPrimitivePayload::DelegateStake {
             validator_account: val,
             amount_urta: 20 * MICRO_RTA,
+            max_commission_bps: 2_000,
         },
         Some(&a_sk2),
         None,

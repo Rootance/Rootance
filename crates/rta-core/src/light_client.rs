@@ -1140,9 +1140,7 @@ pub struct StandaloneFinalityHeader {
     #[cbor(key = 13)]
     pub total_gas_supply: u64,
     #[cbor(key = 14)]
-    pub gas_mint_rate_urta: u64,
-    #[cbor(key = 15)]
-    pub reserve_rate_urta: u64,
+    pub gas_price_urta: u64,
     #[cbor(key = 16)]
     pub gas_refunded: u64,
     #[cbor(key = 17)]
@@ -1173,8 +1171,7 @@ impl StandaloneFinalityHeader {
             total_supply_urta: blk.total_supply_urta,
             cumulative_burned_urta: blk.cumulative_burned_urta,
             total_gas_supply: blk.total_gas_supply,
-            gas_mint_rate_urta: blk.gas_mint_rate_urta,
-            reserve_rate_urta: blk.reserve_rate_urta,
+            gas_price_urta: blk.gas_price_urta,
             gas_refunded: blk.gas_refunded,
             emission_slots: blk.emission_slots,
             system_ops_root: ByteArray::new(blk.system_ops_root),
@@ -1199,8 +1196,7 @@ impl StandaloneFinalityHeader {
             total_supply_urta: self.total_supply_urta,
             cumulative_burned_urta: self.cumulative_burned_urta,
             total_gas_supply: self.total_gas_supply,
-            gas_mint_rate_urta: self.gas_mint_rate_urta,
-            reserve_rate_urta: self.reserve_rate_urta,
+            gas_price_urta: self.gas_price_urta,
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
             system_ops_root: &self.system_ops_root,

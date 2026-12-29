@@ -197,6 +197,7 @@ impl FreshnessChallenge {
             trust,
             chain: chain.to_owned(),
             height: entry.height,
+            timestamp_unix_ms: entry.ledger_block.timestamp_unix_ms,
             digest: digest_bytes(&entry.digest),
             state_root: entry.ledger_block.state_root,
             action: self.action,
@@ -262,6 +263,7 @@ pub struct VerifiedHead {
     trust: std::sync::Arc<crate::genesis::Trust>,
     chain: String,
     height: u64,
+    timestamp_unix_ms: u64,
     digest: Hash,
     state_root: Hash,
     action: Hash,
@@ -510,6 +512,7 @@ impl VerifiedHead {
                 epoch_start: None,
             }),
             height,
+            timestamp_unix_ms: 0,
             state_root,
             digest: [0; 32],
             action: [0; 32],
@@ -1436,6 +1439,7 @@ impl VerifiedHead {
         let EvidenceRecord::TkdDelivery {
             derivation_anchor,
             response_deadline_height,
+            response_deadline_unix_ms,
             resolved,
             output_digests,
             proven_signers,
@@ -1444,9 +1448,14 @@ impl VerifiedHead {
         else {
             return Err("not a delivery".into());
         };
+        let expired = if self.timestamp_unix_ms > 0 && response_deadline_unix_ms > 0 {
+            self.timestamp_unix_ms >= response_deadline_unix_ms
+        } else {
+            self.height >= response_deadline_height
+        };
         if resolved
             || response_deadline_height == 0
-            || self.height >= response_deadline_height
+            || expired
             || proven_signers.contains(&node)
         {
             return Err("no open delivery challenge".into());

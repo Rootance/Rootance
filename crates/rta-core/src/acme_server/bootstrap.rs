@@ -1169,14 +1169,10 @@ pub fn start_gateway_with_config(
             .max(snap.mtc_window_id.saturating_add(16));
     } else {
         if let Some(target) = config.target_gas_per_window {
-            if target == 0
-                || target
-                    .checked_mul(crate::chain_kernel::GAS_OVERHANG_BUFFER_WINDOWS)
-                    .is_none()
-            {
+            if target == 0 {
                 return Err("invalid target_gas_per_window".into());
             }
-            chain.gas_rate.target_gas_per_window = target;
+            chain.gas_rate.x509_target_gas_per_window = target;
         }
         // The slot window is committed in GLOBAL. Set the wall-slot default only
         // at fresh genesis so a restart never changes the committed cadence.

@@ -240,16 +240,13 @@ impl PublicGenesis {
             || snapshot.height != 0
             || snapshot.gas_rate.window_index != 0
             || snapshot.gas_rate.window_gas_minted != 0
-            || snapshot.gas_rate.window_gas_consumed != 0
-            || snapshot.gas_rate.reserve_epoch != 0
+            || snapshot.gas_rate.window_x509_gas_consumed != 0
+            || snapshot.gas_rate.price_epoch != 0
             || snapshot.gas_rate.window_open_height != 0
-            || snapshot.gas_rate.mint_rate_urta < snapshot.gas_rate.reserve_rate_urta
-            || snapshot.gas_rate.target_gas_per_window == 0
-            || snapshot
-                .gas_rate
-                .target_gas_per_window
-                .checked_mul(rta_core::chain_kernel::GAS_OVERHANG_BUFFER_WINDOWS)
-                .is_none()
+            || !(rta_core::chain_kernel::MIN_GAS_MINT_RATE_URTA
+                ..=rta_core::chain_kernel::MAX_GAS_MINT_RATE_URTA)
+                .contains(&snapshot.gas_rate.gas_price_urta)
+            || snapshot.gas_rate.x509_target_gas_per_window == 0
             || snapshot.header_log_tree_size != 0
             || !snapshot.header_log_peaks.is_empty()
             || snapshot.genesis_unix_ms == 0

@@ -108,7 +108,7 @@ fn portable_qmdb_matches_native_across_graft_boundaries() {
 
 #[test]
 fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or_frozen() {
-    use rta_core::chain_kernel::{EmissionEmaState, GasRateState};
+    use rta_core::chain_kernel::GasRateState;
     use rta_core::state_delta::GlobalEconomicsState;
     use rta_core::threshold::{Accounting, MasterUsage, MASTER_LIMIT};
 
@@ -125,7 +125,6 @@ fn threshold_proofs_omits_beacon_batch_when_unseeded_and_attaches_when_seeded_or
         cumulative_gas_consumed: 0,
         cumulative_gas_refunded: 0,
         gas_rate: GasRateState::genesis(0),
-        emission_ema: EmissionEmaState::genesis(0),
         validator_reward_carry_urta: 0,
         signer_reward_carry_urta: 0,
         next_call_id: 1,

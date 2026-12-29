@@ -175,6 +175,7 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
     );
 
     let liq_before = chain.accounts[&val1].liquid_urta;
+    let val_pool_before = chain.accounts[&AccountId::VALIDATOR_POOL].liquid_urta;
     let blk_unlocked = chain
         .execute_simplex_block_with_randao(
             val1,
@@ -188,9 +189,11 @@ fn bft_wall_clock_same_slot_burst_emission_unbond_cooldown_and_randao_enforcemen
         )
         .unwrap();
     assert_eq!(blk_unlocked.height, 7);
+    let proposer_bonus = val_pool_before + blk_unlocked.validator_pool_urta
+        - chain.accounts[&AccountId::VALIDATOR_POOL].liquid_urta;
     assert_eq!(
         chain.accounts[&val1].liquid_urta,
-        liq_before + 100 * MICRO_RTA
+        liq_before + 100 * MICRO_RTA + proposer_bonus
     );
 
     // 4. Unbiased Fisher-Yates dACME attestor subset selection determinism & uniqueness:
@@ -229,7 +232,7 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
     assert!(jumped2 && recovered == 1_750_000_002_000);
     assert_eq!(clk.jump_events(), 2);
 
-    // 2. Wall-clock `verify_finalized_block_with_clock` + cross-day burn recycling (`B01`, `B13`, `B14`, `R2-TB-10`).
+    // 2. Wall-clock `verify_finalized_block_with_clock` + cross-day slot boundary (`B01`, `B13`, `B14`, `R2-TB-10`).
     let (mut chain, mut rng) = build_headless_test_chain(0xB13B_1401);
     let genesis_ms = 1_750_000_000_000u64;
     chain.genesis_unix_ms = genesis_ms;
@@ -468,7 +471,7 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
 
 #[test]
 fn gateway_burn_tracks_wall_slots_across_bursts_and_idle_days() {
-    use rta_core::chain_kernel::{EPOCH_BLOCKS, GAS_RATE_WINDOW_BLOCKS};
+    use rta_core::chain_kernel::{EPOCH_BLOCKS, GAS_RATE_WINDOW_BLOCKS, RESERVE_RATE_STEP_BLOCKS};
     let (mut chain, mut rng) = build_headless_test_chain(0xDEC7);
     let (payer, _, _) =
         register_pq_account(&mut chain, &mut rng, "burn", 50 * MICRO_RTA, 10 * MICRO_RTA);
@@ -483,7 +486,7 @@ fn gateway_burn_tracks_wall_slots_across_bursts_and_idle_days() {
     chain.last_block_timestamp_ms = chain.genesis_unix_ms + 250;
     chain.apply_system_op(burn.clone()).unwrap();
     assert_eq!(
-        (chain.gas_rate.window_index, chain.emission_ema.ema_epoch),
+        (chain.gas_rate.window_index, chain.gas_rate.price_epoch),
         (0, 0)
     );
     chain.height += 1;
@@ -495,5 +498,8 @@ fn gateway_burn_tracks_wall_slots_across_bursts_and_idle_days() {
     );
     assert_eq!(chain.gas_rate.window_open_height, chain.height);
     assert_eq!(chain.gas_rate.window_gas_minted, 2);
-    assert_eq!(chain.emission_ema.ema_epoch, 2);
+    assert_eq!(
+        chain.gas_rate.price_epoch,
+        2 * EPOCH_BLOCKS / RESERVE_RATE_STEP_BLOCKS
+    );
 }

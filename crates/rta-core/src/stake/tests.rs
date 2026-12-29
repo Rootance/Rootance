@@ -202,9 +202,10 @@ fn rollover_freezes_first_write_and_bounds_checkpoint_cleanup() {
         l1_self_warmup: ring.clone(),
         ..Default::default()
     }));
-    full.remove_self(&mut backlog, &mut account, false, 10, 0, true, t)
+    let empty_roster = BTreeSet::new();
+    full.remove_self(&mut backlog, &mut account, false, 10, 0, true, t, &empty_roster)
         .unwrap();
-    full.remove_self(&mut backlog, &mut account, false, 10, 5, false, t)
+    full.remove_self(&mut backlog, &mut account, false, 10, 5, false, t, &empty_roster)
         .unwrap();
     assert_eq!(account.validator_bond(), 140);
     assert_eq!(account.unbonding_total(), 5);
@@ -315,7 +316,7 @@ fn cross_day_same_source_tranches_do_not_stretch_cooldowns_and_multi_slash() {
     assert_eq!(encode(&s).unwrap(), vec![0xa0]);
 
     // Day 1: unbond 1,000 L1 self-stake -> unlocks Day 15.
-    s.queue(UnbondSource::L1ValidatorSelf, 1_000, now(1), None)
+    s.queue(UnbondSource::L1ValidatorSelf, 1_000, now(1))
         .unwrap();
     // Same UTC Day 1 (+2 hours): unbond 50 more -> merges into Day 15 slot.
     let same_day_later = StakeTime {
@@ -323,14 +324,13 @@ fn cross_day_same_source_tranches_do_not_stretch_cooldowns_and_multi_slash() {
         timestamp_ms: DAY_MS + 7_200_000,
         clocked: true,
     };
-    s.queue(UnbondSource::L1ValidatorSelf, 50, same_day_later, None)
+    s.queue(UnbondSource::L1ValidatorSelf, 50, same_day_later)
         .unwrap();
     assert_eq!(s.unbonding.len(), 1);
     assert_eq!(s.unbonding[0].amount_urta, 1_050);
 
     // Day 13: unbond 1 more L1 self-stake -> MUST NOT stretch the 1,050 tranche!
-    s.queue(UnbondSource::L1ValidatorSelf, 1, now(13), None)
-        .unwrap();
+    s.queue(UnbondSource::L1ValidatorSelf, 1, now(13)).unwrap();
     assert_eq!(s.unbonding.len(), 2);
     assert_eq!(s.cooling_for(UnbondSource::L1ValidatorSelf).unwrap(), 1_051);
 
@@ -348,7 +348,7 @@ fn cross_day_same_source_tranches_do_not_stretch_cooldowns_and_multi_slash() {
     assert_eq!(s.claim(day_15_ready, 0).unwrap(), 1_000);
     assert!(s.is_collapsible());
 
-    // Wire budget check for wide 16-day ring and 8-lot edge.
+    // Wire budget check for wide 16-day ring and single-row blended commission edge.
     let history = WarmupRing16 {
         slots: (0..16).map(|i| (100_000 + i, 1 << 45)).collect(),
     };
@@ -356,19 +356,9 @@ fn cross_day_same_source_tranches_do_not_stretch_cooldowns_and_multi_slash() {
         owner: id(1),
         validator: id(2),
         stake: DelegatedStake {
-            lots: (1..=8)
-                .map(|n| StakeLot {
-                    amount_urta: 1 << 50,
-                    warmup: history.clone(),
-                    previous: Some(Liability {
-                        validator: id(n + 3),
-                        moved_height: 1_000_000,
-                        until_height: 1_000_000 + UNBOND_COOLDOWN_BLOCKS,
-                        until_unix_ms: 9_000_000_000_000,
-                    }),
-                    commission_bps: MAX_VALIDATOR_COMMISSION_BPS,
-                })
-                .collect(),
+            amount_urta: 1 << 53,
+            warmup: history,
+            locked_commission_urta: (1 << 53) / 5,
         },
     };
     let wire = value.encode().unwrap();

@@ -27,9 +27,6 @@ pub const MAX_UNBOND_TRANCHES: usize = 8;
 pub const MAX_STAKE_ROW: usize = 4096;
 /// Hard ceiling on validator delegation commission (`20.00%` = `2,000 bps`).
 pub const MAX_VALIDATOR_COMMISSION_BPS: u16 = 2_000;
-/// Maximum upward validator commission adjustment per UTC governance day (`+1.00%` = `100 bps`)
-/// whenever `inbound_delegated_urta > 0` (downward adjustments are unrestricted).
-pub const MAX_DAILY_COMMISSION_HIKE_BPS: u16 = 100;
 /// Multi-committee `SIGNER_POOL` workload units reflecting actual 24/7 MPC & cryptographic load:
 /// offline/air-gapped `Root` (`1x`), online `Ica` X.509 (`2x`), online `Tkd` extraction/beacon (`3x`).
 pub const L2_WORKLOAD_UNITS_ROOT: u8 = 1;
@@ -47,9 +44,6 @@ fn zero_u8(v: &u8) -> bool {
     *v == 0
 }
 fn zero_u16(v: &u16) -> bool {
-    *v == 0
-}
-fn zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
@@ -221,18 +215,6 @@ pub enum UnbondSource {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Cbor)]
-pub struct Liability {
-    #[cbor(key = 1)]
-    pub validator: AccountId,
-    #[cbor(key = 2)]
-    pub moved_height: u64,
-    #[cbor(key = 3)]
-    pub until_height: u64,
-    #[cbor(key = 4)]
-    pub until_unix_ms: u64,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct UnbondTranche {
     #[cbor(key = 1)]
@@ -243,9 +225,6 @@ pub struct UnbondTranche {
     pub unlock_unix_ms: u64,
     #[cbor(key = 4)]
     pub unlock_height: u64,
-    #[cbor(key = 5)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous: Option<Liability>,
 }
 
 impl UnbondTranche {
@@ -326,8 +305,8 @@ pub struct AccountStakeState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unbonding: Vec<UnbondTranche>,
     // Key 8 is reserved for future voting locks.
-    /// Validator delegation commission rate (`0..=MAX_VALIDATOR_COMMISSION_BPS`, snapshotted onto
-    /// new `StakeLot`s at delegation time so existing delegators can never be retroactively hiked).
+    /// Validator delegation commission rate (`0..=MAX_VALIDATOR_COMMISSION_BPS`, blended into
+    /// `DelegatedStake::locked_commission_urta` on deposits so existing delegators can never be retroactively hiked).
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "zero_u16")]
     pub commission_bps: u16,
@@ -346,16 +325,12 @@ pub struct AccountStakeState {
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "is_false")]
     pub l2_reward_active: bool,
-    /// UTC governance day (`gov_day`) of the most recent upward commission hike while holding
-    /// `inbound_delegated_urta > 0`.
-    #[cbor(key = 14)]
-    #[serde(default, skip_serializing_if = "zero_u32")]
-    pub last_commission_hike_day: u32,
-    /// Exact `O(1)` sum of snapshotted `StakeLot::commission_weight()` across all inbound delegations.
+    // Key 14 (legacy `last_commission_hike_day`) is retired.
+    /// Exact `O(1)` sum of `DelegatedStake::locked_commission_urta` across all inbound delegations.
     #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub inbound_commission_weight_urta: u64,
-    /// Exact `O(1)` sum of snapshotted `StakeLot::commission_weight()` ceded across outbound delegations.
+    /// Exact `O(1)` sum of `DelegatedStake::locked_commission_urta` ceded across outbound delegations.
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub outbound_commission_deduction_urta: u64,
@@ -372,11 +347,18 @@ pub struct AccountStakeState {
     #[cbor(key = 19)]
     #[serde(default, skip_serializing_if = "crate::records::zero")]
     pub l2_key_lock_until_unix_ms: u64,
-    /// Consecutive missed threshold / beacon committee duties (suspends `l2_reward_active` at `>= 8`
-    /// with `0%` principal slash; resets to `0` upon duty participation or `RegisterL2Signer` heartbeat).
+    /// Consecutive missed threshold / beacon committee duties (suspends `l2_reward_active` at
+    /// `>= L2_MAX_CONSECUTIVE_MISSED_DUTIES` with `0%` principal slash; resets to `0` upon duty
+    /// participation or `RegisterL2Signer` signed liveness heartbeat).
     #[cbor(key = 20)]
     #[serde(default, skip_serializing_if = "zero_u16")]
     pub l2_missed_duties: u16,
+    /// `true` iff `beacon_l1_validators` is non-empty, this account is NOT in the active L1
+    /// validator roster, and `l1_self_bond_urta > 0 || inbound_delegated_urta > 0` (suppresses
+    /// validator self-bond & commission reward accrual while preserving delegators' `net_outbound`).
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub l1_roster_inactive: bool,
 }
 
 /// Alias retained for internal & wire readability where `StakeSheet` is referenced.
@@ -409,7 +391,32 @@ fn same_unbond_bucket(
     }
 }
 
+pub fn expected_l1_roster_inactive(
+    account_id: AccountId,
+    roster: &BTreeSet<AccountId>,
+    l1_self_bond_urta: u64,
+    inbound_delegated_urta: u64,
+) -> bool {
+    !account_id.is_system_reserved()
+        && !roster.is_empty()
+        && !roster.contains(&account_id)
+        && (l1_self_bond_urta > 0 || inbound_delegated_urta > 0)
+}
+
 impl AccountStakeState {
+    pub(crate) fn sync_l1_roster_status(
+        &mut self,
+        account_id: AccountId,
+        roster: &BTreeSet<AccountId>,
+    ) {
+        self.l1_roster_inactive = expected_l1_roster_inactive(
+            account_id,
+            roster,
+            self.l1_self_bond_urta,
+            self.inbound_delegated_urta,
+        );
+    }
+
     pub fn effective_l2_bond_cap_urta(&self) -> u64 {
         if self.l2_reward_bond_cap_urta > 0 {
             self.l2_reward_bond_cap_urta
@@ -432,10 +439,12 @@ impl AccountStakeState {
             self.outbound_delegated_urta,
             self.outbound_commission_deduction_urta,
         )?;
-        let val_w = add(
-            add(self.l1_self_bond_urta, net_outbound)?,
-            self.inbound_commission_weight_urta,
-        )?;
+        let own_val = if self.l1_roster_inactive {
+            0
+        } else {
+            add(self.l1_self_bond_urta, self.inbound_commission_weight_urta)?
+        };
+        let val_w = add(own_val, net_outbound)?;
         let sig_w = if self.l2_reward_active {
             let capped_bond = self.l2_signer_bond_urta.min(self.effective_l2_bond_cap_urta());
             capped_bond
@@ -460,7 +469,6 @@ impl AccountStakeState {
             && self.inbound_warmup.is_empty()
             && self.unbonding.is_empty()
             && self.commission_bps == 0
-            && self.last_commission_hike_day == 0
             && self.inbound_commission_weight_urta == 0
             && self.outbound_commission_deduction_urta == 0
             && !self.l2_reward_active
@@ -468,6 +476,7 @@ impl AccountStakeState {
             && self.l2_reward_bond_cap_urta == 0
             && self.l2_key_lock_until_unix_ms == 0
             && self.l2_missed_duties == 0
+            && !self.l1_roster_inactive
             && self.validator.earned_urta == 0
             && self.signer.earned_urta == 0
             && self.pending_system.is_none()
@@ -535,29 +544,20 @@ impl AccountStakeState {
         source: UnbondSource,
         amount: u64,
         now: StakeTime,
-        previous: Option<Liability>,
     ) -> Result<(), String> {
         if amount == 0 {
             return Err("zero unbond".into());
         }
         let (height, ms) = now.deadline(source == UnbondSource::L2SignerSelf)?;
-        // Expire stale redelegation predecessor links and collapse only same-day matching slots.
+        // Collapse same-day matching slots without extending older tranches' deadlines.
         let mut i = 0;
         while i < self.unbonding.len() {
-            if self.unbonding[i]
-                .previous
-                .is_some_and(|p| now.ready(p.until_height, p.until_unix_ms))
-            {
-                self.unbonding[i].previous = None;
-            }
             let t_src = self.unbonding[i].source;
-            let t_prev = self.unbonding[i].previous;
             let t_h = self.unbonding[i].unlock_height;
             let t_ms = self.unbonding[i].unlock_unix_ms;
             let mut merge_into = None;
             for (j, u) in self.unbonding[..i].iter().enumerate() {
                 if u.source == t_src
-                    && u.previous == t_prev
                     && same_unbond_bucket(u.unlock_height, u.unlock_unix_ms, t_h, t_ms, now.clocked)?
                 {
                     merge_into = Some(j);
@@ -577,7 +577,6 @@ impl AccountStakeState {
         let mut existing = None;
         for (idx, t) in self.unbonding.iter().enumerate() {
             if t.source == source
-                && t.previous == previous
                 && same_unbond_bucket(
                     t.unlock_height,
                     t.unlock_unix_ms,
@@ -604,7 +603,6 @@ impl AccountStakeState {
                 amount_urta: amount,
                 unlock_height: height,
                 unlock_unix_ms: ms,
-                previous,
             });
         }
         Ok(())
@@ -928,99 +926,68 @@ impl AccountState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct StakeLot {
-    #[cbor(key = 1)]
-    pub amount_urta: u64,
-    #[cbor(key = 2)]
-    pub warmup: WarmupRing16,
-    #[cbor(key = 3)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous: Option<Liability>,
-    /// Validator commission rate (`0..=MAX_VALIDATOR_COMMISSION_BPS`) snapshotted when this lot was delegated.
-    #[cbor(key = 4)]
-    #[serde(default, skip_serializing_if = "zero_u16")]
-    pub commission_bps: u16,
-}
-impl StakeLot {
-    pub fn commission_weight(&self) -> u64 {
-        ((self.amount_urta as u128 * u128::from(self.commission_bps)) / 10_000u128) as u64
-    }
-}
+/// Single-lot per-`(owner, validator)` delegation state with monotonic downward-ratcheting
+/// blended commission weight (`locked_commission_urta <= amount_urta * MAX_VALIDATOR_COMMISSION_BPS / 10_000`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct DelegatedStake {
     #[cbor(key = 1)]
-    pub lots: Vec<StakeLot>,
+    pub amount_urta: u64,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "WarmupRing16::is_empty")]
+    pub warmup: WarmupRing16,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "crate::records::zero")]
+    pub locked_commission_urta: u64,
 }
 impl DelegatedStake {
+    #[inline]
+    pub const fn max_allowed_commission(amount_urta: u64) -> u64 {
+        ((amount_urta as u128 * MAX_VALIDATOR_COMMISSION_BPS as u128) / 10_000u128) as u64
+    }
     pub fn total_commission_weight(&self) -> Result<u64, String> {
-        self.lots
-            .iter()
-            .try_fold(0u64, |acc, l| add(acc, l.commission_weight()))
+        Ok(self.locked_commission_urta)
     }
     pub fn weight(&self, day: u32) -> Result<StakeWeight, String> {
+        self.warmup.validate(self.amount_urta, day)?;
         let mut w = StakeWeight::default();
-        for l in &self.lots {
-            l.warmup.validate(l.amount_urta, day)?;
-            w.adjust(l.amount_urta, &l.warmup, day, true)?;
+        if self.amount_urta > 0 {
+            w.adjust(self.amount_urta, &self.warmup, day, true)?;
         }
         Ok(w)
     }
-    fn normalize(&mut self, now: StakeTime) -> Result<(), String> {
-        let mut direct_by_comm = BTreeMap::<u16, StakeLot>::new();
-        let day = now.day()?;
-        for lot in &mut self.lots {
-            if lot
-                .previous
-                .is_none_or(|p| now.ready(p.until_height, p.until_unix_ms))
-            {
-                let entry = direct_by_comm.entry(lot.commission_bps).or_insert_with(|| StakeLot {
-                    amount_urta: 0,
-                    warmup: Default::default(),
-                    previous: None,
-                    commission_bps: lot.commission_bps,
-                });
-                entry.amount_urta = add(entry.amount_urta, lot.amount_urta)?;
-                entry.warmup.apply(&lot.warmup, day, true)?;
-                lot.amount_urta = 0;
-            }
+    pub(crate) fn deposit(
+        &mut self,
+        delta: u64,
+        delta_warmup: &WarmupRing16,
+        day: u32,
+        cur_commission_bps: u16,
+    ) -> Result<(), String> {
+        if delta == 0 {
+            return Err("zero stake".into());
         }
-        self.lots.retain(|l| l.amount_urta != 0);
-        for (idx, (_, direct)) in direct_by_comm.into_iter().enumerate() {
-            if direct.amount_urta != 0 {
-                self.lots.insert(idx, direct);
-            }
-        }
-        if self.lots.len() > MAX_UNBOND_TRANCHES {
-            return Err("redelegation liability capacity".into());
-        }
+        let new_amount = add(self.amount_urta, delta)?;
+        self.warmup.apply(delta_warmup, day, true)?;
+        let full_at_cur =
+            ((new_amount as u128 * u128::from(cur_commission_bps)) / 10_000u128) as u64;
+        let delta_comm = ((delta as u128 * u128::from(cur_commission_bps)) / 10_000u128) as u64;
+        let inc = add(self.locked_commission_urta, delta_comm)?;
+        self.amount_urta = new_amount;
+        self.locked_commission_urta = full_at_cur.min(inc);
         Ok(())
     }
-    fn take(&mut self, amount: u64, now: StakeTime, moving: bool) -> Result<Vec<StakeLot>, String> {
-        self.normalize(now)?;
-        let mut out = vec![];
-        let mut left = amount;
-        for lot in &mut self.lots {
-            if left == 0 {
-                break;
-            }
-            if moving && lot.previous.is_some() {
-                continue;
-            }
-            let n = lot.amount_urta.min(left);
-            lot.amount_urta -= n;
-            left -= n;
-            out.push(StakeLot {
-                amount_urta: n,
-                warmup: lot.warmup.withdraw(n, now.day()?)?,
-                previous: lot.previous,
-                commission_bps: lot.commission_bps,
-            });
+    pub(crate) fn withdraw(&mut self, delta: u64, day: u32) -> Result<WarmupRing16, String> {
+        if delta == 0 || delta > self.amount_urta {
+            return Err("insufficient stake".into());
         }
-        if left != 0 || amount == 0 {
-            return Err("insufficient stake or redelegation cooldown".into());
-        }
-        self.lots.retain(|l| l.amount_urta != 0);
-        Ok(out)
+        let removed_warmup = self.warmup.withdraw(delta, day)?;
+        let rem_amount = self.amount_urta - delta;
+        self.locked_commission_urta = if rem_amount == 0 {
+            0
+        } else {
+            ((self.locked_commission_urta as u128 * rem_amount as u128) / self.amount_urta as u128)
+                as u64
+        };
+        self.amount_urta = rem_amount;
+        Ok(removed_warmup)
     }
 }

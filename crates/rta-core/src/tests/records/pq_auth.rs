@@ -1596,7 +1596,7 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
     // 3. Verify `GasRateState` 1h mint window scales with the 4 active horizontal TKD shards
     //    (minting > 2 * DEFAULT_TARGET_GAS_PER_WINDOW succeeds once 4 shards are active!):
     assert_eq!(c.active_tkd_shard_count(), 4);
-    let big_mint = c.gas_rate.max_mint_per_window() + 5_000;
+    let big_mint = 2 * crate::chain_kernel::DEFAULT_X509_TARGET_GAS_PER_WINDOW + 5_000;
     let faucet_op = SystemOp::FaucetCredit {
         account: roster[0].0,
         opening: None,
@@ -1623,16 +1623,14 @@ fn rfc005_wave_s3_onchain_4shard_tkd_masters_cross_shard_rejection_and_bucket_pa
         .expect("gateway burn shares the transaction window");
     let slot = crate::chain_kernel::GAS_RATE_WINDOW_BLOCKS;
     let mut projected = c.gas_rate;
-    projected.advance_to_slot_at_height_with_reserve_for_shards(
+    projected.advance_to_slot_at_height(
         slot,
         c.height + 1,
-        c.liquid_gas_supply(),
         c.current_reserve_vote_median_urta(),
-        4,
     );
     assert_eq!(
         c.gas_mint_rate_at_timestamp_ms(c.genesis_unix_ms + slot * 2_000),
-        projected.mint_rate_urta
+        projected.gas_price_urta
     );
 }
 

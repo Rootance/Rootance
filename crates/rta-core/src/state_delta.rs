@@ -12,8 +12,7 @@
 
 use crate::account_id::AccountId;
 use crate::chain_kernel::{
-    EmissionEmaState, GasRateState, PasskeyAccountState, QueuedThresholdSyscall,
-    ThresholdSyscallReceipt,
+    GasRateState, PasskeyAccountState, QueuedThresholdSyscall, ThresholdSyscallReceipt,
 };
 use crate::committee::{CommitteeEpochState, L2SignerRegistration, ThresholdKeySlot};
 use crate::identity::IdentityRegistration;
@@ -420,7 +419,6 @@ pub struct GlobalEconomicsState {
     pub cumulative_gas_consumed: u64,
     pub cumulative_gas_refunded: u64,
     pub gas_rate: GasRateState,
-    pub emission_ema: EmissionEmaState,
     pub validator_reward_carry_urta: u64,
     pub signer_reward_carry_urta: u64,
     pub next_call_id: u64,
@@ -928,8 +926,6 @@ struct GlobalEconomicsStateWire {
     cumulative_gas_refunded: u64,
     #[cbor(key = 10)]
     gas_rate_cbor: ByteBuf,
-    #[cbor(key = 11)]
-    emission_ema_cbor: ByteBuf,
     #[cbor(key = 12)]
     validator_reward_carry_urta: u64,
     #[cbor(key = 13)]
@@ -1046,7 +1042,6 @@ impl GlobalEconomicsState {
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             gas_rate_cbor: ByteBuf::from(to_canonical_compact_vec(&self.gas_rate)?),
-            emission_ema_cbor: ByteBuf::from(to_canonical_compact_vec(&self.emission_ema)?),
             validator_reward_carry_urta: self.validator_reward_carry_urta,
             next_call_id: self.next_call_id,
             threshold_accounting: self.threshold_accounting.clone(),
@@ -1089,7 +1084,6 @@ impl GlobalEconomicsState {
             cumulative_gas_consumed: wire.cumulative_gas_consumed,
             cumulative_gas_refunded: wire.cumulative_gas_refunded,
             gas_rate: from_compact_slice(&wire.gas_rate_cbor)?,
-            emission_ema: from_compact_slice(&wire.emission_ema_cbor)?,
             validator_reward_carry_urta: wire.validator_reward_carry_urta,
             signer_reward_carry_urta: wire.signer_reward_carry_urta,
             next_call_id: wire.next_call_id,

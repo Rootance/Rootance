@@ -2,9 +2,9 @@
 //!
 //! - **Simplex / physical wall-clock mode (`genesis_unix_ms > 0`)**: block `height` advances
 //!   contiguously (`1, 2, 3, ...`) while `timestamp_unix_ms` is strictly monotonic
-//!   (`ts > parent_ts`). Economic time (base emission, 1-hour `GasRateState` windows, 24-hour
-//!   `EmissionEmaState` epochs, 30-day decay steps, and wall-slot `StrongBeacon` rounds) advances
-//!   by deterministic 2-second wall slots [`wall_slot`] (`floor((ts - genesis_unix_ms) / 2000)`).
+//!   (`ts > parent_ts`). Economic time (base emission, 1-hour `GasRateState` windows, 4-hour
+//!   `gas_price_urta` adjustment steps, 30-day decay steps, and wall-slot `StrongBeacon` rounds)
+//!   advances by deterministic 2-second wall slots [`wall_slot`] (`floor((ts - genesis_unix_ms) / 2000)`).
 //!   Burst blocks inside the same 2-second slot emit `0` slots (`emission_slots == 0`), and
 //!   downtime catch-up is capped at [`MAX_EMISSION_SLOTS_PER_BLOCK`] (`1,800` slots = `1 h`).
 //! - **Legacy single-host [`ChainClock::WallClock`] mode**: advances height to `max(prev + 1, slot)`

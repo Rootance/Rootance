@@ -18,6 +18,10 @@ impl Chain {
             ..
         } = *ctx.block;
         let staged_latest_strong_beacon_round = ctx.beacon.round;
+        let active_roster = staged
+            .next_beacon
+            .as_deref()
+            .unwrap_or(&self.beacon_l1_validators);
 
         let mut unbond_reserve: u64 = 0;
         match &tx.payload {
@@ -44,8 +48,37 @@ impl Chain {
             }
             SystemPrimitivePayload::InitiateL2Unbond { amount_urta } => {
                 let acct = &staged.maps.accounts[&tx.sender];
-                if *amount_urta == 0 || acct.signer_bond() < *amount_urta {
+                let cur_l2 = acct.signer_bond();
+                if *amount_urta == 0 || cur_l2 < *amount_urta {
                     return Err("invalid L2 unbond amount".into());
+                }
+                let in_committee_or_reshare = staged.maps.committee_epochs.values().any(|st| {
+                    st.members.values().any(|&m| m == tx.sender)
+                        || st
+                            .pending_reshare
+                            .as_ref()
+                            .is_some_and(|s| s.target_members.values().any(|&m| m == tx.sender))
+                });
+                let in_active_master = staged
+                    .maps
+                    .l2_signers
+                    .get(&tx.sender)
+                    .is_some_and(|reg| reg.active)
+                    && staged
+                        .maps
+                        .masters
+                        .values()
+                        .any(|m| Self::master_requires_authority(m, tx.sender));
+                if in_committee_or_reshare || in_active_master {
+                    let min_l2_bond = Self::min_l2_signer_bond_for_records(staged.records);
+                    let floor = cur_l2.min(min_l2_bond);
+                    let remaining_l2 = cur_l2 - *amount_urta;
+                    if remaining_l2 < floor {
+                        return Err(format!(
+                            "ACTIVE_L2_SIGNER_MIN_BOND_LOCKED: active committee signer must retain >= {} uRTA L2 bond until rotated out (remaining {} uRTA)",
+                            floor, remaining_l2
+                        ));
+                    }
                 }
             }
             SystemPrimitivePayload::SetValidatorCommission { commission_bps } => {
@@ -56,41 +89,47 @@ impl Chain {
                         crate::stake::MAX_VALIDATOR_COMMISSION_BPS
                     ));
                 }
-                let acct = &staged.maps.accounts[&tx.sender];
-                let inbound = acct.inbound_delegated();
-                let cur = acct.validator_commission_bps();
-                if inbound > 0 && *commission_bps > cur {
-                    if *commission_bps - cur > crate::stake::MAX_DAILY_COMMISSION_HIKE_BPS {
-                        return Err(
-                            "COMMISSION_HIKE_STEP_EXCEEDED: max +100 bps (+1%) per day while holding delegations"
-                                .into(),
-                        );
-                    }
-                    let day_marker = stake_time.day()?.saturating_add(1);
-                    let last_day = acct
-                        .stake
-                        .as_ref()
-                        .map_or(0, |s| s.last_commission_hike_day);
-                    if last_day > 0 && day_marker <= last_day {
-                        return Err(
-                            "COMMISSION_HIKE_COOLDOWN: at most one upward commission hike per UTC day"
-                                .into(),
-                        );
-                    }
-                }
             }
             SystemPrimitivePayload::RedelegateStake {
                 validator_account,
                 new_validator_account,
                 amount_urta,
+                max_commission_bps,
             } => {
                 if *amount_urta == 0 {
                     return Err("bond amount must be > 0".into());
+                }
+                if *max_commission_bps > crate::stake::MAX_VALIDATOR_COMMISSION_BPS {
+                    return Err(format!(
+                        "INVALID_MAX_COMMISSION_BPS: {} bps > max {} bps",
+                        max_commission_bps,
+                        crate::stake::MAX_VALIDATOR_COMMISSION_BPS
+                    ));
                 }
                 if *new_validator_account == *validator_account
                     || new_validator_account.is_system_reserved()
                 {
                     return Err("invalid redelegation target".into());
+                }
+                let cur_src = match staged
+                    .maps
+                    .stake
+                    .get(&StakeKey::Delegation(tx.sender, *validator_account))
+                {
+                    Some(StakeRow::Delegation { stake, .. }) => stake.amount_urta,
+                    _ => 0,
+                };
+                if cur_src < *amount_urta {
+                    return Err(format!(
+                        "insufficient delegated stake: requested {}, delegated {}",
+                        amount_urta, cur_src
+                    ));
+                }
+                if !active_roster.is_empty() && !active_roster.contains(new_validator_account) {
+                    return Err(
+                        "VALIDATOR_NOT_IN_ACTIVE_L1_ROSTER: redelegation target is not in the active certified L1 validator roster"
+                            .into(),
+                    );
                 }
                 let Some(target) = staged.maps.accounts.get(new_validator_account) else {
                     return Err("missing new validator".into());
@@ -103,6 +142,13 @@ impl Chain {
                         "VALIDATOR_SELF_BOND_REQUIRED: redelegation target must hold active L1 self-bond > 0"
                             .into(),
                     );
+                }
+                if target.validator_commission_bps() > *max_commission_bps {
+                    return Err(format!(
+                        "VALIDATOR_COMMISSION_EXCEEDS_MAX: validator commission {} bps > caller max_commission_bps {} bps",
+                        target.validator_commission_bps(),
+                        max_commission_bps
+                    ));
                 }
                 let max_deleg = target
                     .validator_bond()
@@ -121,13 +167,27 @@ impl Chain {
             SystemPrimitivePayload::DelegateStake {
                 validator_account,
                 amount_urta,
+                max_commission_bps,
             } => {
                 if *amount_urta == 0 {
                     return Err("delegation amount must be > 0".into());
                 }
+                if *max_commission_bps > crate::stake::MAX_VALIDATOR_COMMISSION_BPS {
+                    return Err(format!(
+                        "INVALID_MAX_COMMISSION_BPS: {} bps > max {} bps",
+                        max_commission_bps,
+                        crate::stake::MAX_VALIDATOR_COMMISSION_BPS
+                    ));
+                }
                 if validator_account.is_system_reserved() {
                     return Err(
                         "ACCOUNT_ID_SYSTEM_RESERVED: cannot delegate stake to a system reserved account"
+                            .into(),
+                    );
+                }
+                if !active_roster.is_empty() && !active_roster.contains(validator_account) {
+                    return Err(
+                        "VALIDATOR_NOT_IN_ACTIVE_L1_ROSTER: delegation target is not in the active certified L1 validator roster"
                             .into(),
                     );
                 }
@@ -142,6 +202,13 @@ impl Chain {
                         "VALIDATOR_SELF_BOND_REQUIRED: delegation target must hold active L1 self-bond > 0"
                             .into(),
                     );
+                }
+                if target.validator_commission_bps() > *max_commission_bps {
+                    return Err(format!(
+                        "VALIDATOR_COMMISSION_EXCEEDS_MAX: validator commission {} bps > caller max_commission_bps {} bps",
+                        target.validator_commission_bps(),
+                        max_commission_bps
+                    ));
                 }
                 let max_deleg = target
                     .validator_bond()
@@ -166,10 +233,7 @@ impl Chain {
                     .stake
                     .get(&StakeKey::Delegation(tx.sender, *validator_account))
                 {
-                    Some(StakeRow::Delegation { stake, .. }) => stake
-                        .lots
-                        .iter()
-                        .fold(0u64, |acc, l| acc.saturating_add(l.amount_urta)),
+                    Some(StakeRow::Delegation { stake, .. }) => stake.amount_urta,
                     _ => 0,
                 };
                 if *amount_urta == 0 || cur < *amount_urta {
@@ -181,8 +245,40 @@ impl Chain {
             }
             SystemPrimitivePayload::InitiateUnbond { amount_urta } => {
                 let acct = &staged.maps.accounts[&tx.sender];
-                if *amount_urta == 0 || acct.validator_bond() < *amount_urta {
+                let cur_bond = acct.validator_bond();
+                if *amount_urta == 0 || cur_bond < *amount_urta {
                     return Err("invalid unbond amount".into());
+                }
+                let remaining_bond = cur_bond - *amount_urta;
+                if !active_roster.is_empty() {
+                    if active_roster.contains(&tx.sender) {
+                        let min_l1_bond = cur_bond.min(MIN_BEACON_CONTRIBUTOR_BOND_URTA);
+                        if remaining_bond < min_l1_bond {
+                            return Err(format!(
+                                "ACTIVE_VALIDATOR_MIN_BOND_LOCKED: active L1 validator must retain >= {} uRTA self-bond until rotated out",
+                                min_l1_bond
+                            ));
+                        }
+                        let min_deleg_floor = acct
+                            .inbound_delegated()
+                            .div_ceil(MAX_VALIDATOR_DELEGATION_MULTIPLIER);
+                        if remaining_bond < min_deleg_floor {
+                            return Err(format!(
+                                "VALIDATOR_SELF_BOND_BELOW_DELEGATION_FLOOR: remaining self-bond {} uRTA < 1/20 of inbound delegations ({} uRTA)",
+                                remaining_bond, min_deleg_floor
+                            ));
+                        }
+                    }
+                } else {
+                    let min_deleg_floor = acct
+                        .inbound_delegated()
+                        .div_ceil(MAX_VALIDATOR_DELEGATION_MULTIPLIER);
+                    if remaining_bond < min_deleg_floor {
+                        return Err(format!(
+                            "VALIDATOR_SELF_BOND_BELOW_DELEGATION_FLOOR: remaining self-bond {} uRTA < 1/20 of inbound delegations ({} uRTA)",
+                            remaining_bond, min_deleg_floor
+                        ));
+                    }
                 }
             }
             SystemPrimitivePayload::ClaimStakingRewards => {
@@ -257,6 +353,10 @@ impl Chain {
     ) -> Result<(), String> {
         let stake_time = ctx.block.stake_time;
         let Plan { unbond_reserve } = plan;
+        let active_roster = staged
+            .next_beacon
+            .as_deref()
+            .unwrap_or(&self.beacon_l1_validators);
         match tx.payload {
             ref action if action.stake_action() => {
                 staged.maps.rewards.header.apply(
@@ -267,6 +367,7 @@ impl Chain {
                     tx.sender,
                     action,
                     unbond_reserve,
+                    active_roster,
                 )?;
             }
             SystemPrimitivePayload::ClaimStakingRewards => {

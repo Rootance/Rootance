@@ -214,7 +214,7 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "RTA-PQAUTH-SITE-L2-V1|" || or
 
 ### 本金归属、冷却时间与归属期锁仓
 
-[账户键 `12`（`stake`）](api-reference.md#g0-stake-accounting) 的 `AccountStakeState` 是唯一链上质押来源（当本金、转入/转出委托、冷却槽、在任委员会状态及已结整单位奖励均归零时自动折叠回 `None`）。受托额不重复计入总供应量。L1 验证资格取决于 `l1_self_bond_urta`，储备费率投票取决于 `l1_self_bond_urta + inbound_delegated_urta`，L2 签名资格取决于 `l2_signer_bond_urta`。质押 L2 本金不会自动注册为签名节点。
+[账户键 `12`（`stake`）](api-reference.md#g0-stake-accounting) 的 `AccountStakeState` 是唯一链上质押来源（当本金、转入/转出委托、冷却槽、在任委员会状态及已结整单位奖励均归零时自动折叠回 `None`）。受托额不重复计入总供应量，且委托本金永不罚没。活跃 L1 验证者名册成员（`beacon_l1_validators`）按 `l1_self_bond_urta + min(inbound_delegated_urta, 20 × l1_self_bond_urta)` 参与 `Gas` 单价投票（须达 `>= 33.34%` 合格质押法定人数），L2 签名资格取决于 `l2_signer_bond_urta`。质押 L2 本金不会自动注册为签名节点。
 
 可选[账户键 `13`（`vesting`）](api-reference.md#g0-stake-accounting) 保存 `VestingSchedule { initial_locked_urta, start_unix_ms, cliff_unix_ms, end_unix_ms }`。锁仓期内本金可自由参与质押、委托、转委托与解押，且 `ClaimStakingRewards` 领取的质押奖励位于 `unvested_floor(now_ms)` 之上、立即可自由支配。所有对外支出（`TransferRta`、`BurnRtaForGas`、开户注资、网关/EAB 代付烧币、治理 `AccountTreasurySpend`）统一校验 `post_tx_own_total >= unvested_floor(now_ms)`（违者返回 `VESTING_LOCKED`）。共识罚没自动将 `initial_locked_urta` 下调至剩余 `own_total_urta`，归属期结束（`now >= end_unix_ms`）后的首次对外支出自动清除 `vesting = None`。
 
@@ -222,17 +222,17 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "RTA-PQAUTH-SITE-L2-V1|" || or
 
 | 签名操作 | 账本效果 |
 | --- | --- |
-| `BondStake` / `InitiateUnbond` | 增加 L1 自绑，或启动 14 天物理冷却。 |
-| `BondL2SignerStake` / `InitiateL2Unbond` | 增加 L2 签名者自绑（禁闭期间禁止增绑），或启动独立于 L1 的 28 天物理冷却。 |
-| `DelegateStake` / `UndelegateStake` | 增加带日期委托份额，或按目标验证者启动 14 天物理冷却。 |
-| `RedelegateStake` | 转移可用份额并保留原入账日期。14 天内记录原验证者责任，期间不得再次转委托，提前解绑也保留原责任。 |
+| `BondStake` / `InitiateUnbond` | 增加 L1 自绑，或启动 14 天物理冷却（在任活跃 L1 验证者须维持 `>= 10 RTA` 且 `20 × 自绑 >= 受托总额`）。 |
+| `BondL2SignerStake` / `InitiateL2Unbond` | 增加 L2 签名者自绑（禁闭期间禁止增绑），或启动独立于 L1 的 28 天物理冷却（在任委员会/重分片/主密钥签名者离任前须维持 `>= min(治理门槛, 当前余额)`）。 |
+| `DelegateStake` / `UndelegateStake` | 向活跃 L1 验证者的单行委托边增资（校验签名 `max_commission_bps` 并维护混合锁定佣金 `locked_commission_urta`），或启动 14 天物理冷却。 |
+| `RedelegateStake` | 在活跃 L1 验证者名册内无冷却即时转委托（校验签名 `max_commission_bps`），并在 `WarmupRing16` 中完整保留原入账日期。 |
 | `ClaimUnbonded` | 领取已到期的冷却份额，仍受信标结算义务与 L2 交割保证金约束。 |
 
-每项质押操作收费 `1 Gas`。每户最多 8 个解绑槽（`MAX_UNBOND_TRANCHES = 8`），仅当来源与前任责任相同且处于同一 UTC 日分桶（无时钟测试夹具按单日块数分桶）时才归并并取较晚截止时间。跨日解绑不会延长先前批次的解锁期。每批 L2 质押到期后，最多再保留一天用于补足交接保证金。槽满后不同批次会整笔原子回滚（`UNBOND_SLOTS_FULL`）。每条活跃委托边最多 8 份。解锁严格依据 BFT 物理毫秒（仅无时钟测试快照依据高度）。L1 罚没只扣减 `l1_self_bond_urta` 与 `L1ValidatorSelf` 在途冷却槽，门限 L2 罚没只扣减 `l2_signer_bond_urta` 与 `L2SignerSelf` 在途冷却槽（优先扣减最晚解锁批次）。
+每项质押操作收费 `1 Gas`。每户最多 8 个解绑槽（`MAX_UNBOND_TRANCHES = 8`），同源解绑仅在同一 UTC 日分桶（无时钟测试夹具按单日块数分桶）内归并并取较晚截止时间。跨日解绑不会延长先前批次的解锁期。每批 L2 质押到期后，最多再保留一天用于补足交接保证金。槽满后不同批次会整笔原子回滚（`UNBOND_SLOTS_FULL`）。每条活跃委托边为单行 `DelegatedStake`（`{ amount_urta, warmup, locked_commission_urta }`）：存量 `locked_commission_urta` 不受验证者单方面涨佣影响，验证者降佣后委托人任意追加即可触发整边向下棘轮刷新。解锁严格依据 BFT 物理毫秒（仅无时钟测试快照依据高度）。L1 罚没只扣减 `l1_self_bond_urta` 与 `L1ValidatorSelf` 在途冷却槽，门限 L2 罚没只扣减 `l2_signer_bond_urta` 与 `L2SignerSelf` 在途冷却槽（优先扣减最晚解锁批次）。
 
-### 两池分红与在任委员会 `SIGNER_POOL` 门控
+### 两池分红、活跃 L1 名册绑定与按工作量封顶的 `SIGNER_POOL`
 
-`VALIDATOR_POOL`（35%）按 `l1_self_bond_urta + outbound_delegated_urta` 计权。`SIGNER_POOL`（40%）**仅对 `l2_reward_active == true` 的账户**按 `1x` `l2_signer_bond_urta` 计权——即该账户当前属于至少一个活跃 `CommitteeEpochState`（`Root`、`Ica` 或 `Tkd`）**且** `NS_SIGNER` 中 `active == true`（未被罚没禁闭）。兼任多委员会槽位仍按 `1x` 计权；未入任委员会的候选登记节点及被罚没禁闭节点在 `SIGNER_POOL` 权重为 `0`。
+`VALIDATOR_POOL`（35%）仅对活跃 L1 名册内验证者（`!l1_roster_inactive`）计入 `l1_self_bond_urta + inbound_commission_weight_urta`，而委托人始终按 `outbound_delegated_urta - outbound_commission_deduction_urta` 计奖（名册外账户的自绑与佣金权重为 `0`）。`SIGNER_POOL` 每槽实际铸入 `min(毛增发 × 40%, active_l2_workload_units × max_l2_unit_reward_per_slot_urta)`，对活跃、未禁闭且未因连续缺席停奖（`l2_missed_duties < 2`）的委员会成员按 `min(l2_signer_bond_urta, 5 × min_l2_bond) × l2_workload_units`（`Root = 1`、`Ica = 2`、`Tkd = 3`）计权；有缺席记录时通过 `RegisterL2Signer` 恢复计奖须附带绑定最新 `StrongBeacon` 的 `auth_pk` `ML-DSA-65` 签名 `liveness_sig`。
 
 两池各自独立维护 `Q64.64` 指数（`F1Pool`）。流入为 `r` 时，从整单位余数释放 `min(carry, max(r, holders))`。总权重为零时，全部流入累加至 `carry`，指数不变；有权重时，将 `((r + release) × 2^64 + division_remainder)` 除以总权重，商累加到 `index`，余数保留（例如 `1 uRTA` 分给总权重 `3`，指数增加 `6,148,914,691,236,517,205`，保留 `1` 个缩放单位）。
 
@@ -246,7 +246,7 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "RTA-PQAUTH-SITE-L2-V1|" || or
 
 最多同时保留 16 个窗口（其中为 `sys:gov` 独占预留 4 个窗口与 16,384 条检查点配额，单个团队治理实例同时最多开启 2 个窗口），含待清理窗口。每个窗口最长 7 天。检查点达到 49,152 条时，团队不能再开启新窗口。`sys:gov` 的上限是 65,536 条，达到后只要自身窗口不足 16,384 条，仍可开启。已有窗口继续记录解绑与罚没。到期立即停止读取，按窗口索引每块最多清理 64 条。QMDB 测试（`rta_node::storage_engine::tests::g0`）在重启后同时验证新边和旧检查点的证明。小规模测试结果不足以确认全网投票容量。
 
-编码和清理测试（`rta_core::stake::tests`）使用 16 个较大的日号和金额，日期表占 243 字节，含 8 份历史责任的委托边占 2,430 字节。16 个窗口、每窗口 11 个对象的检查点共 176 条，带标签的值合计 9,376 字节，不含键和数据库开销。到期后分三块清理 64 条、64 条和 48 条。
+编码和清理测试（`rta_core::stake::tests`）在单行 `DelegatedStake` 上使用 16 个较大的日号和金额（`<= 4,096` 字节）。16 个窗口、每窗口 11 个对象的检查点共 176 条，带标签的值合计 9,376 字节，不含键和数据库开销。到期后分三块清理 64 条、64 条和 48 条。
 
 ## 团队透明投票
 
@@ -317,7 +317,7 @@ L1 使用成熟质押和团队投票相同的代理票上限。弃权只计入�
 
 **控制与交割**
 
-- 每次执行调整 Gas 窗口目标的范围为 `[50%, 200%]`（单次最多减半或翻倍），未封存创世快照也可通过 `set_target_gas_per_window` 设定初始目标。新建集合固定当时的存储单价，每 Gas 对应 32 至 1,024 字节。旧集合及其后续记录、候选、撤销标记继续按原价计费，初始单价为 128。用 `quote_owner_inserts_at_rate` 或 Rust 托管池报价器 `quote_at_rate` 估算，并签署扣费上限。调整信标窗口或 L1 名录需要轮次空闲。国库和保险池拨款要求余额充足、收款人为已登记的非系统账户，并绑定报告摘要。
+- 每次执行调整 Gas 窗口目标的范围为 `[50%, 200%]`（单次最多减半或翻倍），未封存创世快照也可通过 `set_target_gas_per_window` 设定初始目标。治理存储费率（每 Gas 对应 32 至 1,024 字节，初始为 128）对新旧用户集合后续所有新写入与候选记录实时生效（撤销墓碑沿用该行原费率以保障应急吊销不受阻）。`UpdateProtocolParams` 亦可调节 `treasury_pool_bps`（`0..=1,000`）、`min_l2_signer_bond_urta`（`100..=1,000,000 RTA`）与 `max_l2_unit_reward_per_slot_urta`（`100..=50,000 uRTA`）。用 `quote_owner_inserts_at_rate` 或 Rust 集合保证金池报价器 `quote_at_rate` 估算，并签署扣费上限。调整信标窗口或 L1 名录需要轮次空闲。财库池、保险池和归档池拨款要求余额充足、收款人为已登记的非系统账户，并绑定报告摘要。
 - Root、ICA 和 RA 准入必须在解锁前获得一次明确背书，审查决定不可覆写。新增 RA 准入时先为 RA 托管池充值，再提交精确的集合引用、全新的运营者和名称、有效属性、规范正文及未来到期时间。每名运营者都有永久索引。系统集合管理白名单只允许管理空的 `sys:gov/bulletins` 表。该表通过签名写入发布，写入和删除须分别满足设置的守卫。六张控制表继续受保护。PQ-Auth 门户继续按原有发布规则运行。
 - 换届授权有效期为一至十四天，绑定提案号、配置实例、密钥槽、原纪元、目标成员及门限。启动重分片仍需旧委员会和加入者同意，并绑定唯一换届标识。签名节点在换届和自测期间核验同一终局根下的描述符与正式记录。激活时复核授权和自测证据，更换纪元并原子核销授权。普通证书签发无需换届授权证明。
 - dACME 提案只写入规范公钥表的摘要。执行后须在批准的一至七天内交割完整公钥表。每个域名分别满足新名录的法定人数，例如 13 人中的 9 人。即便处在 32 块区间内，也从交割高度启用新抽样。历史挑战沿用原抽样结果，仍须满足现行公钥和法定人数。旧预验证缓存立即失效，完整名录进入永久交易和全局状态承诺。

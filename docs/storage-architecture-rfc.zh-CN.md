@@ -78,11 +78,11 @@ flowchart TB
 
 | 逻辑域标签 (`<NS>`) | 键原像 (`canonical_id`) | 值结构 | 轻客户端证明语义 |
 | :--- | :--- | :--- | :--- |
-| `GLOBAL` | 空串 `b""` | 大小有界的 `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、双层 `GasRateState`、`EmissionEmaState`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与动态汇率 |
+| `GLOBAL` | 空串 `b""` | 大小有界的 `GlobalEconomicsState`（高度、时间戳、供应量、销毁/罚没累计、单层法定人数门控 `GasRateState`、`StakeHeader`、奖励舍入余数） | 以每块 $O(1)$ 写开销证明全网实时经济学状态与 `Gas` 单价 |
 | `ACCT` | `AccountId`（`16 B`） | `AccountState`（键 `1..=15`） | `KeyValueProof` 证明流通余额、Gas、凭证及按需扩展 `stake`（键 `12`）、`vesting`（键 `13`）、`recovery`（键 `14`）、`validator_consensus`（键 `15`）。`ExclusionProof` 证明账户未注册。[PQ-Auth](verifiable-records-reference.zh-CN.md#pq-auth-设备登录与恢复)凭证键 `4` 绑定 RP，账户键 `14` 承诺守护/策略恢复，账户键 `6` 承诺可选的紧凑 `InlinePqAuthAnchor`（零建表模式 0 内联根密文锚点）。持有证明存放在分离见证中。 |
-| `DELEG` | 委托人 16 字节 ‖ 验证者 16 字节 | `0x17` 带日期分批委托边 | 逐份（`1..=8` 份）保存本金、入账日期与 14 天原验证者责任，归零删除。 |
+| `DELEG` | 委托人 16 字节 ‖ 验证者 16 字节 | `0x17` 单行混合佣金委托边 | 保存本金、入账日期（`WarmupRing16`）与混合锁定佣金 `locked_commission_urta`，归零删除。 |
 | `STKCP` | 规范 CBOR `[window_id, object]` | `0x18` 检查点 | 证明旧本金和成熟权重，含零值。活动窗口未写入检查点时还需验证当前对象的证明。 |
-| `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明验证者当前 `r_reserve` 底价选票 |
+| `RVOTE` | `validator_account (16B)` | `u64`（归零或移除时 `delete`） | 证明活跃 L1 验证者当前的 `gas_price_urta` 单价选票 |
 | `CERT` | `cert_smt_key(issuer_ski, serial_be)`（`32 B`） | `PersistedCertState { owner, record, revocation_date }` | 单键统一证书状态与归属：`KeyValueProof` 证明当前 `Active` 或 `Revoked`；`ExclusionProof` 证明序列号从未签发 |
 | `IDENT` | `uri.as_bytes()` | `IdentityRegistration` | 证明身份 URI 当前绑定状态或未注册 |
 | `DACME` | `attestation_digest`（`32 B`），或空 `b""` | `u64`（`expires_at_height`，到期即物理 `delete`），或 `0x19` + 治理名录 | 防单次 `dACME` 凭据重放并自动回收活跃集。空原像对应的值证明治理名录中各证明者的公钥。 |

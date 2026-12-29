@@ -925,6 +925,7 @@ mod tests {
                     auth_pk: ByteArray::new(pk_bytes),
                     kem_ek: ByteBuf::from(kem_ek_vec),
                     endpoint_hint: format!("l2-{id}.rta.internal:1940{id}"),
+                    liveness_sig: None,
                 },
                 Some(&sk),
                 None,

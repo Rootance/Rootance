@@ -994,9 +994,14 @@ def main():
         assert bad_xfer.returncode != 0 and "ACCOUNT_ID_SYSTEM_RESERVED" in (bad_xfer.stdout + bad_xfer.stderr)
 
         run_cli("tx", "bond", "--url", BASE_URL, "--key", alice_k, "--amount", "10", "--cbor")
-        # E-RoT mobile-ready validator reserve rate Passkey vote (`SetReserveGasRateVote`) + query!
+        # E-RoT quorum-gated validator Gas price Passkey vote (`SetReserveGasRateVote`) + query!
+        # Below 1/3 stake quorum (30 / 145 RTA < 33.34%), minority votes cannot move the median;
+        # once >= 33.34% eligible active L1 stake votes (90 / 205 RTA = 43.9%), median activates!
         vote_out = json.loads(run_cli("tx", "set-reserve-rate", "--url", BASE_URL, "--key", alice_k, "--rate", "0.012", "--cbor"))
         assert vote_out["accepted"] is True and vote_out["status"] == "finalized"
+        rv_pre = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
+        assert rv_pre["voteCount"] == 1 and rv_pre["currentVoteMedianUrta"] is None
+        run_cli("faucet", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--liquid", "0", "--bond", "60", "--gas", "0")
         rv_out = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_out["voteCount"] == 1 and rv_out["currentVoteMedianUrta"] == 12_000
         # Exercise default human-facing pure JSON transaction submission (`POST /chain/tx` with application/json)
@@ -1317,11 +1322,11 @@ def main():
         _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")
         cs_before = json.loads(cs_before_b)
         assert cs_before["cumulativeBurnedUrta"] > 0 and "cumulativeFiatSponsorBurnedUrta" not in cs_before
-        assert cs_before["gas"]["reserveRateUrta"] == 10_000 and cs_before["gas"]["costs"]["revocation"] == 0
+        assert cs_before["gas"]["gasPriceUrta"] == 10_000 and cs_before["gas"]["costs"]["revocation"] == 0
         assert cs_before["gas"]["costs"]["submitBeaconSeed"] == 50
         assert cs_before["clock"]["clockJumpEventsTotal"] >= 0 and cs_before["clock"]["lastClockDriftMs"] >= 0
         assert cs_before["gas"]["costs"]["thresholdX509Shortlived"] == 80 and cs_before["gas"]["costs"]["thresholdX509"] == 120
-        assert cs_before["emission"]["burnRecycleBps"] == 2_500 and cs_before["pools"]["treasuryPoolUrta"] > 0
+        assert cs_before["pools"]["treasuryPoolUrta"] > 0
         assert cs_before["clock"]["mode"] == "wall-clock" and cs_before["clock"]["slotMs"] == 2_000
         assert cs_before["beacon"]["fastBeaconHex"] != "00" * 32
         assert cs_before["height"] <= cs_before["clock"]["currentSlot"] + 300, "heights must track wall-clock slots"
@@ -1341,7 +1346,7 @@ def main():
         assert "FaucetCredit" in json.loads(fb)["body"]["system_ops"][0]
         mc, _, mb = http_req("GET", f"{BASE_URL}/metrics")
         expected_issued = 3 + len(landmark_paths)  # TLS, wildcard, mTLS and each finalized MTC
-        assert mc == 200 and b"rta_gas_reserve_rate_urta 10000" in mb
+        assert mc == 200 and b"rta_gas_price_urta 10000" in mb
         assert f"rta_certs_issued_total {expected_issued}".encode() in mb.splitlines(), mb
         _, _, root_pem_before = http_req("GET", f"{BASE_URL}/pki/root.pem")
         print(f"[15. Chain + Metrics OK]         height=#{cs_before['height']} | burned={cs_before['cumulativeBurnedUrta']/1e6:.2f} RTA | totalGas={cs_before['gas']['totalGasSupply']} | {len(op_kinds)} system-op kinds on-chain")

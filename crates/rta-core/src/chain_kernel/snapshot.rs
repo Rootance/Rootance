@@ -49,8 +49,6 @@ pub struct ChainLedgerSnapshot {
     pub cumulative_gas_consumed: u64,
     #[cbor(key = 19)]
     pub gas_rate: GasRateState,
-    #[cbor(key = 20)]
-    pub emission_ema: EmissionEmaState,
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserve_rate_votes: Vec<(AccountId, u64)>,
@@ -188,7 +186,6 @@ impl ChainLedgerSnapshot {
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
             gas_rate: GasRateState::genesis(0),
-            emission_ema: EmissionEmaState::genesis(0),
             reserve_rate_votes: Vec::new(),
             cumulative_gas_refunded: 0,
             identity_registry: Vec::new(),
@@ -223,16 +220,121 @@ impl ChainLedgerSnapshot {
         }
     }
 
-    /// Configures the initial 1-hour window Gas target (`target_gas_per_window`) on an unsealed
-    /// genesis snapshot (`R-02`), checking that `24 * target` fits within `u64` overhang arithmetic.
+    /// Configures the initial 1-hour X.509 issuance surge baseline (`x509_target_gas_per_window`)
+    /// on an unsealed genesis snapshot (`R-02`).
     pub fn set_target_gas_per_window(&mut self, target: u64) -> Result<(), String> {
         if self.height != 0 || *self.last_block_header_hash != [0; 32] || !self.block_summaries.is_empty() {
             return Err("target_gas_per_window can only be configured on unsealed genesis".into());
         }
-        if target == 0 || target.checked_mul(GAS_OVERHANG_BUFFER_WINDOWS).is_none() {
+        if target == 0 || target.checked_mul(24).is_none() {
             return Err("invalid target_gas_per_window".into());
         }
-        self.gas_rate.target_gas_per_window = target;
+        self.gas_rate.x509_target_gas_per_window = target;
+        Ok(())
+    }
+
+    /// Validates mainnet production genesis economic invariants on an unsealed (`height == 0`)
+    /// [`ChainLedgerSnapshot`]:
+    /// 1. Exact `100,000,000 RTA` total supply (`MAINNET_GENESIS_SUPPLY_URTA`) matching the sum of
+    ///    all account own balances (`liquid + bonds + unbonding`), system pools, and zero burned/slashed.
+    /// 2. `INSURANCE_POOL` pre-seeded with `5%` (`5,000,000 RTA`), and the other four system pools at `0`.
+    /// 3. Non-empty certified `beacon_l1_validators` roster, every member bonded with at least
+    ///    `MAINNET_MIN_L1_VALIDATOR_BOND_URTA` (`10,000 RTA`).
+    /// 4. Every active registered L2 threshold signer bonded with at least
+    ///    `MAINNET_MIN_L2_SIGNER_BOND_URTA` (`100,000 RTA`).
+    /// 5. Well-formed `VestingSchedule` bounds and `own_total_urta >= unvested_floor(genesis_unix_ms)`
+    ///    on every vested account.
+    pub fn validate_mainnet_genesis_economics(&self) -> Result<(), String> {
+        if self.height != 0 || *self.last_block_header_hash != [0; 32] || !self.block_summaries.is_empty() {
+            return Err("MAINNET_GENESIS_NOT_UNSEALED: height must be 0 with empty history".into());
+        }
+        if self.cumulative_burned_urta != 0 || self.cumulative_slashed_urta != 0 {
+            return Err("MAINNET_GENESIS_NONZERO_BURN_OR_SLASH".into());
+        }
+        if self.total_liquid_and_locked_supply_urta != MAINNET_GENESIS_SUPPLY_URTA {
+            return Err(format!(
+                "MAINNET_GENESIS_SUPPLY_MISMATCH: got {} uRTA, expected {} uRTA",
+                self.total_liquid_and_locked_supply_urta, MAINNET_GENESIS_SUPPLY_URTA
+            ));
+        }
+        let by_id: BTreeMap<AccountId, &PasskeyAccountState> =
+            self.accounts.iter().map(|a| (a.account_id, a)).collect();
+        if by_id.len() != self.accounts.len() {
+            return Err("MAINNET_GENESIS_DUPLICATE_ACCOUNT".into());
+        }
+        let mut accounted_supply: u64 = 0;
+        for acct in &self.accounts {
+            let own = acct.own_total_urta()?;
+            accounted_supply = accounted_supply
+                .checked_add(own)
+                .ok_or("MAINNET_GENESIS_SUPPLY_SUM_OVERFLOW")?;
+            if let Some(ref v) = acct.vesting {
+                v.validate()?;
+                if own < v.unvested_floor(self.genesis_unix_ms) {
+                    return Err(format!(
+                        "MAINNET_GENESIS_VESTING_UNDERFUNDED: account {} own_total {} < unvested_floor {}",
+                        acct.account_id,
+                        own,
+                        v.unvested_floor(self.genesis_unix_ms)
+                    ));
+                }
+            }
+        }
+        if accounted_supply != MAINNET_GENESIS_SUPPLY_URTA {
+            return Err(format!(
+                "MAINNET_GENESIS_ACCOUNT_SUM_MISMATCH: summed {} uRTA != {} uRTA",
+                accounted_supply, MAINNET_GENESIS_SUPPLY_URTA
+            ));
+        }
+        let expected_insurance_seed = ((MAINNET_GENESIS_SUPPLY_URTA as u128
+            * GENESIS_ALLOC_INSURANCE_SEED_BPS as u128)
+            / 10_000) as u64;
+        let ins_bal = by_id
+            .get(&AccountId::INSURANCE_POOL)
+            .map_or(0, |a| a.liquid_urta);
+        if ins_bal != expected_insurance_seed {
+            return Err(format!(
+                "MAINNET_GENESIS_INSURANCE_SEED_MISMATCH: INSURANCE_POOL has {} uRTA, expected {} uRTA (5%)",
+                ins_bal, expected_insurance_seed
+            ));
+        }
+        for empty_pool in [
+            AccountId::VALIDATOR_POOL,
+            AccountId::SIGNER_POOL,
+            AccountId::ARCHIVE_POOL,
+            AccountId::TREASURY_POOL,
+        ] {
+            let bal = by_id.get(&empty_pool).map_or(0, |a| a.liquid_urta);
+            if bal != 0 {
+                return Err(format!(
+                    "MAINNET_GENESIS_NONZERO_REWARD_POOL: system pool {} has {} uRTA at genesis",
+                    empty_pool, bal
+                ));
+            }
+        }
+        if self.beacon_l1_validators.is_empty() {
+            return Err("MAINNET_GENESIS_EMPTY_L1_ROSTER".into());
+        }
+        for val_id in &self.beacon_l1_validators {
+            let bond = by_id.get(val_id).map_or(0, |a| a.validator_bond());
+            if bond < MAINNET_MIN_L1_VALIDATOR_BOND_URTA {
+                return Err(format!(
+                    "MAINNET_GENESIS_L1_BOND_BELOW_MIN: validator {} has {} uRTA < {} uRTA",
+                    val_id, bond, MAINNET_MIN_L1_VALIDATOR_BOND_URTA
+                ));
+            }
+        }
+        for (signer_id, reg) in &self.l2_signers {
+            if reg.active {
+                let bond = by_id.get(signer_id).map_or(0, |a| a.signer_bond());
+                if bond < MAINNET_MIN_L2_SIGNER_BOND_URTA {
+                    return Err(format!(
+                        "MAINNET_GENESIS_L2_BOND_BELOW_MIN: signer {} has {} uRTA < {} uRTA",
+                        signer_id, bond, MAINNET_MIN_L2_SIGNER_BOND_URTA
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -285,7 +387,6 @@ impl Chain {
             cumulative_gas_minted: self.cumulative_gas_minted,
             cumulative_gas_consumed: self.cumulative_gas_consumed,
             gas_rate: self.gas_rate,
-            emission_ema: self.emission_ema.clone(),
             reserve_rate_votes: self
                 .reserve_rate_votes
                 .iter()
@@ -778,18 +879,13 @@ impl Chain {
         {
             return Err("missing authorization in signed-genesis snapshot".into());
         }
-        if snap.gas_rate.target_gas_per_window == 0 {
-            return Err("corrupt snapshot: gas_rate.target_gas_per_window must be > 0".into());
+        if snap.gas_rate.x509_target_gas_per_window == 0 {
+            return Err("corrupt snapshot: gas_rate.x509_target_gas_per_window must be > 0".into());
         }
-        if snap.gas_rate.reserve_rate_urta < MIN_GAS_MINT_RATE_URTA
-            || snap.gas_rate.reserve_rate_urta > MAX_GAS_MINT_RATE_URTA
+        if snap.gas_rate.gas_price_urta < MIN_GAS_MINT_RATE_URTA
+            || snap.gas_rate.gas_price_urta > MAX_GAS_MINT_RATE_URTA
         {
-            return Err("corrupt snapshot: gas_rate.reserve_rate_urta out of bounds".into());
-        }
-        if snap.gas_rate.mint_rate_urta < snap.gas_rate.reserve_rate_urta
-            || snap.gas_rate.mint_rate_urta > MAX_GAS_MINT_RATE_URTA
-        {
-            return Err("corrupt snapshot: gas_rate.mint_rate_urta out of bounds".into());
+            return Err("corrupt snapshot: gas_rate.gas_price_urta out of bounds".into());
         }
         for (_, r) in &snap.reserve_rate_votes {
             if *r < MIN_GAS_MINT_RATE_URTA || *r > MAX_GAS_MINT_RATE_URTA {
@@ -956,7 +1052,6 @@ impl Chain {
         self.cumulative_gas_consumed = snap.cumulative_gas_consumed;
         self.cumulative_gas_refunded = snap.cumulative_gas_refunded;
         self.gas_rate = snap.gas_rate;
-        self.emission_ema = snap.emission_ema;
         self.reserve_rate_votes = snap.reserve_rate_votes.into_iter().collect();
         self.accounts = snap
             .accounts

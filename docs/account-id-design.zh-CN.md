@@ -239,7 +239,7 @@ flowchart LR
   - `locked_storage_gas`（`10`，[可验证记录](verifiable-records.zh-CN.md)可退存储保证金，零值省略）与 `locked_governance_gas`（`11`，[团队投票](verifiable-records-reference.zh-CN.md#团队透明投票)提案/选票托管金，含[密封投票](verifiable-records-reference.zh-CN.md#密封投票)具名公共提取预留的 50 Gas，零值省略）。账户 `total_gas` 仅统计可消费余额（`minted_gas + received_gas`）。
 - **按需分源质押与 `Q64.64` 惰性分红扩展（`12`，`stake: Option<Box<AccountStakeState>>`）**：
   - 自创世第 0 块原生启用（[分源质押](verifiable-records-reference.zh-CN.md#分源质押)）：独立维护 `l1_self_bond_urta` + `l1_self_warmup`、`l2_signer_bond_urta`、`outbound_delegated_urta`、`inbound_delegated_urta` + `inbound_warmup`、最多 8 个按来源隔离的 `unbonding` 冷却批次（L1 验证/委托按 BFT 物理时钟执行 **14 天**冷却，L2 门限签名者自绑执行 **28 天**冷却）、`validator` 与 `signer` 两池 `Q64.64` F1 分红游标、待封块 `pending_system` 及 `l2_reward_active`。
-  - **在任委员会 `SIGNER_POOL`（40%）计权门控**：仅当账户当前属于至少一个活跃 `CommitteeEpochState`（`Root`、`Ica` 或 `Tkd`）**且** `NS_SIGNER` 中 `active == true`（未被罚没禁闭）时，`l2_reward_active` 为 `true` 并按 `1x` `l2_signer_bond_urta` 计入 `SIGNER_POOL` 权重（兼任多槽不重复放大）；未入选委员会的登记节点及被罚没禁闭节点在 `SIGNER_POOL` 权重为 `0`。
+  - **活跃 L1 名册与按工作量封顶的 `SIGNER_POOL` 门控**：自质押与受托佣金仅在 `!l1_roster_inactive`（位于活跃 L1 验证者名册内）时计入 `VALIDATOR_POOL` 权重；`l2_reward_active` 对在任、未被罚没禁闭且未因连续缺席停奖（`l2_missed_duties < 2`）的委员会成员按 `min(l2_signer_bond_urta, 5 × min_l2_bond) × l2_workload_units`（`Root = 1`、`Ica = 2`、`Tkd = 3`）计入 `SIGNER_POOL` 权重，未入选委员会、被禁闭或连续缺席停奖节点权重为 `0`。
   - **零质押自动折叠**：当全部本金、转入/转出委托、冷却槽、在任委员会状态及已结整单位奖励均归零时，亚微单位小数余数自动回收至全局 `F1Pool`，`stake` 自动折叠回 `None`（允许账户移出常驻内存并分页落盘）。
 - **按需悬崖 + 线性归属锁仓扩展（`13`，`vesting: Option<Box<VestingSchedule>>`）**：
   - 记录 `(initial_locked_urta, start_unix_ms, cliff_unix_ms, end_unix_ms)`。锁仓期内本金可自由参与质押、委托、转委托与解押，且 `ClaimStakingRewards` 领取的质押收益位于 `unvested_floor(now_ms)` 之上、立即可自由支配。

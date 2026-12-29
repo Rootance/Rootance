@@ -29,7 +29,6 @@ pub(super) struct LedgerUndo {
     prev_mtc_logs_full: Option<crate::mtc_plants::tiled_log::MtcDualTrackTiledStore>,
     mtc_undo: Option<crate::mtc_plants::tiled_log::MtcDualTrackUndo>,
     gas_rate: GasRateState,
-    emission_ema: EmissionEmaState,
     totals: [u64; 7],
     pending_system_ops: Vec<SystemOp>,
 }
@@ -359,8 +358,7 @@ impl LedgerUndo {
             ),
             prev_mtc_logs_full,
             mtc_undo,
-            gas_rate: c.gas_rate.clone(),
-            emission_ema: c.emission_ema.clone(),
+            gas_rate: c.gas_rate,
             totals: [
                 c.total_liquid_and_locked_supply_urta,
                 c.cumulative_burned_urta,
@@ -500,7 +498,6 @@ impl LedgerUndo {
         c.active_beacon_round_start_height = self.active_beacon_round_start_height;
         c.active_beacon_round_start_slot = self.active_beacon_round_start_slot;
         c.gas_rate = self.gas_rate;
-        c.emission_ema = self.emission_ema;
         [
             c.total_liquid_and_locked_supply_urta,
             c.cumulative_burned_urta,

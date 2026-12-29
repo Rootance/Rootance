@@ -513,12 +513,44 @@ impl Chain {
         Ok(([0u8; 32], [0u8; 32], next_fast))
     }
 
-    /// Configures the certified L1 validator roster eligible to submit `StrongBeacon` seeds (`R2-TB-02`, `B05`).
+    /// Configures the certified L1 validator roster eligible to submit `StrongBeacon` seeds,
+    /// accrue L1 validator self-bond/commission rewards, and vote on `gas_price_urta` (`R2-TB-02`, `B05`).
     pub fn set_beacon_l1_validators(&mut self, validators: impl IntoIterator<Item = AccountId>) {
         self.beacon_l1_validators = validators
             .into_iter()
             .filter(|id| !id.is_system_reserved())
             .collect();
+        let ids: Vec<AccountId> = self
+            .accounts
+            .keys()
+            .copied()
+            .filter(|id| !id.is_system_reserved())
+            .collect();
+        for id in ids {
+            let Some(acct) = self.accounts.get_mut(&id) else {
+                continue;
+            };
+            let Some(s) = acct.stake.as_mut() else {
+                continue;
+            };
+            let expected = crate::stake::expected_l1_roster_inactive(
+                id,
+                &self.beacon_l1_validators,
+                s.l1_self_bond_urta,
+                s.inbound_delegated_urta,
+            );
+            if s.l1_roster_inactive != expected {
+                if let Ok(old) = s.weights() {
+                    let _ = s.settle(&self.staking_rewards.header, old);
+                    s.l1_roster_inactive = expected;
+                    if let Ok(new) = s.weights() {
+                        if old != new {
+                            let _ = self.staking_rewards.header.reweight(old, new);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn beacon_settlement_at(&self, height: u64) -> Option<&StrongBeaconRecord> {

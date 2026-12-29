@@ -499,24 +499,17 @@ fn records_filter_bonds_undo_and_dependencies() {
         delta.global_economics.liquid_gas_supply(),
         c.liquid_gas_supply()
     );
-    // Arrange a window whose liquid stock fits the buffer but whose total does not.
+    // Locked storage bonds are excluded from `liquid_gas_supply()` and never alter `gas_price_urta`.
     let mut preview = boot_headless_replica_from(&c);
     preview
         .restore_ledger_snapshot(c.export_ledger_snapshot())
         .unwrap();
-    preview.gas_rate.target_gas_per_window = 40;
-    preview.gas_rate.window_gas_minted = 40;
-    preview.gas_rate.window_gas_consumed = 0;
     preview.genesis_unix_ms = preview.last_block_timestamp_ms;
     let next_window = preview.genesis_unix_ms + 3_600_000;
-    let rate = &preview.gas_rate;
-    assert_eq!(rate.overhang_pressure_gas(preview.liquid_gas_supply()), 0);
-    assert!(rate.overhang_pressure_gas(preview.total_gas_supply) > 0);
-    let liquid_rate = rate.next_window_rate(preview.liquid_gas_supply());
-    assert_ne!(liquid_rate, rate.next_window_rate(preview.total_gas_supply));
+    assert!(preview.liquid_gas_supply() < preview.total_gas_supply);
     assert_eq!(
         preview.gas_mint_rate_at_timestamp_ms(next_window),
-        liquid_rate
+        preview.gas_rate.gas_price_urta
     );
     assert_eq!(c.accounts[&owner.0].minted_gas, 500);
     assert_eq!(

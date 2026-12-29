@@ -95,7 +95,6 @@ impl FeeBlockUndo {
         let g = self.global;
         chain.records = g.records;
         chain.gas_rate = g.gas_rate;
-        chain.emission_ema = g.emission_ema;
         chain.total_gas_supply = g.total_gas_supply;
         chain.cumulative_gas_minted = g.cumulative_gas_minted;
         chain.cumulative_gas_consumed = g.cumulative_gas_consumed;
@@ -145,23 +144,20 @@ impl Chain {
         } else {
             self.height
         };
-        let shards = self.active_tkd_shard_count();
-        next_rate.advance_to_slot_at_height_with_reserve_for_shards(
+        next_rate.advance_to_slot_at_height(
             effective_slot,
             self.height,
-            self.liquid_gas_supply(),
             self.current_reserve_vote_median_urta(),
-            shards,
         );
         let new_window_minted = next_rate
             .window_gas_minted
             .checked_add(gas_amount)
             .ok_or("window gas mint overflow")?;
-        if new_window_minted > next_rate.max_mint_per_window_for_shards(shards) {
+        if new_window_minted > next_rate.max_mint_per_window() {
             return Err(format!(
                 "GAS_WINDOW_MINT_CAP_EXCEEDED: requested {} Gas, remaining window capacity {} Gas",
                 gas_amount,
-                next_rate.remaining_mint_capacity_for_shards(shards)
+                next_rate.remaining_mint_capacity()
             ));
         }
         let burn_urta = next_rate.quote_burn_urta(gas_amount)?;
@@ -175,7 +171,7 @@ impl Chain {
         if payer_acct.liquid_urta < burn_urta {
             return Err(format!(
                 "INSUFFICIENT_LIQUID_RTA: need {} uRTA to mint {} Gas (rate {} uRTA/Gas), have {}",
-                burn_urta, gas_amount, next_rate.mint_rate_urta, payer_acct.liquid_urta
+                burn_urta, gas_amount, next_rate.gas_price_urta, payer_acct.liquid_urta
             ));
         }
         payer_acct.ensure_unlocked_liquid(burn_urta, self.last_block_timestamp_ms)?;
@@ -209,13 +205,6 @@ impl Chain {
             .checked_add(burn_urta)
             .ok_or("cumulative burn overflow")?;
 
-        let mut next_ema = self.emission_ema.clone();
-        next_ema.advance_to_height(effective_slot);
-        next_ema.epoch_burned_urta = next_ema
-            .epoch_burned_urta
-            .checked_add(burn_urta)
-            .ok_or("epoch burn accumulator overflow")?;
-
         self.accounts
             .get_mut(&payer)
             .unwrap()
@@ -223,7 +212,6 @@ impl Chain {
         self.accounts.get_mut(&recipient).unwrap().minted_gas = new_recipient_minted;
         next_rate.window_gas_minted = new_window_minted;
         self.gas_rate = next_rate;
-        self.emission_ema = next_ema;
         self.total_gas_supply = new_total_gas;
         self.cumulative_gas_minted = new_cum_minted;
         self.total_liquid_and_locked_supply_urta = new_total_supply;
@@ -638,7 +626,6 @@ impl Chain {
             None => OverlayMap::new(&self.accounts),
         };
         let mut staged_gas_rate = self.gas_rate;
-        let mut staged_ema = self.emission_ema.clone();
         let mut staged_rewards = RewardLedgerOverlay::new(&self.staking_rewards);
         let mut staged_total_gas_supply = self.total_gas_supply;
         let mut staged_stake = match prefetch {
@@ -668,16 +655,8 @@ impl Chain {
             )?;
         }
         let vote_median = self.current_reserve_vote_median_urta();
-        let shards = self.active_tkd_shard_count();
-        staged_gas_rate.advance_to_slot_at_height_with_reserve_for_shards(
-            effective_slot,
-            new_height,
-            crate::records::liquid_gas_supply(staged_total_gas_supply, self.records),
-            vote_median,
-            shards,
-        );
-        let active_rate = staged_gas_rate.mint_rate_urta;
-        let active_reserve = staged_gas_rate.reserve_rate_urta;
+        staged_gas_rate.advance_to_slot_at_height(effective_slot, new_height, vote_median);
+        let active_rate = staged_gas_rate.gas_price_urta;
 
         let mut gas_minted = 0u64;
         let mut gas_mint_burned_urta = 0u64;
@@ -701,12 +680,12 @@ impl Chain {
                         .window_gas_minted
                         .checked_add(shortfall)
                         .ok_or("window gas mint overflow")?;
-                    if new_win_minted > staged_gas_rate.max_mint_per_window_for_shards(shards) {
+                    if new_win_minted > staged_gas_rate.max_mint_per_window() {
                         return Err(format!(
                             "GAS_WINDOW_MINT_CAP_EXCEEDED: sponsor '{}' needs {} Gas, remaining window capacity {} Gas",
                             sid,
                             shortfall,
-                            staged_gas_rate.remaining_mint_capacity_for_shards(shards)
+                            staged_gas_rate.remaining_mint_capacity()
                         ));
                     }
                     let q = staged_gas_rate.quote_burn_urta(shortfall)?;
@@ -738,10 +717,12 @@ impl Chain {
                     staged_total_gas_supply = staged_total_gas_supply
                         .checked_sub(gas_cost)
                         .ok_or("total gas supply underflow")?;
-                    staged_gas_rate.window_gas_consumed = staged_gas_rate
-                        .window_gas_consumed
-                        .checked_add(gas_cost)
-                        .ok_or("window gas consumed overflow")?;
+                    if fee.note.starts_with("acme-finalize:") {
+                        staged_gas_rate.window_x509_gas_consumed = staged_gas_rate
+                            .window_x509_gas_consumed
+                            .checked_add(gas_cost)
+                            .ok_or("window X.509 gas consumed overflow")?;
+                    }
                 }
                 (shortfall, burn_urta, true, Some(sid), sponsor_acct_id)
             } else {
@@ -764,10 +745,12 @@ impl Chain {
                     staged_total_gas_supply = staged_total_gas_supply
                         .checked_sub(gas_cost)
                         .ok_or("total gas supply underflow")?;
-                    staged_gas_rate.window_gas_consumed = staged_gas_rate
-                        .window_gas_consumed
-                        .checked_add(gas_cost)
-                        .ok_or("window gas consumed overflow")?;
+                    if fee.note.starts_with("acme-finalize:") {
+                        staged_gas_rate.window_x509_gas_consumed = staged_gas_rate
+                            .window_x509_gas_consumed
+                            .checked_add(gas_cost)
+                            .ok_or("window X.509 gas consumed overflow")?;
+                    }
                 }
                 (0, 0, false, None, payer_account)
             };
@@ -799,11 +782,11 @@ impl Chain {
         )?;
         let settlement = self.settle_five_pools_on(
             &mut staged_accounts,
-            &mut staged_ema,
             &mut staged_rewards,
             fee_records,
             proposer_account,
             total_gas,
+            active_rate,
             Some(&mut activation.accounts),
             effective_slot,
             emission_slots,
@@ -915,7 +898,6 @@ impl Chain {
         self.active_beacon_round_start_slot = round_slot;
         self.records = fee_records;
         self.gas_rate = staged_gas_rate;
-        self.emission_ema = staged_ema;
         self.total_gas_supply = staged_total_gas_supply;
         self.cumulative_gas_minted = new_cum_gas_minted;
         self.cumulative_gas_consumed = new_cum_gas_consumed;
@@ -952,8 +934,7 @@ impl Chain {
             gas_consumed: total_gas,
             gas_refunded: 0,
             gas_mint_burned_urta,
-            gas_mint_rate_urta: active_rate,
-            reserve_rate_urta: active_reserve,
+            gas_price_urta: active_rate,
             emission_slots,
             settlement,
             randao_reveal,
