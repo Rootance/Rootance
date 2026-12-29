@@ -1723,6 +1723,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             };
             let block = cbor2::from_slice(&rec.simplex_block)
                 .map_err(|e| format!("decode committed block #{height}: {e}"))?;
+            use crate::genesis::CheckEpochStart as _;
             start.check_block(&block)?;
         }
         Ok(())

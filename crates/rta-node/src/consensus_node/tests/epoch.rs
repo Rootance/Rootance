@@ -1,7 +1,7 @@
 //! Continuing the chain in a later Simplex epoch from the start block signed in genesis.
 
 use super::*;
-use crate::genesis::EpochStart;
+use crate::genesis::{CheckEpochStart as _, EpochStart};
 
 fn start(epoch: u64, height: u64, digest: [u8; 32]) -> EpochStart {
     EpochStart {

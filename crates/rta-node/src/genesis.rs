@@ -1,47 +1,39 @@
 //! Public-only validator genesis. The pinned validator identities come from
 //! operator configuration. No threshold private key or ceremony RNG is loaded.
 use crate::{consensus_node::GenesisTemplate, mldsa_scheme::MlDsa65PublicKey};
-use cbor2::Cbor;
+pub use rta_core::genesis::{EpochStart, PublicGenesis};
 use rta_core::{
     account_id::AccountId,
-    chain_kernel::{bft_quorum, ChainLedgerSnapshot, MIN_L2_SIGNER_BOND_URTA},
+    chain_kernel::{bft_quorum, MIN_L2_SIGNER_BOND_URTA},
     committee::{validate_ml_kem_768_ek, ThresholdKeySlot as Slot},
     dkg::PqKeyTranscript,
     p2p_node::verify_threshold_vote,
     ring::{compute_tr, expand_a, pk_decode, Poly, K, PK_BYTES},
-    stable_codec::{from_compact_slice, to_canonical_compact_vec},
     state_delta::GenesisStaticAnchor,
     storage::STORAGE_SCHEMA_VERSION,
     threshold::{Id, Roster},
     x509::compute_ski_20,
 };
-use rta_zk::threshold::{decode, hash, VERSION};
+use rta_zk::threshold::{hash, VERSION};
+#[cfg(test)]
 use serde_bytes::{ByteArray, ByteBuf};
+#[cfg(test)]
+use rta_core::stable_codec::to_canonical_compact_vec;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+#[cfg(test)]
 type Pk = ByteArray<PK_BYTES>;
 
-/// The finalized block that Simplex `epoch` continues from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
-pub struct EpochStart {
-    #[cbor(key = 1)]
-    pub epoch: u64,
-    #[cbor(key = 2)]
-    pub height: u64,
-    /// Simplex digest of the block at `height`.
-    #[cbor(key = 3)]
-    pub digest: Id,
+pub(crate) trait CheckEpochStart {
+    fn check_block(&self, block: &crate::consensus_node::SimplexBlock) -> Result<(), String>;
 }
 
-impl EpochStart {
+impl CheckEpochStart for EpochStart {
     /// A validator may first encounter the signed boundary during catch-up or journal replay.
-    pub(crate) fn check_block(
-        &self,
-        block: &crate::consensus_node::SimplexBlock,
-    ) -> Result<(), String> {
+    fn check_block(&self, block: &crate::consensus_node::SimplexBlock) -> Result<(), String> {
         let fits = if block.height <= self.height {
             block.epoch < self.epoch
                 && (block.height != self.height
@@ -58,36 +50,6 @@ impl EpochStart {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
-pub struct PublicGenesis {
-    #[cbor(key = 1)]
-    pub version: u8,
-    #[cbor(key = 2)]
-    pub schema: u32,
-    #[cbor(key = 3)]
-    pub anchor: GenesisStaticAnchor,
-    #[cbor(key = 4)]
-    pub snapshot: ByteBuf,
-    #[cbor(key = 5)]
-    pub validators: Vec<Pk>,
-    #[cbor(key = 6)]
-    pub attestors: BTreeMap<u32, Pk>,
-    #[cbor(key = 7)]
-    pub dkg_transcripts: BTreeMap<Slot, Id>,
-    #[cbor(key = 8)]
-    pub member_votes: BTreeMap<(Slot, u32), ByteBuf>,
-    #[cbor(key = 9)]
-    pub validator_votes: BTreeMap<u32, ByteBuf>,
-    /// Optional Simplex epoch and public WOTS roots in sorted validator order.
-    #[cbor(key = 10)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landmark_wots: Option<(u64, Vec<Id>)>,
-    /// Where the current Simplex epoch starts. Required for every epoch after 0.
-    #[cbor(key = 11)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub epoch_start: Option<EpochStart>,
 }
 
 #[derive(Clone)]
@@ -138,35 +100,22 @@ pub fn initial_validator_randao_commit(
     rta_core::chain_kernel::compute_randao_commit(chain_id, account, 0, &r0)
 }
 
-impl PublicGenesis {
-    /// Permanent identity of the network. It binds validator directories and committee members, so
-    /// it leaves out `epoch_start`, which changes with every epoch.
-    pub fn digest(&self) -> Result<[u8; 32], String> {
-        let body = (
-            self.version,
-            self.schema,
-            &self.anchor,
-            &self.snapshot,
-            &self.validators,
-            &self.attestors,
-            &self.dkg_transcripts,
-        );
-        match &self.landmark_wots {
-            Some(roster) => hash("Genesis", &(body, roster)),
-            None => hash("Genesis", &body),
-        }
-    }
+/// Node-specific validator pinning and ceremony verification for the shared wire document.
+pub trait LoadPublicGenesis {
+    fn load(
+        bytes: &[u8],
+        chain_id: &str,
+        validators: BTreeMap<MlDsa65PublicKey, AccountId>,
+    ) -> Result<GenesisTemplate, String>;
+    fn load_local_testnet(
+        bytes: &[u8],
+        chain_id: &str,
+        validators: BTreeMap<MlDsa65PublicKey, AccountId>,
+    ) -> Result<GenesisTemplate, String>;
+}
 
-    /// Message of the `validator_votes`: the identity together with `epoch_start`, if present.
-    pub fn validator_vote_digest(&self) -> Result<[u8; 32], String> {
-        let digest = self.digest()?;
-        match &self.epoch_start {
-            Some(start) => hash("GenesisEpochStart", &(Id::new(digest), start)),
-            None => Ok(digest),
-        }
-    }
-
-    pub fn load(
+impl LoadPublicGenesis for PublicGenesis {
+    fn load(
         bytes: &[u8],
         chain_id: &str,
         validators: BTreeMap<MlDsa65PublicKey, AccountId>,
@@ -174,11 +123,11 @@ impl PublicGenesis {
         if validators.len() != 64 {
             return Err("public network requires 64 validators".into());
         }
-        Self::load_pinned(bytes, chain_id, validators)
+        GenesisTemplate::load_pinned(bytes, chain_id, validators)
     }
 
     /// Explicit, isolated test policy. Never selected from the signed document.
-    pub fn load_local_testnet(
+    fn load_local_testnet(
         bytes: &[u8],
         chain_id: &str,
         validators: BTreeMap<MlDsa65PublicKey, AccountId>,
@@ -186,18 +135,18 @@ impl PublicGenesis {
         if !(4..64).contains(&validators.len()) {
             return Err("local test network requires 4..63 validators".into());
         }
-        Self::load_pinned(bytes, chain_id, validators)
+        GenesisTemplate::load_pinned(bytes, chain_id, validators)
     }
+}
 
+impl GenesisTemplate {
     fn load_pinned(
         bytes: &[u8],
         chain_id: &str,
         validators: BTreeMap<MlDsa65PublicKey, AccountId>,
     ) -> Result<GenesisTemplate, String> {
-        let g: Self = decode(bytes, 8 * 1024 * 1024)?;
-        if g.version != VERSION
-            || g.schema != STORAGE_SCHEMA_VERSION
-            || chain_id.is_empty()
+        let g = PublicGenesis::decode(bytes)?;
+        if chain_id.is_empty()
             || g.anchor.chain_id != chain_id
             || !g
                 .validators
@@ -234,11 +183,8 @@ impl PublicGenesis {
                 .ok_or("unknown validator")?;
             verify_threshold_vote(id, "Genesis", &vote_digest, vote, pk)?;
         }
-        let snapshot: ChainLedgerSnapshot = from_compact_slice(&g.snapshot)?;
-        if to_canonical_compact_vec(&snapshot)? != g.snapshot.as_slice()
-            || snapshot.chain_id != chain_id
-            || snapshot.height != 0
-            || snapshot.gas_rate.window_index != 0
+        let snapshot = g.ledger_snapshot()?;
+        if snapshot.gas_rate.window_index != 0
             || snapshot.gas_rate.window_gas_minted != 0
             || snapshot.gas_rate.window_x509_gas_consumed != 0
             || snapshot.gas_rate.price_epoch != 0
@@ -254,7 +200,6 @@ impl PublicGenesis {
             || snapshot.beacon_window_blocks == 0
             || !snapshot.beacon_buffer.is_empty()
             || !snapshot.beacon_entries.is_empty()
-            || !snapshot.threshold_accounting.signed_genesis
             || !snapshot.threshold_history.is_empty()
             || snapshot.next_call_id != 1
             || !snapshot.pending_syscalls.is_empty()

@@ -170,6 +170,36 @@ pub(super) fn switch(from: AccountId, to: AccountId, amount: u64) -> P {
 }
 
 #[test]
+fn genesis_bond_minimum_updates_existing_committee_weights() {
+    let (mut c, u) = setup(7, true);
+    seed_active_ica_committee(&mut c, &[u[0].0, u[1].0], 1000 * MICRO_RTA);
+    let mut s = c.export_ledger_snapshot();
+    s.schedule_records(1).unwrap();
+    s.schedule_records_q1(1).unwrap();
+    s.schedule_records_q2(1, false).unwrap();
+    s.schedule_records_g1(1).unwrap();
+    let council = std::array::from_fn(|i| u[i].0);
+    s.schedule_records_g2(1, u[5].0, u[6].0, council, 10)
+        .unwrap();
+    assert_eq!(s.staking_rewards.header.signer.weight, 4 * 500 * MICRO_RTA);
+    s.set_genesis_min_bonds(10 * MICRO_RTA, 200 * MICRO_RTA)
+        .unwrap();
+    assert_eq!(s.staking_rewards.header.signer.weight, 4 * 1000 * MICRO_RTA);
+    c.restore_ledger_snapshot(s.clone()).unwrap();
+    let seat = s
+        .accounts
+        .iter_mut()
+        .find(|a| a.account_id == u[0].0)
+        .unwrap();
+    // The effective weight is unchanged, but this would misprice a later top-up.
+    seat.stake.as_mut().unwrap().l2_reward_bond_cap_urta += 1;
+    assert!(c
+        .restore_ledger_snapshot(s)
+        .unwrap_err()
+        .contains("L2 reward cap"));
+}
+
+#[test]
 fn records_g0_filtered_undo_checkpoints_and_snapshot_invariants() {
     let (mut c, u) = setup(3, true);
     let (a, b, d) = (&u[0], &u[1], &u[2]);

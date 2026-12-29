@@ -562,6 +562,7 @@ impl ChainLedgerSnapshot {
         let l2_regs: BTreeMap<AccountId, L2SignerRegistration> =
             self.l2_signers.iter().cloned().collect();
         let l1_roster: BTreeSet<AccountId> = self.beacon_l1_validators.iter().copied().collect();
+        let l2_cap = Chain::l2_reward_bond_cap_for_records(self.records);
 
         let mut totals = StakeHeader::default();
         let mut debts = [
@@ -642,11 +643,14 @@ impl ChainLedgerSnapshot {
                 active_committee_workload_units(id, &committees, &l2_regs, a.l2_missed_duties());
             let expected_l2_active = expected_units > 0;
             if a.l2_reward_active() != expected_l2_active
-                || (a.stake.as_ref().is_some_and(|s| s.l2_workload_units > 0)
-                    && a.l2_workload_units() != expected_units)
+                || a.stake.as_ref().is_some_and(|s| {
+                    s.l2_workload_units != expected_units
+                        || (expected_l2_active && s.effective_l2_bond_cap_urta() != l2_cap)
+                        || (!expected_l2_active && s.l2_reward_bond_cap_urta != 0)
+                })
             {
                 return Err(format!(
-                    "account {} l2_reward_active={}/units={} != expected active committee status {}/{}",
+                    "account {} has inconsistent L2 reward cap or l2_reward_active={}/units={} (expected {}/{})",
                     id,
                     a.l2_reward_active(),
                     a.l2_workload_units(),

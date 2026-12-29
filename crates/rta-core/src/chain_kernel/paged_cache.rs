@@ -1216,6 +1216,9 @@ impl Chain {
         }
         for state in self.committee_epochs.values() {
             account_ids.extend(state.members.values().copied());
+            for dispute in state.active_signing_disputes.values() {
+                account_ids.extend(dispute.signer_accounts.values().copied());
+            }
             if let Some(ref reshare) = state.pending_reshare {
                 account_ids.extend(reshare.target_members.values().copied());
             }

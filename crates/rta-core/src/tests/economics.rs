@@ -1590,6 +1590,54 @@ fn gateway_openings_register_prefunded_counterfactual_accounts() {
 }
 
 #[test]
+fn catch_up_matches_individual_slots_at_both_supply_caps() {
+    let (mut chain, _) = boot_headless_test_chain();
+    let gw = AccountId::GATEWAY_PROPOSER;
+    let supply = 1_000 * MICRO_RTA;
+    for (pool, pct) in [
+        (AccountId::ARCHIVE_POOL, 2),
+        (AccountId::INSURANCE_POOL, 5),
+        (AccountId::TREASURY_POOL, 93),
+    ] {
+        chain.accounts.get_mut(&pool).unwrap().liquid_urta = supply * pct / 100;
+    }
+    chain.total_liquid_and_locked_supply_urta = supply;
+    chain.genesis_unix_ms = 1_800_000_000_000;
+    chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+    chain.beacon_window_slots = 0;
+    chain.beacon_window_blocks = 0;
+    let mut slow = boot_headless_replica_from(&chain);
+    slow.restore_ledger_snapshot(chain.export_ledger_snapshot())
+        .unwrap();
+    let advance = |c: &mut Chain, slot: u64| {
+        let ts = c.genesis_unix_ms + slot * crate::clock::SLOT_MS;
+        let h = c.height + 1;
+        let randao = c.accounts.get(&gw).map(|_| headless_gateway_randao(c));
+        c.execute_simplex_block_with_randao(gw, h, ts, h, [9; 32], randao, vec![], vec![])
+            .unwrap()
+    };
+    let batch = advance(&mut chain, 3);
+    assert_eq!(batch.emission_slots, 3);
+    for slot in 1..=3 {
+        advance(&mut slow, slot);
+    }
+    for pool in [AccountId::ARCHIVE_POOL, AccountId::INSURANCE_POOL] {
+        assert_eq!(
+            chain.accounts[&pool].liquid_urta,
+            slow.accounts[&pool].liquid_urta
+        );
+    }
+    assert_eq!(
+        chain.total_liquid_and_locked_supply_urta,
+        slow.total_liquid_and_locked_supply_urta
+    );
+    assert_eq!(
+        chain.total_liquid_and_locked_supply_urta,
+        supply + batch.net_minted_urta()
+    );
+}
+
+#[test]
 fn proposer_bonus_is_capped_at_one_slot_on_catch_up_blocks() {
     let mut rng = ChaCha20Rng::seed_from_u64(2027_0101);
     let (mut chain, _) = boot_headless_test_chain();
@@ -1999,7 +2047,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
             .as_ref()
             .unwrap()
             .inbound_commission_weight_urta,
-        (400 * MICRO_RTA + 1_u64) / 20
+        (400 * MICRO_RTA + 1).div_ceil(20)
     );
 
     // Instant multi-hop RedelegateStake (`v1 -> v2 -> v3` across back-to-back blocks, zero 14d lock)!
@@ -2467,12 +2515,36 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     m_snap.validate_mainnet_genesis_economics(&alloc).unwrap();
 
     // Every rule of the published allocation table is checked on its own.
+    let mut higher = m_snap.clone();
+    higher
+        .set_genesis_min_bonds(
+            2 * MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
+            MAINNET_MIN_L2_SIGNER_BOND_URTA,
+        )
+        .unwrap();
+    refused(&higher, &alloc, "L1_BOND_BELOW_MIN");
+    let mut no_clock = m_snap.clone();
+    no_clock.genesis_unix_ms = 0;
+    refused(&no_clock, &alloc, "MAINNET_GENESIS_CLOCK");
+    let mut inflated = m_snap.clone();
+    inflated.total_gas_supply += 1;
+    inflated.records.as_mut().unwrap().locked_storage_gas_supply += 1;
+    refused(&inflated, &alloc, "locked supply mismatch");
     let edit = |id: AccountId, f: &dyn Fn(&mut PasskeyAccountState)| {
         let mut s = m_snap.clone();
         f(s.accounts.iter_mut().find(|a| a.account_id == id).unwrap());
         s
     };
-    refused(&edit(eco, &|a| a.pq_lock = false), &alloc, "PQ_LOCK_MISSING");
+    refused(
+        &edit(eco, &|a| a.pq_lock = false),
+        &alloc,
+        "PQ_LOCK_MISSING",
+    );
+    refused(
+        &edit(eco, &|a| a.credentials.clear()),
+        &alloc,
+        "LOCKOUT_GUARD",
+    );
     refused(&edit(eco, &|a| a.minted_gas = 1), &alloc, "PREMINTED_GAS");
     refused(&install(table_bonds + 1), &alloc, "PREMINTED_GAS");
     refused(&edit(team, &|a| a.vesting = None), &alloc, "VESTING_TERMS");

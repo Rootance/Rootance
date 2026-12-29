@@ -1,4 +1,5 @@
 use super::*;
+use crate::genesis::CheckEpochStart as _;
 
 impl ConsensusState {
     #[cfg(test)]

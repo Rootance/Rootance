@@ -164,15 +164,22 @@ fn read_passphrase(src: &PassphraseSource) -> Zeroizing<Vec<u8>> {
     }
 }
 
+const VAULT_LOCK: &str = ".rta-signer.lock";
+
+fn check_new_vault_dir(dir: &std::path::Path) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        if entry.map_err(|e| e.to_string())?.file_name() != VAULT_LOCK {
+            return Err("new signer vault requires an empty directory".into());
+        }
+    }
+    Ok(())
+}
+
 fn ensure_secure_vault_dir(dir: &std::path::Path, create_if_missing: bool) -> Result<(), String> {
     if create_if_missing {
-        if dir.exists()
-            && std::fs::read_dir(dir)
-                .map_err(|e| e.to_string())?
-                .next()
-                .is_some()
-        {
-            return Err("new signer vault requires an empty directory".into());
+        // Reject unrelated directories before changing their permissions.
+        if dir.exists() {
+            check_new_vault_dir(dir)?;
         }
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("create_dir_all({}): {e}", dir.display()))?;
@@ -184,6 +191,26 @@ fn ensure_secure_vault_dir(dir: &std::path::Path, create_if_missing: bool) -> Re
             .map_err(|e| format!("chmod 0700 ({}): {e}", dir.display()))?;
     }
     Ok(())
+}
+
+// The OS releases the advisory lock even when the signer is killed. Keep the
+// same lock file between runs so contenders always lock the same inode.
+fn lock_vault(dir: &std::path::Path, initializing: bool) -> Result<std::fs::File, String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(VAULT_LOCK))
+        .map_err(|e| format!("open signer vault lock: {e}"))?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => format!("SIGNER_VAULT_BUSY: {} is in use", dir.display()),
+        std::fs::TryLockError::Error(e) => format!("lock signer vault: {e}"),
+    })?;
+    if initializing {
+        check_new_vault_dir(dir)?;
+    }
+    Ok(file)
 }
 
 fn parse_slot(raw: &str) -> Result<ThresholdKeySlot, String> {
@@ -571,6 +598,11 @@ fn main() {
         eprintln!("error: --passphrase-stdin cannot be combined with --worker (stdin carries CBOR jobs); use --passphrase-file");
         std::process::exit(2);
     }
+    // Hold the guard for the entire runtime, including worker and registration modes.
+    let _vault_lock = lock_vault(&vault_dir, init_vault).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    });
     let resolved_passphrase_src =
         passphrase_src.unwrap_or_else(|| PassphraseSource::Env("RTA_SIGNER_PASSPHRASE".to_string()));
     let passphrase = read_passphrase(&resolved_passphrase_src);

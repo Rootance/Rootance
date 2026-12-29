@@ -512,7 +512,7 @@ Inspect `stake` (and optional `vesting` / `spendable_liquid_urta`) on `rta-cli a
 
 ### Restore signer rewards after missed duties
 
-A signer that misses two consecutive on-chain duties stops earning until it proves that its key is online. The proof is signed by the vault key and expires with the current `StrongBeacon` round, about a minute. Stop the worker on that vault, then run both commands together. `OPERATOR` is the account that bonded and registered the seat, and `ENDPOINT` is the hint to publish for it.
+A signer that misses two consecutive on-chain duties stops earning until it proves that its key is online. The proof is signed by the vault key and expires with the current `StrongBeacon` round, about a minute. Stop any process using the vault, then run both commands together. Each `rta-signer` process opening a vault takes an exclusive file lock. On `SIGNER_VAULT_BUSY`, stop the current holder. The OS releases the lock at exit. Leave `.rta-signer.lock` in place. `OPERATOR` is the account that bonded and registered the seat, and `ENDPOINT` is the hint to publish for it.
 
 ```bash
 rta-signer --register-l2 "$OPERATOR" --endpoint "$ENDPOINT" --chain-id "$CHAIN" \

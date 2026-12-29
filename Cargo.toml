@@ -17,6 +17,7 @@ repository = "https://github.com/Rootance/rootance"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+rta-records = { path = "sdks/rust" }
 rta-zk = { path = "crates/rta-zk", version = "0.5.0" }
 rta-core = { path = "crates/rta-core", version = "0.5.0", default-features = false }
 rta-mpc = { path = "crates/rta-mpc", version = "0.5.0" }

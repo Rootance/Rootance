@@ -59,5 +59,6 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+rta-records.workspace = true
 rta-mpc = { workspace = true, features = ["simulation"] }
 rta-core = { workspace = true, features = ["dev-single-host"] }

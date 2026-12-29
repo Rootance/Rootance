@@ -250,6 +250,28 @@ impl ChainLedgerSnapshot {
         runtime.min_l1_validator_bond_urta = l1_urta;
         runtime.min_l2_signer_bond_urta = l2_urta;
         records.validate_g2(0)?;
+        // Committees may already be installed when the operator pins the minimum.
+        // Stage the affected seats and their F1 totals together so a failure is atomic.
+        let cap = Chain::l2_reward_bond_cap_for_records(Some(records));
+        let mut header = self.staking_rewards.header.clone();
+        let mut changes = Vec::new();
+        for (idx, a) in self.accounts.iter().enumerate() {
+            let Some(s) = a.stake.as_ref().filter(|s| s.l2_reward_active) else {
+                continue;
+            };
+            if s.effective_l2_bond_cap_urta() != cap {
+                let old = s.weights()?;
+                let mut next = s.clone();
+                next.settle(&header, old)?;
+                next.l2_reward_bond_cap_urta = cap;
+                header.reweight(old, next.weights()?)?;
+                changes.push((idx, next));
+            }
+        }
+        for (idx, stake) in changes {
+            self.accounts[idx].stake = Some(stake);
+        }
+        self.staking_rewards.header = header;
         self.records = Some(records);
         Ok(())
     }
@@ -287,6 +309,11 @@ impl ChainLedgerSnapshot {
                 self.total_liquid_and_locked_supply_urta, MAINNET_GENESIS_SUPPLY_URTA
             ));
         }
+        if self.genesis_unix_ms == 0 || self.last_block_timestamp_ms != self.genesis_unix_ms {
+            return Err(
+                "MAINNET_GENESIS_CLOCK: vesting requires an initial genesis timestamp".into(),
+            );
+        }
         let by_id: BTreeMap<AccountId, &PasskeyAccountState> =
             self.accounts.iter().map(|a| (a.account_id, a)).collect();
         if by_id.len() != self.accounts.len() {
@@ -320,6 +347,8 @@ impl ChainLedgerSnapshot {
                 }
             } else if !acct.pq_lock {
                 return Err(format!("MAINNET_GENESIS_PQ_LOCK_MISSING: account {id}"));
+            } else {
+                check_credential_invariants(acct)?;
             }
             if let Some(ref v) = acct.vesting {
                 v.validate()?;
@@ -379,12 +408,17 @@ impl ChainLedgerSnapshot {
                     .checked_add(own)
                     .ok_or("MAINNET_GENESIS_SUPPLY_SUM_OVERFLOW")?;
                 if let Some(years) = linear_years {
-                    let cliff = self.genesis_unix_ms + GENESIS_CLIFF_YEARS * GENESIS_VESTING_YEAR_MS;
+                    let cliff = self
+                        .genesis_unix_ms
+                        .checked_add(GENESIS_CLIFF_YEARS * GENESIS_VESTING_YEAR_MS)
+                        .ok_or("MAINNET_GENESIS_VESTING_TERMS: cliff overflow")?;
                     let expected = crate::stake::VestingSchedule {
                         initial_locked_urta: own,
                         start_unix_ms: self.genesis_unix_ms,
                         cliff_unix_ms: cliff,
-                        end_unix_ms: cliff + years * GENESIS_VESTING_YEAR_MS,
+                        end_unix_ms: cliff
+                            .checked_add(years * GENESIS_VESTING_YEAR_MS)
+                            .ok_or("MAINNET_GENESIS_VESTING_TERMS: end overflow")?,
                     };
                     if acct.vesting.as_deref() != Some(&expected) {
                         return Err(format!(
@@ -410,27 +444,31 @@ impl ChainLedgerSnapshot {
         if self.beacon_l1_validators.is_empty() {
             return Err("MAINNET_GENESIS_EMPTY_L1_ROSTER".into());
         }
+        let runtime = self.records.and_then(|r| r.protocol).unwrap_or_default();
+        let l1_min = runtime
+            .min_l1_validator_bond_urta
+            .max(MAINNET_MIN_L1_VALIDATOR_BOND_URTA);
+        let l2_min = runtime
+            .min_l2_signer_bond_urta
+            .max(MAINNET_MIN_L2_SIGNER_BOND_URTA);
         for val_id in &self.beacon_l1_validators {
             let bond = by_id.get(val_id).map_or(0, |a| a.validator_bond());
-            if bond < MAINNET_MIN_L1_VALIDATOR_BOND_URTA {
+            if bond < l1_min {
                 return Err(format!(
-                    "MAINNET_GENESIS_L1_BOND_BELOW_MIN: validator {} has {} uRTA < {} uRTA",
-                    val_id, bond, MAINNET_MIN_L1_VALIDATOR_BOND_URTA
+                    "MAINNET_GENESIS_L1_BOND_BELOW_MIN: validator {val_id} has {bond} uRTA < {l1_min} uRTA"
                 ));
             }
         }
         for (signer_id, reg) in &self.l2_signers {
             if reg.active {
                 let bond = by_id.get(signer_id).map_or(0, |a| a.signer_bond());
-                if bond < MAINNET_MIN_L2_SIGNER_BOND_URTA {
+                if bond < l2_min {
                     return Err(format!(
-                        "MAINNET_GENESIS_L2_BOND_BELOW_MIN: signer {} has {} uRTA < {} uRTA",
-                        signer_id, bond, MAINNET_MIN_L2_SIGNER_BOND_URTA
+                        "MAINNET_GENESIS_L2_BOND_BELOW_MIN: signer {signer_id} has {bond} uRTA < {l2_min} uRTA"
                     ));
                 }
             }
         }
-        let runtime = self.records.and_then(|r| r.protocol).unwrap_or_default();
         if runtime.min_l1_validator_bond_urta < MAINNET_MIN_L1_VALIDATOR_BOND_URTA
             || runtime.min_l2_signer_bond_urta < MAINNET_MIN_L2_SIGNER_BOND_URTA
         {
@@ -442,6 +480,23 @@ impl ChainLedgerSnapshot {
                 MAINNET_MIN_L2_SIGNER_BOND_URTA
             ));
         }
+        // The storage exception is only for real table bonds. Reconcile the
+        // declared supply against the rows and each sponsor's locked balance.
+        let rows = crate::records::restore_rows_with_predecoded(
+            &self.app_rows,
+            None,
+            &self.accounts,
+            self.records,
+            self.height,
+            self.last_block_timestamp_ms,
+            self.total_gas_supply,
+        )?;
+        if rows.values().any(|row| matches!(row, crate::records::AppValue::Collection(c)
+            if matches!(c.spec.ns_owner, crate::records::NamespaceOwner::Account { .. })))
+        {
+            return Err("MAINNET_GENESIS_PREMINTED_GAS: user collection bond".into());
+        }
+        self.validate_stake_ledger_with_predecoded(None, false)?;
         Ok(())
     }
 }

@@ -12,7 +12,7 @@ use crate::{
     consensus_node::{digest_bytes, GenesisTemplate, SimplexBlock},
     finality_wire::FinalityPacket,
     gateway_edge::UpstreamKeepAlivePool,
-    genesis::PublicGenesis,
+    genesis::{LoadPublicGenesis, PublicGenesis},
     mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme},
     signer_beacon::{BeaconReceiptRoots, StagedBeaconAccept},
     signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind, SignerVaultData},

@@ -4163,6 +4163,7 @@ dependencies = [
  "rayon",
  "rta-core",
  "rta-mpc",
+ "rta-records",
  "rta-zk",
  "serde",
  "serde_bytes",

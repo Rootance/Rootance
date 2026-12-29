@@ -86,9 +86,7 @@ impl StakeHeader {
             s.l2_signer_bond_urta = sub(s.l2_signer_bond_urta, active)?;
             if !unbond {
                 // Jailed / slashed L2 signers immediately lose active 40% SIGNER_POOL reward weight.
-                s.l2_reward_active = false;
-                s.l2_workload_units = 0;
-                s.l2_reward_bond_cap_urta = 0;
+                s.set_l2_workload(0, 0);
             }
             UnbondSource::L2SignerSelf
         } else {
@@ -529,8 +527,7 @@ impl Chain {
             .unwrap_or([0, 0]);
         let s = account.ensure_stake(&h);
         s.l2_signer_bond_urta = add(s.l2_signer_bond_urta, add_l2_bond_urta)?;
-        s.l2_reward_active = active_units > 0;
-        s.l2_workload_units = active_units;
+        s.set_l2_workload(active_units, self.effective_l2_reward_bond_cap_urta());
         let new = s.weights()?;
         let new_units = account.l2_workload_units();
         if old_units != new_units {
@@ -587,8 +584,7 @@ impl Chain {
         let mut rows = OverlayMap::new(&self.stake_rows);
         h.adjust_global(&mut rows, now, amount_urta, &dates, false)?;
         s.l2_signer_bond_urta = add(s.l2_signer_bond_urta, amount_urta)?;
-        s.l2_reward_active = active_units > 0;
-        s.l2_workload_units = active_units;
+        s.set_l2_workload(active_units, self.effective_l2_reward_bond_cap_urta());
         if let Some(p) = &mut s.pending_system {
             p.new_bond = p.new_bond.saturating_sub(amount_urta);
         }
@@ -616,6 +612,7 @@ impl Chain {
     /// `(self.committee_epochs, self.l2_signers)`.
     pub fn clear_genesis_system_ops(&mut self) {
         self.pending_system_ops.clear();
+        let cap = self.effective_l2_reward_bond_cap_urta();
         let ids: Vec<AccountId> = self
             .accounts
             .keys()
@@ -631,6 +628,7 @@ impl Chain {
                 missed,
             );
             let expected_active = expected_units > 0;
+            let expected_cap = if expected_active { cap } else { 0 };
             let needs_edit = self.accounts.get(&id).is_some_and(|a| {
                 let exp_l1_inactive = a.stake.as_ref().is_some_and(|s| {
                     expected_l1_roster_inactive(
@@ -642,6 +640,7 @@ impl Chain {
                 });
                 a.l2_reward_active() != expected_active
                     || a.l2_workload_units() != expected_units
+                    || a.stake.as_ref().is_some_and(|s| s.l2_reward_bond_cap_urta != expected_cap)
                     || a.stake
                         .as_ref()
                         .is_some_and(|s| s.pending_system.is_some() || s.l1_roster_inactive != exp_l1_inactive)
@@ -651,40 +650,27 @@ impl Chain {
             }
             if let Some(mut a) = self.accounts.get_mut(&id) {
                 let old_units = a.l2_workload_units();
-                let mut old = a
-                    .stake
-                    .as_ref()
-                    .and_then(|s| s.weights().ok())
-                    .unwrap_or([0, 0]);
-                if let Some(s) = a.stake.as_mut() {
-                    let _ = s.pending_system.take();
-                    s.sync_l1_roster_status(id, &self.beacon_l1_validators);
-                    let new = s.weights().unwrap_or([0, 0]);
-                    if old != new {
-                        let _ = s.settle(&self.staking_rewards.header, old);
-                        let _ = self.staking_rewards.header.reweight(old, new);
-                        old = new;
-                    }
-                }
-                if a.l2_reward_active() != expected_active || a.l2_workload_units() != expected_units {
-                    let s = a.ensure_stake(&self.staking_rewards.header);
-                    let _ = s.settle(&self.staking_rewards.header, old);
-                    s.l2_reward_active = expected_active;
-                    s.l2_workload_units = expected_units;
-                    let new = s.weights().unwrap_or([0, 0]);
-                    if old != new {
-                        let _ = self.staking_rewards.header.reweight(old, new);
-                        old = new;
-                    }
+                let s = a.ensure_stake(&self.staking_rewards.header);
+                let old = s.weights().expect("valid genesis stake");
+                s.pending_system = None;
+                s.sync_l1_roster_status(id, &self.beacon_l1_validators);
+                s.set_l2_workload(expected_units, cap);
+                let new = s.weights().expect("valid genesis stake");
+                if old != new {
+                    s.settle(&self.staking_rewards.header, old)
+                        .expect("valid genesis rewards");
+                    self.staking_rewards
+                        .header
+                        .reweight(old, new)
+                        .expect("valid genesis weights");
                 }
                 let new_units = a.l2_workload_units();
                 if old_units != new_units {
-                    let _ = self
-                        .staking_rewards
+                    self.staking_rewards
                         .header
-                        .reweight_units(old_units, new_units);
+                        .reweight_units(old_units, new_units)
+                        .expect("valid genesis workload");
                 }
-                let _ = old;
                 let _ = self.staking_rewards.header.collapse_account_if_empty(
                     &mut a,
                     &mut self.staking_rewards.validator_carry_urta,

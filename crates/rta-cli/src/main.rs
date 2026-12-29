@@ -1044,8 +1044,9 @@ COMMANDS:
   genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>
   genesis set-min-bonds --snapshot <in.cbor> --out <out.cbor> --min-l1-bond <RTA> --min-l2-bond <RTA>
       Pin the L1 validator and L2 signer self-bond minimums that keep applying after genesis.
-  genesis validate-mainnet --snapshot <in.cbor> --allocations <allocations.json>
-      Check supply, allocation shares, vesting, pq_lock, Gas, bonds and minimums before signing genesis.
+  genesis validate-mainnet [--genesis <PublicGenesis.cbor>] [--snapshot <in.cbor>] --allocations <allocations.json>
+      Check genesis economics before signing. Supply at least one input. With both, the snapshot
+      must match exactly. Use genesisDigestHex for rta-signer --expect-digest. Votes are not verified.
   pq-auth vectors    Print public cross-platform PQ-Auth test vectors
   ov-ev create-claims --key <ra.json> --chain-id <id> --ra-slug <slug> --vault-gas <n> --max-gas <n>
   ov-ev claim-prepare --key <ra.json> --chain-id <id> --instance <n> --ra-slug <slug> --subscriber <id> --subscriber-cred <name> --tier <1|2|4|8> --claim-key <hex> --dn-cbor <file> --dossier-sha3 <hex> --expires-ms <n> --max-gas <n> --out <request.cbor>
@@ -1936,7 +1937,7 @@ fn verify_cli_tkd_key(args: &[String], base_url: &str) -> Result<Value, String> 
 
 const GENESIS_USAGE: &str = "usage: rta-cli genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>
        rta-cli genesis set-min-bonds --snapshot <in.cbor> --out <out.cbor> --min-l1-bond <RTA> --min-l2-bond <RTA>
-       rta-cli genesis validate-mainnet --snapshot <in.cbor> --allocations <allocations.json>";
+       rta-cli genesis validate-mainnet [--genesis <PublicGenesis.cbor>] [--snapshot <in.cbor>] --allocations <allocations.json>";
 
 fn run_genesis_cli(args: &[String]) -> Result<(), String> {
     use rta_core::chain_kernel::{ChainLedgerSnapshot, MainnetGenesisAllocation};
@@ -1947,26 +1948,49 @@ fn run_genesis_cli(args: &[String]) -> Result<(), String> {
     let required = |flag: &str| {
         get_opt_checked(args, flag)?.ok_or_else(|| format!("missing {flag}\n{GENESIS_USAGE}"))
     };
-    let input = required("--snapshot")?;
-    let raw = fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
-    let mut snap: ChainLedgerSnapshot = rta_core::stable_codec::from_compact_slice(&raw)?;
+    let read_file = |path: &str| fs::read(path).map_err(|e| format!("read {path}: {e}"));
+    let genesis = get_opt_checked(args, "--genesis")?;
     if sub == "validate-mainnet" {
+        let snapshot = get_opt_checked(args, "--snapshot")?;
+        let (snap, mut report) = if let Some(path) = genesis {
+            let g = rta_core::genesis::PublicGenesis::decode(&read_file(&path)?)?;
+            if let Some(path) = snapshot {
+                if read_file(&path)? != g.snapshot.as_slice() {
+                    return Err(
+                        "GENESIS_SNAPSHOT_MISMATCH: --snapshot differs from PublicGenesis".into(),
+                    );
+                }
+            }
+            (
+                g.ledger_snapshot()?,
+                json!({
+                    "genesisDigestHex": hex::encode(g.digest()?),
+                    "validatorVoteDigestHex": hex::encode(g.validator_vote_digest()?),
+                    "votesVerified": false,
+                }),
+            )
+        } else {
+            let raw = read_file(&snapshot.ok_or(GENESIS_USAGE)?)?;
+            (rta_core::stable_codec::from_compact_slice(&raw)?, json!({}))
+        };
         let (_, alloc): (_, MainnetGenesisAllocation) =
             read_canonical_wire_file(&required("--allocations")?)?;
         snap.validate_mainnet_genesis_economics(&alloc)?;
-        println!(
-            "{}",
-            json!({
-                "chainId": snap.chain_id,
-                "valid": true,
-                "totalSupplyUrta": snap.total_liquid_and_locked_supply_urta,
-                "accounts": snap.accounts.len(),
-                "l1Validators": snap.beacon_l1_validators.len(),
-            })
-        );
+        report["scope"] = json!("mainnet-economics");
+        report["chainId"] = json!(snap.chain_id);
+        report["valid"] = json!(true);
+        report["totalSupplyUrta"] = json!(snap.total_liquid_and_locked_supply_urta);
+        report["accounts"] = json!(snap.accounts.len());
+        report["l1Validators"] = json!(snap.beacon_l1_validators.len());
+        println!("{report}");
         return Ok(());
     }
-
+    if genesis.is_some() {
+        return Err("--genesis is read-only and only supported by validate-mainnet".into());
+    }
+    let input = required("--snapshot")?;
+    let raw = read_file(&input)?;
+    let mut snap: ChainLedgerSnapshot = rta_core::stable_codec::from_compact_slice(&raw)?;
     let output = required("--out")?;
     if Path::new(&input) == Path::new(&output) {
         return Err("--snapshot and --out must refer to distinct files".into());

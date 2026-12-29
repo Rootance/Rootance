@@ -512,7 +512,7 @@ rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 
 ### 签名者缺席停奖后恢复计奖
 
-签名者连续两次缺席链上职责后会停止计奖，直到证明自己的密钥在线。证明由密钥库内的认证密钥签署，随当前 `StrongBeacon` 轮次失效，有效期约一分钟。先停止使用该密钥库的工作进程，再连续执行下面两条命令。`OPERATOR` 是质押并登记该席位的账户，`ENDPOINT` 是要公布的端点提示。
+签名者连续两次缺席链上职责后会停止计奖，直到证明自己的密钥在线。证明由密钥库内的认证密钥签署，随当前 `StrongBeacon` 轮次失效，有效期约一分钟。先停止使用该密钥库的进程，再连续执行下面两条命令。所有打开该密钥库的 `rta-signer` 进程都要独占文件锁。若收到 `SIGNER_VAULT_BUSY`，请先停止占用进程。进程退出会释放锁，请保留目录中的 `.rta-signer.lock`。`OPERATOR` 是质押并登记该席位的账户，`ENDPOINT` 是要公布的端点提示。
 
 ```bash
 rta-signer --register-l2 "$OPERATOR" --endpoint "$ENDPOINT" --chain-id "$CHAIN" \

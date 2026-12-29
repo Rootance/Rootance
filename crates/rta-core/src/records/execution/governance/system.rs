@@ -329,10 +329,12 @@ impl Execution<'_, '_> {
                         || !(1..=64).contains(&ids.len())
                         || ids.windows(2).any(|w| w[0] >= w[1])
                         || ids.iter().any(|id| {
-                            id.is_system_reserved()
-                                || ctx.accounts.get(id).is_none_or(|a| {
-                                    a.validator_bond() < min_l1_bond
-                                })
+                            id.is_system_reserved() || ctx.accounts.get(id).is_none_or(|a| {
+                                a.validator_bond() < min_l1_bond
+                                    || a.inbound_delegated().div_ceil(
+                                        crate::chain_kernel::MAX_VALIDATOR_DELEGATION_MULTIPLIER,
+                                    ) > a.validator_bond()
+                            })
                         })
                     {
                         return Err("invalid or busy beacon roster".into());

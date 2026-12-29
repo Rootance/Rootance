@@ -608,9 +608,11 @@ impl Chain {
                         });
                     if let Some(members) = member_map {
                         for nid in selected_nodes {
-                            if let Some(&signer_acct) = members.get(&nid) {
-                                let answered = proven_set.contains(&nid);
-                                Self::record_l2_duty(staged, tx_dirty, signer_acct, answered)?;
+                            // Proven signers already met their duty at proof submission.
+                            if !proven_set.contains(&nid) {
+                                if let Some(&signer_acct) = members.get(&nid) {
+                                    Self::record_l2_duty(staged, tx_dirty, signer_acct, false)?;
+                                }
                             }
                         }
                     }

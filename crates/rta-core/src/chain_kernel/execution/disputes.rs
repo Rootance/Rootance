@@ -505,8 +505,10 @@ impl Chain {
                     .remove(&(bundle_id, slot_idx));
                 if let Some(dispute) = removed {
                     for (nid, member_acct) in dispute.signer_accounts {
-                        let answered = dispute.exonerated.contains(&nid);
-                        Self::record_l2_duty(staged, tx_dirty, member_acct, answered)?;
+                        // Responses were credited when submitted. A later miss must stand.
+                        if !dispute.exonerated.contains(&nid) {
+                            Self::record_l2_duty(staged, tx_dirty, member_acct, false)?;
+                        }
                     }
                 }
             }

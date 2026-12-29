@@ -758,9 +758,7 @@ impl Chain {
                         .unwrap_or([0, 0]);
                     let s = acct.ensure_stake(&self.staking_rewards.header);
                     s.settle(&self.staking_rewards.header, old)?;
-                    s.l2_reward_active = active;
-                    s.l2_workload_units = units;
-                    s.l2_reward_bond_cap_urta = if active { bond_cap } else { 0 };
+                    s.set_l2_workload(units, bond_cap);
                     let new = s.weights()?;
                     let new_units = acct.l2_workload_units();
                     if old_units != new_units {

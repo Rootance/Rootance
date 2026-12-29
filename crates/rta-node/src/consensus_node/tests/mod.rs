@@ -288,6 +288,7 @@ fn finalization_certificate(
 }
 
 mod admission;
+mod operators;
 mod backfill;
 mod batches;
 mod beacon;

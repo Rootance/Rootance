@@ -1031,8 +1031,7 @@ impl Chain {
                 state.members = session.target_members;
                 state.share_commitments = session.new_share_commitments;
 
-                let bond_cap = Self::min_l2_signer_bond_for_records(staged.records)
-                    .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER);
+                let bond_cap = Self::l2_reward_bond_cap_for_records(staged.records);
                 for member_acct in old_members.union(&next_members).copied() {
                     let missed = staged
                         .maps
@@ -1081,8 +1080,7 @@ impl Chain {
         if next == missed {
             return Ok(());
         }
-        let bond_cap = Self::min_l2_signer_bond_for_records(staged.records)
-            .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER);
+        let bond_cap = Self::l2_reward_bond_cap_for_records(staged.records);
         let units = crate::stake::active_committee_workload_units(
             id,
             &staged.maps.committee_epochs,

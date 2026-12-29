@@ -4,6 +4,23 @@ use crate::rewards::StakingRewardLedger;
 fn id(n: u128) -> AccountId {
     AccountId::from_u128(n << 64)
 }
+
+#[test]
+fn blended_commission_rounds_the_remaining_weight_up_within_the_cap() {
+    let mut edge = DelegatedStake::default();
+    let warmup = WarmupRing16::default();
+    edge.deposit(100, &warmup, 0, 1_000).unwrap();
+    edge.deposit(1, &warmup, 0, 500).unwrap();
+    assert_eq!(edge.locked_commission_urta, 6);
+    edge.withdraw(1, 0).unwrap();
+    assert_eq!(edge.locked_commission_urta, 6);
+    for amount in (0..100).rev() {
+        edge.withdraw(1, 0).unwrap();
+        assert!(edge.locked_commission_urta <= DelegatedStake::max_allowed_commission(amount));
+    }
+    assert_eq!(edge, DelegatedStake::default());
+}
+
 #[test]
 fn duty_deadlines_follow_the_wall_clock_when_blocks_come_fast() {
     let start = StakeTime {

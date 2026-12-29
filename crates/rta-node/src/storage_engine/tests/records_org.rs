@@ -46,7 +46,11 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
         let reveal =
             rta_core::chain_kernel::derive_randao_step(&[11; 32], &chain.chain_id, ra, 0).0;
         let commit = rta_core::chain_kernel::compute_randao_commit(&chain.chain_id, ra, 0, &reveal);
-        chain.accounts.get_mut(&ra).unwrap().set_randao_commit(commit);
+        chain
+            .accounts
+            .get_mut(&ra)
+            .unwrap()
+            .set_randao_commit(commit);
         chain.committee_epochs.insert(
             slot,
             CommitteeEpochState {
@@ -72,6 +76,8 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
                 passed_rotation: None,
             },
         );
+        // A non-base live quote distinguishes both client defaults from a hardcoded fee.
+        chain.gas_rate.window_x509_gas_consumed = 15_000;
         let mut s = chain.export_ledger_snapshot();
         s.schedule_records(1).unwrap();
         s.schedule_records_q1(1).unwrap();
@@ -186,6 +192,7 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
                 .into()],
             raw_witnesses: vec![],
         });
+        let mut first_header = None;
         for h in 1..=2 {
             let txs = if h == 1 {
                 vec![create.clone(), put.clone()]
@@ -202,26 +209,44 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
                     tier_code: TIER_OV_CODE_SIGNING,
                     claim_digest: claim_digest(&v.record).unwrap(),
                 };
-                vec![sign_passkey_tx(
-                    corp,
-                    "pq",
-                    1,
-                    SystemPrimitivePayload::RequestThresholdX509Cert {
-                        org_claim_ref: Some(input),
-                        validity_days_override: Some(45),
-                        profile: CertProfile::EndEntityCodeSigning,
-                        dns_sans: vec![],
-                        email_sans: vec![],
-                        uri_sans: vec![format!("rta://{corp}/release")],
-                        common_name: String::new(),
-                        subject_pk: users[1].1.into(),
-                        dacme_attestations: vec![],
-                        shortlived: true,
-                        max_gas: 640,
-                    },
-                    Some(&users[1].2),
-                    None,
-                )]
+                let mut paths = Vec::new();
+                for (table, key) in [
+                    (&input.accreditation_ref, input.ra_slug.as_bytes()),
+                    (&input.org_claims, input.claim_key.as_slice()),
+                ] {
+                    for k in [
+                        table.key().unwrap(),
+                        table.record_key(0, key).unwrap(),
+                        table.record_key(1, key).unwrap(),
+                    ] {
+                        let (_, proof) = store.prove_state_key(&k).await.unwrap();
+                        paths.push(AppProofPath::Qmdb(proof.to_qmdb_proof()));
+                    }
+                }
+                let cli_tx =
+                    client_order_quotes(&chain, corp, &input, first_header.take().unwrap(), paths);
+                vec![cli_tx.unwrap_or_else(|| {
+                    sign_passkey_tx(
+                        corp,
+                        "pq",
+                        1,
+                        SystemPrimitivePayload::RequestThresholdX509Cert {
+                            org_claim_ref: Some(input),
+                            validity_days_override: Some(45),
+                            profile: CertProfile::EndEntityCodeSigning,
+                            dns_sans: vec![],
+                            email_sans: vec![],
+                            uri_sans: vec![format!("rta://{corp}/release")],
+                            common_name: String::new(),
+                            subject_pk: users[1].1.into(),
+                            dacme_attestations: vec![],
+                            shortlived: true,
+                            max_gas: 640,
+                        },
+                        Some(&users[1].2),
+                        None,
+                    )
+                })]
             };
             let prepared = chain
                 .prepare_simplex_block_with_randao(
@@ -250,6 +275,9 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
             let mut header = block.to_standalone_simplex_header([0; 32], 0, None);
             header.parent_header_log_root = ByteArray::new(store.header_log().root_hash());
             let digest = header.simplex_digest();
+            if h == 1 {
+                first_header = Some(header.clone());
+            }
             store
                 .register_speculative_block(token, digest, block.header_hash())
                 .unwrap();
@@ -315,8 +343,9 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
         };
         verify(spec).unwrap();
         let mut changed = spec.clone();
-        changed.validity_days = 90;
-        assert!(verify(&changed).is_err());
+        changed.validity_days = if spec.validity_days == 45 { 90 } else { 45 };
+        assert!(certificate_gas_in_range(changed.validity_days, call.paid_gas()).unwrap());
+        assert!(verify(&changed).unwrap_err().contains("authorized order"));
         let mut changed = spec.clone();
         changed
             .org_claim_ref
@@ -326,4 +355,206 @@ fn records_org_holder_requires_three_current_proofs_and_independent_tbs() {
             .organization_name = "Injected".into();
         assert!(verify(&changed).is_err());
     })
+}
+
+fn client_order_quotes(
+    chain: &Chain,
+    subscriber: AccountId,
+    input: &OrgClaimInputRef,
+    header: rta_core::block::SimplexHeader,
+    paths: Vec<AppProofPath>,
+) -> Option<rta_core::chain_kernel::SignedPasskeyTx> {
+    use crate::{
+        consensus_node::{ConsensusState, GenesisTemplate},
+        gateway_edge::{forward_http_once, spawn_gateway_edge_server, GatewayEdgeConfig},
+        mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme},
+        validator_rpc::{spawn_validator_rpc_server, write_http_response},
+    };
+    use commonware_cryptography::Signer as _;
+    use commonware_utils::TryCollect;
+    use rta_core::{
+        light_client::{SimplexProofAuthCbor, SimplexVerifierTrust, TrustedLandmarkAnchor},
+        x509::*,
+    };
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        sync::Mutex,
+        time::Duration,
+    };
+
+    let sk = MlDsa65PrivateKey::from_seed_bytes([11; 32]);
+    let pk = sk.public_key();
+    let scheme = MlDsa65SimplexScheme::signer(
+        default_simplex_namespace(),
+        [pk.clone()].into_iter().try_collect().unwrap(),
+        sk,
+    )
+    .unwrap();
+    let template = GenesisTemplate {
+        chain_id: chain.chain_id.clone(),
+        genesis_unix_ms: chain.genesis_unix_ms,
+        ica_transcript: Arc::new(chain.ica_transcript.clone()),
+        tkd_mpk: Arc::new(chain.tkd_mpk.clone()),
+        genesis_snapshot: chain.export_ledger_snapshot(),
+        validator_accounts: BTreeMap::new(),
+        trust: None,
+    };
+    let state = Arc::new(Mutex::new(ConsensusState::new(template, scheme)));
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let rpc = spawn_validator_rpc_server(bind, state.clone(), pk, None).unwrap();
+    let gw = spawn_gateway_edge_server(GatewayEdgeConfig {
+        bind_addr: bind,
+        public_base_url: String::new(),
+        upstream_validators: vec![rpc.local_addr.to_string()],
+        acme_upstream: None,
+        upstream_timeout: Duration::from_secs(10),
+    })
+    .unwrap();
+    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[2; 32]);
+    let uri = format!("rta://{subscriber}/release");
+    let san = der_seq(&[
+        der_oid(OID_EXT_SAN),
+        der_octet_string(&der_seq(&[der_tlv(0x86, uri.as_bytes())])),
+    ]);
+    let ext = der_seq(&[
+        der_oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 14]),
+        der_set(&[der_seq(&[san])]),
+    ]);
+    let dn = DistinguishedName {
+        country: "US".into(),
+        organization: "CSR".into(),
+        common_name: uri,
+    };
+    let info = der_seq(&[
+        der_uint_u64(0),
+        dn.to_der(),
+        encode_spki_ml_dsa_65(&pk.clone().into_bytes()),
+        der_tlv(0xa0, &ext),
+    ]);
+    let sig = sk.try_sign_with_seed(&[3; 32], &info, b"").unwrap();
+    let csr = der_seq(&[info, alg_id_ml_dsa_65(), der_bit_string(&sig, 0)]);
+
+    // Serve the real QMDB batch at the pinned first header and the validator's live status.
+    let pins = BTreeMap::from([(
+        1,
+        TrustedLandmarkAnchor {
+            chain_id: chain.chain_id.clone(),
+            landmark_id: 1,
+            tree_size: 1,
+            post_header_log_root: header.header_leaf_hash().into(),
+        },
+    )]);
+    let proof = AppProof {
+        paths,
+        anchor: AppAnchor::Simplex {
+            header: Box::new(header),
+            auth: Box::new(SimplexProofAuthCbor::Landmark {
+                landmark_id: 1,
+                landmark_tree_size: 1,
+                inclusion_proof: vec![].into(),
+            }),
+        },
+    };
+    let listener = TcpListener::bind(bind).unwrap();
+    let client = rta_records::LocalClient {
+        addr: listener.local_addr().unwrap(),
+        chain_id: &chain.chain_id,
+        trust: SimplexVerifierTrust {
+            trusted_landmarks: Some(&pins),
+            ..Default::default()
+        },
+    };
+    let (code, _, _, status) = forward_http_once(
+        &rpc.local_addr.to_string(),
+        "GET",
+        "/rpc/status?format=cbor",
+        "",
+        &[],
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(code, 200);
+    let server = std::thread::spawn(move || {
+        for (prefix, body) in [
+            ("GET /chain/app/batch/", proof.response(true).unwrap()),
+            ("GET /chain/status", status),
+        ] {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(&socket).lines();
+            assert!(lines.next().unwrap().unwrap().starts_with(prefix));
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            write_http_response(&mut socket, 200, "OK", "application/cbor", &body);
+        }
+    });
+    let order = client
+        .organization_order(
+            subscriber,
+            input.clone(),
+            1,
+            "ov-code-signing",
+            &csr,
+            vec![],
+        )
+        .unwrap();
+    server.join().unwrap();
+    assert!(matches!(
+        order,
+        SystemPrimitivePayload::RequestThresholdX509Cert { max_gas: 180, .. }
+    ));
+
+    // Also exercise the actual CLI binary when the operator E2E suite is selected.
+    if let Some(bin) = std::env::var_os("RTA_E2E_BIN_DIR") {
+        let cli = std::path::PathBuf::from(bin)
+            .join("rta-cli")
+            .canonicalize()
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("rta-org-cli-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let key = serde_json::json!({"version":5,"cred_id":"pq","alg":"ML-DSA-65","account_id":subscriber.to_string(),
+           "derivation_nonce":"0","public_key":hex::encode(pk.into_bytes()),"secret_key":hex::encode(sk.into_bytes()),"jwk":{"kty":"AKP"}});
+        std::fs::write(dir.join("key.json"), key.to_string()).unwrap();
+        std::fs::write(dir.join("csr.der"), csr).unwrap();
+        std::fs::write(
+            dir.join("claim.cbor"),
+            cbor2::to_canonical_vec(input).unwrap(),
+        )
+        .unwrap();
+        let result = std::process::Command::new(cli)
+            .current_dir(&dir)
+            .args([
+                "ov-ev",
+                "request-cert",
+                "--chain-id",
+                &chain.chain_id,
+                "--key",
+                "key.json",
+                "--claim-ref",
+                "claim.cbor",
+                "--profile",
+                "ov-code-signing",
+                "--csr-der",
+                "csr.der",
+                "--cbor",
+                "--url",
+                &format!("http://{}", gw.local_addr),
+            ])
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let tx = state
+            .lock()
+            .unwrap()
+            .drain_micro_batch_outbox(1)
+            .pop()
+            .unwrap();
+        assert_eq!(tx.payload, order);
+        return Some(tx);
+    }
+    None
 }

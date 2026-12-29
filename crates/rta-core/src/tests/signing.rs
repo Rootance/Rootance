@@ -467,6 +467,16 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
     //     FinalizeSigningDispute cannot distinguish silence from a partition.
     let bond1_before = chain.accounts[&signers[0].0].signer_bond();
     let bond2_before = chain.accounts[&signers[1].0].signer_bond();
+    // Signer 1 missed another duty after responding. Closing this older dispute
+    // must not count that response a second time.
+    chain
+        .accounts
+        .get_mut(&signers[0].0)
+        .unwrap()
+        .stake
+        .as_mut()
+        .unwrap()
+        .l2_missed_duties = 1;
     let fin_height = chain.height + SIGNING_DISPUTE_WINDOW_BLOCKS + 1;
     chain.clock = ChainClock::WallClock {
         genesis_unix_ms: unix_now_ms() - (fin_height + 5) * SLOT_MS,
@@ -492,6 +502,8 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
             .unwrap(),
     );
     assert_eq!(chain.accounts[&signers[0].0].signer_bond(), bond1_before);
+    assert_eq!(chain.accounts[&signers[0].0].l2_missed_duties(), 1);
+    assert_eq!(chain.accounts[&signers[1].0].l2_missed_duties(), 1);
     assert_eq!(
         chain.accounts[&signers[1].0].signer_bond(), bond2_before,
         "a timeout is insufficient evidence"

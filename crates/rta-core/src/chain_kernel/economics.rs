@@ -676,8 +676,13 @@ impl Chain {
 
     /// Effective per-seat L2 signer bond cap counted toward `SIGNER_POOL` (`5 × effective_min_l2_signer_bond_urta`).
     pub fn effective_l2_reward_bond_cap_urta(&self) -> u64 {
-        self.effective_min_l2_signer_bond_urta()
-            .saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER)
+        Self::l2_reward_bond_cap_for_records(self.records)
+    }
+
+    pub(crate) fn l2_reward_bond_cap_for_records(
+        records: Option<crate::records::RecordsEconomics>,
+    ) -> u64 {
+        Self::min_l2_signer_bond_for_records(records).saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER)
     }
 
     /// Effective per-slot `SIGNER_POOL` reward cap per active L2 workload unit (`uRTA/unit/slot`),
@@ -801,93 +806,75 @@ impl Chain {
         let active_l2_units = staged_rewards.header.active_l2_workload_units;
         let per_slot_signer_cap = active_l2_units.saturating_mul(unit_cap_per_slot);
 
-        // Sum exact per-slot pool shares in O(1) across `<= 2` constant-rate 30-day decay segments
-        // so a catch-up block (`emission_slots <= 1_800`) produces the exact same pool credits and
-        // total supply as `emission_slots` single-slot blocks in every decay epoch.
+        // Each paid slot increases the supply used to cap the next slot. Applying
+        // either percentage once to the batch would underpay a full pool.
+        let mut new_total_supply = self
+            .total_liquid_and_locked_supply_urta
+            .checked_sub(gas_mint_burned_urta)
+            .and_then(|s| s.checked_sub(tx_slash_burned_urta))
+            .ok_or("supply conservation error")?;
+        let opening_balance = |id| {
+            staged_accounts
+                .map_get(&id)
+                .map(|a| a.liquid_urta)
+                .ok_or("reward pool account missing")
+        };
+        let archive = opening_balance(self.archive_pool_account)?;
+        let insurance = opening_balance(self.insurance_pool_account)?;
+        let share = |amount: u64, bps: u64| ((amount as u128 * bps as u128) / 10_000) as u64;
         let mut base_emission = 0u64;
         let mut validator_pool_urta = 0u64;
         let mut signer_pool_urta = 0u64;
-        let mut raw_archive_urta = 0u64;
+        let mut archive_pool_urta = 0u64;
         let mut treasury_pool_urta = 0u64;
-        let mut raw_insurance_urta = 0u64;
-        if emission_slots > 0 {
-            let first_paid_slot = effective_slot.saturating_sub(emission_slots - 1);
-            let mut cur = first_paid_slot;
-            while cur <= effective_slot {
-                let step_end = (cur / EMISSION_DECAY_STEP_BLOCKS)
-                    .saturating_add(1)
-                    .saturating_mul(EMISSION_DECAY_STEP_BLOCKS)
-                    .saturating_sub(1)
-                    .min(effective_slot);
-                let seg_len = step_end - cur + 1;
-                let slot_base = block_base_emission_urta(cur);
-                let slot_val =
-                    ((slot_base as u128 * POOL_SHARE_VALIDATOR_BPS as u128) / 10_000u128) as u64;
-                let slot_raw_sig =
-                    ((slot_base as u128 * POOL_SHARE_SIGNER_BPS as u128) / 10_000u128) as u64;
-                let slot_sig = slot_raw_sig.min(per_slot_signer_cap);
-                let slot_arc =
-                    ((slot_base as u128 * POOL_SHARE_ARCHIVE_BPS as u128) / 10_000u128) as u64;
-                let slot_treas =
-                    ((slot_base as u128 * treasury_bps as u128) / 10_000u128) as u64;
-                let slot_ins = slot_base - slot_val - slot_raw_sig - slot_arc - slot_treas;
+        let mut insurance_pool_urta = 0u64;
+        let mut remaining = emission_slots;
+        while remaining > 0 {
+            // Compute decay and rounding once per constant-rate segment.
+            let slot = effective_slot.saturating_sub(remaining - 1);
+            let len = remaining.min(EMISSION_DECAY_STEP_BLOCKS - slot % EMISSION_DECAY_STEP_BLOCKS);
+            let base = block_base_emission_urta(slot);
+            let val = share(base, POOL_SHARE_VALIDATOR_BPS);
+            let raw_sig = share(base, POOL_SHARE_SIGNER_BPS);
+            let sig = raw_sig.min(per_slot_signer_cap);
+            let arc = share(base, POOL_SHARE_ARCHIVE_BPS);
+            let treas = share(base, treasury_bps);
+            let ins = base - val - raw_sig - arc - treas;
+            let fixed = val + sig + treas;
 
-                base_emission = base_emission
-                    .checked_add(slot_base.checked_mul(seg_len).ok_or("base emission overflow")?)
-                    .ok_or("base emission overflow")?;
-                validator_pool_urta = validator_pool_urta
-                    .checked_add(slot_val.checked_mul(seg_len).ok_or("validator pool overflow")?)
-                    .ok_or("validator pool overflow")?;
-                signer_pool_urta = signer_pool_urta
-                    .checked_add(slot_sig.checked_mul(seg_len).ok_or("signer pool overflow")?)
-                    .ok_or("signer pool overflow")?;
-                raw_archive_urta = raw_archive_urta
-                    .checked_add(slot_arc.checked_mul(seg_len).ok_or("archive pool overflow")?)
-                    .ok_or("archive pool overflow")?;
-                treasury_pool_urta = treasury_pool_urta
-                    .checked_add(slot_treas.checked_mul(seg_len).ok_or("treasury pool overflow")?)
-                    .ok_or("treasury pool overflow")?;
-                raw_insurance_urta = raw_insurance_urta
-                    .checked_add(slot_ins.checked_mul(seg_len).ok_or("insurance pool overflow")?)
-                    .ok_or("insurance pool overflow")?;
-                if step_end == u64::MAX {
-                    break;
-                }
-                cur = step_end + 1;
+            let accrue = |sum: u64, amount: u64| {
+                amount
+                    .checked_mul(len)
+                    .and_then(|n| sum.checked_add(n))
+                    .ok_or("emission overflow")
+            };
+            base_emission = accrue(base_emission, base)?;
+            validator_pool_urta = accrue(validator_pool_urta, val)?;
+            signer_pool_urta = accrue(signer_pool_urta, sig)?;
+            treasury_pool_urta = accrue(treasury_pool_urta, treas)?;
+            for _ in 0..len {
+                new_total_supply = new_total_supply
+                    .checked_add(fixed)
+                    .ok_or("supply overflow")?;
+                let mut credit_capped = |balance: u64, total: &mut u64, cap_bps, raw: u64| {
+                    let cap = share(new_total_supply, cap_bps);
+                    let credit = raw.min(cap.saturating_sub(balance).saturating_sub(*total));
+                    *total = total.checked_add(credit).ok_or("pool overflow")?;
+                    new_total_supply = new_total_supply
+                        .checked_add(credit)
+                        .ok_or("supply overflow")?;
+                    Ok::<_, &str>(())
+                };
+                credit_capped(archive, &mut archive_pool_urta, ARCHIVE_POOL_CAP_BPS, arc)?;
+                credit_capped(
+                    insurance,
+                    &mut insurance_pool_urta,
+                    INSURANCE_POOL_CAP_BPS,
+                    ins,
+                )?;
             }
+            remaining -= len;
         }
-
-        let fixed_minted = validator_pool_urta
-            .checked_add(signer_pool_urta)
-            .and_then(|x| x.checked_add(treasury_pool_urta))
-            .ok_or("fixed emission sum overflow")?;
-        let base_post_burn_supply = self
-            .total_liquid_and_locked_supply_urta
-            .checked_add(fixed_minted)
-            .and_then(|s| s.checked_sub(gas_mint_burned_urta))
-            .and_then(|s| s.checked_sub(tx_slash_burned_urta))
-            .ok_or("supply conservation error")?;
-
-        // Cap-at-mint: excess above the 2% ARCHIVE_POOL and 5% INSURANCE_POOL supply caps is never
-        // minted (and never counted as burned_urta / cumulative_burned_urta).
-        let archive_cap =
-            ((base_post_burn_supply as u128 * ARCHIVE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
-        let cur_arc = staged_accounts
-            .map_get(&self.archive_pool_account)
-            .ok_or("archive pool account missing")?
-            .liquid_urta;
-        let archive_pool_urta = raw_archive_urta.min(archive_cap.saturating_sub(cur_arc));
-
-        let ins_ref_supply = base_post_burn_supply
-            .checked_add(archive_pool_urta)
-            .ok_or("supply conservation error")?;
-        let insurance_cap =
-            ((ins_ref_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
-        let cur_ins = staged_accounts
-            .map_get(&self.insurance_pool_account)
-            .ok_or("insurance pool account missing")?
-            .liquid_urta;
-        let insurance_pool_urta = raw_insurance_urta.min(insurance_cap.saturating_sub(cur_ins));
 
         // Proposer inclusion bonus (`<= 10%` of ONE slot's validator share, proportional to
         // `block_gas_consumed` up to `PROPOSER_INCLUSION_TARGET_GAS`, and strictly capped at
@@ -963,9 +950,6 @@ impl Chain {
             .checked_add(insurance_pool_urta)
             .ok_or("insurance reward overflow")?;
 
-        let new_total_supply = ins_ref_supply
-            .checked_add(insurance_pool_urta)
-            .ok_or("supply conservation overflow")?;
         let new_cum_burned = self
             .cumulative_burned_urta
             .checked_add(gas_mint_burned_urta)

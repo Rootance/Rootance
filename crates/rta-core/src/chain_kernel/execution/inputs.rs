@@ -1183,12 +1183,32 @@ impl Chain {
                         .checked_sub(burned)
                         .ok_or("governance burn underflow")?;
                 }
+                let old_cap = Self::l2_reward_bond_cap_for_records(staged.records);
                 plan.settle(
                     &mut staged.maps.accounts,
                     &mut tx_dirty.accounts,
                     &mut staged.maps.apps,
                     &mut staged.records,
                 )?;
+                let cap = Self::l2_reward_bond_cap_for_records(staged.records);
+                if cap != old_cap {
+                    // Only serving seats have a nonzero weight. finish_block pays the
+                    // parent weights through this block and switches the index once.
+                    for committee in staged.maps.committee_epochs.values() {
+                        for id in committee.members.values() {
+                            let acct = staged.maps.accounts.get_mut(id).ok_or("missing signer")?;
+                            let units = acct.l2_workload_units();
+                            if units != 0 {
+                                acct.set_l2_workload_on_staged(
+                                    &staged.maps.rewards.header,
+                                    units,
+                                    cap,
+                                )?;
+                                tx_dirty.accounts.insert(*id);
+                            }
+                        }
+                    }
+                }
             }
             ActionPlan::Fraud(v) => {
                 let event = Record::new(new_height, EvidenceRecord::Slash { event: v.id })?;

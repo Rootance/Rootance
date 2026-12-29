@@ -2,6 +2,22 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
+fn vault_lock_is_exclusive_and_released_on_close() {
+    let dir = std::env::temp_dir().join(format!("rta-vault-lock-{}", std::process::id()));
+    ensure_secure_vault_dir(&dir, true).unwrap();
+    let holder = lock_vault(&dir, true).unwrap();
+    assert!(lock_vault(&dir, false)
+        .unwrap_err()
+        .contains("SIGNER_VAULT_BUSY"));
+    drop(holder);
+    drop(lock_vault(&dir, true).unwrap());
+    std::fs::write(dir.join("existing"), b"keep").unwrap();
+    assert!(ensure_secure_vault_dir(&dir, true).is_err());
+    drop(lock_vault(&dir, false).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn mesh_timeouts_rotate_only_the_missing_holder() {
     let mut health = TkdHealth::default();
     let ids: Vec<_> = (1..=9).collect();

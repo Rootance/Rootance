@@ -1458,30 +1458,19 @@ impl Network {
 /// PublicGenesis::load before any online action.
 impl<E: Context> IsolatedSignerVault<E> {
     pub async fn endorse_genesis(&mut self, bytes: &[u8], pinned: Hash) -> Result<ByteBuf, String> {
-        use rta_core::{
-            chain_kernel::ChainLedgerSnapshot,
-            stable_codec::{from_compact_slice, to_canonical_compact_vec},
-        };
-        let g: crate::genesis::PublicGenesis = rta_zk::threshold::decode(bytes, 8 * 1024 * 1024)?;
+        let g = crate::genesis::PublicGenesis::decode(bytes)?;
         let slot = self.data.key_slot;
         let node = self.data.node_id;
         let local = self.data.offline.as_ref().ok_or("no completed DKG")?;
-        if g.version != 21
-            || g.schema != rta_core::storage::STORAGE_SCHEMA_VERSION
-            || g.digest()? != pinned
+        if g.digest()? != pinned
             || g.anchor.chain_id != local.chain
             || g.dkg_transcripts.get(&slot) != Some(&local.transcript_root)
             || self.data.epoch != 1
         {
             return Err("unrecognized genesis or DKG".into());
         }
-        let snap: ChainLedgerSnapshot = from_compact_slice(&g.snapshot)?;
-        if snap.height != 0
-            || snap.chain_id != local.chain
-            || !snap.threshold_accounting.signed_genesis
-            || !snap.threshold_accounting.ceremonies.is_empty()
-            || to_canonical_compact_vec(&snap)? != g.snapshot.as_slice()
-        {
+        let snap = g.ledger_snapshot()?;
+        if !snap.threshold_accounting.ceremonies.is_empty() {
             return Err("invalid genesis snapshot".into());
         }
         let state = &snap

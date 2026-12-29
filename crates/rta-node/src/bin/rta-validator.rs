@@ -25,6 +25,7 @@ use commonware_utils::{
     ordered::{Map, Set},
     NZUsize, TryCollect, NZU16, NZU32,
 };
+use rta_node::genesis::LoadPublicGenesis as _;
 use rta_core::{
     account_id::AccountId,
     chain_kernel::{

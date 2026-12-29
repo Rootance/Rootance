@@ -1501,6 +1501,86 @@ fn rfc005_wave_s2_g2_governed_portal_origins_72h_timelock() {
 }
 
 #[test]
+fn records_g2_minimum_reweights_serving_signers_without_rotation() {
+    let (mut c, u) = boot();
+    let id = u[0].0;
+    c.faucet_credit_devnet(id, None, 0, 900 * MICRO_RTA, 0)
+        .unwrap();
+    let bond = g0::tx(
+        &c,
+        &u[0],
+        nonce(&c, &u[0]),
+        SystemPrimitivePayload::BondL2SignerStake {
+            amount_urta: 900 * MICRO_RTA,
+        },
+    );
+    step(&mut c, vec![bond]).unwrap();
+    assert_eq!(c.accounts[&id].active_signer_weight(), 2 * 500 * MICRO_RTA);
+    let change = Sys::UpdateProtocolParams {
+        target_gas_per_window: None,
+        storage_bond_bytes_per_gas: None,
+        beacon_window_slots: None,
+        treasury_pool_bps: None,
+        min_l2_signer_bond_urta: Some(200 * MICRO_RTA),
+        max_l2_unit_reward_per_slot_urta: None,
+        min_l1_validator_bond_urta: None,
+    };
+    let p = open(&mut c, &u, 1, change);
+    execute(&mut c, &u, &p);
+    assert_eq!(
+        c.accounts[&id].active_signer_weight(),
+        2 * 1_000 * MICRO_RTA
+    );
+    assert_eq!(
+        c.staking_rewards.header.signer.weight,
+        2 * 1_200 * MICRO_RTA
+    );
+    assert_eq!(cold(&c).staking_rewards.header.active_l2_workload_units, 6);
+}
+
+#[test]
+fn records_g2_roster_reentry_requires_backing_for_existing_delegations() {
+    let (mut c, u) = boot();
+    let validator = &u[1];
+    c.set_beacon_l1_validators([validator.0]);
+    let deposits = u[2..5]
+        .iter()
+        .map(|d| g0::tx(&c, d, nonce(&c, d), g0::delegate(validator.0, 80 * MICRO_RTA)))
+        .collect();
+    step(&mut c, deposits).unwrap();
+    c.set_beacon_l1_validators([u[0].0]);
+    let exit = g0::tx(
+        &c,
+        validator,
+        nonce(&c, validator),
+        SystemPrimitivePayload::InitiateUnbond {
+            amount_urta: 10 * MICRO_RTA,
+        },
+    );
+    step(&mut c, vec![exit]).unwrap();
+    // 10 RTA meets the minimum, but cannot back 240 RTA at the 20x limit.
+    let action = Sys::UpdateDacmeOrBeaconRoster {
+        next_dacme_attestor_pks_digest: None,
+        next_beacon_l1_validators: Some(vec![validator.0]),
+        roster_grant_ttl_ms: 0,
+    };
+    let submit = tx(
+        &c,
+        &u[0],
+        Cmd::SubmitGovernanceProposal {
+            proposal_id: 1,
+            deposit_gas: action.class().terms().0,
+            action: Box::new(GovernanceAction::System {
+                system_action: Box::new(action),
+            }),
+        },
+    );
+    assert!(step(&mut c, vec![submit])
+        .unwrap_err()
+        .contains("beacon roster"));
+}
+
+#[test]
 fn records_g2_governed_l1_minimum_gates_roster_admission() {
     let (mut c, u) = boot();
     let minimum = |urta| Sys::UpdateProtocolParams {

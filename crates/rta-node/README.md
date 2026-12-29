@@ -37,6 +37,8 @@ For optional WOTS aggregation, each validator uses a separate 32-byte seed in `R
 
 ### Starting a later Simplex epoch
 
+The CLI, validators and signers use the same `rta_core::genesis::PublicGenesis` wire type. Import `rta_node::genesis::LoadPublicGenesis` to call `PublicGenesis::load` or `load_local_testnet` in node integrations. Before endorsing, [check the embedded snapshot and digest](../../docs/threshold-protocol-21.md#distributed-ceremonies-and-holder-processes).
+
 Epoch 0 starts at genesis. For `--epoch N` with `N > 0`, `PublicGenesis` must carry CBOR key 11, `{1: epoch, 2: height, 3: digest}`, naming the finalized block that the epoch continues from. Stop all validators, then run each one alone in the old epoch, where it cannot finalize new blocks, and compare the committed heights. Take the highest block and its `digest` from `/rpc/block/{height}`. A BFT quorum of validators signs `PublicGenesis::validator_vote_digest()`, which covers the genesis digest and key 11. The genesis digest itself does not change, so committee votes and validator directories stay valid. A validator refuses to start if `--epoch` differs from the signed epoch, if its own block at that height is a different one, or if it committed later blocks in another epoch. A validator that has not reached the height yet starts and fetches the missing blocks from its peers.
 
 ## Build, Test & Quick Start

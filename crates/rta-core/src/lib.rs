@@ -9,6 +9,7 @@ pub mod committee;
 pub mod csr;
 pub mod dkg;
 pub mod fast_plane;
+pub mod genesis;
 pub mod identity;
 pub mod light_client;
 pub mod bitsliced_mpc;

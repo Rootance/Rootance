@@ -203,8 +203,13 @@ pub(crate) fn verify_order_policy(
     keys: &BTreeMap<u32, [u8; PK_BYTES]>,
     attestations: &[DAcmeReplicaAttestation],
 ) -> Result<(), String> {
+    // Surge prices overlap between tiers, and a claim can clamp two different
+    // requested validity periods to the same certificate expiry.
+    let e = call.execution().ok_or("missing signing context")?;
+    if e.spec.as_ref() != Some(spec) {
+        return Err("NO_BLIND_SIGN: specification differs from authorized order".into());
+    }
     if spec.org_claim_ref.is_some() {
-        let e = call.execution().ok_or("missing signing context")?;
         let rta_core::chain_kernel::QueuedThresholdSyscall::ThresholdX509Sign {
             tbs_der,
             paid_gas,

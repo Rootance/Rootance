@@ -222,17 +222,17 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "RTA-PQAUTH-SITE-L2-V1|" || or
 
 | 签名操作 | 账本效果 |
 | --- | --- |
-| `BondStake` / `InitiateUnbond` | 增加 L1 自绑，或启动 14 天物理冷却（在任活跃 L1 验证者须维持 `>= 10 RTA` 且 `20 × 自绑 >= 受托总额`）。 |
+| `BondStake` / `InitiateUnbond` | 增加 L1 自绑，或启动 14 天物理冷却（在任活跃 L1 验证者须保留至少 `min(治理门槛, 当前自绑)`，且解绑后与重新入册时均须满足 `20 × 自绑 >= 受托总额`）。 |
 | `BondL2SignerStake` / `InitiateL2Unbond` | 增加 L2 签名者自绑（禁闭期间禁止增绑），或启动独立于 L1 的 28 天物理冷却（在任委员会/重分片/主密钥签名者离任前须维持 `>= min(治理门槛, 当前余额)`）。 |
 | `DelegateStake` / `UndelegateStake` | 向活跃 L1 验证者的单行委托边增资（校验签名 `max_commission_bps` 并维护混合锁定佣金 `locked_commission_urta`），或启动 14 天物理冷却。 |
 | `RedelegateStake` | 在活跃 L1 验证者名册内无冷却即时转委托（校验签名 `max_commission_bps`），并在 `WarmupRing16` 中完整保留原入账日期。 |
 | `ClaimUnbonded` | 领取已到期的冷却份额，仍受信标结算义务与 L2 交割保证金约束。 |
 
-每项质押操作收费 `1 Gas`。每户最多 8 个解绑槽（`MAX_UNBOND_TRANCHES = 8`），同源解绑仅在同一 UTC 日分桶（无时钟测试夹具按单日块数分桶）内归并并取较晚截止时间。跨日解绑不会延长先前批次的解锁期。每批 L2 质押到期后，最多再保留一天用于补足交接保证金。槽满后不同批次会整笔原子回滚（`UNBOND_SLOTS_FULL`）。每条活跃委托边为单行 `DelegatedStake`（`{ amount_urta, warmup, locked_commission_urta }`）：存量 `locked_commission_urta` 不受验证者单方面涨佣影响，验证者降佣后委托人任意追加即可触发整边向下棘轮刷新。解锁严格依据 BFT 物理毫秒（仅无时钟测试快照依据高度）。L1 罚没只扣减 `l1_self_bond_urta` 与 `L1ValidatorSelf` 在途冷却槽，门限 L2 罚没只扣减 `l2_signer_bond_urta` 与 `L2SignerSelf` 在途冷却槽（优先扣减最晚解锁批次）。
+每项质押操作收费 `1 Gas`。每户最多 8 个解绑槽（`MAX_UNBOND_TRANCHES = 8`），同源解绑仅在同一 UTC 日分桶（无时钟测试夹具按单日块数分桶）内归并并取较晚截止时间。跨日解绑不会延长先前批次的解锁期。每批 L2 质押到期后，最多再保留一天用于补足交接保证金。槽满后不同批次会整笔原子回滚（`UNBOND_SLOTS_FULL`）。每条活跃委托边为单行 `DelegatedStake`（`{ amount_urta, warmup, locked_commission_urta }`）：存量 `locked_commission_urta` 不受验证者单方面涨佣影响，验证者降佣后委托人任意追加即可触发整边向下棘轮刷新。新增本金的佣金向下取整，整笔委托的费率上限和部分撤出后保留的佣金权重向上取整到 `1 uRTA`，且受协议佣金上限约束。解锁严格依据 BFT 物理毫秒（仅无时钟测试快照依据高度）。L1 罚没只扣减 `l1_self_bond_urta` 与 `L1ValidatorSelf` 在途冷却槽，门限 L2 罚没只扣减 `l2_signer_bond_urta` 与 `L2SignerSelf` 在途冷却槽（优先扣减最晚解锁批次）。
 
 ### 两池分红、活跃 L1 名册绑定与按工作量封顶的 `SIGNER_POOL`
 
-`VALIDATOR_POOL`（35%）仅对活跃 L1 名册内验证者（`!l1_roster_inactive`）计入 `l1_self_bond_urta + inbound_commission_weight_urta`，而委托人始终按 `outbound_delegated_urta - outbound_commission_deduction_urta` 计奖（名册外账户的自绑与佣金权重为 `0`）。`SIGNER_POOL` 每槽实际铸入 `min(毛增发 × 40%, active_l2_workload_units × max_l2_unit_reward_per_slot_urta)`，对活跃、未禁闭且未因连续缺席停奖（`l2_missed_duties < 2`）的委员会成员按 `min(l2_signer_bond_urta, 5 × min_l2_bond) × l2_workload_units`（`Root = 1`、`Ica = 2`、`Tkd = 3`）计权；有缺席记录时通过 `RegisterL2Signer` 恢复计奖须附带绑定最新 `StrongBeacon` 的 `auth_pk` `ML-DSA-65` 签名 `liveness_sig`。
+`VALIDATOR_POOL`（35%）仅对活跃 L1 名册内验证者（`!l1_roster_inactive`）计入 `l1_self_bond_urta + inbound_commission_weight_urta`，而委托人始终按 `outbound_delegated_urta - outbound_commission_deduction_urta` 计奖（名册外账户的自绑与佣金权重为 `0`）。`SIGNER_POOL` 每槽实际铸入 `min(毛增发 × 40%, active_l2_workload_units × max_l2_unit_reward_per_slot_urta)`，对活跃、未禁闭且未因连续缺席停奖（`l2_missed_duties < 2`）的委员会成员按 `min(l2_signer_bond_urta, 5 × min_l2_bond) × l2_workload_units`（`Root = 1`、`Ica = 2`、`Tkd = 3`）计权；有缺席记录时通过 `RegisterL2Signer` 恢复计奖须附带绑定最新 `StrongBeacon` 的 `auth_pk` `ML-DSA-65` 签名 `liveness_sig`。有效响应在提交时清零缺席次数，结案只给未响应的签名者记缺席。治理调整 L2 最低质押后，所有在任席位从下一块起按新上限计权。追赶块逐槽更新供应量，再计算归档池和保险池各自的剩余铸造额度。
 
 两池各自独立维护 `Q64.64` 指数（`F1Pool`）。流入为 `r` 时，从整单位余数释放 `min(carry, max(r, holders))`。总权重为零时，全部流入累加至 `carry`，指数不变；有权重时，将 `((r + release) × 2^64 + division_remainder)` 除以总权重，商累加到 `index`，余数保留（例如 `1 uRTA` 分给总权重 `3`，指数增加 `6,148,914,691,236,517,205`，保留 `1` 个缩放单位）。
 

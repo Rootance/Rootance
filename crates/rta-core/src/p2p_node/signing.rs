@@ -1,5 +1,34 @@
 use super::*;
 
+// A failing participant closes all peer streams. Prefer its diagnostic over the
+// secondary read/write failures, keeping the first refusal if all peers disconnected.
+fn primary_presig_error(errors: &[(NodeId, String)]) -> &(NodeId, String) {
+    errors
+        .iter()
+        .find(|(_, msg)| {
+            ![
+                "Connection reset by peer",
+                "Broken pipe",
+                "unexpected end of file",
+                "failed to fill whole buffer",
+            ]
+            .iter()
+            .any(|reason| msg.contains(reason))
+        })
+        .unwrap_or(&errors[0])
+}
+
+#[test]
+fn presig_error_prefers_cause_over_peer_eof() {
+    let errors = [
+        (1, "failed to fill whole buffer".to_owned()),
+        (2, "peer: Broken pipe".to_owned()),
+        (3, "PEER_TCP_ACCEPT_TIMEOUT_WAITING_FOR_4".to_owned()),
+    ];
+    assert_eq!(primary_presig_error(&errors).0, 3);
+    assert_eq!(primary_presig_error(&errors[..2]).0, 1);
+}
+
 impl NetworkedP2pCluster {
     /// Collects every signer's share bundle for `pub_bundle` in parallel. Replicas that cannot be
     /// reached come back as [`ReplicaFailure::Unreachable`]; the bundle is then spent at the
@@ -400,14 +429,7 @@ impl NetworkedP2pCluster {
             }
         }
         if !refused_errors.is_empty() {
-            let (id, e) = refused_errors
-                .iter()
-                .find(|(_, msg)| {
-                    !msg.contains("Connection reset by peer")
-                        && !msg.contains("Broken pipe")
-                        && !msg.contains("unexpected end of file")
-                })
-                .unwrap_or(&refused_errors[0]);
+            let (id, e) = primary_presig_error(&refused_errors);
             return Err(format!(
                 "PRESIG_PROVISIONING_FAILED: replica #{id} refused bundle {bundle_id}: {e}"
             ));

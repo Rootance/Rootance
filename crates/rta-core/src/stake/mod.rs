@@ -417,6 +417,12 @@ impl AccountStakeState {
         );
     }
 
+    pub(crate) fn set_l2_workload(&mut self, units: u8, bond_cap: u64) {
+        self.l2_reward_active = units > 0;
+        self.l2_workload_units = units;
+        self.l2_reward_bond_cap_urta = if units > 0 { bond_cap } else { 0 };
+    }
+
     pub fn effective_l2_bond_cap_urta(&self) -> u64 {
         if self.l2_reward_bond_cap_urta > 0 {
             self.l2_reward_bond_cap_urta
@@ -678,7 +684,7 @@ impl AccountStakeState {
 }
 
 /// Computes the multi-committee `SIGNER_POOL` workload multiplier (`0..=6`) for `account_id`:
-/// - `0` if reserved, not active/unjailed in `l2_signers`, or suspended for `>= 8` missed duties;
+/// - `0` if reserved, not active/unjailed in `l2_signers`, or suspended for missed duties;
 /// - otherwise sums `Root = 1`, `Ica = 2`, `Tkd = 3` across active `CommitteeEpochState`s.
 pub fn active_committee_workload_units<C, L>(
     account_id: AccountId,
@@ -885,9 +891,7 @@ impl AccountState {
         let s = self.ensure_stake(h);
         let cur_w = s.weights()?;
         s.settle(h, cur_w)?;
-        s.l2_reward_active = active;
-        s.l2_workload_units = units;
-        s.l2_reward_bond_cap_urta = normalized_cap;
+        s.set_l2_workload(units, bond_cap_urta);
         Ok(())
     }
 
@@ -927,7 +931,7 @@ impl AccountState {
 }
 
 /// Single-lot per-`(owner, validator)` delegation state with monotonic downward-ratcheting
-/// blended commission weight (`locked_commission_urta <= amount_urta * MAX_VALIDATOR_COMMISSION_BPS / 10_000`).
+/// blended commission weight. The ceiling rounds up to a whole uRTA.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct DelegatedStake {
     #[cbor(key = 1)]
@@ -942,7 +946,7 @@ pub struct DelegatedStake {
 impl DelegatedStake {
     #[inline]
     pub const fn max_allowed_commission(amount_urta: u64) -> u64 {
-        ((amount_urta as u128 * MAX_VALIDATOR_COMMISSION_BPS as u128) / 10_000u128) as u64
+        (amount_urta as u128 * MAX_VALIDATOR_COMMISSION_BPS as u128).div_ceil(10_000) as u64
     }
     pub fn total_commission_weight(&self) -> Result<u64, String> {
         Ok(self.locked_commission_urta)
@@ -967,8 +971,9 @@ impl DelegatedStake {
         }
         let new_amount = add(self.amount_urta, delta)?;
         self.warmup.apply(delta_warmup, day, true)?;
+        // Round the new deposit down, but the whole-edge ceiling up.
         let full_at_cur =
-            ((new_amount as u128 * u128::from(cur_commission_bps)) / 10_000u128) as u64;
+            (new_amount as u128 * u128::from(cur_commission_bps)).div_ceil(10_000) as u64;
         let delta_comm = ((delta as u128 * u128::from(cur_commission_bps)) / 10_000u128) as u64;
         let inc = add(self.locked_commission_urta, delta_comm)?;
         self.amount_urta = new_amount;
@@ -981,12 +986,11 @@ impl DelegatedStake {
         }
         let removed_warmup = self.warmup.withdraw(delta, day)?;
         let rem_amount = self.amount_urta - delta;
-        self.locked_commission_urta = if rem_amount == 0 {
-            0
-        } else {
-            ((self.locked_commission_urta as u128 * rem_amount as u128) / self.amount_urta as u128)
-                as u64
-        };
+        // Charge only the withdrawn principal's whole share of the commission.
+        // Repeated small withdrawals must also respect the protocol ceiling.
+        let retained = (self.locked_commission_urta as u128 * rem_amount as u128)
+            .div_ceil(self.amount_urta as u128) as u64;
+        self.locked_commission_urta = retained.min(Self::max_allowed_commission(rem_amount));
         self.amount_urta = rem_amount;
         Ok(removed_warmup)
     }

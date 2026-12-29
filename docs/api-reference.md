@@ -249,7 +249,7 @@ A signed `SubmitBeaconSeed` costs 50 Gas. The signing digest feeds discriminator
           "prev_block_hash": "…", "state_root": "…", "block_mmb_root": "…", "ct_mmb_root": "…",
           "tx_merkle_root": "…", "pending_syscalls_root": "…", "receipts_root": "…",
           "total_supply_urta": 0, "cumulative_burned_urta": 0, "total_gas_supply": 0,
-          "gas_mint_rate_urta": 10000, "gas_refunded": 0, "emission_slots": 1,
+          "gas_price_urta": 10000, "gas_refunded": 0, "emission_slots": 1,
           "system_ops_root": "…", "block_entropy": "…", "accounting_root": "…", "block_state_root": "…"
         },
         "consensus_public_key": { "..." : "..." },
@@ -301,7 +301,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (record-payload), 101..=104 (recovery-action), 105 (RedelegateStake new validator), 147 (app_read_deps), 148 (org_claim_ref), 149 (validity_days_override), 150 (from_recovery), 151 (periods), 152–154 (PQ-Auth anchors & batch registration), 155 (SetValidatorCommission commission_bps), 156 (DelegateStake / RedelegateStake max_commission_bps), and 157 (RegisterL2Signer optional liveness_sig), plus key 66 (max_gas on RequestThresholdX509Cert & AuthorizeThresholdFee): BurnRtaForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveTkdIdentityKey uses key 80 = TkdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SystemPrimitivePayload::SubmitBeaconSeed uses keys 83 and 17 (50 Gas), while CanonicalTxPayload::SubmitBeaconSeed uses keys 83 and 84 with ciphertext at detached witness key 5; AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=94, 100 (record-payload), 101..=104 (recovery-action), 105 (RedelegateStake new validator), 147 (app_read_deps), 148 (org_claim_ref), 149 (validity_days_override), 150 (from_recovery), 151 (periods), 152–154 (PQ-Auth anchors & batch registration), 155 (SetValidatorCommission commission_bps), 156 (DelegateStake / RedelegateStake max_commission_bps), 157 (RegisterL2Signer optional liveness_sig), 160..=164 (ActivateAccount act_cred, act_derivation_nonce, act_pq_lock, act_gas_amount, act_max_burn_urta), plus key 66 (max_gas on RequestThresholdX509Cert & AuthorizeThresholdFee): BurnRtaForGas 30..=32, TransferGas 12 & 33, SetReserveGasRateVote 34, shortlived 35, dacme_attestations 29, committee/reshare/dispute/protocol-21 keys 36..=73; DeriveTkdIdentityKey uses key 80 = TkdIdentityScope, key 81 = sub_identity, key 18 = PqTransportPublicKey, and key 29 = optional dacme_attestations with signing-preimage discriminator 0x23; CallAppVaultDerive uses keys 16..=18; CallTimelockDerive uses keys 17..=19; RegisterMtcCert uses key 82 = optional DER SubjectPublicKeyInfo spki_der; SystemPrimitivePayload::SubmitBeaconSeed uses keys 83 and 17 (50 Gas), while CanonicalTxPayload::SubmitBeaconSeed uses keys 83 and 84 with ciphertext at detached witness key 5; AnchorTimestampDigest uses key 91 = 32-byte digest (1 Gas, discriminator 0x29); ClaimUnbonded & ClaimStakingRewards are unit variants)
   6 => bstr,            ; signature (COSE_Sign1 or Q4 assertion bytes)
   ? 7 => record-witness   ; only for extra signers or device PoPs
 }
@@ -600,7 +600,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 ; AccountStateRepr keys 1..=15 (1 = account_id, 2 = credentials, 3 = pq_lock, 4 = key_epoch, 5 = tx_nonce,
 ; 6 = inline_pq_auth_anchor, 7 = liquid_urta, 8 = minted_gas, 9 = received_gas, 10 = locked_storage_gas,
 ; 11 = locked_governance_gas, 12 = stake, 13 = vesting, 14 = recovery, 15 = validator_consensus), AcmeAuthzRepr key 12 = caa_checked_unix,
-; GasRateStateRepr keys 1..=9 (window_index = 1, window_gas_minted = 2, window_gas_consumed = 3, gas_price_urta = 4, target_gas_per_window = 5, price_epoch = 6, window_open_height = 8, window_x509_gas_consumed = 9),
+; GasRateStateRepr keys 1..=9 (window_index = 1, gas_price_urta = 2, x509_target_gas_per_window = 3, window_gas_minted = 4, price_epoch = 6, window_open_height = 8, window_x509_gas_consumed = 9),
 ; ServiceStakedPosSeal keys 1..=7 (randao_reveal = 6, next_randao_commit = 7),
 ; SimplexBlock keys 1..=23 (randao_reveal = 14, next_randao_commit = 15, latest_strong_beacon = 16, latest_strong_beacon_round = 17, settled_strong_beacon = 18, chain_id = 19, header = 20, canonical_sys_ops = 21, canonical_txs = 22, detached_witnesses = 23),
 ; TkdIdentityScope variants: AccountPrivate { 1 => account }, VerifiedDomain { 2 => tstr }, TimeLock { 3 => uint }, TimeLockUnixSec { 4 => uint }, BeaconRound { 5 => uint } (reserved for consensus StrongBeacon), AppStateGuarded (record-app-scope),
@@ -670,11 +670,18 @@ tkd-ibe-ciphertext = {
 
 ### Native per-source stake, F1 rewards & vesting
 
-[Per-source stake accounting and cliff/linear vesting](verifiable-records-reference.md#stake-accounting) are active natively from genesis block 0. Each staking action costs `1 Gas`. Amounts on the wire are positive `uRTA` (`1 RTA = 1_000_000 uRTA`). `BondL2SignerStake`, `InitiateL2Unbond`, and `RedelegateStake` continue the passkey signing prefix with `0x2f || amount_be64`, `0x30 || amount_be64`, and `0x31 || from16 || to16 || amount_be64 || max_commission_bps_be16` (`DelegateStake` signs `0x05 || validator16 || amount_be64 || max_commission_bps_be16`).
+[Per-source stake accounting and cliff/linear vesting](verifiable-records-reference.md#stake-accounting) are active natively from genesis block 0. Each staking action costs `1 Gas`. Amounts on the wire are positive `uRTA` (`1 RTA = 1_000_000 uRTA`). `BondL2SignerStake`, `InitiateL2Unbond`, and `RedelegateStake` continue the passkey signing prefix with `0x2f || amount_be64`, `0x30 || amount_be64`, and `0x31 || from16 || to16 || amount_be64 || max_commission_bps_be16`. The `DelegateStake` preimage ends with `0x0e || validator16 || amount_be64 || max_commission_bps_be16`. The `SetValidatorCommission` preimage ends with `0x36 || commission_bps_be16`.
+
+In the following signing preimages, `str(s)` prefixes UTF-8 bytes with their four-byte big-endian length. `bytes(b)` prefixes a byte string with its eight-byte big-endian length.
+
+- `ActivateAccount` uses `0x37 || str(cred_id) || alg_i32be || bytes(public_key_bytes) || derivation_nonce_be128 || pq_lock_u8 || gas_amount_be64 || max_burn_urta_be64`. Append the raw 32-byte WebAuthn RP ID hash only when present. Use nonce 1 for a prefunded account. The burn limit covers the requested Gas plus the activation fee.
+- `RegisterL2Signer` uses `0x15 || auth_pk || bytes(kem_ek) || str(endpoint_hint)`, followed by a single zero byte for an absent heartbeat or `0x01 || bytes(liveness_sig)` for a present one. Clearing missed duties requires a heartbeat. The signer signs `SHA3-256("RTA-L2-LIVENESS-V1|" || str(chain_id) || account16 || round_be64 || output32)` with ML-DSA-65 context `rta-l2-liveness-v1` using the latest StrongBeacon round and output.
 
 ```cddl
 stake-action = { "BondL2SignerStake": { 13 => uint } }
              / { "InitiateL2Unbond": { 13 => uint } }
+             / { "RegisterL2Signer": { 36 => bstr .size 1952, 37 => bstr .size 1184, 38 => tstr, ? 157 => bstr .size 3309 } }
+             / { "SetValidatorCommission": { 155 => 0..2000 } }
              / { "DelegateStake": { 13 => uint, 14 => account, 156 => 0..2000 } }
              / { "RedelegateStake": { 13 => uint, 14 => account, 105 => account, 156 => 0..2000 } }
 warmup-ring = { ? 1 => [1*16 [uint, uint]] }
@@ -682,13 +689,14 @@ unbond-source = "L1ValidatorSelf" / "L2SignerSelf" / { "Delegated": { 1 => accou
 unbond-tranche = { 1 => unbond-source, 2 => uint, 3 => uint, 4 => uint }
 reward-cursor = { 1 => [uint, uint], 2 => uint, 3 => uint }
 stake-state = { ? 1 => uint, ? 2 => warmup-ring, ? 3 => uint, ? 4 => uint, ? 5 => uint,
-                ? 6 => warmup-ring, ? 7 => [*8 unbond-tranche], ? 8 => 0..2000, ? 9 => uint,
+                ? 6 => warmup-ring, ? 7 => [*8 unbond-tranche], ? 9 => 0..2000,
                 ? 10 => reward-cursor, ? 11 => reward-cursor, ? 12 => { 1 => uint, 2 => uint },
-                ? 13 => bool, ? 14 => bool, ? 15 => uint, ? 16 => 0..6, ? 17 => uint, ? 18 => uint }
+                ? 13 => bool, ? 15 => uint, ? 16 => uint, ? 17 => 0..6, ? 18 => uint,
+                ? 19 => uint, ? 20 => 0..65535, ? 21 => bool }
 vesting-schedule = { 1 => uint, 2 => uint, 3 => uint, 4 => uint }
 recovery-state = { ? 1 => account, ? 2 => any, ? 3 => any, ? 4 => uint }
 validator-consensus = { ? 1 => uint, ? 2 => bstr .size 32 }
-delegated-stake = { 1 => uint, 2 => warmup-ring, ? 3 => uint }
+delegated-stake = { 1 => uint, ? 2 => warmup-ring, ? 3 => uint }
 stake-window-id = { 1 => uint, 2 => uint }
 stake-observation = { 1 => stake-window-id, 2 => uint, 3 => uint, 4 => 1..604800000 }
 stake-object = "Global" / { "SelfBond": { 1 => account } } / { "Inbound": { 1 => account } }
@@ -703,7 +711,7 @@ stake-header = { 1 => { 1 => uint, 2 => warmup-ring }, 2 => f1-pool, 3 => f1-poo
 
 | Record | Integer keys in order |
 | --- | --- |
-| `ACCT` key `12` (`stake`) | `1` L1 self-bond, `2` L1 daily warmup slots, `3` L2 signer bond, `4` outbound delegated, `5` inbound delegated, `6` inbound warmup slots, `7` cooling tranches, `8` `commission_bps`, `9` `inbound_commission_weight_urta`, `10` validator `Q64.64` reward cursor, `11` signer `Q64.64` reward cursor (each `[high, low]`, `fraction`, `earned_urta`), `12` transient journaled `pending_system`, `13` `l2_reward_active`, `14` `l1_roster_inactive`, `15` `outbound_commission_deduction_urta`, `16` `l2_workload_units`, `17` `l2_missed_duties`, `18` `l2_key_lock_until_unix_ms`. Omitted when collapsed to `None`. |
+| `ACCT` key `12` (`stake`) | `1` L1 self-bond, `2` L1 daily warmup slots, `3` L2 signer bond, `4` outbound delegated, `5` inbound delegated, `6` inbound warmup slots, `7` cooling tranches, `9` `commission_bps`, `10` validator `Q64.64` reward cursor, `11` signer `Q64.64` reward cursor (each `[high, low]`, `fraction`, `earned_urta`), `12` transient journaled `pending_system`, `13` `l2_reward_active`, `15` `inbound_commission_weight_urta`, `16` `outbound_commission_deduction_urta`, `17` `l2_workload_units`, `18` `l2_reward_bond_cap_urta`, `19` `l2_key_lock_until_unix_ms`, `20` `l2_missed_duties`, `21` `l1_roster_inactive`. Omitted when collapsed to `None`. |
 | `ACCT` key `13` (`vesting`) | `1` `initial_locked_urta`, `2` `start_unix_ms`, `3` `cliff_unix_ms`, `4` `end_unix_ms`. Enforces `post_tx_own_total >= unvested_floor(now_ms)` (`VESTING_LOCKED`) on outbound debits and auto-clears at `now >= end_unix_ms`. |
 | `ACCT` keys `14–15` (`recovery`, `validator_consensus`) | `recovery`: `1` `guardian_account`, `2` `guardian_policy_ref`, `3` `pending_recovery`, `4` `recovery_frozen_until_unix_ms`. `validator_consensus`: `1` `randao_nonce`, `2` `randao_commit`. Both omitted when inactive. |
 | Tranche | `1` source, `2` amount, `3` unlock milliseconds, `4` unlock height. Warmup pairs are strictly ascending `(utc_day, amount)`. |
@@ -810,7 +818,7 @@ The named input remains `Standard`, with discriminator `0x2a` and the existing o
 
 `CreateAppCollection` key 16 accepts the RA slug and exact accreditation reference. APPC key 21 stores SHA3-256 over `RTA-ORG-CLAIMS-TEMPLATE-V1|` followed by canonical CBOR of the version, operator, template, slug `org-claims`, mutation mode, bond mode, policy and claim schema in one array. The genesis digest hashes `RTA-ORG-TEST-GENESIS-V1|` and the tagged rows in state-key order, each with its eight-byte big-endian length. The schema IDs are SHA3-256 of `RTA-OVEV-SCHEMA-RA-ACCRED-V1`, `RTA-OVEV-SCHEMA-AUDIT-ACCESS-V1` and `RTA-OVEV-SCHEMA-ORG-CLAIM-V1` respectively.
 
-`RequestThresholdX509Cert` and its witness-stripped form use optional 148 `org-input` and 149 unsigned days. Input values in key order are RA slug, exact claim collection, accreditation reference, claim key, sequence, tier and the SHA3-256 digest of `RTA-ORG-CLAIM-V1|` followed by canonical `AppStateRecord` bytes. The extended signing preimage appends the length-prefixed ordered CBOR pair `[org_input, days_or_null]`. With both fields absent the historical digest is unchanged. Overrides require a claim. Days must be 7, 45 or 90 and `shortlived` must equal `days <= 45`. With no override the flag selects 7 or 90. Price is 80, 80 or 120 Gas respectively.
+`RequestThresholdX509Cert` and its witness-stripped form require key 66 `max_gas` and accept optional keys 148 `org-input` and 149 unsigned days. Input values in key order are RA slug, exact claim collection, accreditation reference, claim key, sequence, tier and the SHA3-256 digest of `RTA-ORG-CLAIM-V1|` followed by canonical `AppStateRecord` bytes. The signing preimage always includes `max_gas_be64` immediately after the `shortlived` byte. If either optional field is present, append the length-prefixed ordered CBOR pair `[org_input, days_or_null]`. Overrides require a claim. Days must be 7, 45 or 90 and `shortlived` must equal `days <= 45`. With no override the flag selects 7 or 90. Base prices are 80, 80 and 120 Gas respectively. The hourly X.509 surcharge can raise the price to four times the base. An order above the signed limit fails with `X509_MAX_GAS_EXCEEDED` before any debit.
 
 `AuthorizedOrderSpec` key 23 holds `org-order` in this order — RA slug, operator, claim key, tier, expiry milliseconds, verified DN, instance, policy, template ID, accreditation reference, sequence and claim digest. Holders require the accreditation and claim formal records plus the claim descriptor under the order’s certified root. There is no CSR-supplied organization fallback. The direct ACME simulator returns 409 `simplexOrderRequired` for an organization profile or `orgClaim`. Use signed Simplex `POST /chain/tx`.
 

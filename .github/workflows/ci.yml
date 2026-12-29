@@ -118,6 +118,14 @@ jobs:
       # feature set and recompiles rta-core / rta-mpc / rta-node from scratch.
       - name: Build multi-host binaries & threshold fixture (ci profile)
         run: cargo build --profile ci --locked --workspace --bins --example threshold_dev_order
+      - name: Check operator commands, signer registration and SDK order quotes
+        env:
+          RTA_E2E_BIN_DIR: ${{ github.workspace }}/target/ci
+        run: >-
+          cargo test --profile ci --locked -p rta-node --lib --
+          --include-ignored --test-threads=1
+          operator_commands_pin_genesis_and_finalize_on_live_rpc
+          records_org_holder_requires_three_current_proofs_and_independent_tbs
       - name: Run loopback threshold order and recovery E2E
         run: python3 -B scripts/e2e_threshold_nodes.py
 
