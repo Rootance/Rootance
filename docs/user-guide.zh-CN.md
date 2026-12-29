@@ -56,7 +56,7 @@ RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 编译完成后将产出 5 个独立可执行文件：
 - `./target/ci/rta-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
 - `./target/ci/rta-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `StorageEngine`）
-- `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-TKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`、`--driver`、`--replenish-tkd`、`--inspect-vault` 及 HTTP 状态守护进程模式，通过 `--passphrase-file` / `--passphrase-stdin` 解锁）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
+- `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-TKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`、`--driver`、`--replenish-tkd`、`--inspect-vault`、`--register-l2` 及 HTTP 状态守护进程模式，通过 `--passphrase-file` / `--passphrase-stdin` 解锁）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
 - `./target/ci/rta-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
 - `./target/ci/rta-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
 
@@ -428,8 +428,8 @@ sleep 3
 | `blocks`              | 分页查询已终局区块摘要（含系统操作类型）           | `[--from 0] [--limit 20]`                                                                            |
 | `audit-smt`           | 导出证书注册表全量记录与吊销日期                   | `[--url <url>]`                                                                                      |
 | `reserve-votes`       | 查询验证者储备底价投票                             | `[--url <url>]`                                                                                      |
-| `genesis`             | 生成或检视多机签名创世规范                         | 详见 [门限协议 21](threshold-protocol-21.zh-CN.md)                                                   |
-| `tx`                  | Passkey 交易：`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond`、`unbond`、`bond-l2`、`unbond-l2`、`delegate`、`undelegate`、`redelegate`、`claim`、`claim-rewards`、`replenish-tkd`、`submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]`（`replenish-tkd` / `submit-tkd-dispute` 使用 `--file <f.json\|cbor>`） |
+| `genesis`             | 配置并核验未封存的创世快照                         | `set-target-gas`、`set-min-bonds`、`validate-mainnet`，详见 [门限协议 21](threshold-protocol-21.zh-CN.md) |
+| `tx`                  | Passkey 交易：`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond`、`unbond`、`bond-l2`、`unbond-l2`、`delegate`、`undelegate`、`redelegate`、`claim`、`claim-rewards`、`replenish-tkd`、`submit-tkd-dispute`、`register-l2-signer` | `--key <f> ... [--format json\|cbor]`（`replenish-tkd` / `submit-tkd-dispute` / `register-l2-signer` 使用 `--file <f.json\|cbor>`） |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | 详见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                |
 | `mtc`                 | `tree-head`（`--cbor`）/ `ca` / `cosigners` / `checkpoint` / `landmarks` | 仅 `tree-head` 支持 `--cbor` / `--format cbor`；其余返回 PEM、JSON 或 C2SP `text/plain` |
 | `mtc-verify`          | 带时钟锚定的 12 步 IETF PLANTS 离线校验器          | `--cert <pem> --ca <pem> --cosigners <json>`（或显式 `--allow-unpinned`）                            |
@@ -500,7 +500,7 @@ sleep 3
 
 ### 分源质押、转委托与归属期锁仓
 
-[分源质押记账](verifiable-records-reference.zh-CN.md#分源质押)自创世第 0 块原生启用。每项质押交易收 `1 Gas`，金额单位为 `RTA`（支持小数）：`bond` 与 `unbond` 操作 L1 验证者自绑（`14 天`物理冷却），`bond-l2` 与 `unbond-l2` 操作 L2 门限签名者自绑（`28 天`物理冷却），`delegate` 与 `redelegate` 通过签名参数 `--max-commission-bps`（默认 `2000`）锁定最高可接受佣金率，并在活跃 L1 验证者名册内无冷却即时转委托、完整保留原入账治理成熟日期。
+[分源质押记账](verifiable-records-reference.zh-CN.md#分源质押)自创世第 0 块原生启用。每项质押交易收 `1 Gas`，金额单位为 `RTA`（支持小数）：`bond` 与 `unbond` 操作 L1 验证者自绑（`14 天`物理冷却），`bond-l2` 与 `unbond-l2` 操作 L2 门限签名者自绑（`28 天`物理冷却），`delegate` 与 `redelegate` 通过签名参数 `--max-commission-bps`（默认取验证者当前佣金率）锁定最高可接受佣金率，并在活跃 L1 验证者名册内无冷却即时转委托、完整保留原入账治理成熟日期。
 
 ```bash
 rta-cli tx bond-l2 --key key.json --amount 100
@@ -509,6 +509,18 @@ rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 ```
 
 通过 `rta-cli account`（`GET /chain/account/{id}`）查看 `stake`（以及可选 `vesting` / `spendable_liquid_urta`）中各批次的解锁截止时间与 `l2_reward_active` 状态。`tx claim` 领取已到期冷却份额，`tx claim-rewards` 提取已累积的整单位 `uRTA` 奖励（即便本金处于 `VestingSchedule` 锁仓期，领取的奖励也可立即自由支配）。
+
+### 签名者缺席停奖后恢复计奖
+
+签名者连续两次缺席链上职责后会停止计奖，直到证明自己的密钥在线。证明由密钥库内的认证密钥签署，随当前 `StrongBeacon` 轮次失效，有效期约一分钟。先停止使用该密钥库的工作进程，再连续执行下面两条命令。`OPERATOR` 是质押并登记该席位的账户，`ENDPOINT` 是要公布的端点提示。
+
+```bash
+rta-signer --register-l2 "$OPERATOR" --endpoint "$ENDPOINT" --chain-id "$CHAIN" \
+  --validator-rpc "$VALIDATOR" --vault-dir "$VAULT" --passphrase-file "$PASS" > register.cbor &&
+  rta-cli tx register-l2-signer --key operator.json --file register.cbor --url "$GATEWAY"
+```
+
+新签名者完成 L2 质押后，也用这组命令登记。
 
 ### G1 团队投票
 
@@ -603,7 +615,7 @@ rta-cli gov reveal "${trust[@]}" "${proposal[@]}" --url "$URL" --key relay.json 
 
 ### 测试组织证书
 
-在已显式启用的隔离链上，RA 用 `rta-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单。详见[命令示例](../crates/rta-cli/README.md#organization-test-orders)和[授权要求](verifiable-records-reference.zh-CN.md#组织认证与证书签发)。
+在已显式启用的隔离链上，RA 用 `rta-cli ov-ev create-claims` 建表，再以 `claim-prepare` 准备待联署文件。企业用 `claim-inspect` 核对声明和交易 ID，通过 `claim-cosign` 联署。提交并终局后，以同一头的组织和准入证明运行 `claim-verify`。最后用 `request-cert` 提交 CSR 对应的签名订单，签名的费用上限默认取下一区块的实时报价，拥堵时可用 `--max-gas` 接受更高价格。详见[命令示例](../crates/rta-cli/README.md#organization-test-orders)和[授权要求](verifiable-records-reference.zh-CN.md#组织认证与证书签发)。
 
 ### 测试链上的 PQ-Auth
 

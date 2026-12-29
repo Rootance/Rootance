@@ -137,7 +137,7 @@ RA 在自己的命名空间用 `CreateAppCollection` 选择 `OrgTemplate`，建�
 ### 从声明到门限签名
 
 1. 用[命令行工具](user-guide.zh-CN.md#8-进阶治理组织凭证与多机运维工作流)在两台机器上分别准备和联署声明。待终局后，同步获取准入记录和组织声明的公开证明。核对链 ID、信任锚、最低高度和同一区块头。签署请求时固定 RA、两个集合的完整引用、记录键、声明序号、档位和记录摘要。最后一项防止清扫后同键同序号的新记录接替旧声明。
-2. `organization_request_from_csr` 验证 PKCS#10 持钥证明，提取公钥和 SAN，并检查 CN。组织字段仅取自已核验声明。普通域名和 URI 中的 DNS 权威名称分别需要独立的 dACME 法定人数及有效的 CAA 观察。无 DNS 的代码签名和 Agent 请求须绑定受益人自己的 `rta://` URI 或与声明完全一致的 `urn:lei:` URI。CN 留空时使用首个规范 SAN。
+2. `organization_request_from_csr` 验证 PKCS#10 持钥证明，提取公钥和 SAN，并检查 CN。组织字段仅取自已核验声明。普通域名和 URI 中的 DNS 权威名称分别需要独立的 dACME 法定人数及有效的 CAA 观察。无 DNS 的代码签名和 Agent 请求须绑定受益人自己的 `rta://` URI 或与声明完全一致的 `urn:lei:` URI。CN 留空时使用首个规范 SAN。签名的 `max_gas` 由调用方给出。`rta-cli` 与 `LocalClient::organization_order` 默认取下一区块的实时报价，入块前价格上涨时订单会被拒绝。
 3. 账本入队时读取同一块内的最新状态。签名节点在最新认证状态根下验证三条包含证明，分别对应准入 APPR、固定模板 APPC、声明 APPR。系统集合的实例与策略由签署的创世配置固定。节点重新核对档位、授权、费用和登记项，独立重建 TBS。缺少证明、混根、错版、过期或撤销均不能放行。待签期间丧失授权的订单按原付款人退款。
 
 | 档位位值 | 测试配置名 | 用途与约束 |
@@ -214,7 +214,7 @@ seed2 = HKDF-SHA512(independent_site_seed, salt2, "RTA-PQAUTH-SITE-L2-V1|" || or
 
 ### 本金归属、冷却时间与归属期锁仓
 
-[账户键 `12`（`stake`）](api-reference.md#g0-stake-accounting) 的 `AccountStakeState` 是唯一链上质押来源（当本金、转入/转出委托、冷却槽、在任委员会状态及已结整单位奖励均归零时自动折叠回 `None`）。受托额不重复计入总供应量，且委托本金永不罚没。活跃 L1 验证者名册成员（`beacon_l1_validators`）按 `l1_self_bond_urta + min(inbound_delegated_urta, 20 × l1_self_bond_urta)` 参与 `Gas` 单价投票（须达 `>= 33.34%` 合格质押法定人数），L2 签名资格取决于 `l2_signer_bond_urta`。质押 L2 本金不会自动注册为签名节点。
+[账户键 `12`（`stake`）](api-reference.md#g0-stake-accounting) 的 `AccountStakeState` 是唯一链上质押来源（当本金、转入/转出委托、冷却槽、在任委员会状态及已结整单位奖励均归零时自动折叠回 `None`）。受托额不重复计入总供应量，且委托本金永不罚没。活跃 L1 验证者名册成员（`beacon_l1_validators`）按 `l1_self_bond_urta + min(inbound_delegated_urta, 20 × l1_self_bond_urta)` 参与 `Gas` 单价投票（须达 `>= 66.67%` 合格质押法定人数），L2 签名资格取决于 `l2_signer_bond_urta`。质押 L2 本金不会自动注册为签名节点。
 
 可选[账户键 `13`（`vesting`）](api-reference.md#g0-stake-accounting) 保存 `VestingSchedule { initial_locked_urta, start_unix_ms, cliff_unix_ms, end_unix_ms }`。锁仓期内本金可自由参与质押、委托、转委托与解押，且 `ClaimStakingRewards` 领取的质押奖励位于 `unvested_floor(now_ms)` 之上、立即可自由支配。所有对外支出（`TransferRta`、`BurnRtaForGas`、开户注资、网关/EAB 代付烧币、治理 `AccountTreasurySpend`）统一校验 `post_tx_own_total >= unvested_floor(now_ms)`（违者返回 `VESTING_LOCKED`）。共识罚没自动将 `initial_locked_urta` 下调至剩余 `own_total_urta`，归属期结束（`now >= end_unix_ms`）后的首次对外支出自动清除 `vesting = None`。
 
@@ -317,7 +317,7 @@ L1 使用成熟质押和团队投票相同的代理票上限。弃权只计入�
 
 **控制与交割**
 
-- 每次执行调整 Gas 窗口目标的范围为 `[50%, 200%]`（单次最多减半或翻倍），未封存创世快照也可通过 `set_target_gas_per_window` 设定初始目标。治理存储费率（每 Gas 对应 32 至 1,024 字节，初始为 128）对新旧用户集合后续所有新写入与候选记录实时生效（撤销墓碑沿用该行原费率以保障应急吊销不受阻）。`UpdateProtocolParams` 亦可调节 `treasury_pool_bps`（`0..=1,000`）、`min_l2_signer_bond_urta`（`100..=1,000,000 RTA`）与 `max_l2_unit_reward_per_slot_urta`（`100..=50,000 uRTA`）。用 `quote_owner_inserts_at_rate` 或 Rust 集合保证金池报价器 `quote_at_rate` 估算，并签署扣费上限。调整信标窗口或 L1 名录需要轮次空闲。财库池、保险池和归档池拨款要求余额充足、收款人为已登记的非系统账户，并绑定报告摘要。
+- 每次执行调整 Gas 窗口目标的范围为 `[50%, 200%]`（单次最多减半或翻倍），未封存创世快照也可通过 `set_target_gas_per_window` 设定初始目标，并通过 `set_genesis_min_bonds` 固定两项最低质押。在任验证者或签名者最多可解绑到 `min(治理门槛, 当前质押)`，新加入名册或委员会的成员须达到该门槛。治理存储费率（每 Gas 对应 32 至 1,024 字节，初始为 128）对新旧用户集合后续所有新写入与候选记录实时生效（撤销墓碑沿用该行原费率以保障应急吊销不受阻）。`UpdateProtocolParams` 亦可调节 `treasury_pool_bps`（`0..=1,000`）、`min_l1_validator_bond_urta`（`10..=1,000,000 RTA`）、`min_l2_signer_bond_urta`（`100..=1,000,000 RTA`）与 `max_l2_unit_reward_per_slot_urta`（`100..=50,000 uRTA`）。用 `quote_owner_inserts_at_rate` 或 Rust 集合保证金池报价器 `quote_at_rate` 估算，并签署扣费上限。调整信标窗口或 L1 名录需要轮次空闲。财库池、保险池和归档池拨款要求余额充足、收款人为已登记的非系统账户，并绑定报告摘要。
 - Root、ICA 和 RA 准入必须在解锁前获得一次明确背书，审查决定不可覆写。新增 RA 准入时先为 RA 托管池充值，再提交精确的集合引用、全新的运营者和名称、有效属性、规范正文及未来到期时间。每名运营者都有永久索引。系统集合管理白名单只允许管理空的 `sys:gov/bulletins` 表。该表通过签名写入发布，写入和删除须分别满足设置的守卫。六张控制表继续受保护。PQ-Auth 门户继续按原有发布规则运行。
 - 换届授权有效期为一至十四天，绑定提案号、配置实例、密钥槽、原纪元、目标成员及门限。启动重分片仍需旧委员会和加入者同意，并绑定唯一换届标识。签名节点在换届和自测期间核验同一终局根下的描述符与正式记录。激活时复核授权和自测证据，更换纪元并原子核销授权。普通证书签发无需换届授权证明。
 - dACME 提案只写入规范公钥表的摘要。执行后须在批准的一至七天内交割完整公钥表。每个域名分别满足新名录的法定人数，例如 13 人中的 9 人。即便处在 32 块区间内，也从交割高度启用新抽样。历史挑战沿用原抽样结果，仍须满足现行公钥和法定人数。旧预验证缓存立即失效，完整名录进入永久交易和全局状态承诺。

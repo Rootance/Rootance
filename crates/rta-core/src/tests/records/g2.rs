@@ -236,6 +236,7 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
             treasury_pool_bps: None,
             min_l2_signer_bond_urta: None,
             max_l2_unit_reward_per_slot_urta: None,
+            min_l1_validator_bond_urta: None,
         },
     );
     let early = tx(&c, a, close(p.clone()));
@@ -1497,4 +1498,51 @@ fn rfc005_wave_s2_g2_governed_portal_origins_72h_timelock() {
     assert!(q4.allows_extra_origin(&mirror_hash));
     assert!(q4.allows_extra_origin(&android_hash));
     assert_eq!(c.v8_state_root(), cold(&c).v8_state_root());
+}
+
+#[test]
+fn records_g2_governed_l1_minimum_gates_roster_admission() {
+    let (mut c, u) = boot();
+    let minimum = |urta| Sys::UpdateProtocolParams {
+        target_gas_per_window: None,
+        storage_bond_bytes_per_gas: None,
+        beacon_window_slots: None,
+        treasury_pool_bps: None,
+        min_l2_signer_bond_urta: None,
+        max_l2_unit_reward_per_slot_urta: None,
+        min_l1_validator_bond_urta: Some(urta),
+    };
+    let refused = |c: &mut Chain, id, action: Sys| {
+        let deposit_gas = action.class().terms().0;
+        let t = tx(
+            c,
+            &u[0],
+            Cmd::SubmitGovernanceProposal {
+                proposal_id: id,
+                action: Box::new(GovernanceAction::System {
+                    system_action: Box::new(action),
+                }),
+                deposit_gas,
+            },
+        );
+        step(c, vec![t]).unwrap_err()
+    };
+    let e = refused(&mut c, 1, minimum(1));
+    assert!(e.contains("L1 minimum validator bond"), "{e}");
+
+    let raised = c.accounts[&u[1].0].validator_bond() + 1;
+    let p = open(&mut c, &u, 1, minimum(raised));
+    execute(&mut c, &u, &p);
+    assert_eq!(runtime(&cold(&c)).min_l1_validator_bond_urta, raised);
+    assert_eq!(c.effective_min_l1_validator_bond_urta(), raised);
+    let e = refused(
+        &mut c,
+        2,
+        Sys::UpdateDacmeOrBeaconRoster {
+            next_dacme_attestor_pks_digest: None,
+            next_beacon_l1_validators: Some(vec![u[1].0]),
+            roster_grant_ttl_ms: 0,
+        },
+    );
+    assert!(e.contains("beacon roster"), "{e}");
 }

@@ -506,6 +506,32 @@ pub struct ValidatorStatusResponse {
     #[cbor(key = 24)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_storage_commit: Option<StorageCommitSummaryView>,
+    #[cbor(key = 25)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_quote: Option<GasQuoteView>,
+}
+
+/// What the next block charges, so clients can sign tight `max_gas` / `max_burn_urta` limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
+pub struct GasQuoteView {
+    #[cbor(key = 1)]
+    pub next_block_gas_price_urta: u64,
+    /// `90`-day threshold X.509 certificate, congestion multiplier included.
+    #[cbor(key = 2)]
+    pub next_block_threshold_x509: u64,
+    /// `7`- and `45`-day threshold X.509 certificates, congestion multiplier included.
+    #[cbor(key = 3)]
+    pub next_block_threshold_x509_shortlived: u64,
+}
+
+impl GasQuoteView {
+    pub fn threshold_x509(&self, shortlived: bool) -> u64 {
+        if shortlived {
+            self.next_block_threshold_x509_shortlived
+        } else {
+            self.next_block_threshold_x509
+        }
+    }
 }
 
 /// Isomorphic validator roster payload (`GET /chain/validators` & `GET /rpc/validators`,

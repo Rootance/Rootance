@@ -5,7 +5,10 @@ use rta_core::{
     light_client::{verify_app_master_wire, AppMasterUse, SimplexVerifierTrust},
     pq_tkd::{PqTransportPublicKey, TransportKeyRef, TkdEnvelope, TkdIdentityScope},
     records::*,
-    wire_codec::{to_json_value, AdmissionResponse, ApiError, WireFormat},
+    wire_codec::{
+        to_json_value, AdmissionResponse, ApiError, GasQuoteView, ValidatorStatusResponse,
+        WireFormat,
+    },
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -496,8 +499,18 @@ impl LocalClient<'_> {
         )
     }
 
+    /// Live next-block prices, as reported by the node. Use them as signed spending limits.
+    pub fn gas_quote(&self) -> Result<GasQuoteView, String> {
+        let raw = self.exchange("/chain/status", None, true)?;
+        WireFormat::Cbor
+            .decode::<ValidatorStatusResponse>(&raw)?
+            .gas_quote
+            .ok_or_else(|| "node does not publish a Gas quote".into())
+    }
+
     /// Check both record responses before signing the CSR-derived payload.
-    /// Both claims share one archive read and one finality anchor.
+    /// Both claims share one archive read and one finality anchor. The payload's `max_gas` is the
+    /// live [`Self::gas_quote`], so a later congestion rise is refused instead of charged.
     pub fn organization_order(
         &self,
         subscriber: AccountId,
@@ -530,7 +543,11 @@ impl LocalClient<'_> {
             &pair[0],
             &pair[1],
         )?;
-        let payload = organization_request_from_csr(profile, claim, csr_der, attestations)?;
+        let max_gas = self
+            .gas_quote()?
+            .threshold_x509(organization_shortlived(profile)?);
+        let payload =
+            organization_request_from_csr(profile, claim, csr_der, attestations, max_gas)?;
         if let SystemPrimitivePayload::RequestThresholdX509Cert {
             profile,
             dns_sans,

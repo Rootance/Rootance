@@ -233,18 +233,48 @@ impl ChainLedgerSnapshot {
         Ok(())
     }
 
+    /// Pins the minimum L1 validator and L2 signer self-bonds on an unsealed genesis snapshot, so
+    /// they still hold after genesis (unbonding floors, roster and committee admission). `G2` can
+    /// adjust both later through `UpdateProtocolParams`.
+    pub fn set_genesis_min_bonds(&mut self, l1_urta: u64, l2_urta: u64) -> Result<(), String> {
+        if self.height != 0 || *self.last_block_header_hash != [0; 32] || !self.block_summaries.is_empty() {
+            return Err("minimum bonds can only be configured on unsealed genesis".into());
+        }
+        let mut records = self
+            .records
+            .ok_or("minimum bonds need the G2 schedule, install it first")?;
+        let runtime = records
+            .protocol
+            .as_mut()
+            .ok_or("minimum bonds need the G2 schedule, install it first")?;
+        runtime.min_l1_validator_bond_urta = l1_urta;
+        runtime.min_l2_signer_bond_urta = l2_urta;
+        records.validate_g2(0)?;
+        self.records = Some(records);
+        Ok(())
+    }
+
     /// Validates mainnet production genesis economic invariants on an unsealed (`height == 0`)
-    /// [`ChainLedgerSnapshot`]:
+    /// [`ChainLedgerSnapshot`] against the published `alloc` manifest
+    /// (`rta-cli genesis validate-mainnet`):
     /// 1. Exact `100,000,000 RTA` total supply (`MAINNET_GENESIS_SUPPLY_URTA`) matching the sum of
-    ///    all account own balances (`liquid + bonds + unbonding`), system pools, and zero burned/slashed.
-    /// 2. `INSURANCE_POOL` pre-seeded with `5%` (`5,000,000 RTA`), and the other four system pools at `0`.
-    /// 3. Non-empty certified `beacon_l1_validators` roster, every member bonded with at least
-    ///    `MAINNET_MIN_L1_VALIDATOR_BOND_URTA` (`10,000 RTA`).
-    /// 4. Every active registered L2 threshold signer bonded with at least
-    ///    `MAINNET_MIN_L2_SIGNER_BOND_URTA` (`100,000 RTA`).
-    /// 5. Well-formed `VestingSchedule` bounds and `own_total_urta >= unvested_floor(genesis_unix_ms)`
-    ///    on every vested account.
-    pub fn validate_mainnet_genesis_economics(&self) -> Result<(), String> {
+    ///    all account own balances (`liquid + bonds + unbonding`), and zero burned/slashed.
+    /// 2. `INSURANCE_POOL` pre-seeded with `5%` (`5,000,000 RTA`), every other system account at `0`.
+    /// 3. Every user account is listed in exactly one allocation, and each allocation sums to its
+    ///    share (`35 / 20 / 18 / 15 / 7%`).
+    /// 4. Team (`1y` cliff + `4y` linear) and supporters (`1y` cliff + `3y` linear) accounts are
+    ///    locked in full from genesis; any other vesting schedule is well formed and funded.
+    /// 5. Every user account has `pq_lock == true` and no spendable `Gas`; the only `Gas` in supply
+    ///    is the storage bond of the genesis system tables.
+    /// 6. Non-empty `beacon_l1_validators` roster bonded with at least
+    ///    `MAINNET_MIN_L1_VALIDATOR_BOND_URTA` (`10,000 RTA`) each, and every active L2 signer with
+    ///    at least `MAINNET_MIN_L2_SIGNER_BOND_URTA` (`100,000 RTA`).
+    /// 7. The governed minimum bonds are pinned to at least the same two amounts, so they outlive
+    ///    genesis.
+    pub fn validate_mainnet_genesis_economics(
+        &self,
+        alloc: &MainnetGenesisAllocation,
+    ) -> Result<(), String> {
         if self.height != 0 || *self.last_block_header_hash != [0; 32] || !self.block_summaries.is_empty() {
             return Err("MAINNET_GENESIS_NOT_UNSEALED: height must be 0 with empty history".into());
         }
@@ -262,20 +292,41 @@ impl ChainLedgerSnapshot {
         if by_id.len() != self.accounts.len() {
             return Err("MAINNET_GENESIS_DUPLICATE_ACCOUNT".into());
         }
+        let share = |bps: u64| (MAINNET_GENESIS_SUPPLY_URTA as u128 * bps as u128 / 10_000) as u64;
+
+        // 1, 2, 5: totals, system accounts, and the lock and Gas rules for every user account.
         let mut accounted_supply: u64 = 0;
         for acct in &self.accounts {
+            let id = acct.account_id;
             let own = acct.own_total_urta()?;
             accounted_supply = accounted_supply
                 .checked_add(own)
                 .ok_or("MAINNET_GENESIS_SUPPLY_SUM_OVERFLOW")?;
+            if acct.minted_gas != 0 || acct.received_gas != 0 || acct.locked_governance_gas != 0 {
+                return Err(format!("MAINNET_GENESIS_PREMINTED_GAS: account {id} holds Gas"));
+            }
+            if id == AccountId::INSURANCE_POOL {
+                let seed = share(GENESIS_ALLOC_INSURANCE_SEED_BPS);
+                if own != seed {
+                    return Err(format!(
+                        "MAINNET_GENESIS_INSURANCE_SEED_MISMATCH: INSURANCE_POOL has {own} uRTA, expected {seed} uRTA (5%)"
+                    ));
+                }
+            } else if id.is_system_reserved() {
+                if own != 0 {
+                    return Err(format!(
+                        "MAINNET_GENESIS_NONZERO_SYSTEM_ACCOUNT: {id} has {own} uRTA at genesis"
+                    ));
+                }
+            } else if !acct.pq_lock {
+                return Err(format!("MAINNET_GENESIS_PQ_LOCK_MISSING: account {id}"));
+            }
             if let Some(ref v) = acct.vesting {
                 v.validate()?;
-                if own < v.unvested_floor(self.genesis_unix_ms) {
+                let floor = v.unvested_floor(self.genesis_unix_ms);
+                if own < floor {
                     return Err(format!(
-                        "MAINNET_GENESIS_VESTING_UNDERFUNDED: account {} own_total {} < unvested_floor {}",
-                        acct.account_id,
-                        own,
-                        v.unvested_floor(self.genesis_unix_ms)
+                        "MAINNET_GENESIS_VESTING_UNDERFUNDED: account {id} own_total {own} < unvested_floor {floor}"
                     ));
                 }
             }
@@ -286,32 +337,76 @@ impl ChainLedgerSnapshot {
                 accounted_supply, MAINNET_GENESIS_SUPPLY_URTA
             ));
         }
-        let expected_insurance_seed = ((MAINNET_GENESIS_SUPPLY_URTA as u128
-            * GENESIS_ALLOC_INSURANCE_SEED_BPS as u128)
-            / 10_000) as u64;
-        let ins_bal = by_id
-            .get(&AccountId::INSURANCE_POOL)
-            .map_or(0, |a| a.liquid_urta);
-        if ins_bal != expected_insurance_seed {
+        if !by_id.contains_key(&AccountId::INSURANCE_POOL) {
+            return Err("MAINNET_GENESIS_INSURANCE_SEED_MISMATCH: no INSURANCE_POOL account".into());
+        }
+        let table_bonds = self.records.map_or(0, |r| r.locked_storage_gas_supply);
+        if self.total_gas_supply != table_bonds {
             return Err(format!(
-                "MAINNET_GENESIS_INSURANCE_SEED_MISMATCH: INSURANCE_POOL has {} uRTA, expected {} uRTA (5%)",
-                ins_bal, expected_insurance_seed
+                "MAINNET_GENESIS_PREMINTED_GAS: supply is {} Gas, system table bonds are {table_bonds}",
+                self.total_gas_supply
             ));
         }
-        for empty_pool in [
-            AccountId::VALIDATOR_POOL,
-            AccountId::SIGNER_POOL,
-            AccountId::ARCHIVE_POOL,
-            AccountId::TREASURY_POOL,
+
+        // 3, 4: allocation shares and the vesting terms that come with them.
+        let mut unlisted: BTreeSet<AccountId> = by_id
+            .keys()
+            .copied()
+            .filter(|id| !id.is_system_reserved())
+            .collect();
+        for (name, ids, bps, linear_years) in [
+            ("ecosystem", &alloc.ecosystem, GENESIS_ALLOC_ECOSYSTEM_BPS, None),
+            ("foundation", &alloc.foundation, GENESIS_ALLOC_FOUNDATION_BPS, None),
+            ("team", &alloc.team, GENESIS_ALLOC_TEAM_BPS, Some(GENESIS_TEAM_LINEAR_YEARS)),
+            (
+                "supporters",
+                &alloc.supporters,
+                GENESIS_ALLOC_SUPPORTERS_BPS,
+                Some(GENESIS_SUPPORTERS_LINEAR_YEARS),
+            ),
+            ("liquidity", &alloc.liquidity, GENESIS_ALLOC_LIQUIDITY_BPS, None),
         ] {
-            let bal = by_id.get(&empty_pool).map_or(0, |a| a.liquid_urta);
-            if bal != 0 {
+            let mut sum: u64 = 0;
+            for id in ids {
+                if !unlisted.remove(id) {
+                    return Err(format!(
+                        "MAINNET_GENESIS_ALLOCATION_ACCOUNT: {name} lists {id}, which is unknown, reserved or listed twice"
+                    ));
+                }
+                let acct = by_id[id];
+                let own = acct.own_total_urta()?;
+                sum = sum
+                    .checked_add(own)
+                    .ok_or("MAINNET_GENESIS_SUPPLY_SUM_OVERFLOW")?;
+                if let Some(years) = linear_years {
+                    let cliff = self.genesis_unix_ms + GENESIS_CLIFF_YEARS * GENESIS_VESTING_YEAR_MS;
+                    let expected = crate::stake::VestingSchedule {
+                        initial_locked_urta: own,
+                        start_unix_ms: self.genesis_unix_ms,
+                        cliff_unix_ms: cliff,
+                        end_unix_ms: cliff + years * GENESIS_VESTING_YEAR_MS,
+                    };
+                    if acct.vesting.as_deref() != Some(&expected) {
+                        return Err(format!(
+                            "MAINNET_GENESIS_VESTING_TERMS: {name} account {id} must lock all {own} uRTA from genesis with a {GENESIS_CLIFF_YEARS}y cliff and {years}y linear vesting"
+                        ));
+                    }
+                }
+            }
+            if sum != share(bps) {
                 return Err(format!(
-                    "MAINNET_GENESIS_NONZERO_REWARD_POOL: system pool {} has {} uRTA at genesis",
-                    empty_pool, bal
+                    "MAINNET_GENESIS_ALLOCATION_SHARE: {name} holds {sum} uRTA, expected {} uRTA ({bps} bps)",
+                    share(bps)
                 ));
             }
         }
+        if let Some(id) = unlisted.first() {
+            return Err(format!(
+                "MAINNET_GENESIS_ALLOCATION_ACCOUNT: account {id} is not in any allocation"
+            ));
+        }
+
+        // 6, 7: bonds held at genesis and the minimums enforced afterwards.
         if self.beacon_l1_validators.is_empty() {
             return Err("MAINNET_GENESIS_EMPTY_L1_ROSTER".into());
         }
@@ -335,8 +430,36 @@ impl ChainLedgerSnapshot {
                 }
             }
         }
+        let runtime = self.records.and_then(|r| r.protocol).unwrap_or_default();
+        if runtime.min_l1_validator_bond_urta < MAINNET_MIN_L1_VALIDATOR_BOND_URTA
+            || runtime.min_l2_signer_bond_urta < MAINNET_MIN_L2_SIGNER_BOND_URTA
+        {
+            return Err(format!(
+                "MAINNET_GENESIS_MIN_BONDS_NOT_PINNED: governed minimums are {} / {} uRTA, expected at least {} / {} uRTA (set_genesis_min_bonds)",
+                runtime.min_l1_validator_bond_urta,
+                runtime.min_l2_signer_bond_urta,
+                MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
+                MAINNET_MIN_L2_SIGNER_BOND_URTA
+            ));
+        }
         Ok(())
     }
+}
+
+/// Which accounts hold each mainnet genesis allocation. The ledger does not label accounts, so the
+/// genesis ceremony publishes this manifest next to the snapshot. `INSURANCE_POOL` is implied.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
+pub struct MainnetGenesisAllocation {
+    #[cbor(key = 1)]
+    pub ecosystem: Vec<AccountId>,
+    #[cbor(key = 2)]
+    pub foundation: Vec<AccountId>,
+    #[cbor(key = 3)]
+    pub team: Vec<AccountId>,
+    #[cbor(key = 4)]
+    pub supporters: Vec<AccountId>,
+    #[cbor(key = 5)]
+    pub liquidity: Vec<AccountId>,
 }
 
 impl Chain {

@@ -1,7 +1,7 @@
 //! G2 protocol domain. A team cannot select this dispatcher by setting
 //! permissions. It requires the scheduled system descriptor and exact role.
 use super::*;
-use crate::chain_kernel::{MIN_BEACON_CONTRIBUTOR_BOND_URTA, MIN_L2_SIGNER_BOND_URTA};
+use crate::chain_kernel::{MIN_ACTIVE_L1_VALIDATOR_BOND_URTA, MIN_L2_SIGNER_BOND_URTA};
 use crate::committee::{validate_committee_membership_for_slot, ThresholdKeySlot as Slot};
 use crate::records::governance::decode;
 use crate::stake::DAY_MS;
@@ -175,6 +175,7 @@ impl Execution<'_, '_> {
                 treasury_pool_bps,
                 min_l2_signer_bond_urta,
                 max_l2_unit_reward_per_slot_urta,
+                min_l1_validator_bond_urta,
             } => {
                 if target_gas_per_window.is_none()
                     && storage_bond_bytes_per_gas.is_none()
@@ -182,6 +183,7 @@ impl Execution<'_, '_> {
                     && treasury_pool_bps.is_none()
                     && min_l2_signer_bond_urta.is_none()
                     && max_l2_unit_reward_per_slot_urta.is_none()
+                    && min_l1_validator_bond_urta.is_none()
                 {
                     return Err("empty parameter change".into());
                 }
@@ -220,6 +222,15 @@ impl Execution<'_, '_> {
                         return Err("invalid governed L2 minimum signer bond".into());
                     }
                     rt.min_l2_signer_bond_urta = min_bond;
+                }
+                if let Some(min_bond) = *min_l1_validator_bond_urta {
+                    if !(MIN_ACTIVE_L1_VALIDATOR_BOND_URTA
+                        ..=crate::chain_kernel::MAX_GOVERNED_L1_VALIDATOR_BOND_URTA)
+                        .contains(&min_bond)
+                    {
+                        return Err("invalid governed L1 minimum validator bond".into());
+                    }
+                    rt.min_l1_validator_bond_urta = min_bond;
                 }
                 if let Some(unit_cap) = *max_l2_unit_reward_per_slot_urta {
                     if !(crate::chain_kernel::MIN_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA
@@ -311,13 +322,16 @@ impl Execution<'_, '_> {
                     return Err("invalid or stale roster grant".into());
                 }
                 if let Some(ids) = beacon {
+                    let min_l1_bond = rt
+                        .min_l1_validator_bond_urta
+                        .max(MIN_ACTIVE_L1_VALIDATOR_BOND_URTA);
                     if ctx.beacon_busy
                         || !(1..=64).contains(&ids.len())
                         || ids.windows(2).any(|w| w[0] >= w[1])
                         || ids.iter().any(|id| {
                             id.is_system_reserved()
                                 || ctx.accounts.get(id).is_none_or(|a| {
-                                    a.validator_bond() < MIN_BEACON_CONTRIBUTOR_BOND_URTA
+                                    a.validator_bond() < min_l1_bond
                                 })
                         })
                     {

@@ -12,8 +12,9 @@
 use commonware_cryptography::Signer as _;
 use commonware_runtime::{tokio as cw_tokio, Runner as _, Supervisor as _};
 use rta_core::{
-    chain_kernel::{derive_account_id, CosePasskeyAlg},
+    chain_kernel::{derive_account_id, AccountId, CosePasskeyAlg},
     committee::ThresholdKeySlot,
+    wire_codec::{ValidatorStatusResponse, WireFormat},
 };
 use rta_node::{
     gateway_edge::forward_http_once,
@@ -35,6 +36,7 @@ rta-signer — Rootance Isolated L2 Threshold & PQ-TKD Signer
 USAGE:
   rta-signer --init-vault --vault-dir <DIR> --node-id <U32> [--slot root|ica|tkd] [--epoch <U64>]
   rta-signer --inspect-vault --vault-dir <DIR>
+  rta-signer --register-l2 <ACCOUNT_ID> --endpoint <HOST:PORT> --chain-id <ID> --validator-rpc <HOST:PORT> --vault-dir <DIR>
   rta-signer --mpc-self-test
   rta-signer --ceremony <PLAN.cbor> --vault-dir <DIR>
   rta-signer --endorse-genesis <FILE> --expect-digest <HEX> --vault-dir <DIR>
@@ -49,6 +51,10 @@ OPTIONS:
   --passphrase-env <ENV>       [Deprecated] Environment variable containing vault passphrase (default fallback: RTA_SIGNER_PASSPHRASE)
   --init-vault                 Generate fresh isolated ML-DSA-65 + ML-KEM-768 keys in encrypted Commonware Metadata vault
   --inspect-vault              Decrypt vault and print public identity metadata (zero secrets), then exit
+  --register-l2 <ACCOUNT_ID>   Sign this seat's RegisterL2Signer payload for its operator account and output it as CBOR.
+                               Restores reward counting after missed duties. Stop the worker on this vault first, then
+                               submit within a minute using `rta-cli tx register-l2-signer --file <payload.cbor>`
+  --endpoint <HOST:PORT>       Endpoint hint to publish with --register-l2
   --mpc-self-test              Run the 3-of-5 self-test (requires --features simulation)
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
   --slot <root|ica|tkd>      Threshold key slot for --init-vault (default: ica)
@@ -191,6 +197,21 @@ fn parse_slot(raw: &str) -> Result<ThresholdKeySlot, String> {
     }
 }
 
+/// Latest `StrongBeacon` `(round, output)` from a validator on the locally pinned chain.
+fn latest_strong_beacon(rpc: &str, chain: &str) -> Result<(u64, [u8; 32]), String> {
+    let host = rpc.trim().trim_start_matches("http://").trim_end_matches('/');
+    let (code, _, _, body) =
+        forward_http_once(host, "GET", "/rpc/status", "", &[], Duration::from_secs(5))?;
+    if code != 200 {
+        return Err(format!("validator status returned HTTP {code}"));
+    }
+    let st: ValidatorStatusResponse = WireFormat::Json.decode(&body)?;
+    if st.chain_id != chain {
+        return Err(format!("validator serves chain {}, expected {chain}", st.chain_id));
+    }
+    Ok((st.latest_strong_beacon_round, *st.latest_strong_beacon))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut vault_dir = PathBuf::from("./rta-signer-vault");
@@ -213,6 +234,8 @@ fn main() {
     let mut chain_id = None;
     let mut init_vault = false;
     let mut inspect_vault = false;
+    let mut register_l2: Option<AccountId> = None;
+    let mut endpoint: Option<String> = None;
     let mut mpc_self_test = false;
     let mut node_id: u32 = 1;
     let mut key_slot = ThresholdKeySlot::Ica;
@@ -327,6 +350,21 @@ fn main() {
             "--inspect-vault" => {
                 inspect_vault = true;
                 idx += 1;
+            }
+            "--register-l2" => {
+                let id = args.get(idx + 1).map(|s| AccountId::from_base64url(s));
+                register_l2 = Some(id.and_then(Result::ok).unwrap_or_else(|| {
+                    eprintln!("error: --register-l2 requires the operator's 22-character AccountId");
+                    std::process::exit(2);
+                }));
+                idx += 2;
+            }
+            "--endpoint" => {
+                endpoint = Some(args.get(idx + 1).cloned().unwrap_or_else(|| {
+                    eprintln!("error: --endpoint requires <HOST:PORT>");
+                    std::process::exit(2);
+                }));
+                idx += 2;
             }
             "--mpc-self-test" => {
                 mpc_self_test = true;
@@ -447,6 +485,7 @@ fn main() {
             driver,
             init_vault,
             inspect_vault,
+            register_l2.is_some(),
             mpc_self_test,
         ]
         .iter()
@@ -454,12 +493,13 @@ fn main() {
         .count()
             > 1
         || (endorse.is_some() || worker || ceremony.is_some()) && validator_rpc.is_some()
+        || register_l2.is_some() != endpoint.is_some()
+        || (!worker && register_l2.is_none() && chain_id.is_some())
         || !worker
             && (dev
                 || mpc_peers.is_some()
                 || successor_peers.is_some()
                 || genesis.is_some()
-                || chain_id.is_some()
                 || validators.is_some())
     {
         eprintln!("conflicting signer modes or worker-only options");
@@ -625,6 +665,32 @@ fn main() {
         return;
     }
 
+    if let Some(account) = register_l2 {
+        let (Some(chain), Some(rpc), Some(endpoint)) = (chain_id, validator_rpc, endpoint) else {
+            eprintln!("--register-l2 requires --chain-id, --validator-rpc and --endpoint");
+            std::process::exit(2)
+        };
+        let result: Result<(), String> = runner.start(|context| async move {
+            let vault = IsolatedSignerVault::open(
+                context.child("vault"),
+                SIGNER_PARTITION_PREFIX,
+                &passphrase,
+            )
+            .await?;
+            // Read the beacon last: the heartbeat expires with its round.
+            let (round, output) = latest_strong_beacon(&rpc, &chain)?;
+            let payload = vault
+                .data
+                .l2_registration(&chain, account, (round, &output), &endpoint)?;
+            let raw = cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())?;
+            std::io::stdout().write_all(&raw).map_err(|e| e.to_string())
+        });
+        if let Err(e) = result {
+            eprintln!("signer registration not produced: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(path) = endorse {
         let result: Result<(), String> = runner.start(|context| async move {
             let bytes = std::fs::read(path).map_err(|e| e.to_string())?;

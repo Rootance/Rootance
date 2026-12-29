@@ -85,6 +85,7 @@ pub(super) fn summary(
         total_gas_supply: summary.total_gas_supply,
         observed_equivocations: summary.observed_equivocations,
         last_storage_commit: commit_view,
+        gas_quote: summary.gas_quote,
     };
     write_wire(stream, fmt, 200, "OK", &resp);
 }

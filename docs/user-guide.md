@@ -56,7 +56,7 @@ RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 The build produces five standalone executables:
 - `./target/ci/rta-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
 - `./target/ci/rta-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `StorageEngine`
-- `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-TKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`, `--driver`, `--replenish-tkd`, `--inspect-vault`, plus HTTP status daemon mode, unlocked via `--passphrase-file` / `--passphrase-stdin`). Reprovision prior development vaults and state snapshots on upgrade; never transplant an old WAL into a new vault.
+- `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-TKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`, `--driver`, `--replenish-tkd`, `--inspect-vault`, `--register-l2`, plus HTTP status daemon mode, unlocked via `--passphrase-file` / `--passphrase-stdin`). Reprovision prior development vaults and state snapshots on upgrade; never transplant an old WAL into a new vault.
 - `./target/ci/rta-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
 - `./target/ci/rta-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
 
@@ -428,8 +428,8 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 | `blocks`              | Paginated finalized block summaries (incl. system-op kinds) | `[--from 0] [--limit 20]`                                                                   |
 | `audit-smt`           | Export every certificate registry record and revocation date | `[--url <url>]`                                                                            |
 | `reserve-votes`       | Inspect validator reserve-rate votes               | `[--url <url>]`                                                                                      |
-| `genesis`             | Generate/inspect multi-host signed genesis specs   | See [Threshold Protocol 21](threshold-protocol-21.md)                                                |
-| `tx`                  | Passkey txs: `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond`, `unbond`, `bond-l2`, `unbond-l2`, `delegate`, `undelegate`, `redelegate`, `claim`, `claim-rewards`, `replenish-tkd`, `submit-tkd-dispute` | `--key <f> ... [--format json\|cbor]` (`replenish-tkd` / `submit-tkd-dispute` take `--file <f.json\|cbor>`) |
+| `genesis`             | Configure and check an unsealed genesis snapshot   | `set-target-gas`, `set-min-bonds`, `validate-mainnet`. See [Threshold Protocol 21](threshold-protocol-21.md#distributed-ceremonies-and-holder-processes) |
+| `tx`                  | Passkey txs: `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond`, `unbond`, `bond-l2`, `unbond-l2`, `delegate`, `undelegate`, `redelegate`, `claim`, `claim-rewards`, `replenish-tkd`, `submit-tkd-dispute`, `register-l2-signer` | `--key <f> ... [--format json\|cbor]` (`replenish-tkd` / `submit-tkd-dispute` / `register-l2-signer` take `--file <f.json\|cbor>`) |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | See [§5.1](#51-ai-agent-pq-iccsa-credential-lifecycle)                                               |
 | `mtc`                 | `tree-head` (`--cbor`) / `ca` / `cosigners` / `checkpoint` / `landmarks` | Only `tree-head` supports `--cbor` / `--format cbor`; the others return PEM, JSON, or C2SP `text/plain` |
 | `mtc-verify`          | Clock-anchored 12-step IETF PLANTS verifier        | `--cert <pem> --ca <pem> --cosigners <json>` (or explicit `--allow-unpinned`)                         |
@@ -500,7 +500,7 @@ The current codebase cleanly distinguishes **three deployment & security tiers**
 
 ### Per-source staking, redelegation & vesting
 
-[Per-source stake accounting](verifiable-records-reference.md#stake-accounting) is active natively from genesis block 0. Each staking transaction costs `1 Gas` and takes decimal `RTA` amounts. `bond` and `unbond` manage L1 validator self-bond (`14-day` physical cooldown), `bond-l2` and `unbond-l2` manage L2 threshold signer self-bond (`28-day` physical cooldown), and `delegate` / `redelegate` enforce a signed `--max-commission-bps` ceiling (default `2000`) while moving delegated stake instantly among active L1 roster validators with original deposit dates preserved.
+[Per-source stake accounting](verifiable-records-reference.md#stake-accounting) is active natively from genesis block 0. Each staking transaction costs `1 Gas` and takes decimal `RTA` amounts. `bond` and `unbond` manage L1 validator self-bond (`14-day` physical cooldown), `bond-l2` and `unbond-l2` manage L2 threshold signer self-bond (`28-day` physical cooldown), and `delegate` / `redelegate` enforce a signed `--max-commission-bps` ceiling (default: the validator's current commission) while moving delegated stake instantly among active L1 roster validators with original deposit dates preserved.
 
 ```bash
 rta-cli tx bond-l2 --key key.json --amount 100
@@ -509,6 +509,18 @@ rta-cli tx redelegate --key key.json --validator "$FROM" --to-validator "$TO" --
 ```
 
 Inspect `stake` (and optional `vesting` / `spendable_liquid_urta`) on `rta-cli account` (`GET /chain/account/{id}`) for individual tranche deadlines and `l2_reward_active` status. `tx claim` releases matured tranches and `tx claim-rewards` withdraws accrued whole `uRTA` rewards (which remain spendable immediately even while principal is under a `VestingSchedule`).
+
+### Restore signer rewards after missed duties
+
+A signer that misses two consecutive on-chain duties stops earning until it proves that its key is online. The proof is signed by the vault key and expires with the current `StrongBeacon` round, about a minute. Stop the worker on that vault, then run both commands together. `OPERATOR` is the account that bonded and registered the seat, and `ENDPOINT` is the hint to publish for it.
+
+```bash
+rta-signer --register-l2 "$OPERATOR" --endpoint "$ENDPOINT" --chain-id "$CHAIN" \
+  --validator-rpc "$VALIDATOR" --vault-dir "$VAULT" --passphrase-file "$PASS" > register.cbor &&
+  rta-cli tx register-l2-signer --key operator.json --file register.cbor --url "$GATEWAY"
+```
+
+The same pair registers a new signer once its L2 bond is in place.
 
 ### G1 team voting
 
@@ -603,7 +615,7 @@ Run `rta-cli threshold status --call-id 1 --url URL --chain-id CHAIN --validator
 
 ### Organization test certificates
 
-On an explicitly configured chain, the RA uses `rta-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. See the [commands](../crates/rta-cli/README.md#organization-test-orders) and [authorization requirements](verifiable-records-reference.md#organization-claims-and-issuance).
+On an explicitly configured chain, the RA uses `rta-cli ov-ev create-claims` and `claim-prepare`. The subscriber reviews the exact transaction ID and fields with `claim-inspect` before using `claim-cosign`. After submission and finality, use `claim-verify` with the two record proofs at one head. Submit a signed CSR-derived order with `request-cert`. Its signed spending limit defaults to the live next-block quote. Pass `--max-gas` to accept a higher price under congestion. See the [commands](../crates/rta-cli/README.md#organization-test-orders) and [authorization requirements](verifiable-records-reference.md#organization-claims-and-issuance).
 
 ### PQ-Auth on a test chain
 

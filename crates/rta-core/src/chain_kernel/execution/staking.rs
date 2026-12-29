@@ -252,7 +252,8 @@ impl Chain {
                 let remaining_bond = cur_bond - *amount_urta;
                 if !active_roster.is_empty() {
                     if active_roster.contains(&tx.sender) {
-                        let min_l1_bond = cur_bond.min(MIN_BEACON_CONTRIBUTOR_BOND_URTA);
+                        let min_l1_bond = cur_bond
+                            .min(Self::min_l1_validator_bond_for_records(staged.records));
                         if remaining_bond < min_l1_bond {
                             return Err(format!(
                                 "ACTIVE_VALIDATOR_MIN_BOND_LOCKED: active L1 validator must retain >= {} uRTA self-bond until rotated out",

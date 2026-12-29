@@ -210,11 +210,21 @@ pub(super) fn run(args: &[String], url: &str) -> Result<(), String> {
         } else {
             vec![]
         };
+        let profile = required(args, "--profile")?;
+        let max_gas = if get_opt_checked(args, "--max-gas")?.is_some() {
+            number(args, "--max-gas")?
+        } else {
+            let shortlived = organization_shortlived(&profile)?;
+            let quote = chain::x509_quote(url, cli_wire_format(args)?, shortlived)?;
+            eprintln!("signing the live quote as the limit: {quote} Gas");
+            quote
+        };
         let payload = organization_request_from_csr(
-            &required(args, "--profile")?,
+            &profile,
             read(args, "--claim-ref")?,
             &csr,
             evidence,
+            max_gas,
         )?;
         return submit_signed_tx_with_format(url, &chain, nonce, &key, payload, cli_wire_format(args)?);
     }

@@ -1042,6 +1042,10 @@ NOTE ON ACCOUNT IDS:
 
 COMMANDS:
   genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>
+  genesis set-min-bonds --snapshot <in.cbor> --out <out.cbor> --min-l1-bond <RTA> --min-l2-bond <RTA>
+      Pin the L1 validator and L2 signer self-bond minimums that keep applying after genesis.
+  genesis validate-mainnet --snapshot <in.cbor> --allocations <allocations.json>
+      Check supply, allocation shares, vesting, pq_lock, Gas, bonds and minimums before signing genesis.
   pq-auth vectors    Print public cross-platform PQ-Auth test vectors
   ov-ev create-claims --key <ra.json> --chain-id <id> --ra-slug <slug> --vault-gas <n> --max-gas <n>
   ov-ev claim-prepare --key <ra.json> --chain-id <id> --instance <n> --ra-slug <slug> --subscriber <id> --subscriber-cred <name> --tier <1|2|4|8> --claim-key <hex> --dn-cbor <file> --dossier-sha3 <hex> --expires-ms <n> --max-gas <n> --out <request.cbor>
@@ -1050,7 +1054,8 @@ COMMANDS:
   ov-ev claim-submit --chain-id <id> --tx <signed.cbor>
   ov-ev claim-verify --chain-id <id> --ra-account <id> --claim-key <hex> --subscriber <id> --proof-cbor <file> --ra-proof-cbor <file> --min-height <n> --trusted-pk <file> --out <ref.cbor>
   ov-ev revoke-claim --chain-id <id> --key <key.json> --ra-account <id> --instance <n> --claim-key <hex> --seq <n> --reason <n>
-  ov-ev request-cert --chain-id <id> --key <subscriber.json> --claim-ref <ref.cbor> --profile <name> --csr-der <file> [--evidence-cbor <file>]
+  ov-ev request-cert --chain-id <id> --key <subscriber.json> --claim-ref <ref.cbor> --profile <name> --csr-der <file> [--evidence-cbor <file>] [--max-gas <n>]
+      --max-gas defaults to the live next-block quote. The order is refused if the price rises above it.
   threshold status --call-id <id> --url <gateway> [--aggregate-out <agg.cbor>] [--delivery-out <proof.json>] [--validator-keys <keys.json> --chain-id <chain> [--dev]]
       Fetch the pending order or receipt and its unverified QMDB proof.
   threshold order --cbor-file <order.cbor> [--url <gateway>]
@@ -1118,11 +1123,13 @@ COMMANDS:
         bond             --amount <RTA>
         bond-l2          --amount <RTA> (L2 signer collateral)
         unbond-l2        --amount <RTA> (L2 signer 28-day cooldown)
-        redelegate       --validator <from> --to-validator <to> --amount <RTA>
+        redelegate       --validator <from> --to-validator <to> --amount <RTA> [--max-commission-bps <n>]
+        register-l2-signer --file <payload.cbor> (from `rta-signer --register-l2`, submit within a minute)
         unbond           --amount <RTA>
         claim            (withdraw matured unbonding stake)
         claim-rewards    (withdraw pending validator / L2 signer staking rewards)
-        delegate         --validator <22-b64url> --amount <RTA>
+        delegate         --validator <22-b64url> --amount <RTA> [--max-commission-bps <n>]
+                         (defaults to the validator's current commission)
         undelegate       --validator <22-b64url> --amount <RTA>
         add-key          --new-key <new.json> [--enable-pq-lock]
         revoke-key       --cred-id <id>
@@ -1927,28 +1934,60 @@ fn verify_cli_tkd_key(args: &[String], base_url: &str) -> Result<Value, String> 
     }))
 }
 
+const GENESIS_USAGE: &str = "usage: rta-cli genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>
+       rta-cli genesis set-min-bonds --snapshot <in.cbor> --out <out.cbor> --min-l1-bond <RTA> --min-l2-bond <RTA>
+       rta-cli genesis validate-mainnet --snapshot <in.cbor> --allocations <allocations.json>";
+
 fn run_genesis_cli(args: &[String]) -> Result<(), String> {
-    if args.get(1).map(String::as_str) != Some("set-target-gas") {
-        return Err(
-            "usage: rta-cli genesis set-target-gas --snapshot <in.cbor> --out <out.cbor> --target-gas-per-window <gas>"
-                .into(),
-        );
+    use rta_core::chain_kernel::{ChainLedgerSnapshot, MainnetGenesisAllocation};
+    let sub = args.get(1).map_or("", String::as_str);
+    if !matches!(sub, "set-target-gas" | "set-min-bonds" | "validate-mainnet") {
+        return Err(GENESIS_USAGE.into());
     }
-    let input = get_opt_checked(args, "--snapshot")?.ok_or("missing --snapshot <in.cbor>")?;
-    let output = get_opt_checked(args, "--out")?.ok_or("missing --out <out.cbor>")?;
+    let required = |flag: &str| {
+        get_opt_checked(args, flag)?.ok_or_else(|| format!("missing {flag}\n{GENESIS_USAGE}"))
+    };
+    let input = required("--snapshot")?;
+    let raw = fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
+    let mut snap: ChainLedgerSnapshot = rta_core::stable_codec::from_compact_slice(&raw)?;
+    if sub == "validate-mainnet" {
+        let (_, alloc): (_, MainnetGenesisAllocation) =
+            read_canonical_wire_file(&required("--allocations")?)?;
+        snap.validate_mainnet_genesis_economics(&alloc)?;
+        println!(
+            "{}",
+            json!({
+                "chainId": snap.chain_id,
+                "valid": true,
+                "totalSupplyUrta": snap.total_liquid_and_locked_supply_urta,
+                "accounts": snap.accounts.len(),
+                "l1Validators": snap.beacon_l1_validators.len(),
+            })
+        );
+        return Ok(());
+    }
+
+    let output = required("--out")?;
     if Path::new(&input) == Path::new(&output) {
         return Err("--snapshot and --out must refer to distinct files".into());
     }
-    let target_str = get_opt_checked(args, "--target-gas-per-window")?
-        .ok_or("missing --target-gas-per-window <gas>")?;
-    let target: u64 = target_str
-        .parse()
-        .map_err(|_| format!("invalid --target-gas-per-window '{target_str}'"))?;
-    let raw = fs::read(&input).map_err(|e| format!("read {input}: {e}"))?;
-    let mut snap: rta_core::chain_kernel::ChainLedgerSnapshot =
-        rta_core::stable_codec::from_compact_slice(&raw)?;
-    let previous = snap.gas_rate.x509_target_gas_per_window;
-    snap.set_target_gas_per_window(target)?;
+    let mut report = if sub == "set-target-gas" {
+        let raw = required("--target-gas-per-window")?;
+        let target = raw
+            .parse()
+            .map_err(|_| format!("invalid --target-gas-per-window '{raw}'"))?;
+        let previous = snap.gas_rate.x509_target_gas_per_window;
+        snap.set_target_gas_per_window(target)?;
+        json!({
+            "previousTargetGasPerWindow": previous,
+            "targetGasPerWindow": snap.gas_rate.x509_target_gas_per_window,
+        })
+    } else {
+        let l1 = parse_rta_to_urta(&required("--min-l1-bond")?)?;
+        let l2 = parse_rta_to_urta(&required("--min-l2-bond")?)?;
+        snap.set_genesis_min_bonds(l1, l2)?;
+        json!({ "minL1ValidatorBondUrta": l1, "minL2SignerBondUrta": l2 })
+    };
     let encoded = rta_core::stable_codec::to_canonical_compact_vec(&snap)?;
     if let Some(parent) = Path::new(&output).parent() {
         if !parent.as_os_str().is_empty() {
@@ -1958,16 +1997,10 @@ fn run_genesis_cli(args: &[String]) -> Result<(), String> {
     let tmp = format!("{output}.tmp");
     fs::write(&tmp, &encoded).map_err(|e| format!("write {tmp}: {e}"))?;
     fs::rename(&tmp, &output).map_err(|e| format!("rename {tmp} -> {output}: {e}"))?;
-    println!(
-        "{}",
-        json!({
-            "chainId": snap.chain_id,
-            "previousTargetGasPerWindow": previous,
-            "targetGasPerWindow": snap.gas_rate.x509_target_gas_per_window,
-            "out": output,
-            "bytes": encoded.len(),
-        })
-    );
+    report["chainId"] = json!(snap.chain_id);
+    report["out"] = json!(output);
+    report["bytes"] = json!(encoded.len());
+    println!("{report}");
     Ok(())
 }
 
@@ -2097,5 +2130,30 @@ fn genesis_cli_sets_target_gas_and_protects_source_snapshot() {
     let updated: rta_core::chain_kernel::ChainLedgerSnapshot =
         rta_core::stable_codec::from_compact_slice(&fs::read(&out_path).unwrap()).unwrap();
     assert_eq!(updated.gas_rate.x509_target_gas_per_window, 250_000);
+
+    // Minimum bonds live in the G2 parameters, which this bare snapshot does not have.
+    let genesis = |tail: &[&str]| {
+        let mut args = vec!["genesis".to_string()];
+        args.extend(tail.iter().map(|s| s.to_string()));
+        run_genesis_cli(&args).unwrap_err()
+    };
+    let (input, output) = (in_path.to_str().unwrap(), out_path.to_str().unwrap());
+    assert!(genesis(&[
+        "set-min-bonds", "--snapshot", input, "--out", output, "--min-l1-bond", "10000",
+        "--min-l2-bond", "100000",
+    ])
+    .contains("G2 schedule"));
+
+    // The mainnet check reads a JSON manifest and refuses this empty ledger.
+    let alloc = dir.join("allocations.json");
+    let id = rta_core::chain_kernel::AccountId::from_u128(1 << 70);
+    let manifest = json!({
+        "ecosystem": [id], "foundation": [], "team": [], "supporters": [], "liquidity": []
+    });
+    fs::write(&alloc, manifest.to_string()).unwrap();
+    let alloc = alloc.to_str().unwrap();
+    let e = genesis(&["validate-mainnet", "--snapshot", input, "--allocations", alloc]);
+    assert!(e.contains("MAINNET_GENESIS_SUPPLY_MISMATCH"), "{e}");
+    assert!(genesis(&["validate-mainnet", "--snapshot", input]).contains("--allocations"));
     let _ = fs::remove_dir_all(&dir);
 }

@@ -995,13 +995,13 @@ def main():
 
         run_cli("tx", "bond", "--url", BASE_URL, "--key", alice_k, "--amount", "10", "--cbor")
         # E-RoT quorum-gated validator Gas price Passkey vote (`SetReserveGasRateVote`) + query!
-        # Below 1/3 stake quorum (30 / 145 RTA < 33.34%), minority votes cannot move the median;
-        # once >= 33.34% eligible active L1 stake votes (90 / 205 RTA = 43.9%), median activates!
+        # Below the 2/3 stake quorum (30 / 145 RTA = 20.7%), minority votes cannot move the median;
+        # once >= 66.67% of eligible active L1 stake votes (330 / 445 RTA = 74.2%), the median activates!
         vote_out = json.loads(run_cli("tx", "set-reserve-rate", "--url", BASE_URL, "--key", alice_k, "--rate", "0.012", "--cbor"))
         assert vote_out["accepted"] is True and vote_out["status"] == "finalized"
         rv_pre = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_pre["voteCount"] == 1 and rv_pre["currentVoteMedianUrta"] is None
-        run_cli("faucet", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--liquid", "0", "--bond", "60", "--gas", "0")
+        run_cli("faucet", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--liquid", "0", "--bond", "300", "--gas", "0")
         rv_out = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
         assert rv_out["voteCount"] == 1 and rv_out["currentVoteMedianUrta"] == 12_000
         # Exercise default human-facing pure JSON transaction submission (`POST /chain/tx` with application/json)

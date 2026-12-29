@@ -83,6 +83,9 @@ pub struct ProtocolRuntime {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "zero")]
     pub max_l2_unit_reward_per_slot_urta: u64,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "zero")]
+    pub min_l1_validator_bond_urta: u64,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ProtocolUpgradeSpec {
@@ -142,6 +145,9 @@ pub enum SystemGovAction {
         #[cbor(key = 30)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_l2_unit_reward_per_slot_urta: Option<u64>,
+        #[cbor(key = 31)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_l1_validator_bond_urta: Option<u64>,
     },
     DisburseSystemPool {
         #[cbor(key = 4)]
@@ -318,7 +324,13 @@ impl RecordsEconomics {
                     || g.reviewer.is_system_reserved()
                     || g.council.windows(2).any(|w| w[0] >= w[1])
                     || g.council.iter().any(|id| id.is_system_reserved())
-                    || (height < g.activation_height && p != ProtocolRuntime::default())
+                    // Genesis may pin the minimum bonds before G2 can govern them.
+                    || (height < g.activation_height
+                        && p != ProtocolRuntime {
+                            min_l1_validator_bond_urta: p.min_l1_validator_bond_urta,
+                            min_l2_signer_bond_urta: p.min_l2_signer_bond_urta,
+                            ..Default::default()
+                        })
                     || (p.storage_bytes_per_gas != 0
                         && !(32..=1024).contains(&p.storage_bytes_per_gas))
                     || p.treasury_pool_bps
@@ -327,6 +339,10 @@ impl RecordsEconomics {
                         && !(crate::chain_kernel::MIN_L2_SIGNER_BOND_URTA
                             ..=crate::chain_kernel::MAX_GOVERNED_L2_SIGNER_BOND_URTA)
                             .contains(&p.min_l2_signer_bond_urta))
+                    || (p.min_l1_validator_bond_urta != 0
+                        && !(crate::chain_kernel::MIN_ACTIVE_L1_VALIDATOR_BOND_URTA
+                            ..=crate::chain_kernel::MAX_GOVERNED_L1_VALIDATOR_BOND_URTA)
+                            .contains(&p.min_l1_validator_bond_urta))
                     || (p.max_l2_unit_reward_per_slot_urta != 0
                         && !(crate::chain_kernel::MIN_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA
                             ..=crate::chain_kernel::MAX_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA)

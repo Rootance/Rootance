@@ -561,6 +561,7 @@ fn records_g3_system_upgrade_freezes_both_chambers_and_rejects_class_one() {
             treasury_pool_bps: None,
             min_l2_signer_bond_urta: None,
             max_l2_unit_reward_per_slot_urta: None,
+            min_l1_validator_bond_urta: None,
         },
         200,
     );
@@ -763,6 +764,7 @@ fn records_phase1_security_and_governance_invariants() {
                     treasury_pool_bps: None,
                     min_l2_signer_bond_urta: None,
                     max_l2_unit_reward_per_slot_urta: None,
+                    min_l1_validator_bond_urta: None,
                 }),
             }),
             deposit_gas: 200,
@@ -782,6 +784,7 @@ fn records_phase1_security_and_governance_invariants() {
                     treasury_pool_bps: None,
                     min_l2_signer_bond_urta: None,
                     max_l2_unit_reward_per_slot_urta: None,
+                    min_l1_validator_bond_urta: None,
                 }),
             }),
             deposit_gas: 200,

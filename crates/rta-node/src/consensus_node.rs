@@ -1108,6 +1108,7 @@ pub struct ConsensusStatusSummary {
     pub total_gas_supply: u64,
     pub observed_equivocations: usize,
     pub last_storage_commit: Option<StorageCommitSummary>,
+    pub gas_quote: Option<rta_core::wire_codec::GasQuoteView>,
 }
 
 /// Shared local consensus + execution state for one `rta-validator` node.
@@ -1747,6 +1748,7 @@ impl ConsensusState {
             total_gas_supply: self.canonical_chain.total_gas_supply,
             observed_equivocations: self.equivocations.len(),
             last_storage_commit: self.last_storage_commit.clone(),
+            gas_quote: self.canonical_chain.next_block_gas_quote().ok(),
         }
     }
 

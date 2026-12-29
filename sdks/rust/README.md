@@ -37,7 +37,7 @@ On a Simplex network with guarded extraction enabled, configure pinned trust and
 
 ## Organization test orders
 
-Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. The pair uses a single archive request. `read_many` accepts up to 17 queries and `read_many_with_attempts` also reports complete HTTP attempts, capped at three for HTTP 503. Mode 1 re-reads the manifest in the batch with all 16 chunks. It verifies CSR proof of possession and the requested [profile](../../docs/verifiable-records-reference.md#organization-claims-and-issuance), then returns a payload for passkey signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
+Supply a pinned `SimplexVerifierTrust`, a minimum acceptable height, the expected subscriber and an exact `OrgClaimInputRef`. `LocalClient::organization_order` fetches the RA and claim record proofs and checks one certified head. The pair uses a single archive request. `read_many` accepts up to 17 queries and `read_many_with_attempts` also reports complete HTTP attempts, capped at three for HTTP 503. Mode 1 re-reads the manifest in the batch with all 16 chunks. It verifies CSR proof of possession and the requested [profile](../../docs/verifiable-records-reference.md#organization-claims-and-issuance), then returns a payload for passkey signing. Its `max_gas` is the live `LocalClient::gas_quote`, so check it before signing. Supply fresh bound attestor evidence for every required domain. Use `submit` and wait for a finalized threshold receipt.
 
 ## PQ-Auth
 

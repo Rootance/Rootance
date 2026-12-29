@@ -10,6 +10,9 @@ pub const MIN_COUNTERFACTUAL_DEPOSIT_URTA: u64 = MICRO_RTA;
 pub const MICRO_RTA: u64 = 1_000_000;
 /// Recommended minimum L1 validator/account PoS stake bond reference (`Devnet`: `10.0 RTA`).
 pub const ACCOUNT_STAKE_BOND_URTA: u64 = 10 * MICRO_RTA;
+/// Protocol floor for the self-bond an active L1 roster validator must keep (`10.0 RTA`); `G2` can
+/// govern a higher minimum through `min_l1_validator_bond_urta`.
+pub const MIN_ACTIVE_L1_VALIDATOR_BOND_URTA: u64 = ACCOUNT_STAKE_BOND_URTA;
 /// Recommended minimum L2 threshold-HSM signer bond floor (`Devnet`: `100.0 RTA`; governable via `G2`).
 pub const MIN_L2_SIGNER_BOND_URTA: u64 = 100 * MICRO_RTA;
 /// Mainnet production reference L1 active consensus validator self-bond (`10,000.0 RTA`).
@@ -18,6 +21,8 @@ pub const MAINNET_MIN_L1_VALIDATOR_BOND_URTA: u64 = 10_000 * MICRO_RTA;
 pub const MAINNET_MIN_L2_SIGNER_BOND_URTA: u64 = 100_000 * MICRO_RTA;
 /// Maximum governed `min_l2_signer_bond_urta` ceiling (`1,000,000.0 RTA`).
 pub const MAX_GOVERNED_L2_SIGNER_BOND_URTA: u64 = 1_000_000 * MICRO_RTA;
+/// Maximum governed `min_l1_validator_bond_urta` ceiling (`1,000,000.0 RTA`).
+pub const MAX_GOVERNED_L1_VALIDATOR_BOND_URTA: u64 = 1_000_000 * MICRO_RTA;
 /// Per-seat `SIGNER_POOL` effective bond cap multiplier (`5 × effective_min_l2_signer_bond_urta`),
 /// preventing a single whale seat from crowding out independent threshold institutions.
 pub const MAX_L2_REWARD_BOND_MULTIPLIER: u64 = 5;
@@ -33,6 +38,14 @@ pub const GENESIS_ALLOC_TEAM_BPS: u64 = 1_800; // 18% core contributors (1y clif
 pub const GENESIS_ALLOC_SUPPORTERS_BPS: u64 = 1_500; // 15% early infra/strategic supporters (1y + 3y)
 pub const GENESIS_ALLOC_LIQUIDITY_BPS: u64 = 700; // 7% initial liquidity
 pub const GENESIS_ALLOC_INSURANCE_SEED_BPS: u64 = 500; // 5% day-one INSURANCE_POOL seed (7% + 5% = 12%)
+/// One genesis vesting year (`365` days).
+pub const GENESIS_VESTING_YEAR_MS: u64 = 365 * crate::stake::DAY_MS;
+/// Genesis cliff, in vesting years, for both the team and the supporters allocation.
+pub const GENESIS_CLIFF_YEARS: u64 = 1;
+/// Linear vesting years after the cliff for the team allocation.
+pub const GENESIS_TEAM_LINEAR_YEARS: u64 = 4;
+/// Linear vesting years after the cliff for the supporters allocation.
+pub const GENESIS_SUPPORTERS_LINEAR_YEARS: u64 = 3;
 
 /// Canonical PoS epoch length (`24 hours` = `43,200` 2s blocks).
 pub const EPOCH_BLOCKS: u64 = 43_200;
@@ -66,7 +79,7 @@ pub const OPERATOR_REWARD_CAP_BPS: u64 = 1_500;
 pub const GOV_VALIDATOR_PROXY_CAP_BPS: u64 = OPERATOR_REWARD_CAP_BPS;
 
 // =============================================================================
-// E-RoT Smooth Exponential Emission + 30-Day EMA Burn Recycling + Five Pools
+// E-RoT Smooth Exponential Emission (No Burn Recycling) + Five Pools
 // =============================================================================
 
 /// Initial base block emission at height 0: `1.50 RTA/block` (~21.35M RTA in Year 1 after smooth decay).
@@ -111,7 +124,7 @@ pub const PROPOSER_INCLUSION_SHARE_BPS: u64 = 1_000;
 pub const PROPOSER_INCLUSION_TARGET_GAS: u64 = 100;
 
 // =============================================================================
-// E-RoT Dual-Layer One-Hop `Gas` Constants (Zero External Fiat Oracle)
+// E-RoT Single-Layer One-Hop `Gas` Constants (Zero External Fiat Oracle)
 // =============================================================================
 
 /// Security-aligned signing-capacity `Gas` matrix (`1 Gas` = 1 lightweight state capacity unit).
@@ -222,9 +235,13 @@ pub const GAS_RATE_WINDOW_BLOCKS: u64 = 1_800;
 pub const GAS_PRICE_STEP_BLOCKS: u64 = 4 * GAS_RATE_WINDOW_BLOCKS;
 /// Compatibility alias for [`GAS_PRICE_STEP_BLOCKS`].
 pub const RESERVE_RATE_STEP_BLOCKS: u64 = GAS_PRICE_STEP_BLOCKS;
-/// Minimum participating validator stake quorum (`33.34%` > `1/3` of total eligible validator stake)
+/// Minimum participating validator stake quorum (`66.67%` > `2/3` of total eligible validator stake)
 /// required for `SetReserveGasRateVote` median updates to move `gas_price_urta`.
-pub const GAS_PRICE_VOTE_QUORUM_BPS: u64 = 3_334;
+///
+/// Steering a 50% median takes half of the participating stake, so a quorum of `q` lets `q / 2` of
+/// all eligible stake decide the price. At `2/3` that is more than `1/3`, the same share BFT safety
+/// already assumes is honest. Votes are standing: a validator votes once and only again to change it.
+pub const GAS_PRICE_VOTE_QUORUM_BPS: u64 = 6_667;
 /// Macro hourly `Gas` mint ceiling (`10,000,000 Gas/h`, `~17.4%` of theoretical L1 block capacity),
 /// preventing a compromised whale from flash-minting multi-year `Gas` stockpiles at a temporarily
 /// depressed `gas_price_urta` while leaving multi-shard `PQ-TKD` / enterprise onboarding unthrottled.
@@ -247,8 +264,9 @@ pub const MIN_GAS_MINT_RATE_URTA: u64 = 100;
 /// Absolute protocol maximum `RTA -> Gas` burn price ceiling (`10.0 RTA` per `1 Gas`).
 pub const MAX_GAS_MINT_RATE_URTA: u64 = 10 * MICRO_RTA;
 
-/// Computes the stake-weighted 50% lower median of validator `gas_price_urta` votes (`< 1/3` BFT safe
-/// from both upward and downward Byzantine manipulation, zero floating point).
+/// Computes the stake-weighted 50% lower median of validator `gas_price_urta` votes (zero floating
+/// point). It is only as manipulation-resistant as the turnout: callers must gate it on
+/// [`GAS_PRICE_VOTE_QUORUM_BPS`] through [`compute_quorum_stake_weighted_median_rate`].
 pub fn compute_stake_weighted_median_rate(votes: &[(u64, u64)]) -> Option<u64> {
     let mut entries: Vec<(u64, u128)> = votes
         .iter()
@@ -271,9 +289,8 @@ pub fn compute_stake_weighted_median_rate(votes: &[(u64, u64)]) -> Option<u64> {
 }
 
 /// Quorum-gated stake-weighted 50% lower median: requires participating vote stake to reach at
-/// least [`GAS_PRICE_VOTE_QUORUM_BPS`] (`33.34%` > `1/3`) of `total_eligible_stake` so a single
-/// micro-staked validator can never hijack `gas_price_urta` when other validators have not voted,
-/// while avoiding deadlock once `>= 1/3` of eligible stake participates.
+/// least [`GAS_PRICE_VOTE_QUORUM_BPS`] (`66.67%` > `2/3`) of `total_eligible_stake`, so moving
+/// `gas_price_urta` always takes more than `1/3` of eligible stake. Below the quorum the price holds.
 pub fn compute_quorum_stake_weighted_median_rate(
     votes: &[(u64, u64)],
     total_eligible_stake: u128,
@@ -297,7 +314,7 @@ pub fn compute_quorum_stake_weighted_median_rate(
 /// 2. **Isolated X.509 Surge (`1×..=4×`)**: Threshold X.509 `Gas` cost scales linearly above
 ///    `x509_target_gas_per_window` each 1h window without raising `gas_price_urta` for MTC / `PQ-TKD`.
 /// 3. **Macro Anti-Hoard Cap**: Hourly `BurnRtaForGas` minting is bounded by `MAX_HOURLY_GAS_MINT`
-///    (`2,000,000 Gas/h`), preventing multi-year flash-mint stockpiling at stale prices.
+///    (`10,000,000 Gas/h`), preventing multi-year flash-mint stockpiling at stale prices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub struct GasRateState {
     /// Active 1h X.509 surge & anti-hoard window index (`slot / GAS_RATE_WINDOW_BLOCKS`).
@@ -362,7 +379,7 @@ impl GasRateState {
         Ok(base_x509_gas.saturating_add(surcharge).min(cap))
     }
 
-    /// Macro hourly `Gas` mint ceiling (`MAX_HOURLY_GAS_MINT = 2,000,000 Gas/h`).
+    /// Macro hourly `Gas` mint ceiling (`MAX_HOURLY_GAS_MINT = 10,000,000 Gas/h`).
     pub fn max_mint_per_window(&self) -> u64 {
         MAX_HOURLY_GAS_MINT
     }
@@ -541,7 +558,7 @@ impl Chain {
     }
 
     /// Total eligible validator stake and live quorum-gated stake-weighted 50% median
-    /// `gas_price_urta` vote (`>= 33.34%` of eligible validator stake required to move price).
+    /// `gas_price_urta` vote (`>= 66.67%` of eligible validator stake required to move price).
     ///
     /// When `beacon_l1_validators` is populated, only active L1 roster members are eligible;
     /// otherwise (standalone devnet), all accounts with `validator_bond() > 0` are eligible.
@@ -643,6 +660,20 @@ impl Chain {
             .unwrap_or(MIN_L2_SIGNER_BOND_URTA)
     }
 
+    /// Self-bond an active L1 roster validator must keep, and a new roster member must hold.
+    pub fn effective_min_l1_validator_bond_urta(&self) -> u64 {
+        Self::min_l1_validator_bond_for_records(self.records)
+    }
+
+    pub(crate) fn min_l1_validator_bond_for_records(
+        records: Option<crate::records::RecordsEconomics>,
+    ) -> u64 {
+        records
+            .and_then(|r| r.protocol)
+            .map_or(0, |p| p.min_l1_validator_bond_urta)
+            .max(MIN_ACTIVE_L1_VALIDATOR_BOND_URTA)
+    }
+
     /// Effective per-seat L2 signer bond cap counted toward `SIGNER_POOL` (`5 × effective_min_l2_signer_bond_urta`).
     pub fn effective_l2_reward_bond_cap_urta(&self) -> u64 {
         self.effective_min_l2_signer_bond_urta()
@@ -701,6 +732,16 @@ impl Chain {
             return Ok(base_x509_gas);
         }
         self.gas_rate.quote_x509_gas(base_x509_gas)
+    }
+
+    /// Live next-block prices served to clients by `/rpc/status`.
+    pub fn next_block_gas_quote(&self) -> Result<crate::wire_codec::GasQuoteView, String> {
+        Ok(crate::wire_codec::GasQuoteView {
+            next_block_gas_price_urta: self.next_block_gas_price_urta(),
+            next_block_threshold_x509: self.next_block_x509_gas(GAS_COST_THRESHOLD_X509)?,
+            next_block_threshold_x509_shortlived: self
+                .next_block_x509_gas(GAS_COST_THRESHOLD_X509_SHORTLIVED)?,
+        })
     }
 
     /// Forecast of the projected [`GasRateState`] for the next block (advancing window counters

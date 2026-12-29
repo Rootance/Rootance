@@ -263,6 +263,7 @@ fn check_restart(wave: u8) {
                             treasury_pool_bps: None,
                             min_l2_signer_bond_urta: None,
                             max_l2_unit_reward_per_slot_urta: None,
+                            min_l1_validator_bond_urta: None,
                         }),
                     }),
                 }

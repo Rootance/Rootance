@@ -1,4 +1,8 @@
 use super::*;
+use crate::chain_kernel::{
+    compute_quorum_stake_weighted_median_rate, ChainLedgerSnapshot, MainnetGenesisAllocation,
+    PasskeyAccountState,
+};
 
 #[test]
 fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
@@ -540,6 +544,22 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
     ]);
     assert_eq!(med_low_byz, Some(10_000));
     assert_eq!(compute_stake_weighted_median_rate(&[]), None);
+
+    // At the minimum turnout, 1/3 of all eligible stake still cannot move the median.
+    let honest = GAS_PRICE_VOTE_QUORUM_BPS - 3_333;
+    for bad in [MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA] {
+        assert_eq!(
+            compute_quorum_stake_weighted_median_rate(&[(bad, 3_333), (10_000, honest)], 10_000),
+            Some(10_000)
+        );
+    }
+    assert_eq!(
+        compute_quorum_stake_weighted_median_rate(
+            &[(10_000, GAS_PRICE_VOTE_QUORUM_BPS - 1)],
+            10_000
+        ),
+        None
+    );
 
     // 2. On-chain SetReserveGasRateVote validation & 24h epoch ±12.5% clamped update
     let (v_pk, v_sk) = keygen_ml_dsa_65(&mut rng);
@@ -1729,14 +1749,14 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     let mut rng = ChaCha20Rng::seed_from_u64(2027_0303);
 
     // =========================================================================
-    // 1. Proposal A: 1/3 stake quorum on Gas price votes, large single-window
-    //    mint (500,000 Gas <= 2M cap), and X.509 max_gas user protection
+    // 1. Proposal A: 2/3 stake quorum on Gas price votes, large single-window
+    //    mint (500,000 Gas <= 10M cap), and X.509 max_gas user protection
     // =========================================================================
     let (mut chain, attestor_sks) = boot_test_sovereign_chain();
     let gw = AccountId::GATEWAY_PROPOSER;
     let (v1, v1_sk) = open_test_staker(&mut chain, &mut rng, "v1", 20 * MICRO_RTA);
     let (v2, v2_sk) = open_test_staker(&mut chain, &mut rng, "v2", 40 * MICRO_RTA);
-    let (v3, _v3_sk) = open_test_staker(&mut chain, &mut rng, "v3", 40 * MICRO_RTA);
+    let (v3, v3_sk) = open_test_staker(&mut chain, &mut rng, "v3", 40 * MICRO_RTA);
     let (outsider, outsider_sk) =
         open_test_staker(&mut chain, &mut rng, "outsider", 50 * MICRO_RTA);
     chain
@@ -1769,7 +1789,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
         .unwrap_err()
         .contains("VALIDATOR_NOT_IN_ACTIVE_L1_ROSTER"));
 
-    // Large 500,000-Gas mint in one window (`>> 20,000` old cap, `<= 2,000,000` new cap) succeeds!
+    // Large 500,000-Gas mint in one window (`>> 20,000` old cap, `<= 10,000,000` new cap) succeeds!
     let big_mint = stake_tx(
         (v1, "v1", &v1_sk),
         1,
@@ -1779,7 +1799,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
             max_burn_urta: 5_500 * MICRO_RTA,
         },
     );
-    // Minority vote (`v1` = 20 / 100 RTA = 20% < 33.34% quorum) is recorded but does NOT activate median!
+    // Minority vote (`v1` = 20 / 100 RTA = 20% < 66.67% quorum) is recorded but does NOT activate median!
     let v1_vote = stake_tx(
         (v1, "v1", &v1_sk),
         2,
@@ -1790,7 +1810,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     chain
         .produce_and_finalize_block(gw, vec![big_mint, v1_vote])
         .unwrap();
-    assert_eq!(GAS_PRICE_VOTE_QUORUM_BPS, 3_334);
+    assert_eq!(GAS_PRICE_VOTE_QUORUM_BPS, 6_667);
     assert_eq!(chain.current_reserve_vote_median_urta(), None);
     assert_eq!(
         chain
@@ -1799,7 +1819,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
         INITIAL_GAS_MINT_RATE_URTA
     );
 
-    // Once `v2` (40 RTA) also votes (`60 / 100 = 60% >= 33.34%`), median activates at 20,000!
+    // `v1 + v2` (`60 / 100`) is still short of 2/3, so `v2` alone cannot set the median.
     let v2_vote = stake_tx(
         (v2, "v2", &v2_sk),
         1,
@@ -1808,6 +1828,21 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
         },
     );
     chain.produce_and_finalize_block(gw, vec![v2_vote]).unwrap();
+    assert_eq!(
+        chain.current_gas_price_vote_quorum_summary(),
+        (100 * MICRO_RTA as u128, 60 * MICRO_RTA as u128, None)
+    );
+
+    // Once `v3` votes too the quorum is met and the median (held by `v1 + v2`) activates.
+    let v3_vote = stake_tx(
+        (v3, "v3", &v3_sk),
+        1,
+        SystemPrimitivePayload::SetReserveGasRateVote {
+            reserve_rate_urta: INITIAL_GAS_MINT_RATE_URTA,
+        },
+    );
+    chain.faucet_credit_devnet(v3, None, 0, 0, 50).unwrap();
+    chain.produce_and_finalize_block(gw, vec![v3_vote]).unwrap();
     assert_eq!(chain.current_reserve_vote_median_urta(), Some(20_000));
     assert_eq!(
         chain
@@ -2311,7 +2346,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     m_chain.last_block_timestamp_ms = m_genesis_ms;
     let mk_genesis_acct =
         |chain: &mut Chain, rng: &mut ChaCha20Rng, label: &str, l1_bond: u64, liq: u64| {
-            let (pk, _) = keygen_ml_dsa_65(rng);
+            let (pk, sk) = keygen_ml_dsa_65(rng);
             let pk_b = pk.into_bytes();
             let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
             chain
@@ -2329,7 +2364,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
                     liq,
                 )
                 .unwrap();
-            id
+            (id, sk)
         };
     let eco_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_ECOSYSTEM_BPS as u128
         / 10_000) as u64;
@@ -2344,22 +2379,22 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     let ins_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_INSURANCE_SEED_BPS as u128
         / 10_000) as u64;
 
-    let eco = mk_genesis_acct(&mut m_chain, &mut rng, "eco", 0, eco_amt);
-    let fnd = mk_genesis_acct(&mut m_chain, &mut rng, "fnd", 0, fnd_amt);
-    let team = mk_genesis_acct(
+    let (eco, _) = mk_genesis_acct(&mut m_chain, &mut rng, "eco", 0, eco_amt);
+    let (fnd, _) = mk_genesis_acct(&mut m_chain, &mut rng, "fnd", 0, fnd_amt);
+    let (team, team_sk) = mk_genesis_acct(
         &mut m_chain,
         &mut rng,
         "team",
         MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
         team_amt - MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
     );
-    let sup = mk_genesis_acct(&mut m_chain, &mut rng, "sup", 0, sup_amt);
+    let (sup, _) = mk_genesis_acct(&mut m_chain, &mut rng, "sup", 0, sup_amt);
     m_chain
         .seed_genesis_l2_signer_bond(sup, MAINNET_MIN_L2_SIGNER_BOND_URTA)
         .unwrap();
     m_chain.accounts.get_mut(&sup).unwrap().liquid_urta -= MAINNET_MIN_L2_SIGNER_BOND_URTA;
     m_chain.total_liquid_and_locked_supply_urta -= MAINNET_MIN_L2_SIGNER_BOND_URTA;
-    let liq_acct = mk_genesis_acct(&mut m_chain, &mut rng, "liq", 0, liq_amt);
+    let (liq_acct, _) = mk_genesis_acct(&mut m_chain, &mut rng, "liq", 0, liq_amt);
     m_chain
         .accounts
         .get_mut(&m_chain.insurance_pool_account)
@@ -2381,9 +2416,106 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     m_chain.set_beacon_l1_validators([team]);
     m_chain.clear_genesis_system_ops();
 
-    let _ = (eco, fnd, liq_acct);
-    let m_snap = m_chain.export_ledger_snapshot();
-    m_snap.validate_mainnet_genesis_economics().unwrap();
+    // Governance seats belong to the foundation allocation and hold no RTA of their own.
+    let seats: Vec<AccountId> = (0..7)
+        .map(|i| mk_genesis_acct(&mut m_chain, &mut rng, &format!("seat{i}"), 0, 0).0)
+        .collect();
+    m_chain.clear_genesis_system_ops();
+    let (sponsor, reviewer) = (seats[5], seats[6]);
+    // The sponsor starts with exactly the Gas that the system tables lock.
+    let install = |gas: u64| {
+        let mut s = m_chain.export_ledger_snapshot();
+        let a = s
+            .accounts
+            .iter_mut()
+            .find(|a| a.account_id == sponsor)
+            .unwrap();
+        a.minted_gas = gas;
+        s.total_gas_supply += gas;
+        s.schedule_records(1).unwrap();
+        s.schedule_records_q1(1).unwrap();
+        s.schedule_records_q2(1, false).unwrap();
+        s.schedule_records_g1(1).unwrap();
+        s.schedule_records_g2(1, sponsor, reviewer, std::array::from_fn(|i| seats[i]), 2000)
+            .unwrap();
+        s
+    };
+    let table_bonds = install(1_000_000).records.unwrap().locked_storage_gas_supply;
+    let mut m_snap = install(table_bonds);
+    let mut alloc = MainnetGenesisAllocation {
+        ecosystem: vec![eco],
+        foundation: vec![fnd],
+        team: vec![team],
+        supporters: vec![sup],
+        liquidity: vec![liq_acct],
+    };
+    alloc.foundation.extend(&seats);
+    let refused = |s: &ChainLedgerSnapshot, a: &MainnetGenesisAllocation, code: &str| {
+        let e = s.validate_mainnet_genesis_economics(a).unwrap_err();
+        assert!(e.contains(code), "{e}");
+    };
+    // Bonds held at genesis are not enough: the minimums must keep applying afterwards.
+    refused(&m_snap, &alloc, "MAINNET_GENESIS_MIN_BONDS_NOT_PINNED");
+    let before = m_snap.records;
+    assert!(m_snap
+        .set_genesis_min_bonds(1, MAINNET_MIN_L2_SIGNER_BOND_URTA)
+        .is_err());
+    assert_eq!(m_snap.records, before);
+    m_snap
+        .set_genesis_min_bonds(MAINNET_MIN_L1_VALIDATOR_BOND_URTA, MAINNET_MIN_L2_SIGNER_BOND_URTA)
+        .unwrap();
+    m_snap.validate_mainnet_genesis_economics(&alloc).unwrap();
+
+    // Every rule of the published allocation table is checked on its own.
+    let edit = |id: AccountId, f: &dyn Fn(&mut PasskeyAccountState)| {
+        let mut s = m_snap.clone();
+        f(s.accounts.iter_mut().find(|a| a.account_id == id).unwrap());
+        s
+    };
+    refused(&edit(eco, &|a| a.pq_lock = false), &alloc, "PQ_LOCK_MISSING");
+    refused(&edit(eco, &|a| a.minted_gas = 1), &alloc, "PREMINTED_GAS");
+    refused(&install(table_bonds + 1), &alloc, "PREMINTED_GAS");
+    refused(&edit(team, &|a| a.vesting = None), &alloc, "VESTING_TERMS");
+    refused(
+        &edit(sup, &|a| a.vesting.as_mut().unwrap().end_unix_ms -= DAY_MS),
+        &alloc,
+        "VESTING_TERMS",
+    );
+    let mut moved = edit(eco, &|a| a.liquid_urta -= MICRO_RTA);
+    moved
+        .accounts
+        .iter_mut()
+        .find(|a| a.account_id == fnd)
+        .unwrap()
+        .liquid_urta += MICRO_RTA;
+    refused(&moved, &alloc, "ALLOCATION_SHARE: ecosystem");
+    let mut unlisted = alloc.clone();
+    unlisted.foundation.pop();
+    refused(&m_snap, &unlisted, "ALLOCATION_ACCOUNT");
+    let mut twice = alloc.clone();
+    twice.liquidity.push(eco);
+    refused(&m_snap, &twice, "ALLOCATION_ACCOUNT");
+
+    // The pinned minimum outlives genesis: only the part above 10,000 RTA can be unbonded.
+    let mut live = m_chain;
+    live.restore_ledger_snapshot(m_snap.clone()).unwrap();
+    assert_eq!(
+        live.effective_min_l1_validator_bond_urta(),
+        MAINNET_MIN_L1_VALIDATOR_BOND_URTA
+    );
+    assert_eq!(live.effective_min_l2_signer_bond_urta(), MAINNET_MIN_L2_SIGNER_BOND_URTA);
+    live.faucet_credit_devnet(team, None, MICRO_RTA, 0, 50).unwrap();
+    let unbond = |nonce, amount_urta| {
+        stake_tx(
+            (team, "team", &team_sk),
+            nonce,
+            SystemPrimitivePayload::InitiateUnbond { amount_urta },
+        )
+    };
+    assert!(exec_at(&mut live, m_genesis_ms + 2_000, vec![unbond(1, MICRO_RTA + 1)])
+        .unwrap_err()
+        .contains("ACTIVE_VALIDATOR_MIN_BOND_LOCKED"));
+    exec_at(&mut live, m_genesis_ms + 2_000, vec![unbond(1, MICRO_RTA)]).unwrap();
 
     // Malformed vesting cliff (`cliff < start`) or supply mismatch MUST fail mainnet genesis validation!
     let mut bad_cliff = m_snap.clone();
@@ -2396,9 +2528,9 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
         .as_mut()
         .unwrap()
         .cliff_unix_ms = m_genesis_ms - 1;
-    assert!(bad_cliff.validate_mainnet_genesis_economics().is_err());
+    assert!(bad_cliff.validate_mainnet_genesis_economics(&alloc).is_err());
 
     let mut bad_supply = m_snap;
     bad_supply.total_liquid_and_locked_supply_urta -= 1;
-    assert!(bad_supply.validate_mainnet_genesis_economics().is_err());
+    assert!(bad_supply.validate_mainnet_genesis_economics(&alloc).is_err());
 }

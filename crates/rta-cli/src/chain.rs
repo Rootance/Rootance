@@ -204,33 +204,24 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
     let kp = get_opt_checked(args, "--key")?.ok_or("tx requires --key <key.json|cbor>")?;
     let kf = KeyFile::load(&kp)?;
     let (fmt, staged_payload) = match sub.as_str() {
-        "replenish-tkd" => {
+        "replenish-tkd" | "submit-tkd-dispute" | "register-l2-signer" => {
             let file = get_opt_checked(args, "--file")?
                 .or(get_opt_checked(args, "--cbor-file")?)
-                .ok_or("expected --file <pool.json|cbor> (or --cbor-file)")?;
+                .ok_or("expected --file <payload.json|cbor> (or --cbor-file)")?;
             check_input_extension_conflict(args, &file)?;
             let (file_fmt, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
             let fmt = resolve_input_wire_format(args, &file, file_fmt)?;
-            if !matches!(
-                payload,
-                SystemPrimitivePayload::ReplenishTkdPerturbationPool { .. }
-            ) {
-                return Err("expected canonical ReplenishTkdPerturbationPool".into());
-            }
-            (fmt, Some(payload))
-        }
-        "submit-tkd-dispute" => {
-            let file = get_opt_checked(args, "--file")?
-                .or(get_opt_checked(args, "--cbor-file")?)
-                .ok_or("expected --file <dispute.json|cbor> (or --cbor-file)")?;
-            check_input_extension_conflict(args, &file)?;
-            let (file_fmt, payload): (_, SystemPrimitivePayload) = read_canonical_wire_file(&file)?;
-            let fmt = resolve_input_wire_format(args, &file, file_fmt)?;
-            if !matches!(
-                payload,
-                SystemPrimitivePayload::SubmitTkdDisputeProof { .. }
-            ) {
-                return Err("expected canonical SubmitTkdDisputeProof".into());
+            let expected = match sub.as_str() {
+                "replenish-tkd" => {
+                    matches!(payload, SystemPrimitivePayload::ReplenishTkdPerturbationPool { .. })
+                }
+                "submit-tkd-dispute" => {
+                    matches!(payload, SystemPrimitivePayload::SubmitTkdDisputeProof { .. })
+                }
+                _ => matches!(payload, SystemPrimitivePayload::RegisterL2Signer { .. }),
+            };
+            if !expected {
+                return Err(format!("{file} is not a canonical {sub} payload"));
             }
             (fmt, Some(payload))
         }
@@ -238,7 +229,7 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
     };
     let (chain_id, nonce) = fetch_next_nonce_with_format(base_url, &kf.account_id, fmt)?;
     let payload = match sub.as_str() {
-        "replenish-tkd" | "submit-tkd-dispute" => {
+        "replenish-tkd" | "submit-tkd-dispute" | "register-l2-signer" => {
             staged_payload.expect("loaded before nonce fetch")
         }
         "burn-gas" => {
@@ -259,12 +250,13 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                     .map_err(|_| "invalid --slippage-bps integer")?;
                 let st_raw = get_view(base_url, "/chain/status", fmt)?;
                 let st_v = status_value(fmt, &st_raw)?;
-                let rate = st_v["gas"]["nextBlockGasPriceUrta"]
+                let rate = st_v["gas_quote"]["next_block_gas_price_urta"]
                     .as_u64()
+                    .or_else(|| st_v["gas"]["nextBlockGasPriceUrta"].as_u64())
                     .or_else(|| st_v["gas"]["gasPriceUrta"].as_u64())
                     .or_else(|| st_v["gas"]["nextBlockMintRateUrta"].as_u64())
                     .or_else(|| st_v["gas"]["mintRateUrta"].as_u64())
-                    .ok_or("missing gas.nextBlockGasPriceUrta in /chain/status")?;
+                    .ok_or("missing next-block Gas price in /chain/status")?;
                 let ac_raw = get_view(base_url, &format!("/chain/account/{}", kf.account_id), fmt)?;
                 let ac_v: ChainAccountView = fmt.decode(&ac_raw)?;
                 let cur_gas = ac_v.total_gas;
@@ -305,7 +297,9 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
                 &get_opt(args, "--amount").ok_or("transfer requires --amount")?,
             )?,
         },
-        "bond-l2" | "unbond-l2" | "redelegate" => parse_l2_or_redelegate_action(sub, args)?,
+        "bond-l2" | "unbond-l2" | "redelegate" => {
+            parse_l2_or_redelegate_action(sub, args, |id| validator_commission(base_url, fmt, id))?
+        }
         "bond" => SystemPrimitivePayload::BondStake {
             amount_urta: parse_rta_to_urta(
                 &get_opt(args, "--amount").ok_or("bond requires --amount")?,
@@ -318,21 +312,20 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
         },
         "claim" => SystemPrimitivePayload::ClaimUnbonded,
         "claim-rewards" => SystemPrimitivePayload::ClaimStakingRewards,
-        "delegate" => SystemPrimitivePayload::DelegateStake {
-            validator_account: parse_account_id(
+        "delegate" => {
+            let validator_account = parse_account_id(
                 &get_opt(args, "--validator").ok_or("delegate requires --validator")?,
-            )?,
-            amount_urta: parse_rta_to_urta(
-                &get_opt(args, "--amount").ok_or("delegate requires --amount")?,
-            )?,
-            max_commission_bps: get_opt_checked(args, "--max-commission-bps")?
-                .map(|s| {
-                    s.parse::<u16>()
-                        .map_err(|_| "invalid --max-commission-bps integer".to_string())
-                })
-                .transpose()?
-                .unwrap_or(2_000),
-        },
+            )?;
+            SystemPrimitivePayload::DelegateStake {
+                validator_account,
+                amount_urta: parse_rta_to_urta(
+                    &get_opt(args, "--amount").ok_or("delegate requires --amount")?,
+                )?,
+                max_commission_bps: max_commission_bps(args, || {
+                    validator_commission(base_url, fmt, validator_account)
+                })?,
+            }
+        }
         "undelegate" => SystemPrimitivePayload::UndelegateStake {
             validator_account: parse_account_id(
                 &get_opt(args, "--validator").ok_or("undelegate requires --validator")?,
@@ -388,9 +381,48 @@ pub(super) fn tx(args: &[String], base_url: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `Gas` that the next block charges for a threshold X.509 certificate, congestion included.
+pub(super) fn x509_quote(base_url: &str, fmt: WireFormat, shortlived: bool) -> Result<u64, String> {
+    let st = status_value(fmt, &get_view(base_url, "/chain/status", fmt)?)?;
+    let (validator, standalone) = if shortlived {
+        ("next_block_threshold_x509_shortlived", "nextBlockThresholdX509Shortlived")
+    } else {
+        ("next_block_threshold_x509", "nextBlockThresholdX509")
+    };
+    st["gas_quote"][validator]
+        .as_u64()
+        .or_else(|| st["gas"]["costs"][standalone].as_u64())
+        .ok_or_else(|| "node publishes no X.509 Gas quote, pass --max-gas <n>".into())
+}
+
+fn validator_commission(base_url: &str, fmt: WireFormat, id: AccountId) -> Result<u16, String> {
+    let raw = get_view(base_url, &format!("/chain/account/{id}"), fmt)?;
+    let view: ChainAccountView = fmt.decode(&raw)?;
+    Ok(view.stake.map_or(0, |s| s.commission_bps))
+}
+
+/// Signed commission ceiling: the caller's flag, else the validator's current rate, so a raise
+/// that lands before this transaction is refused instead of accepted.
+fn max_commission_bps(
+    args: &[String],
+    current: impl FnOnce() -> Result<u16, String>,
+) -> Result<u16, String> {
+    match get_opt_checked(args, "--max-commission-bps")? {
+        Some(s) => s
+            .parse()
+            .map_err(|_| "invalid --max-commission-bps integer".into()),
+        None => {
+            let bps = current()?;
+            eprintln!("signing the validator's current commission as the ceiling: {bps} bps");
+            Ok(bps)
+        }
+    }
+}
+
 fn parse_l2_or_redelegate_action(
     name: &str,
     args: &[String],
+    commission_of: impl FnOnce(AccountId) -> Result<u16, String>,
 ) -> Result<SystemPrimitivePayload, String> {
     let req_opt = |flag: &str| -> Result<String, String> {
         get_opt_checked(args, flag)?.ok_or_else(|| format!("missing {flag}"))
@@ -411,13 +443,8 @@ fn parse_l2_or_redelegate_action(
             {
                 return Err("expected two distinct non-reserved validators".into());
             }
-            let max_commission_bps = get_opt_checked(args, "--max-commission-bps")?
-                .map(|s| {
-                    s.parse::<u16>()
-                        .map_err(|_| "invalid --max-commission-bps integer".to_string())
-                })
-                .transpose()?
-                .unwrap_or(2_000);
+            let max_commission_bps =
+                max_commission_bps(args, || commission_of(new_validator_account))?;
             Ok(SystemPrimitivePayload::RedelegateStake {
                 validator_account,
                 new_validator_account,
@@ -443,22 +470,36 @@ fn cli_stake_exact_amounts_and_explicit_targets() {
         "--to-validator".into(),
         to.to_string(),
     ];
+    // The signed ceiling defaults to the destination validator's current commission.
+    let live = |id: AccountId| {
+        assert_eq!(id, to);
+        Ok(350)
+    };
+    let redelegate = |max_commission_bps| SystemPrimitivePayload::RedelegateStake {
+        validator_account: from,
+        new_validator_account: to,
+        amount_urta: MICRO_RTA + 1,
+        max_commission_bps,
+    };
     assert_eq!(
-        parse_l2_or_redelegate_action("redelegate", &args).unwrap(),
-        SystemPrimitivePayload::RedelegateStake {
-            validator_account: from,
-            new_validator_account: to,
-            amount_urta: MICRO_RTA + 1,
-            max_commission_bps: 2_000,
-        }
+        parse_l2_or_redelegate_action("redelegate", &args, live).unwrap(),
+        redelegate(350)
     );
+    args.extend(["--max-commission-bps".into(), "500".into()]);
+    let offline = |_| Err("offline".to_string());
+    assert_eq!(
+        parse_l2_or_redelegate_action("redelegate", &args, offline).unwrap(),
+        redelegate(500)
+    );
+    args.truncate(8);
+    assert!(parse_l2_or_redelegate_action("redelegate", &args, offline).is_err());
     args[7] = from.to_string();
-    assert!(parse_l2_or_redelegate_action("redelegate", &args).is_err());
+    assert!(parse_l2_or_redelegate_action("redelegate", &args, live).is_err());
     args[3] = "0".into();
-    assert!(parse_l2_or_redelegate_action("bond-l2", &args).is_err());
+    assert!(parse_l2_or_redelegate_action("bond-l2", &args, offline).is_err());
     args[3] = "2".into();
     assert_eq!(
-        parse_l2_or_redelegate_action("unbond-l2", &args).unwrap(),
+        parse_l2_or_redelegate_action("unbond-l2", &args, offline).unwrap(),
         SystemPrimitivePayload::InitiateL2Unbond {
             amount_urta: 2 * MICRO_RTA
         }

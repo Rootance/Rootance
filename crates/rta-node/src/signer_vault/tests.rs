@@ -1105,3 +1105,48 @@ fn unbound_spare_checkpoint_promotes_once_and_blocks_rollback() {
         vault.checkpoint(16, [5u8; 32], 0, bound_a).await.unwrap();
     });
 }
+
+#[test]
+fn l2_registration_heartbeat_verifies_only_for_its_account_and_round() {
+    use rta_core::committee::verify_l2_liveness_signature;
+    let data = SignerVaultData::generate_fresh(
+        1,
+        ThresholdKeySlot::Ica,
+        1,
+        Vec::new(),
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let (account, output) = (AccountId::from_u128(1 << 70), [7u8; 32]);
+    let payload = data
+        .l2_registration("rta-test", account, (9, &output), "signer.example:27656")
+        .unwrap();
+    let raw = cbor2::to_canonical_vec(&payload).unwrap();
+    assert_eq!(
+        rta_core::wire_codec::from_canonical_cbor_slice::<SystemPrimitivePayload>(&raw).unwrap(),
+        payload
+    );
+    let SystemPrimitivePayload::RegisterL2Signer {
+        auth_pk,
+        kem_ek,
+        liveness_sig: Some(sig),
+        ..
+    } = payload
+    else {
+        panic!("expected a registration with a heartbeat")
+    };
+    assert_eq!(kem_ek.as_slice(), &data.kem_ek[..]);
+    let verify = |chain: &str, id, round| {
+        verify_l2_liveness_signature(chain, id, round, &output, &auth_pk, &sig)
+    };
+    verify("rta-test", account, 9).unwrap();
+    assert!(verify("rta-test", account, 10).is_err());
+    assert!(verify("rta-other", account, 9).is_err());
+    assert!(verify("rta-test", AccountId::from_u128(2 << 70), 9).is_err());
+    assert!(data
+        .l2_registration("rta-test", AccountId::GATEWAY_PROPOSER, (9, &output), "a:1")
+        .is_err());
+    assert!(data
+        .l2_registration("rta-test", account, (9, &output), "")
+        .is_err());
+}

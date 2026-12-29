@@ -34,8 +34,10 @@ use commonware_utils::{sequence::prefixed_u64::U64, NZU16, NZU64, NZUsize};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use futures::{pin_mut, StreamExt};
+use fips204::{ml_dsa_65, traits::KeyGen as _, traits::SerDes as _};
 use rta_core::{
-    committee::ThresholdKeySlot,
+    chain_kernel::{AccountId, SystemPrimitivePayload},
+    committee::{sign_l2_liveness_heartbeat, validate_endpoint_hint, ThresholdKeySlot},
     ring::{os_seeded_rng, Poly, L},
     shamir::{NodeId, PairwisePrfBook},
 };
@@ -601,6 +603,30 @@ impl Drop for SignerVaultData {
 }
 
 impl SignerVaultData {
+    /// Builds the `RegisterL2Signer` payload for the operator `account` behind this replica, with
+    /// the heartbeat that clears missed-duty strikes. The heartbeat is bound to `beacon`, the
+    /// latest `(round, output)`, so it must be finalized before the next `StrongBeacon` round.
+    pub fn l2_registration(
+        &self,
+        chain_id: &str,
+        account: AccountId,
+        beacon: (u64, &[u8; 32]),
+        endpoint_hint: &str,
+    ) -> Result<SystemPrimitivePayload, String> {
+        if account.is_system_reserved() {
+            return Err("operator account is system reserved".into());
+        }
+        validate_endpoint_hint(endpoint_hint)?;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&self.auth_sk_seed);
+        let sig = sign_l2_liveness_heartbeat(chain_id, account, beacon.0, beacon.1, &sk)?;
+        Ok(SystemPrimitivePayload::RegisterL2Signer {
+            auth_pk: pk.into_bytes().into(),
+            kem_ek: ByteBuf::from(self.kem_ek.to_vec()),
+            endpoint_hint: endpoint_hint.into(),
+            liveness_sig: Some(ByteBuf::from(sig.to_vec())),
+        })
+    }
+
     /// Generates a fresh standalone `rta-signer` vault identity (independent `ML-DSA-65` +
     /// `ML-KEM-768` keypairs) with zero reliance on any shared genesis seed.
     pub fn generate_fresh(

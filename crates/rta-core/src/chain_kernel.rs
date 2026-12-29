@@ -15,13 +15,13 @@
 //!      received via `TransferGas`; spent **before** `minted_gas`). Zero reverse `Gas -> RTA`
 //!      redemption and zero privileged `Sponsor` role.
 //!    - **Quorum-Gated Price (`gas_price_urta`)**: Active L1 validator stake-weighted 50% median
-//!      price (`SetReserveGasRateVote` — Passkey-signed on-chain tx, active once `>= 33.34%` of
+//!      price (`SetReserveGasRateVote` — Passkey-signed on-chain tx, active once `>= 66.67%` of
 //!      eligible active L1 stake has voted), clamped `±12.5%` per 4h step (`7,200` slots) within
-//!      `[MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA]`, with `MAX_HOURLY_GAS_MINT = 2_000_000`
+//!      `[MIN_GAS_MINT_RATE_URTA, MAX_GAS_MINT_RATE_URTA]`, with `MAX_HOURLY_GAS_MINT = 10_000_000`
 //!      per 1h window.
 //!    - **Security-Aligned Pricing Matrix**: `1` light state, `2` short-lived (7d) MTC, `5` 90d
 //!      MTC / `PQ-ICCSA`, **`0` revocation (prepaid at issuance!)**, `50` `PQ-TKD`, `80` 7d/45d
-//!      threshold X.509, `120` 90d threshold X.509 (with local 1h X.509 surge multiplier `1×..=8×`
+//!      threshold X.509, `120` 90d threshold X.509 (with local 1h X.509 surge multiplier `1×..=4×`
 //!      and user `max_gas` protection).
 //! 3. **Smooth Exponential Emission + Cap-at-Mint Pools + Tiered Staking**:
 //!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 RTA/slot`, `T_½ ≈ 2.5 years`, zero
@@ -988,7 +988,7 @@ impl Chain {
         }
     }
 
-    /// Atomically validates & executes Block `h` transactions under the E-RoT dual-layer pure-BME
+    /// Atomically validates & executes Block `h` transactions under the E-RoT single-layer pure-BME
     /// `Gas` model (100% permanent `RTA` burn on `BurnRtaForGas`, fixed `Gas` weights per signing
     /// primitive, 0-Gas prepaid revocation), dispatches post-finality `h - 1` P2P MPC syscalls,
     /// distributes **35% Validators / 40% Signers / 15% Archive / 7% Treasury / 3% Insurance**

@@ -522,8 +522,20 @@ fn records_q3_signed_orders_independent_tbs_and_pruned_replay() {
             atts.extend(evidence("second.example", 51, NOW, 9));
         }
         let csr_der = csr(&names, &cn);
+        let quote = c
+            .next_block_gas_quote()
+            .unwrap()
+            .threshold_x509(organization_shortlived(name).unwrap());
         let payload =
-            organization_request_from_csr(name, claim.clone(), &csr_der, atts.clone()).unwrap();
+            organization_request_from_csr(name, claim.clone(), &csr_der, atts.clone(), quote)
+                .unwrap();
+        for bad in [quote - 1, quote * crate::chain_kernel::X509_MAX_SURGE_MULTIPLIER + 1] {
+            assert!(
+                organization_request_from_csr(name, claim.clone(), &csr_der, atts.clone(), bad)
+                    .unwrap_err()
+                    .contains("max_gas")
+            );
+        }
         let request = |p| {
             sign_passkey_tx_for_chain(
                 &replica.chain_id,

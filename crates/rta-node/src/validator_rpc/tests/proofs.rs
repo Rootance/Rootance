@@ -667,6 +667,29 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
                 ..Default::default()
             };
 
+            // Clients sign spending limits from this quote, through the gateway or directly.
+            for (host, path) in [(&addr_clone, "/rpc/status"), (&gw_clone, "/chain/status")] {
+                for fmt in [WireFormat::Json, WireFormat::Cbor] {
+                    let (code, _, body) = http_get_with_accept(host, path, fmt.content_type());
+                    assert_eq!(code, 200);
+                    let status: rta_core::wire_codec::ValidatorStatusResponse =
+                        fmt.decode(&body).unwrap();
+                    assert_eq!(status.chain_id, chain_id_for_rpc);
+                    let quote = status.gas_quote.unwrap();
+                    assert_eq!(
+                        quote.next_block_gas_price_urta,
+                        rta_core::chain_kernel::INITIAL_GAS_MINT_RATE_URTA
+                    );
+                    assert_eq!(
+                        (quote.threshold_x509(false), quote.threshold_x509(true)),
+                        (
+                            rta_core::chain_kernel::GAS_COST_THRESHOLD_X509,
+                            rta_core::chain_kernel::GAS_COST_THRESHOLD_X509_SHORTLIVED
+                        )
+                    );
+                }
+            }
+
             // Fields the validator cannot know are omitted, never reported as zero.
             let (code, _, _, body) = forward_http_once(
                 &addr_clone, "GET", &format!("/rpc/account/{val_acct}"), "", &[], Duration::from_secs(2),

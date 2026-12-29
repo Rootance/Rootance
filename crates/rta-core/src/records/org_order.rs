@@ -294,15 +294,30 @@ pub fn organization_profile(name: &str) -> Result<(u64, CertProfile, u16), Strin
     })
 }
 
+/// Whether a named profile is priced as a short-lived certificate (`<= 45` days).
+pub fn organization_shortlived(name: &str) -> Result<bool, String> {
+    Ok(organization_profile(name)?.2 <= 45)
+}
+
 /// The CSR proves possession of its public key. Organization fields never
 /// enter the request from the CSR, even if the applicant signed them.
+///
+/// `max_gas` is the most the applicant agrees to pay: take it from the live quote
+/// ([`crate::wire_codec::GasQuoteView`]), not from the congestion ceiling.
 pub fn organization_request_from_csr(
     name: &str,
     claim: OrgClaimInputRef,
     csr_der: &[u8],
     dacme_attestations: Vec<crate::pki_chain::DAcmeReplicaAttestation>,
+    max_gas: u64,
 ) -> Result<SystemPrimitivePayload, String> {
     let (tier, profile, days) = organization_profile(name)?;
+    if !certificate_gas_in_range(u64::from(days), max_gas)? {
+        return Err(format!(
+            "max_gas {max_gas} is not a price {name} can have (1x to {}x of the base fee)",
+            crate::chain_kernel::X509_MAX_SURGE_MULTIPLIER
+        ));
+    }
     if claim.tier_code != tier {
         return Err("wrong organization tier".into());
     }
@@ -318,7 +333,6 @@ pub fn organization_request_from_csr(
     )?;
     let common_name =
         crate::orders::subject_common_name(&csr.subject.common_name, &csr.dns_sans, &csr.uri_sans)?;
-    let max_gas = certificate_gas(u64::from(days))? * crate::chain_kernel::X509_MAX_SURGE_MULTIPLIER;
     Ok(SystemPrimitivePayload::RequestThresholdX509Cert {
         org_claim_ref: Some(claim),
         validity_days_override: Some(days),
