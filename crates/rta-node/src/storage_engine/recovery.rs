@@ -114,7 +114,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         .await
         .map_err(|e| format!("HeadMeta init failed: {e}"))?;
 
-        // 2. Open Pillar 3 (`StateDb`: authoritative WAL Commit Point).
+        // 2. Open Pillar 3 (`StateDb`: fixed-leaf authoritative WAL Commit Point) +
+        //    content-addressed `ExternalValueStore` (`Freezer`).
+        let value_store = value_store::ExternalValueStore::open(
+            context.child("value_store"),
+            partition_prefix,
+            profile,
+            page_cache.clone(),
+            write_buf,
+            replay_buf,
+        )
+        .await?;
+
         let qmdb_cfg = StateDbConfig {
             merkle: AuthenticatedJournalConfig {
                 partition: format!("{partition_prefix}-state-merkle"),
@@ -122,13 +133,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 replay_buffer: replay_buf,
                 strategy: strategy.clone(),
             },
-            log: VariableJournalConfig {
+            log: FixedJournalConfig {
                 partition: format!("{partition_prefix}-state-log"),
-                items_per_section: qmdb_items_per_section,
+                items_per_blob: qmdb_items_per_section,
                 write_buffer: write_buf,
                 replay_buffer: replay_buf,
-                compression: None,
-                codec_config: ((), ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ())),
                 page_cache: page_cache.clone(),
             },
             grafted_metadata_partition: format!("{partition_prefix}-state-grafted-meta"),
@@ -145,17 +154,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         .await
         .map_err(|e| format!("StateDb init failed: {e}"))?;
 
-        let wal_meta: Option<WalCommitMeta> = match db
+        let wal_meta: Option<WalCommitMeta> = db
             .get_metadata()
             .await
             .map_err(|e| format!("StateDb get_metadata failed: {e}"))?
-        {
-            Some(bytes) => Some(
-                cbor2::from_slice(&bytes)
-                    .map_err(|e| format!("decode StateDb WalCommitMeta failed: {e}"))?,
-            ),
-            None => None,
-        };
+            .map(|fb| WalCommitMeta::from_fixed_bytes(&fb));
 
         let target_block_leaves = wal_meta.as_ref().map_or(0, |m| m.block_mmb_leaves);
         let target_ct_leaves = wal_meta.as_ref().map_or(0, |m| m.ct_mmb_leaves);
@@ -911,6 +914,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             storage_ctx: context.child("engine_ext"),
             partition_prefix: partition_prefix.to_string(),
             db: Some(db),
+            value_store: Some(value_store),
             header_log,
             checkpoint_bodies: Default::default(),
             landmark_bodies: Default::default(),
@@ -974,16 +978,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .genesis_static_anchor()?
             .ok_or("corrupt store: CommitAnchor exists without GenesisStaticAnchor in HeadMeta")?;
 
+        let val_store = self.try_value_store_ref()?;
         let mut entries: Vec<([u8; 32], Vec<u8>)> = Vec::new();
         {
             let stream = db.stream_range(..);
             pin_mut!(stream);
             while let Some(item) = stream.next().await {
-                let (k, v) = item.map_err(|e| format!("StateDb stream_range failed: {e}"))?;
+                let (k, leaf_fb) = item.map_err(|e| format!("StateDb stream_range failed: {e}"))?;
                 let key_arr: [u8; 32] = k
                     .as_ref()
                     .try_into()
                     .map_err(|_| "StateDb key is not 32 bytes".to_string())?;
+                let v = val_store.resolve_leaf(&leaf_fb).await?;
                 entries.push((key_arr, v));
             }
         }
@@ -1510,6 +1516,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let used_fast_index = saved_idx.is_some();
         if let Some(mut idx) = saved_idx {
             let db = self.try_db_ref()?;
+            let val_store = self.try_value_store_ref()?;
             let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
             pc.total_paged_accounts = idx.total_paged_accounts as usize;
             pc.total_app_rows = idx.total_app_rows as usize;
@@ -1530,10 +1537,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     idx.active_sealed_proposal_keys.iter().copied().collect();
                 let sealed_fbs: Vec<FixedBytes<32>> =
                     sealed_kbs.iter().map(|kb| FixedBytes::new(**kb)).collect();
-                let raw_list = db
+                let leaf_list = db
                     .get_many(&sealed_fbs)
                     .await
                     .map_err(|e| format!("StateDb fast-index sealed proposal get_many failed: {e}"))?;
+                let raw_list = val_store.resolve_leaves_batch(&leaf_list).await?;
                 for (kb, raw_opt) in sealed_kbs.iter().zip(raw_list) {
                     let raw =
                         raw_opt.ok_or("corrupt PersistedPagedCoreIndex: missing sealed proposal key")?;
@@ -1548,10 +1556,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         pc.active_sealed_timelock_keys.iter().copied().collect();
                     let tl_fbs: Vec<FixedBytes<32>> =
                         tl_keys.iter().map(|k| FixedBytes::new(*k)).collect();
-                    let tl_raws = db
+                    let tl_leaves = db
                         .get_many(&tl_fbs)
                         .await
                         .map_err(|e| format!("StateDb fast-index sealed timelock get_many failed: {e}"))?;
+                    let tl_raws = val_store.resolve_leaves_batch(&tl_leaves).await?;
                     for (tl_k, opt_raw) in tl_keys.into_iter().zip(tl_raws) {
                         if let Some(raw) = opt_raw {
                             if let Ok(DecodedStateEntry::BeaconEntry(entry)) =
@@ -1569,10 +1578,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             for chunk in core_kbs.chunks(4096) {
                 let chunk_fbs: Vec<FixedBytes<32>> =
                     chunk.iter().map(|kb| FixedBytes::new(**kb)).collect();
-                let chunk_raws = db
+                let chunk_leaves = db
                     .get_many(&chunk_fbs)
                     .await
                     .map_err(|e| format!("StateDb fast-index core get_many failed: {e}"))?;
+                let chunk_raws = val_store.resolve_leaves_batch(&chunk_leaves).await?;
                 for (kb, raw_opt) in chunk.iter().zip(chunk_raws) {
                     let raw =
                         raw_opt.ok_or("corrupt PersistedPagedCoreIndex: missing core key")?;
@@ -1612,10 +1622,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     extra_syscall_acct_keys.into_iter().collect();
                 let extra_fbs: Vec<FixedBytes<32>> =
                     extra_kbs.iter().map(|kb| FixedBytes::new(**kb)).collect();
-                let extra_raws = db
+                let extra_leaves = db
                     .get_many(&extra_fbs)
                     .await
                     .map_err(|e| format!("StateDb fast-index pending syscall account get_many failed: {e}"))?;
+                let extra_raws = val_store.resolve_leaves_batch(&extra_leaves).await?;
                 for (kb, opt_raw) in extra_kbs.into_iter().zip(extra_raws) {
                     if let Some(raw) = opt_raw {
                         core_entries.push((*kb, raw));
@@ -1644,6 +1655,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             };
             {
                 let db = self.try_db_ref()?;
+                let val_store = self.try_value_store_ref()?;
                 // GLOBAL can occur after ACCT in key order. Read it first so streamed rows
                 // are checked against the committed clock and portal schedule.
                 let global = self.get_global_economics().await?.ok_or("corrupt StateDb: missing GLOBAL")?;
@@ -1652,11 +1664,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 let stream = db.stream_range(..);
                 pin_mut!(stream);
                 while let Some(item) = stream.next().await {
-                    let (k, v) = item.map_err(|e| format!("StateDb stream_range failed: {e}"))?;
+                    let (k, leaf_fb) = item.map_err(|e| format!("StateDb stream_range failed: {e}"))?;
                     let key_arr: [u8; 32] = k
                         .as_ref()
                         .try_into()
                         .map_err(|_| "StateDb key is not 32 bytes".to_string())?;
+                    let v = val_store.resolve_leaf(&leaf_fb).await?;
                     let entry = decode_state_db_entry(&key_arr, &v)?;
                     if let DecodedStateEntry::Account(acct) = &entry {
                         account_gas = account_gas.checked_add(acct.minted_gas)
@@ -1744,12 +1757,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     .collect();
                 if !missing_tl.is_empty() {
                     let db = self.try_db_ref()?;
+                    let val_store = self.try_value_store_ref()?;
                     let fbs: Vec<FixedBytes<32>> =
                         missing_tl.iter().map(|k| FixedBytes::new(*k)).collect();
-                    let raws = db
+                    let leaves = db
                         .get_many(&fbs)
                         .await
                         .map_err(|e| format!("StateDb stream_range sealed timelock get_many failed: {e}"))?;
+                    let raws = val_store.resolve_leaves_batch(&leaves).await?;
                     for (tl_k, opt_raw) in missing_tl.into_iter().zip(raws) {
                         if let Some(raw) = opt_raw {
                             if let Ok(DecodedStateEntry::BeaconEntry(entry)) =
@@ -1763,6 +1778,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             if !syscall_needed_accts.is_empty() {
                 let db = self.try_db_ref()?;
+                let val_store = self.try_value_store_ref()?;
                 let needed_keys: Vec<[u8; 32]> = syscall_needed_accts
                     .into_iter()
                     .filter(|aid| !resident_acct_ids.contains(aid))
@@ -1771,10 +1787,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 if !needed_keys.is_empty() {
                     let fbs: Vec<FixedBytes<32>> =
                         needed_keys.iter().map(|k| FixedBytes::new(*k)).collect();
-                    let raws = db
+                    let leaves = db
                         .get_many(&fbs)
                         .await
                         .map_err(|e| format!("StateDb stream_range pending account get_many failed: {e}"))?;
+                    let raws = val_store.resolve_leaves_batch(&leaves).await?;
                     for (k_arr, opt_raw) in needed_keys.into_iter().zip(raws) {
                         if let Some(raw_v) = opt_raw {
                             core_entries.push((k_arr, raw_v));

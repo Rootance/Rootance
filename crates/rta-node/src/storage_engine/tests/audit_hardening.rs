@@ -659,3 +659,442 @@ fn phase1_f01_chunked_paged_index_snapshot_roundtrips_over_20k_core_keys() {
         assert!(used_fast);
     });
 }
+
+#[test]
+fn phase2_fixed_leaf_qmdb_external_freezer_exclusion_compactness_and_tamper_detection() {
+    use rta_core::light_client::{
+        decode_fixed_state_leaf_v1, encode_fixed_state_leaf_v1,
+        verify_qmdb_verifiable_state_proof_cbor, DecodedFixedStateLeaf,
+        FIXED_STATE_INLINE_MAX_BYTES,
+    };
+    use rta_core::records::{
+        app_record_state_key, AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy,
+        CollectionRef, MutationMode, NamespaceOwner, RecordAction, RecordInput, RecordRequest,
+        ScalarAttr, VerifyGuard, FORMAL_SLOT, MAX_APP_RECORD_WIRE_BYTES,
+    };
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| async move {
+        let mut chain = make_small_chain(904);
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[0x62; 32]);
+        let cred = PasskeyCredential {
+            cred_id: "p2-rec".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk.into_bytes().to_vec().into(),
+            webauthn_rp_id_sha256: None,
+        };
+        let user = derive_account_id(
+            CosePasskeyAlg::MlDsa65PostQuantum,
+            &cred.public_key_bytes,
+            0,
+        );
+        chain.genesis_unix_ms = 1_750_000_000_000;
+        chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+        chain
+            .apply_system_op(SystemOp::RegisterAccount {
+                account: user,
+                credential: cred,
+                derivation_nonce: 0,
+                pq_lock: true,
+                add_bond_urta: 0,
+                add_liquid_urta: 1_000_000 * MICRO_RTA,
+            })
+            .unwrap();
+        chain.clear_genesis_system_ops();
+        let mut snap = chain.export_ledger_snapshot();
+        snap.set_target_gas_per_window(100_000).unwrap();
+        snap.schedule_records(1).unwrap();
+        snap.schedule_records_q1(1).unwrap();
+        chain.restore_ledger_snapshot(snap).unwrap();
+
+        let mut store = StorageEngine::open_simulation(context.child("p2_run1"), "val-p2")
+            .await
+            .unwrap();
+        let gen_digest = [0x22; 32];
+        store
+            .seed_genesis_if_empty(&chain, gen_digest)
+            .await
+            .unwrap();
+
+        let ns_owner = NamespaceOwner::Account {
+            owner_account: user,
+        };
+        let slug = "medical-vault";
+        let rec_key_bytes = b"patient/record-0001".to_vec();
+        let rec_state_key =
+            app_record_state_key(&ns_owner, slug, FORMAL_SLOT, &rec_key_bytes).unwrap();
+
+        // 1. Speculative fork that is NEVER committed must write 0 bytes to `ExternalValueStore`!
+        let mut ghost_chain = make_small_chain(904);
+        ghost_chain
+            .restore_ledger_snapshot(chain.export_ledger_snapshot())
+            .unwrap();
+        let ghost_txs = vec![
+            sign_passkey_tx_for_chain(
+                &ghost_chain.chain_id,
+                user,
+                "p2-rec",
+                1,
+                SystemPrimitivePayload::BurnRtaForGas {
+                    recipient: user,
+                    gas_amount: 5_000,
+                    max_burn_urta: 200_000 * MICRO_RTA,
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &ghost_chain.chain_id,
+                user,
+                "p2-rec",
+                2,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "ghost-col".into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: RecordAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: "ghost-col".into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 2_000,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(user),
+                                        revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                        veto: None,
+                                        tkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 2_500,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &ghost_chain.chain_id,
+                user,
+                "p2-rec",
+                3,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: "ghost-col".into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: b"ghost-unfinalized".to_vec().into(),
+                                expected_seq_no: 0,
+                                schema_id: [0xEE; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![],
+                                body: vec![0xEEu8; 3_000].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 200,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+        ];
+        let ghost_prep = ghost_chain
+            .prepare_simplex_block_speculative(
+                proposer,
+                1,
+                chain.last_block_timestamp_ms + 2_000,
+                1,
+                [0xEE; 32],
+                vec![],
+                ghost_txs,
+                false,
+            )
+            .unwrap();
+        let ghost_key =
+            app_record_state_key(&ns_owner, "ghost-col", FORMAL_SLOT, b"ghost-unfinalized")
+                .unwrap();
+        let ghost_kv = ghost_prep
+            .state_delta()
+            .to_kv_writes()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| *k == ghost_key)
+            .unwrap()
+            .1
+            .unwrap();
+        let ghost_leaf = encode_fixed_state_leaf_v1(&ghost_kv);
+        let (ghost_tok, _) = store
+            .prepare_speculative_block(gen_digest, 1, ghost_prep.state_delta())
+            .await
+            .unwrap();
+        assert!(store.discard_prepared_batch(ghost_tok));
+        assert!(
+            store
+                .try_value_store_ref()
+                .unwrap()
+                .resolve_leaf(&FixedBytes::new(ghost_leaf))
+                .await
+                .is_err(),
+            "discarded speculative fork MUST NOT persist external blobs into Freezer!"
+        );
+
+        // 2. Now commit a real block with BOTH an inline entry (`<= 63 B`, ReserveGasRateVote = 25 B)
+        //    AND a ~3.6 KiB `APPR` Verifiable Record!
+        let ts1 = chain.last_block_timestamp_ms + 2_000;
+        let txs1 = vec![
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p2-rec",
+                1,
+                SystemPrimitivePayload::BurnRtaForGas {
+                    recipient: user,
+                    gas_amount: 5_000,
+                    max_burn_urta: 200_000 * MICRO_RTA,
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p2-rec",
+                2,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: slug.into(),
+                            expected_instance_id: 0,
+                            expected_policy_seq: 0,
+                        },
+                        action: RecordAction::ApplyAppBlueprint {
+                            blueprint: AppBlueprint {
+                                collections: vec![CollectionDraft {
+                                    slug: slug.into(),
+                                    mutation_mode: MutationMode::MonotonicSeq,
+                                    bond_mode: BondAccountingMode::CollectionVault,
+                                    initial_vault_gas: 3_000,
+                                    max_record_bytes: MAX_APP_RECORD_WIRE_BYTES as u16,
+                                    policy: CollectionPolicy {
+                                        write: VerifyGuard::owner(user),
+                                        revoke_or_delete: Some(VerifyGuard::owner(user)),
+                                        veto: None,
+                                        tkd_read_guard: None,
+                                    },
+                                }],
+                                initial_records: vec![],
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 3_500,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+            sign_passkey_tx_for_chain(
+                &chain.chain_id,
+                user,
+                "p2-rec",
+                3,
+                SystemPrimitivePayload::Records {
+                    request: Box::new(RecordRequest {
+                        target: CollectionRef {
+                            ns_owner: ns_owner.clone(),
+                            collection_slug: slug.into(),
+                            expected_instance_id: 1,
+                            expected_policy_seq: 1,
+                        },
+                        action: RecordAction::PutAppRecord {
+                            value: RecordInput {
+                                record_key: rec_key_bytes.into(),
+                                expected_seq_no: 0,
+                                schema_id: [0x5A; 32].into(),
+                                expires_at_unix_ms: 0,
+                                attrs: vec![ScalarAttr::Uint64 { val: 42 }],
+                                body: vec![0x5Au8; 3_400].into(),
+                            },
+                        },
+                        projection: Default::default(),
+                        read_collections: vec![],
+                        max_debit_gas: 200,
+                    }),
+                },
+                Some(&sk),
+                None,
+            ),
+        ];
+        let prep1 = chain
+            .prepare_simplex_block_speculative(proposer, 1, ts1, 1, [0x31; 32], vec![], txs1, false)
+            .unwrap();
+        let mut real_delta = prep1.state_delta().clone();
+        real_delta.reserve_rate_votes.insert(user, Some(1_500));
+        let expected_big_raw = real_delta
+            .to_kv_writes()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| *k == rec_state_key)
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(expected_big_raw.len() > 3_400);
+
+        let vote_key = rta_core::state_delta::rvote_state_key(&user);
+        let (_, comm1) = store
+            .prepare_speculative_block(gen_digest, 1, &real_delta)
+            .await
+            .unwrap();
+        let (mut blk1, _) = chain
+            .finalize_prepared_simplex_block(prep1, Some(comm1))
+            .unwrap();
+        blk1.state_root = comm1.state_root;
+        let d1 = [0x91; 32];
+        store
+            .commit_block(
+                FinalizedBlockArchive {
+                    ledger_block: &blk1,
+                    simplex_digest: d1,
+                    simplex_block: b"p2-b1",
+                    certificate: b"p2-qc1",
+                    certified_digest: d1,
+                },
+                &real_delta,
+            )
+            .await
+            .unwrap();
+
+        // Verify inline (`<= 63 B`) leaf stays inline in StateDb while external (`> 3.4 KiB`) leaf
+        // uses a compact 64 B external descriptor in StateDb:
+        let raw_vote_leaf = store
+            .try_db_ref()
+            .unwrap()
+            .get(&FixedBytes::new(vote_key))
+            .await
+            .unwrap()
+            .unwrap();
+        let vote_leaf_arr: &[u8; 64] = raw_vote_leaf.as_ref().try_into().unwrap();
+        match decode_fixed_state_leaf_v1(vote_leaf_arr).unwrap() {
+            DecodedFixedStateLeaf::Inline(s) => {
+                assert!(s.len() <= FIXED_STATE_INLINE_MAX_BYTES);
+            }
+            other => panic!("expected Inline leaf for RVOTE, got {other:?}"),
+        }
+
+        let raw_big_leaf = store
+            .try_db_ref()
+            .unwrap()
+            .get(&FixedBytes::new(rec_state_key))
+            .await
+            .unwrap()
+            .unwrap();
+        let big_leaf_arr: &[u8; 64] = raw_big_leaf.as_ref().try_into().unwrap();
+        let big_sha = match decode_fixed_state_leaf_v1(big_leaf_arr).unwrap() {
+            DecodedFixedStateLeaf::External {
+                value_len,
+                value_sha256,
+                ..
+            } => {
+                assert_eq!(value_len as usize, expected_big_raw.len());
+                value_sha256
+            }
+            other => panic!("expected External leaf for 3.5 KiB APPR, got {other:?}"),
+        };
+
+        // Differential proof check (`VerifiableStateProof` == `QmdbStateProof`) for both Inclusion
+        // of the 3.5 KiB record AND Exclusion of an adjacent key (`rec_state_key + 1`)!
+        let (root_digest, incl_proof) = store.prove_state_key(&rec_state_key).await.unwrap();
+        let root_arr: [u8; 32] = root_digest.into();
+        assert_eq!(
+            incl_proof.verify(&rec_state_key, &root_digest).unwrap(),
+            Some(expected_big_raw.as_slice())
+        );
+        let incl_cbor = cbor2::to_canonical_vec(&incl_proof).unwrap();
+        assert_eq!(
+            verify_qmdb_verifiable_state_proof_cbor(&rec_state_key, &root_arr, &incl_cbor)
+                .unwrap()
+                .as_deref(),
+            Some(expected_big_raw.as_slice())
+        );
+
+        let mut adjacent_missing = rec_state_key;
+        adjacent_missing[31] = adjacent_missing[31].wrapping_add(1);
+        let (_, excl_proof) = store.prove_state_key(&adjacent_missing).await.unwrap();
+        match &excl_proof {
+            VerifiableStateProof::Exclusion { proof_bytes } => {
+                assert!(
+                    proof_bytes.len() < 1200,
+                    "Phase 2 ExclusionProof adjacent to a large record MUST be < 1.2 KiB, got {} B!",
+                    proof_bytes.len()
+                );
+            }
+            _ => panic!("expected ExclusionProof"),
+        }
+        assert_eq!(
+            excl_proof.verify(&adjacent_missing, &root_digest).unwrap(),
+            None
+        );
+        let excl_cbor = cbor2::to_canonical_vec(&excl_proof).unwrap();
+        assert_eq!(
+            verify_qmdb_verifiable_state_proof_cbor(&adjacent_missing, &root_arr, &excl_cbor)
+                .unwrap(),
+            None
+        );
+
+        // Cold restart check: reopen `StorageEngine` and confirm `FreezerCheckpoint` recovers the
+        // external `APPR` value cleanly!
+        drop(store);
+        let mut reopened = StorageEngine::open_simulation(context.child("p2_run2"), "val-p2")
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .get_raw_state(&rec_state_key)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(expected_big_raw.as_slice())
+        );
+        reopened.scrub_storage_integrity(8).await.unwrap();
+
+        // Anti-tampering check: inject a forged valid blob under `big_sha` in `Freezer`, flush hot
+        // cache, and verify BOTH `get_raw_state` AND `scrub_storage_integrity` reject with
+        // `CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH`!
+        let mut forged = expected_big_raw.clone();
+        forged[512] ^= 0xFF;
+        reopened
+            .try_value_store_mut()
+            .unwrap()
+            .inject_unverified_blob_for_test(big_sha, forged)
+            .await
+            .unwrap();
+        let tamper_err = reopened.get_raw_state(&rec_state_key).await.unwrap_err();
+        assert!(
+            tamper_err.contains("CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH"),
+            "unexpected Freezer tamper error: {tamper_err}"
+        );
+        let scrub_tamper_err = reopened.scrub_storage_integrity(4).await.unwrap_err();
+        assert!(
+            scrub_tamper_err.contains("CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH"),
+            "unexpected scrub tamper error: {scrub_tamper_err}"
+        );
+    });
+}

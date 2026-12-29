@@ -30,7 +30,7 @@ use crate::mtc_tiled_store::{MtcPendingLogBatch, MtcTiledLogStore};
 use bytes::{BufMut, Bytes};
 use cbor2::Cbor;
 use commonware_codec::{
-    Buf, Decode, Encode, EncodeSize, Error as CodecError, RangeCfg, Read, ReadExt, Write,
+    Buf, Decode, Encode, EncodeSize, Error as CodecError, Read, ReadExt, Write,
 };
 use commonware_cryptography::{sha256::Digest as Sha256Digest, Sha256};
 use commonware_parallel::{Sequential, Strategy};
@@ -64,11 +64,11 @@ use commonware_storage::{
                 UnmerkleizedBatch as QmdbUnmerkleizedBatch,
             },
             ordered::{
+                fixed::partitioned::{Config as PartitionedStateDbConfig, Db as PartitionedDb},
                 proof::constant::{ExclusionProof, KeyValueProof},
-                variable::partitioned::{Config as PartitionedStateDbConfig, Db as PartitionedDb},
             },
         },
-        value::VariableEncoding,
+        value::FixedEncoding,
         Error as QmdbError,
     },
     translator::{EightCap, FourCap},
@@ -376,13 +376,16 @@ fn meta_mtc_aux_key() -> U64 {
     U64::new(META_PREFIX_MTC_AUX, 0)
 }
 
-/// Production 10-billion-key `StateDb` (`RFC-005` §4.5: `P = 3` = `16,777,216` prefix partitions +
-/// `FourCap` 4-byte `u32` translator = `56-bit` (`7 B`) ordered prefix, `~12 B/key`, saving `40 GB` RAM at 10B keys).
+/// Fixed `64 B` leaf value stored in `StateDb` (`FixedStateLeafV1`, `Phase 2`).
+pub type FixedStateLeaf = FixedBytes<64>;
+
+/// Production 10-billion-key `StateDb` (`RFC-005` §4.5 + `Phase 2` fixed `64 B` leaves: `P = 3` =
+/// `16,777,216` prefix partitions + `FourCap` 4-byte `u32` translator, `129 B/op` `fixed::Journal`).
 pub type TenBillionScaleStateDb<E, S = Sequential> = PartitionedDb<
     mmb::Family,
     E,
     FixedBytes<32>,
-    Vec<u8>,
+    FixedStateLeaf,
     Sha256,
     FourCap,
     3,
@@ -397,7 +400,7 @@ pub type SimPartitionedStateDb<E, S = Sequential> = PartitionedDb<
     mmb::Family,
     E,
     FixedBytes<32>,
-    Vec<u8>,
+    FixedStateLeaf,
     Sha256,
     FourCap,
     2,
@@ -405,17 +408,17 @@ pub type SimPartitionedStateDb<E, S = Sequential> = PartitionedDb<
     S,
 >;
 
-pub type StateDbConfig<C, S> = PartitionedStateDbConfig<FourCap, C, S>;
+pub type StateDbConfig<S> = PartitionedStateDbConfig<FourCap, S>;
 
 pub type StateDbUnmerkleizedBatch<S> = QmdbUnmerkleizedBatch<
     mmb::Family,
     Sha256,
-    OrderedUpdate<FixedBytes<32>, VariableEncoding<Vec<u8>>>,
+    OrderedUpdate<FixedBytes<32>, FixedEncoding<FixedStateLeaf>>,
     GRAFT_CHUNK_BYTES,
     S,
 >;
 
-/// Authoritative active state database (`RFC-002 §2.1 Pillar 3` + `RFC-005 §4.5` `p16m` + `FourCap`).
+/// Authoritative active state database (`RFC-002 §2.1 Pillar 3` + `Phase 2` fixed-leaf QMDB).
 pub enum StateDb<E: StorageContext, S: Strategy = Sequential> {
     /// Production 10-billion-key index (`P = 3`, `16,777,216` partitions, `FourCap` `u32` keys).
     P16mFourCap(Box<TenBillionScaleStateDb<E, S>>),
@@ -427,7 +430,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
     pub async fn init(
         use_p16m: bool,
         context: E,
-        cfg: StateDbConfig<((), (RangeCfg<usize>, ())), S>,
+        cfg: StateDbConfig<S>,
         max_size: Option<MerkleLocation<mmb::Family>>,
     ) -> Result<Self, QmdbError<mmb::Family>> {
         if use_p16m {
@@ -471,7 +474,10 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
         }
     }
 
-    pub async fn get(&self, key: &FixedBytes<32>) -> Result<Option<Vec<u8>>, QmdbError<mmb::Family>> {
+    pub async fn get(
+        &self,
+        key: &FixedBytes<32>,
+    ) -> Result<Option<FixedStateLeaf>, QmdbError<mmb::Family>> {
         match self {
             Self::P16mFourCap(db) => db.get(key).await,
             Self::P64kFourCap(db) => db.get(key).await,
@@ -481,7 +487,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
     pub async fn get_many(
         &self,
         keys: &[FixedBytes<32>],
-    ) -> Result<Vec<Option<Vec<u8>>>, QmdbError<mmb::Family>> {
+    ) -> Result<Vec<Option<FixedStateLeaf>>, QmdbError<mmb::Family>> {
         match self {
             Self::P16mFourCap(db) => db.get_many(keys).await,
             Self::P64kFourCap(db) => db.get_many(keys).await,
@@ -505,7 +511,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
         }
     }
 
-    pub async fn get_metadata(&self) -> Result<Option<Vec<u8>>, QmdbError<mmb::Family>> {
+    pub async fn get_metadata(&self) -> Result<Option<FixedStateLeaf>, QmdbError<mmb::Family>> {
         match self {
             Self::P16mFourCap(db) => db.get_metadata().await,
             Self::P64kFourCap(db) => db.get_metadata().await,
@@ -583,7 +589,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
     pub async fn key_value_proof(
         &self,
         key: &FixedBytes<32>,
-    ) -> Result<(StateKeyValueProof, Vec<u8>), QmdbError<mmb::Family>> {
+    ) -> Result<(StateKeyValueProof, FixedStateLeaf), QmdbError<mmb::Family>> {
         match self {
             Self::P16mFourCap(db) => db.key_value_proof(key).await,
             Self::P64kFourCap(db) => db.key_value_proof(key).await,
@@ -606,7 +612,7 @@ impl<E: StorageContext + Spawner, S: Strategy> StateDb<E, S> {
     ) -> std::pin::Pin<
         Box<
             dyn futures::Stream<
-                    Item = Result<(FixedBytes<32>, Vec<u8>), QmdbError<mmb::Family>>,
+                    Item = Result<(FixedBytes<32>, FixedStateLeaf), QmdbError<mmb::Family>>,
                 > + Send
                 + 'a,
         >,
@@ -633,11 +639,11 @@ pub struct L1HeaderInclusionProof {
 pub type StateKeyValueProof =
     KeyValueProof<mmb::Family, FixedBytes<32>, Sha256Digest, GRAFT_CHUNK_BYTES>;
 
-/// Grafted ordered key non-existence proof against `StateDb::root()`.
+/// Grafted ordered key non-existence proof against `StateDb::root()` (`< 1.2 KiB` fixed-leaf encoding).
 pub type StateExclusionProof = ExclusionProof<
     mmb::Family,
     FixedBytes<32>,
-    VariableEncoding<Vec<u8>>,
+    FixedEncoding<FixedStateLeaf>,
     Sha256Digest,
     GRAFT_CHUNK_BYTES,
 >;
@@ -646,7 +652,7 @@ type QmdbBatchArc<S> = Arc<
     QmdbMerkleizedBatch<
         mmb::Family,
         Sha256,
-        OrderedUpdate<FixedBytes<32>, VariableEncoding<Vec<u8>>>,
+        OrderedUpdate<FixedBytes<32>, FixedEncoding<FixedStateLeaf>>,
         GRAFT_CHUNK_BYTES,
         S,
     >,
@@ -822,6 +828,31 @@ struct WalCommitMeta {
     #[cbor(key = 5)]
     #[serde(default)]
     pub ct_journal_ordinals: u64,
+}
+
+impl WalCommitMeta {
+    #[inline]
+    pub fn to_fixed_bytes(&self) -> FixedStateLeaf {
+        let mut out = [0u8; 64];
+        out[0..8].copy_from_slice(&self.height.to_be_bytes());
+        out[8..16].copy_from_slice(&self.block_mmb_leaves.to_be_bytes());
+        out[16..24].copy_from_slice(&self.ct_mmb_leaves.to_be_bytes());
+        out[24..56].copy_from_slice(self.ct_mmb_root.as_slice());
+        out[56..64].copy_from_slice(&self.ct_journal_ordinals.to_be_bytes());
+        FixedBytes::new(out)
+    }
+
+    #[inline]
+    pub fn from_fixed_bytes(raw: &FixedStateLeaf) -> Self {
+        let b = raw.as_ref();
+        Self {
+            height: u64::from_be_bytes(b[0..8].try_into().unwrap()),
+            block_mmb_leaves: u64::from_be_bytes(b[8..16].try_into().unwrap()),
+            ct_mmb_leaves: u64::from_be_bytes(b[16..24].try_into().unwrap()),
+            ct_mmb_root: ByteArray::new(b[24..56].try_into().unwrap()),
+            ct_journal_ordinals: u64::from_be_bytes(b[56..64].try_into().unwrap()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1379,20 +1410,28 @@ impl VerifiableStateProof {
         state_root: &Sha256Digest,
     ) -> Result<Option<&'a [u8]>, String> {
         let key_fb = FixedBytes::new(*state_key);
-        let val_cfg: (RangeCfg<usize>, ()) = ((0..=RTA_STATE_MAX_VALUE_BYTES).into(), ());
         match self {
             Self::Inclusion {
                 encoded_value,
                 proof_bytes,
             } => {
+                if encoded_value.len() > RTA_STATE_MAX_VALUE_BYTES {
+                    return Err(format!(
+                        "StateDb proof value ({} B) exceeds RTA_STATE_MAX_VALUE_BYTES ({RTA_STATE_MAX_VALUE_BYTES} B)",
+                        encoded_value.len()
+                    ));
+                }
                 let kv_proof = StateKeyValueProof::decode_cfg(
                     Bytes::copy_from_slice(proof_bytes.as_slice()),
                     &(MAX_DECODED_PROOF_DIGESTS, ()),
                 )
                 .map_err(|e| format!("decode KeyValueProof: {e}"))?;
-                if !kv_proof.verify::<Sha256, VariableEncoding<Vec<u8>>>(
+                let fixed_leaf = FixedBytes::new(
+                    rta_core::light_client::encode_fixed_state_leaf_v1(encoded_value.as_slice()),
+                );
+                if !kv_proof.verify::<Sha256, FixedEncoding<FixedStateLeaf>>(
                     key_fb,
-                    encoded_value.to_vec(),
+                    fixed_leaf,
                     state_root,
                 ) {
                     return Err("KeyValueProof failed verification against StateDb::root()".into());
@@ -1402,7 +1441,7 @@ impl VerifiableStateProof {
             Self::Exclusion { proof_bytes } => {
                 let excl_proof = StateExclusionProof::decode_cfg(
                     Bytes::copy_from_slice(proof_bytes.as_slice()),
-                    &(MAX_DECODED_PROOF_DIGESTS, ((), val_cfg), val_cfg),
+                    &(MAX_DECODED_PROOF_DIGESTS, (), ()),
                 )
                 .map_err(|e| format!("decode ExclusionProof: {e}"))?;
                 if !excl_proof.verify::<Sha256>(&key_fb, state_root) {
@@ -1508,6 +1547,7 @@ pub struct StorageEngine<E: StorageContext + Spawner + Supervisor, S: Strategy =
     storage_ctx: E,
     partition_prefix: String,
     db: Option<StateDb<E, S>>,
+    value_store: Option<value_store::ExternalValueStore<E>>,
     header_log: L1HeaderTiledLog,
     checkpoint_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
     landmark_bodies: [std::sync::OnceLock<Arc<[u8]>>; 2],
@@ -1545,6 +1585,7 @@ mod pending;
 mod proofs;
 mod recovery;
 pub mod tile_blobs;
+pub mod value_store;
 
 impl<E: StorageContext + Spawner + Supervisor> StorageEngine<E, Sequential> {
     /// Convenience constructor using `Sequential` strategy and `StorageProfile::simulation_default()`.
@@ -1585,6 +1626,29 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         self.db
             .as_ref()
             .ok_or_else(|| "STORAGE_ENGINE_POISONED: StateDb handle missing".into())
+    }
+
+    pub(super) fn try_value_store_ref(&self) -> Result<&value_store::ExternalValueStore<E>, String> {
+        self.check_not_poisoned()?;
+        self.value_store
+            .as_ref()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: ExternalValueStore handle missing".into())
+    }
+
+    pub(super) fn try_value_store_mut(
+        &mut self,
+    ) -> Result<&mut value_store::ExternalValueStore<E>, String> {
+        self.check_not_poisoned()?;
+        self.value_store
+            .as_mut()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: ExternalValueStore handle missing".into())
+    }
+
+    pub(super) fn take_value_store(&mut self) -> Result<value_store::ExternalValueStore<E>, String> {
+        self.check_not_poisoned()?;
+        self.value_store
+            .take()
+            .ok_or_else(|| "STORAGE_ENGINE_POISONED: ExternalValueStore handle missing".into())
     }
 
     fn take_paged_index_journal(&mut self) -> Result<VariableJournal<E, Vec<u8>>, String> {
@@ -1883,17 +1947,26 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
             ct_journal_ordinals: self.mtc_journal_ordinals,
         };
-        let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
-            .map_err(|e| format!("encode genesis WalCommitMeta: {e}"))?;
+        let wal_meta_fb = wal_meta.to_fixed_bytes();
         let kv_writes = full_delta.to_kv_writes()?;
+        if let Err(e) = self
+            .try_value_store_mut()?
+            .persist_external_writes_and_sync(&kv_writes)
+            .await
+        {
+            self.poisoned = true;
+            return Err(e);
+        }
+        let fixed_writes =
+            value_store::ExternalValueStore::<E>::encode_kv_writes_to_fixed_leaves(&kv_writes);
 
         let db = self.take_db()?;
         let mut batch = db.new_batch();
-        for (k, opt_v) in kv_writes {
-            batch = batch.write(FixedBytes::new(k), opt_v);
+        for (k, opt_leaf) in fixed_writes {
+            batch = batch.write(k, opt_leaf);
         }
         let merkleized = match db
-            .merkleize_batch(batch.with_metadata(Some(wal_meta_bytes)))
+            .merkleize_batch(batch.with_metadata(Some(wal_meta_fb)))
             .await
         {
             Ok(b) => b,
@@ -2182,15 +2255,25 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
             ct_journal_ordinals: self.mtc_journal_ordinals,
         };
-        let wal_meta_bytes =
-            cbor2::to_canonical_vec(&wal_meta).map_err(|e| format!("encode WalCommitMeta: {e}"))?;
+        let wal_meta_fb = wal_meta.to_fixed_bytes();
+        let kv_writes = delta.to_kv_writes()?;
+        if let Err(e) = self
+            .try_value_store_mut()?
+            .persist_external_writes_and_sync(&kv_writes)
+            .await
+        {
+            self.poisoned = true;
+            return Err(e);
+        }
         let mut batch = self.try_db_ref()?.new_batch();
-        for (k, opt_v) in delta.to_kv_writes()? {
-            batch = batch.write(FixedBytes::new(k), opt_v);
+        for (k, opt_leaf) in
+            value_store::ExternalValueStore::<E>::encode_kv_writes_to_fixed_leaves(&kv_writes)
+        {
+            batch = batch.write(k, opt_leaf);
         }
         let merkleized = self
             .try_db_ref()?
-            .merkleize_batch(batch.with_metadata(Some(wal_meta_bytes)))
+            .merkleize_batch(batch.with_metadata(Some(wal_meta_fb)))
             .await
             .map_err(|e| format!("Window B StateDb merkleize failed: {e}"))?;
         let db = self.take_db()?;

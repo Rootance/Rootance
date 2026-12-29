@@ -1050,7 +1050,11 @@ mod qmdb;
 #[cfg(feature = "dev-single-host")]
 #[doc(hidden)]
 pub use qmdb::{test_single_leaf_qmdb_exclusion_proof, test_single_leaf_qmdb_inclusion_proof};
-pub use qmdb::{verify_qmdb_verifiable_state_proof_cbor, QmdbStateProof};
+pub use qmdb::{
+    decode_fixed_state_leaf_v1, encode_fixed_state_leaf_v1,
+    verify_external_value_against_fixed_leaf, verify_qmdb_verifiable_state_proof_cbor,
+    DecodedFixedStateLeaf, QmdbStateProof, FIXED_STATE_INLINE_MAX_BYTES, FIXED_STATE_LEAF_BYTES,
+};
 
 pub type SimplexProofAuth = SimplexProofAuthCbor;
 

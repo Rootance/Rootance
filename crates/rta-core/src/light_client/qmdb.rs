@@ -1,9 +1,10 @@
-//! Standalone verifier for the ordered, variable-value StateDb wire format.
+//! Standalone verifier for the ordered, fixed-leaf (`64 B` `FixedStateLeafV1`) StateDb wire format.
 //! One active operation is proven in a backward-bagged MMB. Each 256 operations
 //! share a 32-byte bitmap, grafted at height 8 once that node exists.
 //! Keep the differential tests in rta-node in sync with any storage changes.
 
 use super::Hash256;
+use crate::ring::ct_eq_bytes;
 use cbor2::Cbor;
 use serde::Deserialize;
 use serde_bytes::ByteBuf;
@@ -13,6 +14,121 @@ const MAX_VALUE: usize = 1 << 20;
 const MAX_LEAVES: u64 = 0x4000_0000_0000_001e;
 const GRAFT_HEIGHT: u32 = 8;
 const CHUNK_BITS: u64 = 1 << GRAFT_HEIGHT;
+
+/// Fixed width (`64 B`) of every active leaf value stored inside `StateDb` (`Phase 2`).
+pub const FIXED_STATE_LEAF_BYTES: usize = 64;
+
+/// Maximum raw value byte length stored inline inside [`FIXED_STATE_LEAF_BYTES`] (`0..=63 B`, zero external I/O).
+pub const FIXED_STATE_INLINE_MAX_BYTES: usize = 63;
+
+const FIXED_STATE_EXTERNAL_BIT: u8 = 0x80;
+const FIXED_COMMIT_ZERO_PAD: [u8; 55] = [0u8; 55];
+
+#[inline]
+fn external_leaf_flags(raw_value: &[u8]) -> u8 {
+    match raw_value.first().copied().unwrap_or(0) {
+        18 => 0x01, // TAG_APP_COLLECTION
+        19 => 0x02, // TAG_APP_RECORD
+        20 => 0x04, // TAG_APP_STAGED
+        _ => 0x00,
+    }
+}
+
+/// Encodes an authoritative `StateDb` entry value (`0..=1 MiB`) into the deterministic
+/// `64 B` fixed-width QMDB leaf representation (`FixedStateLeafV1`, `Phase 2`):
+/// - **Inline (`raw_value.len() <= 63`)**:
+///   `leaf[0] = len as u8` (`0x00..=0x3F`, bit 7 = `0`),
+///   `leaf[1..1 + len] = raw_value`, `leaf[1 + len..64] = 0`.
+/// - **External (`raw_value.len() >= 64`)**:
+///   `leaf[0] = 0x80 | (raw_value[0] & 0x7F)`,
+///   `leaf[1] = deterministic_flags` (`0x01` collection, `0x02` record, `0x04` staged),
+///   `leaf[2..6] = (raw_value.len() as u32).to_be_bytes()`,
+///   `leaf[6..14] = 0u64.to_be_bytes()` (reserved deterministic field),
+///   `leaf[14..46] = Sha256(raw_value)` (`32 B` content address),
+///   `leaf[46..64] = raw_value[1..19]` (`18 B` deterministic payload prefix).
+pub fn encode_fixed_state_leaf_v1(raw_value: &[u8]) -> [u8; FIXED_STATE_LEAF_BYTES] {
+    let mut leaf = [0u8; FIXED_STATE_LEAF_BYTES];
+    if raw_value.len() <= FIXED_STATE_INLINE_MAX_BYTES {
+        leaf[0] = raw_value.len() as u8;
+        leaf[1..1 + raw_value.len()].copy_from_slice(raw_value);
+    } else {
+        leaf[0] = FIXED_STATE_EXTERNAL_BIT | (raw_value[0] & 0x7F);
+        leaf[1] = external_leaf_flags(raw_value);
+        let len_u32 = u32::try_from(raw_value.len()).expect("validated StateDb value fits u32");
+        leaf[2..6].copy_from_slice(&len_u32.to_be_bytes());
+        let digest: Hash256 = Sha256::digest(raw_value).into();
+        leaf[14..46].copy_from_slice(&digest);
+        leaf[46..64].copy_from_slice(&raw_value[1..19]);
+    }
+    leaf
+}
+
+/// Decoded view of a `64 B` [`encode_fixed_state_leaf_v1`] leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodedFixedStateLeaf<'a> {
+    Inline(&'a [u8]),
+    External {
+        tag7: u8,
+        flags: u8,
+        value_len: u32,
+        value_sha256: Hash256,
+        prefix18: [u8; 18],
+    },
+}
+
+/// Decodes and structurally validates a `64 B` `FixedStateLeafV1` leaf.
+pub fn decode_fixed_state_leaf_v1(
+    leaf: &[u8; FIXED_STATE_LEAF_BYTES],
+) -> Result<DecodedFixedStateLeaf<'_>, String> {
+    let hdr = leaf[0];
+    if (hdr & FIXED_STATE_EXTERNAL_BIT) == 0 {
+        let len = usize::from(hdr);
+        if leaf[1 + len..].iter().any(|&b| b != 0) {
+            return Err("CORRUPT_FIXED_STATE_LEAF_NONZERO_INLINE_PADDING".into());
+        }
+        Ok(DecodedFixedStateLeaf::Inline(&leaf[1..1 + len]))
+    } else {
+        let tag7 = hdr & 0x7F;
+        let flags = leaf[1];
+        let value_len = u32::from_be_bytes(leaf[2..6].try_into().unwrap());
+        if (value_len as usize) <= FIXED_STATE_INLINE_MAX_BYTES || (value_len as usize) > MAX_VALUE
+        {
+            return Err(format!("CORRUPT_FIXED_STATE_LEAF_EXTERNAL_LEN: {value_len}"));
+        }
+        if leaf[6..14] != [0u8; 8] {
+            return Err("CORRUPT_FIXED_STATE_LEAF_NONZERO_RESERVED".into());
+        }
+        let value_sha256: Hash256 = leaf[14..46].try_into().unwrap();
+        let prefix18: [u8; 18] = leaf[46..64].try_into().unwrap();
+        Ok(DecodedFixedStateLeaf::External {
+            tag7,
+            flags,
+            value_len,
+            value_sha256,
+            prefix18,
+        })
+    }
+}
+
+/// Verifies in constant time that an externally fetched value blob matches its `64 B`
+/// `StateDb` leaf byte-for-byte (`encode_fixed_state_leaf_v1(raw_value) == *leaf`), catching
+/// any silent bit-rot, truncation, or malicious substitution in `ExternalValueStore`.
+pub fn verify_external_value_against_fixed_leaf(
+    leaf: &[u8; FIXED_STATE_LEAF_BYTES],
+    raw_value: &[u8],
+) -> Result<(), String> {
+    if raw_value.len() <= FIXED_STATE_INLINE_MAX_BYTES || raw_value.len() > MAX_VALUE {
+        return Err(format!(
+            "CORRUPT_EXTERNAL_STATE_VALUE_LEN: {}",
+            raw_value.len()
+        ));
+    }
+    let recomputed = encode_fixed_state_leaf_v1(raw_value);
+    if !ct_eq_bytes(leaf, &recomputed) {
+        return Err("CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH".into());
+    }
+    Ok(())
+}
 
 /// Portable QMDB StateDb inclusion or exclusion proof (`rta-node` `VerifiableStateProof`),
 /// represented identically in JSON (`application/json`) and CBOR (`application/cbor`).
@@ -52,9 +168,10 @@ impl QmdbStateProof {
                 (Some(encoded_value.as_slice()), proof_bytes.as_slice())
             }
             Self::Exclusion { proof_bytes } => {
-                // Ordered QMDB gap exclusion proofs embed the predecessor entry's value
-                // (up to `MAX_VALUE`) alongside the MMB peaks, siblings, and graft bitmap.
-                if proof_bytes.len() > MAX_VALUE + 8192 {
+                // Fixed-leaf (`64 B`) ordered QMDB gap exclusion proofs embed only the
+                // predecessor's `128 B` `(prev_key, fixed_leaf_64B, next_key)` record alongside
+                // the MMB peaks, siblings, and graft bitmap (`< 1.2 KiB` worst case).
+                if proof_bytes.len() > 8192 {
                     return Err("QMDB_PROOF_TOO_LARGE".into());
                 }
                 (None, proof_bytes.as_slice())
@@ -117,14 +234,6 @@ impl<'a> Reader<'a> {
         None
     }
 
-    fn value(&mut self) -> Option<&'a [u8]> {
-        let len = usize::try_from(self.uint()?).ok()?;
-        if len > MAX_VALUE {
-            return None;
-        }
-        self.take(len)
-    }
-
     fn hash(&mut self) -> Option<&'a Hash256> {
         self.take(32)?.try_into().ok()
     }
@@ -138,6 +247,7 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[cfg(test)]
 fn hash_uint(h: &mut Sha256, mut n: u64) {
     while n >= 128 {
         h.update([n as u8 | 0x80]);
@@ -167,15 +277,15 @@ fn operation_digest(
     let tail = reader.0;
     match claim {
         Claim::Inclusion(value) => {
-            h.update([1]); // ordered Update
+            let fixed_leaf = encode_fixed_state_leaf_v1(value);
+            h.update([1]); // ordered fixed Update (`1 + 32 + 64 + 32 = 129 B`)
             h.update(key);
-            hash_uint(&mut h, value.len() as u64);
-            h.update(value);
+            h.update(fixed_leaf);
             h.update(reader.hash()?);
         }
         Claim::Gap => {
             let prev = reader.hash()?;
-            reader.value()?;
+            let _prev_leaf = reader.take(FIXED_STATE_LEAF_BYTES)?;
             let next = reader.hash()?;
             // A single active key wraps to itself. Neither endpoint is absent.
             let inside = if prev < next {
@@ -187,19 +297,24 @@ fn operation_digest(
                 return None;
             }
             h.update([1]);
-            h.update(tail); // canonical predecessor update
+            h.update(tail); // canonical 128 B predecessor update -> 129 B total
         }
         Claim::Empty => {
+            // `ExclusionProof::Commit` serializes `Option<FixedBytes<64>>` (`[0]` or `[1, 64B]`),
+            // while `FixedEncoding<FixedBytes<64>>::write_operation(Commit(meta, loc))` hashes
+            // `[0]` + (`[0; 65]` or `[1, 64B]`) + `loc.to_be_bytes()` (`8 B`) + `[0; 55]` (`129 B`).
+            h.update([0]); // Commit(metadata, inactivity_floor == loc)
             match reader.byte()? {
-                0 => (),
+                0 => h.update([0u8; 1 + FIXED_STATE_LEAF_BYTES]),
                 1 => {
-                    reader.value()?;
+                    let meta = reader.take(FIXED_STATE_LEAF_BYTES)?;
+                    h.update([1]);
+                    h.update(meta);
                 }
                 _ => return None,
             }
-            h.update([0]); // Commit(metadata, inactivity_floor == loc)
-            h.update(tail);
-            hash_uint(&mut h, loc);
+            h.update(loc.to_be_bytes());
+            h.update(FIXED_COMMIT_ZERO_PAD);
         }
     }
     reader.0.is_empty().then(|| h.finalize().into())
@@ -456,5 +571,44 @@ mod tests {
         proof[2] = 1;
         proof.push(0);
         assert!(verify(&proof).is_err());
+    }
+
+    #[test]
+    fn fixed_state_leaf_v1_inline_and_external_encoding_and_tamper_detection() {
+        for len in [0usize, 1, 25, 41, 63] {
+            let raw: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(17)).collect();
+            let leaf = encode_fixed_state_leaf_v1(&raw);
+            assert_eq!(decode_fixed_state_leaf_v1(&leaf).unwrap(), DecodedFixedStateLeaf::Inline(&raw));
+            if len < 63 {
+                let mut bad_pad = leaf;
+                bad_pad[63] = 1;
+                assert!(decode_fixed_state_leaf_v1(&bad_pad).is_err());
+            }
+        }
+        let mut ext = vec![19u8; 512]; // TAG_APP_RECORD = 19
+        for (i, b) in ext.iter_mut().enumerate().skip(1) {
+            *b = (i as u8).wrapping_add(3);
+        }
+        let leaf = encode_fixed_state_leaf_v1(&ext);
+        match decode_fixed_state_leaf_v1(&leaf).unwrap() {
+            DecodedFixedStateLeaf::External {
+                tag7,
+                flags,
+                value_len,
+                value_sha256,
+                prefix18,
+            } => {
+                assert_eq!(tag7, 19);
+                assert_eq!(flags, 0x02);
+                assert_eq!(value_len, 512);
+                assert_eq!(value_sha256, Hash256::from(Sha256::digest(&ext)));
+                assert_eq!(&prefix18, &ext[1..19]);
+            }
+            other => panic!("expected External leaf, got {other:?}"),
+        }
+        verify_external_value_against_fixed_leaf(&leaf, &ext).unwrap();
+        let mut tampered = ext.clone();
+        tampered[300] ^= 0x01;
+        assert!(verify_external_value_against_fixed_leaf(&leaf, &tampered).is_err());
     }
 }

@@ -60,8 +60,7 @@ fn portable_qmdb_matches_native_across_graft_boundaries() {
         let mut keys = Vec::new();
         for count in [0u64, 1, 290, 640, 930] {
             if count > 0 {
-                let db = store.take_db().unwrap();
-                let mut batch = db.new_batch();
+                let mut raw_writes = Vec::new();
                 for i in keys.len() as u64..count {
                     let k = if i == 0 {
                         key
@@ -74,7 +73,22 @@ fn portable_qmdb_matches_native_across_graft_boundaries() {
                     } else {
                         vec![i as u8; 160]
                     };
-                    batch = batch.write(FixedBytes::new(k), Some(bytes));
+                    raw_writes.push((k, Some(bytes)));
+                }
+                store
+                    .try_value_store_mut()
+                    .unwrap()
+                    .persist_external_writes_and_sync(&raw_writes)
+                    .await
+                    .unwrap();
+                let fixed_writes =
+                    value_store::ExternalValueStore::<deterministic::Context>::encode_kv_writes_to_fixed_leaves(
+                        &raw_writes,
+                    );
+                let db = store.take_db().unwrap();
+                let mut batch = db.new_batch();
+                for (k_fb, opt_leaf) in fixed_writes {
+                    batch = batch.write(k_fb, opt_leaf);
                 }
                 let batch = db.merkleize_batch(batch).await.unwrap();
                 store.db = Some(db.apply_batch(batch).await.unwrap());

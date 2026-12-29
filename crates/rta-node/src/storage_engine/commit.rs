@@ -93,21 +93,22 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
             ct_journal_ordinals: post_ct_journal_ordinals,
         };
-        let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
-            .map_err(|e| format!("encode speculative WalCommitMeta: {e}"))?;
+        let wal_meta_fb = wal_meta.to_fixed_bytes();
 
         let kv_writes = delta.to_kv_writes()?;
-        if !kv_writes.is_empty() {
+        let fixed_writes =
+            value_store::ExternalValueStore::<E>::encode_kv_writes_to_fixed_leaves(&kv_writes);
+        if !fixed_writes.is_empty() {
             let prefetch_keys: Vec<FixedBytes<32>> =
-                kv_writes.iter().map(|(k, _)| FixedBytes::new(*k)).collect();
+                fixed_writes.iter().map(|(k, _)| k.clone()).collect();
             let _ = self.try_db_ref()?.prefetch(&prefetch_keys).await;
         }
-        for (k, opt_v) in kv_writes {
-            qmdb_unmerkleized = qmdb_unmerkleized.write(FixedBytes::new(k), opt_v);
+        for (k, opt_leaf) in fixed_writes {
+            qmdb_unmerkleized = qmdb_unmerkleized.write(k, opt_leaf);
         }
         let qmdb_batch = match self
             .try_db_ref()?
-            .merkleize_batch(qmdb_unmerkleized.with_metadata(Some(wal_meta_bytes)))
+            .merkleize_batch(qmdb_unmerkleized.with_metadata(Some(wal_meta_fb)))
             .await
         {
             Ok(batch) => batch,
@@ -511,9 +512,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let ct_mmb_root_arr: [u8; 32] = ct_mmb_root.into();
 
         // =====================================================================
-        // Step 3: Write cold witness-free `StoredBlockRecord` to `BlockArchive` and hot
-        //         `(MlDsa65Certificate, DetachedWitnessBundle)` to `PrunableAuthArchive` & sync.
+        // Step 3: Write cold witness-free `StoredBlockRecord` to `BlockArchive`, hot
+        //         `(MlDsa65Certificate, DetachedWitnessBundle)` to `PrunableAuthArchive`, and
+        //         content-addressed external values (`>= 64 B`) to `ExternalValueStore` & sync.
         // =====================================================================
+        let kv_writes = delta.to_kv_writes()?;
         if !archive_already_present {
             let arch = self.take_archive()?;
             let arch = match arch
@@ -542,14 +545,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     })?,
             );
         }
-        // All four pre-WAL writes must be durable before QMDB can advance.
-        // A failed or cancelled barrier leaves the engine unusable until reopen.
+        // All five pre-WAL writes (including ExternalValueStore) must be durable before QMDB can
+        // advance. A failed or cancelled barrier leaves the engine unusable until reopen.
         let header = self.take_header_journal()?;
         let mtc = self.take_mtc_journal()?;
         let cold = self.take_archive()?;
         let hot = self.take_auth_archive()?;
+        let mut val_store = self.take_value_store()?;
         self.poisoned = true;
-        let (header, mtc, cold, hot) = futures::try_join!(
+        let (header, mtc, cold, hot, val_store) = futures::try_join!(
             async { header.sync().await.map_err(|e| format!("header sync: {e}")) },
             async {
                 if delta.appended_mtc_entries.is_empty() {
@@ -574,11 +578,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     Ok(hot)
                 }
             },
+            async {
+                val_store
+                    .persist_external_writes_and_sync(&kv_writes)
+                    .await?;
+                Ok(val_store)
+            },
         )?;
         self.header_journal = Some(header);
         self.mtc_journal = Some(mtc);
         self.archive = Some(cold);
         self.auth_archive = Some(hot);
+        self.value_store = Some(val_store);
         self.poisoned = false;
 
         // =====================================================================
@@ -594,20 +605,22 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     ct_mmb_root: ByteArray::new(ct_mmb_root_arr),
                     ct_journal_ordinals: self.mtc_journal_ordinals,
                 };
-                let wal_meta_bytes = cbor2::to_canonical_vec(&wal_meta)
-                    .map_err(|e| format!("encode WalCommitMeta: {e}"))?;
+                let wal_meta_fb = wal_meta.to_fixed_bytes();
                 let mut batch = self.try_db_ref()?.new_batch();
-                let kv_writes = delta.to_kv_writes()?;
-                if !kv_writes.is_empty() {
+                let fixed_writes =
+                    value_store::ExternalValueStore::<E>::encode_kv_writes_to_fixed_leaves(
+                        &kv_writes,
+                    );
+                if !fixed_writes.is_empty() {
                     let prefetch_keys: Vec<FixedBytes<32>> =
-                        kv_writes.iter().map(|(k, _)| FixedBytes::new(*k)).collect();
+                        fixed_writes.iter().map(|(k, _)| k.clone()).collect();
                     let _ = self.try_db_ref()?.prefetch(&prefetch_keys).await;
                 }
-                for (k, opt_v) in kv_writes {
-                    batch = batch.write(FixedBytes::new(k), opt_v);
+                for (k, opt_leaf) in fixed_writes {
+                    batch = batch.write(k, opt_leaf);
                 }
                 self.try_db_ref()?
-                    .merkleize_batch(batch.with_metadata(Some(wal_meta_bytes)))
+                    .merkleize_batch(batch.with_metadata(Some(wal_meta_fb)))
                     .await
                     .map_err(|e| format!("StateDb merkleize failed: {e}"))?
             }

@@ -2,16 +2,22 @@ use super::*;
 
 impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     pub async fn get_raw_state(&self, state_key: &[u8; 32]) -> Result<Option<Vec<u8>>, String> {
-        self.try_db_ref()?
+        let leaf_opt = self
+            .try_db_ref()?
             .get(&FixedBytes::new(*state_key))
             .await
-            .map_err(|e| format!("StateDb get failed: {e}"))
+            .map_err(|e| format!("StateDb get failed: {e}"))?;
+        match leaf_opt {
+            Some(leaf) => Ok(Some(self.try_value_store_ref()?.resolve_leaf(&leaf).await?)),
+            None => Ok(None),
+        }
     }
 
     /// Batch point-fetch of raw `StateDb` entries for lock-free pre-block QMDB prefetch (`Task 5.2`, `F-09`).
     ///
     /// Executes a single parallel `StateDb::get_many` call so page reads coalesce across QMDB
-    /// partitions instead of issuing `N` sequential awaits.
+    /// partitions instead of issuing `N` sequential awaits, then resolves external values via
+    /// content-addressed `ExternalValueStore`.
     pub async fn get_raw_states_batch(
         &self,
         keys: &[[u8; 32]],
@@ -20,12 +26,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             return Ok(Vec::new());
         }
         let db = self.try_db_ref()?;
+        let val_store = self.try_value_store_ref()?;
         let fixed_keys: Vec<FixedBytes<32>> =
             keys.iter().map(|k| FixedBytes::new(*k)).collect();
-        let vals = db
+        let leaves = db
             .get_many(&fixed_keys)
             .await
             .map_err(|e| format!("StateDb batch get_many failed: {e}"))?;
+        let vals = val_store.resolve_leaves_batch(&leaves).await?;
         Ok(keys.iter().copied().zip(vals).collect())
     }
 
@@ -361,16 +369,20 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         state_key: &[u8; 32],
     ) -> Result<(Sha256Digest, VerifiableStateProof), String> {
         let db = self.try_db_ref()?;
+        let val_store = self.try_value_store_ref()?;
         let key_fb = FixedBytes::new(*state_key);
         let root = db.root();
         match db.key_value_proof(&key_fb).await {
-            Ok((proof, value)) => Ok((
-                root,
-                VerifiableStateProof::Inclusion {
-                    encoded_value: ByteBuf::from(value),
-                    proof_bytes: ByteBuf::from(proof.encode().to_vec()),
-                },
-            )),
+            Ok((proof, leaf)) => {
+                let value = val_store.resolve_leaf(&leaf).await?;
+                Ok((
+                    root,
+                    VerifiableStateProof::Inclusion {
+                        encoded_value: ByteBuf::from(value),
+                        proof_bytes: ByteBuf::from(proof.encode().to_vec()),
+                    },
+                ))
+            }
             Err(QmdbError::KeyNotFound) => {
                 let proof = db
                     .exclusion_proof(&key_fb)
@@ -667,6 +679,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     ) -> Result<StorageScrubReport, String> {
         self.check_not_poisoned()?;
         let db = self.try_db_ref()?;
+        let val_store = self.try_value_store_ref()?;
+        // Flush `ExternalValueStore` hot cache so scrub genuinely re-reads and SHA-256-verifies
+        // every active external value blob directly from `Freezer` disk storage!
+        val_store.clear_hot_cache();
         let expected_root = db.root();
         let mut active_state_entries = 0u64;
         let mut verified_state_proofs = 0u64;
@@ -676,11 +692,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             let stream = db.stream_range(..);
             pin_mut!(stream);
             while let Some(item) = stream.next().await {
-                let (k, v) = item.map_err(|e| format!("scrub StateDb stream_range failed: {e}"))?;
+                let (k, leaf_fb) =
+                    item.map_err(|e| format!("scrub StateDb stream_range failed: {e}"))?;
                 let key_arr: [u8; 32] = k
                     .as_ref()
                     .try_into()
                     .map_err(|_| "scrub StateDb key length != 32".to_string())?;
+                let v = val_store.resolve_leaf(&leaf_fb).await?;
                 let _ = decode_state_db_entry(&key_arr, &v)?;
                 if spot_keys.len() < max_proof_spot_checks && active_state_entries.is_multiple_of(stride)
                 {
@@ -704,13 +722,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 return Err("scrub CommitAnchor.state_root diverged from StateDb::root()".into());
             }
             if anchor.height > 0 {
-                if let Some(meta_raw) = db
+                if let Some(meta_fb) = db
                     .get_metadata()
                     .await
                     .map_err(|e| format!("scrub StateDb::get_metadata failed: {e}"))?
                 {
-                    let wm: WalCommitMeta = cbor2::from_slice(&meta_raw)
-                        .map_err(|e| format!("scrub decode WalCommitMeta failed: {e}"))?;
+                    let wm = WalCommitMeta::from_fixed_bytes(&meta_fb);
                     if wm.height != anchor.height
                         || wm.block_mmb_leaves != anchor.block_mmb_leaves
                         || wm.ct_mmb_leaves != anchor.ct_mmb_leaves
