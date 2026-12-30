@@ -1583,7 +1583,7 @@ where
                                     .contains(&view);
                                 if !(batch.epoch == active_epoch
                                     && within_views
-                                    && admission::round_robin_leader(&scheme, batch.epoch, view)
+                                    && admission::scheduled_leader(&scheme, batch.epoch, view)
                                         .as_ref()
                                         == Some(&peer_pk))
                                 {

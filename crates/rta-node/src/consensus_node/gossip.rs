@@ -55,6 +55,7 @@ use rand::{seq::SliceRandom, Rng as _};
 use rta_core::ring::SIG_BYTES;
 use sha3::Sha3_256;
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     num::NonZeroUsize,
@@ -84,9 +85,11 @@ const KEEP_MOST_CERTS: usize = 64;
 const KEEP_CERT_DURATION: Duration = Duration::from_secs(2);
 /// Grace window after an announcement before sending the first `Ask`, allowing in-flight votes to arrive.
 const ASK_GRACE_DURATION: Duration = Duration::from_millis(25);
-/// Time after which an unanswered `Ask` is overdue and additional announcers are asked. Its answer
-/// is still accepted, since a long round trip makes every answer this late.
+/// Initial and minimum time after which an unanswered `Ask` is overdue and additional announcers
+/// are asked. Its answer is still accepted, since a long round trip makes every answer this late.
 const ASK_RETRY_DURATION: Duration = Duration::from_millis(120);
+/// Upper bound on RTT-adapted or exponentially backed-off retry intervals.
+const ASK_MAX_RETRY_DURATION: Duration = Duration::from_millis(1_000);
 /// Responder hold after first announcing a certificate before answering `Ask`s when other holders exist.
 const ANSWER_HOLD_DURATION: Duration = Duration::from_millis(100);
 /// Internal relay maintenance / timer tick interval.
@@ -848,6 +851,10 @@ struct WantedOffer {
     claimed: BTreeMap<usize, Box<[u8; SIG_BYTES]>>,
     in_flight: BTreeMap<usize, InFlightAsk>,
     widen_width: usize,
+    /// Full passes over `announcers` that ended in `Refuse` or `overdue`.
+    passes: u32,
+    /// Current retry interval before open asks on this offer are marked `overdue`.
+    retry_duration: Duration,
     next_action_at: SystemTime,
 }
 
@@ -855,6 +862,15 @@ impl WantedOffer {
     /// Asks that are not overdue, which count against `widen_width`.
     fn open_asks(&self) -> usize {
         self.in_flight.values().filter(|ask| !ask.overdue).count()
+    }
+
+    /// Earliest deadline at which a currently non-overdue ask on this offer becomes overdue.
+    fn earliest_open_deadline(&self) -> Option<SystemTime> {
+        self.in_flight
+            .values()
+            .filter(|ask| !ask.overdue)
+            .map(|ask| ask.sent_at + self.retry_duration)
+            .min()
     }
 
     /// Announcers still to be asked in the current pass.
@@ -866,6 +882,27 @@ impl WantedOffer {
             .copied()
             .collect()
     }
+}
+
+/// Higher return tuple means MORE expendable when `MAX_WANTED_SLOTS` is full:
+/// 1. Stale past views (`slot.view < own_view`) are evicted first;
+/// 2. Offers without `> faults` honest-guaranteed corroboration are evicted before quorum-backed ones;
+/// 3. Offers with fewer unblocked announcers are evicted first;
+/// 4. Offers further ahead of `own_view` (`u64::MAX` spam) are evicted before near/current views;
+/// 5. Lower- finality kinds (`Notarize` before `Finalize`) are evicted first on an exact tie.
+fn offer_eviction_rank(
+    own_view: u64,
+    faults: usize,
+    slot: SlotKey,
+    unblocked_announcers: usize,
+) -> (bool, bool, Reverse<usize>, u64, Reverse<CertKind>) {
+    (
+        slot.view < own_view,
+        unblocked_announcers <= faults,
+        Reverse(unblocked_announcers),
+        slot.view.saturating_sub(own_view),
+        Reverse(slot.kind),
+    )
 }
 
 struct DeferredAsk {
@@ -880,6 +917,7 @@ struct DeferredAsk {
 struct PeerRelayState {
     pk: MlDsa65PublicKey,
     credit_bytes: usize,
+    retry_interval: Duration,
     heard_cooldown_until: Option<SystemTime>,
     stall_rescue_until: Option<SystemTime>,
     deferred_asks: VecDeque<DeferredAsk>,
@@ -949,6 +987,7 @@ impl<ST: Strategy> RelayCore<ST> {
             peers.push(PeerRelayState {
                 pk: pk.clone(),
                 credit_bytes: initial_credit,
+                retry_interval: ASK_RETRY_DURATION,
                 heard_cooldown_until: None,
                 stall_rescue_until: None,
                 deferred_asks: VecDeque::new(),
@@ -985,6 +1024,43 @@ impl<ST: Strategy> RelayCore<ST> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains(pk)
+    }
+
+    fn unblocked_announcer_count(&self, announcers: &[usize]) -> usize {
+        let guard = self.blocked.lock().unwrap_or_else(|p| p.into_inner());
+        announcers
+            .iter()
+            .filter(|&&idx| !guard.contains(&self.peers[idx].pk))
+            .count()
+    }
+
+    /// Updates a peer's pull retry interval from a verified `Ask -> Fill` round-trip sample (`1.5x`
+    /// RTT fast-rise / integer-EWMA decay, clamped to `[120 ms, 1_000 ms]`).
+    fn observe_verified_fill_rtt(&mut self, peer_idx: usize, rtt: Duration) {
+        let min_ms = ASK_RETRY_DURATION.as_millis() as u64;
+        let max_ms = ASK_MAX_RETRY_DURATION.as_millis() as u64;
+        let sample_ms = (rtt.as_millis() as u64).min(max_ms * 2);
+        let target_ms = (sample_ms.saturating_mul(3) / 2).clamp(min_ms, max_ms);
+        let prev_ms = self.peers[peer_idx].retry_interval.as_millis() as u64;
+        let next_ms = if target_ms >= prev_ms {
+            target_ms
+        } else {
+            ((prev_ms * 3 + target_ms) / 4).clamp(min_ms, max_ms)
+        };
+        self.peers[peer_idx].retry_interval = Duration::from_millis(next_ms);
+    }
+
+    /// Wakes any parked sibling offers in `(epoch, view)` once their grace window has elapsed so
+    /// single-flight failover happens immediately after a refusal, block, or forged offer drop.
+    fn wake_parked_view_offers(&mut self, epoch: u64, view: u64, except: Option<(SlotKey, [u8; 32])>, now: SystemTime) {
+        for (&k, other) in &mut self.wanted {
+            if k.0.epoch == epoch && k.0.view == view && Some(k) != except {
+                let grace_end = (other.first_seen + ASK_GRACE_DURATION).max(now);
+                if other.next_action_at > grace_end {
+                    other.next_action_at = grace_end;
+                }
+            }
+        }
     }
 
     fn slot_is_covered_map(
@@ -1405,25 +1481,63 @@ where
                     if let Some(&peer_idx) = core.peer_index_by_pk.get(&peer_pk) {
                         core.peers[peer_idx].deferred_asks.clear();
                         let now = ctx.current();
+                        let mut affected_views = BTreeSet::new();
                         // Offers that nobody else announced go with the blocked peer.
-                        core.wanted.retain(|_, offer| {
+                        core.wanted.retain(|k, offer| {
                             offer.announcers.retain(|&idx| idx != peer_idx);
                             if offer.in_flight.remove(&peer_idx).is_some() {
                                 offer.next_action_at = now;
+                                affected_views.insert((k.0.epoch, k.0.view));
                             }
-                            !offer.announcers.is_empty()
+                            if offer.announcers.is_empty() {
+                                affected_views.insert((k.0.epoch, k.0.view));
+                                false
+                            } else {
+                                true
+                            }
                         });
+                        for (ep, vw) in affected_views {
+                            core.wake_parked_view_offers(ep, vw, None, now);
+                        }
                     }
                 }
                 blocked_now = p2p_blocked_rx.next() => {
                     // P2P lifts a block after its `block_duration`: listen to the peer again. One
-                    // that P2P has not reported as blocked yet stays blocked.
+                    // that P2P has not reported as blocked yet stays blocked, while peers newly
+                    // blocked by other P2P channels are mirrored here immediately.
                     if let Some(blocked_now) = blocked_now {
                         let blocked_now: BTreeSet<_> = blocked_now.iter().cloned().collect();
-                        core.blocked
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .retain(|pk| blocked_now.contains(pk) || !p2p_blocked.contains(pk));
+                        let newly_blocked: Vec<_> =
+                            blocked_now.difference(&p2p_blocked).cloned().collect();
+                        {
+                            let mut guard =
+                                core.blocked.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.retain(|pk| blocked_now.contains(pk) || !p2p_blocked.contains(pk));
+                            guard.extend(blocked_now.iter().cloned());
+                        }
+                        let now = ctx.current();
+                        let mut affected_views = BTreeSet::new();
+                        for peer_pk in newly_blocked {
+                            if let Some(&peer_idx) = core.peer_index_by_pk.get(&peer_pk) {
+                                core.peers[peer_idx].deferred_asks.clear();
+                                core.wanted.retain(|k, offer| {
+                                    offer.announcers.retain(|&idx| idx != peer_idx);
+                                    if offer.in_flight.remove(&peer_idx).is_some() {
+                                        offer.next_action_at = now;
+                                        affected_views.insert((k.0.epoch, k.0.view));
+                                    }
+                                    if offer.announcers.is_empty() {
+                                        affected_views.insert((k.0.epoch, k.0.view));
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                            }
+                        }
+                        for (ep, vw) in affected_views {
+                            core.wake_parked_view_offers(ep, vw, None, now);
+                        }
                         p2p_blocked = blocked_now;
                     }
                 }
@@ -1628,35 +1742,91 @@ where
                                     break 'handle_cert;
                                 }
                                 let key = (parsed_subj.slot, list_digest);
-                                if let Some(existing) = core.wanted.get_mut(&key) {
-                                    if !existing.announcers.contains(&sender_idx) {
-                                        existing.announcers.push(sender_idx);
+                                if core.wanted.contains_key(&key) {
+                                    if let Some(existing) = core.wanted.get_mut(&key) {
+                                        if !existing.announcers.contains(&sender_idx) {
+                                            existing.announcers.push(sender_idx);
+                                        }
+                                    }
+                                    // If corroboration just crossed `> faults`, wake the offer as
+                                    // soon as its grace window ends so it can preempt uncorroborated asks.
+                                    let quorum_corroborated =
+                                        core.unblocked_announcer_count(&core.wanted[&key].announcers)
+                                            > core.faults;
+                                    if quorum_corroborated {
+                                        if let Some(existing) = core.wanted.get_mut(&key) {
+                                            let grace_end =
+                                                (existing.first_seen + ASK_GRACE_DURATION).max(now);
+                                            if existing.open_asks() == 0
+                                                && existing.next_action_at > grace_end
+                                            {
+                                                existing.next_action_at = grace_end;
+                                            }
+                                        }
                                     }
                                     break 'handle_cert;
                                 }
-                                // One offer per slot is enough from the same peer, and beyond
-                                // `MAX_OFFERS_PER_PEER` a new one replaces its own oldest.
+                                // One offer per slot is enough from the same peer. Only uncorroborated
+                                // solo offers (`announcers == [sender_idx]`) count against `sender`'s
+                                // `MAX_OFFERS_PER_PEER` cap so a peer that raced `first_announcer` on
+                                // an honest multi-peer offer can never evict it by spamming future views.
                                 let mut same_slot_count = 0;
-                                let mut from_sender = Vec::new();
-                                for (key, offer) in &core.wanted {
-                                    let same_slot = key.0 == parsed_subj.slot;
-                                    same_slot_count += usize::from(same_slot);
-                                    if offer.first_announcer == sender {
-                                        if same_slot {
+                                let mut solo_from_sender = Vec::new();
+                                for (k, offer) in &core.wanted {
+                                    if k.0 == parsed_subj.slot {
+                                        same_slot_count += 1;
+                                        if offer.announcers.contains(&sender_idx) {
                                             break 'handle_cert;
                                         }
-                                        from_sender.push(*key);
+                                    }
+                                    if offer.announcers.as_slice() == [sender_idx] {
+                                        solo_from_sender.push(*k);
                                     }
                                 }
                                 if same_slot_count >= MAX_OFFERS_PER_SLOT {
                                     break 'handle_cert;
                                 }
-                                if from_sender.len() >= MAX_OFFERS_PER_PEER {
-                                    core.wanted.remove(&from_sender[0]);
+                                if solo_from_sender.len() >= MAX_OFFERS_PER_PEER {
+                                    let incoming_rank =
+                                        offer_eviction_rank(core.own_view, core.faults, parsed_subj.slot, 1);
+                                    let worst_solo = *solo_from_sender
+                                        .iter()
+                                        .max_by_key(|k| {
+                                            offer_eviction_rank(core.own_view, core.faults, k.0, 1)
+                                        })
+                                        .expect("non-empty");
+                                    let worst_solo_rank =
+                                        offer_eviction_rank(core.own_view, core.faults, worst_solo.0, 1);
+                                    if incoming_rank > worst_solo_rank {
+                                        // Incoming solo offer is even further in the future (or staler)
+                                        // than all 8 solo offers already tracked for this peer.
+                                        break 'handle_cert;
+                                    }
+                                    core.wanted.remove(&worst_solo);
                                 }
-                                while core.wanted.len() >= MAX_WANTED_SLOTS {
-                                    let oldest_key = *core.wanted.keys().next().expect("non-empty");
-                                    core.wanted.remove(&oldest_key);
+                                if core.wanted.len() >= MAX_WANTED_SLOTS {
+                                    let incoming_rank =
+                                        offer_eviction_rank(core.own_view, core.faults, parsed_subj.slot, 1);
+                                    let worst_existing = core
+                                        .wanted
+                                        .iter()
+                                        .map(|(k, o)| {
+                                            (
+                                                *k,
+                                                offer_eviction_rank(
+                                                    core.own_view,
+                                                    core.faults,
+                                                    k.0,
+                                                    core.unblocked_announcer_count(&o.announcers),
+                                                ),
+                                            )
+                                        })
+                                        .max_by_key(|(_, rank)| *rank)
+                                        .expect("non-empty");
+                                    if incoming_rank >= worst_existing.1 {
+                                        break 'handle_cert;
+                                    }
+                                    core.wanted.remove(&worst_existing.0);
                                 }
                                 let offer = WantedOffer {
                                     slot: parsed_subj.slot,
@@ -1673,6 +1843,8 @@ where
                                     claimed: BTreeMap::new(),
                                     in_flight: BTreeMap::new(),
                                     widen_width: 1,
+                                    passes: 0,
+                                    retry_duration: core.peers[sender_idx].retry_interval,
                                     next_action_at: now + ASK_GRACE_DURATION,
                                 };
                                 let _ = finish_or_park_local_offer(
@@ -1751,13 +1923,22 @@ where
                                     break 'handle_cert;
                                 };
                                 let offer = core.wanted.get_mut(&key).expect("checked");
-                                if offer.in_flight.remove(&sender_idx).is_none() {
+                                let Some(answered_ask) = offer.in_flight.remove(&sender_idx) else {
                                     break 'handle_cert;
-                                }
+                                };
                                 let offer = core.wanted.get(&key).expect("checked");
                                 let signer_count = offer.signer_indices.len();
                                 if entries.iter().any(|(pos, _)| (*pos as usize) >= signer_count) {
                                     let _ = actor_blocker.block(sender);
+                                    if let Some(o) = core.wanted.get_mut(&key) {
+                                        o.announcers.retain(|&idx| idx != sender_idx);
+                                        if o.announcers.is_empty() {
+                                            core.wanted.remove(&key);
+                                        } else {
+                                            o.next_action_at = now;
+                                        }
+                                    }
+                                    core.wake_parked_view_offers(key.0.epoch, key.0.view, Some(key), now);
                                     break 'handle_cert;
                                 }
                                 let mut by_pos: BTreeMap<usize, [u8; SIG_BYTES]> = offer
@@ -1783,8 +1964,13 @@ where
                                     let _ = actor_blocker.block(sender);
                                     if let Some(o) = core.wanted.get_mut(&key) {
                                         o.announcers.retain(|&idx| idx != sender_idx);
-                                        o.next_action_at = now;
+                                        if o.announcers.is_empty() {
+                                            core.wanted.remove(&key);
+                                        } else {
+                                            o.next_action_at = now;
+                                        }
                                     }
+                                    core.wake_parked_view_offers(key.0.epoch, key.0.view, Some(key), now);
                                     break 'handle_cert;
                                 }
                                 let sigs: Vec<[u8; SIG_BYTES]> =
@@ -1800,8 +1986,13 @@ where
                                     let _ = actor_blocker.block(sender);
                                     if let Some(o) = core.wanted.get_mut(&key) {
                                         o.announcers.retain(|&idx| idx != sender_idx);
-                                        o.next_action_at = now;
+                                        if o.announcers.is_empty() {
+                                            core.wanted.remove(&key);
+                                        } else {
+                                            o.next_action_at = now;
+                                        }
                                     }
+                                    core.wake_parked_view_offers(key.0.epoch, key.0.view, Some(key), now);
                                     break 'handle_cert;
                                 }
                                 let offer = core.wanted.remove(&key).expect("checked");
@@ -1816,7 +2007,11 @@ where
                                     // `list_digest` itself commits to invalid signatures: drop this
                                     // forged offer without covering the slot and block the supplier.
                                     let _ = actor_blocker.block(sender);
+                                    core.wake_parked_view_offers(key.0.epoch, key.0.view, None, now);
                                     break 'handle_cert;
+                                }
+                                if let Ok(rtt) = now.duration_since(answered_ask.sent_at) {
+                                    core.observe_verified_fill_rtt(sender_idx, rtt);
                                 }
                                 let raw_cert = encode_assembled_certificate(
                                     &offer.decoded_subject,
@@ -1860,15 +2055,30 @@ where
                                     .find(|(_, d)| *d == list_digest)
                                     .copied();
                                 if let Some(key) = matching_key {
+                                    let mut pass_exhausted = false;
                                     if let Some(offer) = core.wanted.get_mut(&key) {
                                         if offer.in_flight.remove(&sender_idx).is_some() {
                                             offer.refused_by.insert(sender_idx);
-                                            // Ask the next announcer at once. If there is none, the
-                                            // next pass starts when due, not after a round trip.
+                                            // Ask the next announcer at once. If there is none,
+                                            // mark the pass completed so any untried sibling offer
+                                            // in this view fails over immediately while this offer
+                                            // waits for its retry interval.
                                             if !offer.unasked().is_empty() {
                                                 offer.next_action_at = now;
+                                            } else if offer.open_asks() == 0 {
+                                                offer.passes = offer.passes.saturating_add(1);
+                                                offer.refused_by.clear();
+                                                pass_exhausted = true;
                                             }
                                         }
+                                    }
+                                    if pass_exhausted {
+                                        core.wake_parked_view_offers(
+                                            key.0.epoch,
+                                            key.0.view,
+                                            Some(key),
+                                            now,
+                                        );
                                     }
                                 }
                             }
@@ -1907,6 +2117,7 @@ where
                 .iter()
                 .filter_map(|(k, offer)| (now >= offer.next_action_at).then_some(*k))
                 .collect();
+            let mut due_views = BTreeSet::new();
             for key in due_keys {
                 let Some(offer) = core.wanted.remove(&key) else {
                     continue;
@@ -1931,14 +2142,12 @@ where
                 }
 
                 // Mark overdue asks and widen width (`1 -> 2 -> 4`) up to 2 certs' budget.
-                let mut candidates: Vec<usize> = {
-                    let Some(offer) = core.wanted.get_mut(&key) else {
-                        continue;
-                    };
+                if let Some(offer) = core.wanted.get_mut(&key) {
+                    let retry_dur = offer.retry_duration;
                     let mut newly_overdue = false;
                     for (&idx, ask) in &mut offer.in_flight {
                         let age = now.duration_since(ask.sent_at).unwrap_or_default();
-                        if !ask.overdue && age >= ASK_RETRY_DURATION {
+                        if !ask.overdue && age >= retry_dur {
                             ask.overdue = true;
                             offer.refused_by.insert(idx);
                             newly_overdue = true;
@@ -1947,18 +2156,181 @@ where
                     if newly_overdue {
                         offer.widen_width = (offer.widen_width * 2).min(4);
                     }
-                    let mut unasked = offer.unasked();
-                    if unasked.is_empty() && offer.open_asks() == 0 {
-                        // All known announcers refused or are overdue: start a fresh pass.
+                    if offer.unasked().is_empty()
+                        && offer.open_asks() == 0
+                        && (!offer.refused_by.is_empty() || newly_overdue)
+                    {
+                        // All known announcers refused or are overdue: complete pass and back off
+                        // the retry interval if this pass timed out without answers.
+                        offer.passes = offer.passes.saturating_add(1);
+                        if newly_overdue {
+                            offer.retry_duration =
+                                (offer.retry_duration * 2).min(ASK_MAX_RETRY_DURATION);
+                        }
                         offer.refused_by.clear();
-                        unasked = offer.announcers.clone();
                     }
-                    unasked
+                    due_views.insert((key.0.epoch, key.0.view));
+                }
+            }
+
+            // Single-flight pull scheduling per `(epoch, view)`: keep at most one offer with
+            // non-overdue (`open_asks() > 0`) requests per view so competing subsets or redundant
+            // `Notarize` + `Finalize` announcements do not pull multiple full certificates at once.
+            for (ep, vw) in due_views {
+                let view_keys: Vec<(SlotKey, [u8; 32])> = core
+                    .wanted
+                    .keys()
+                    .filter(|(s, _)| s.epoch == ep && s.view == vw)
+                    .copied()
+                    .collect();
+                if view_keys.is_empty() {
+                    continue;
+                }
+
+                // Inspect any offer in this view that still has non-overdue open asks.
+                let mut open_holder: Option<((SlotKey, [u8; 32]), bool, SystemTime)> = None;
+                for &k in &view_keys {
+                    let offer = &core.wanted[&k];
+                    if offer.open_asks() > 0 {
+                        let quorum_backed =
+                            core.unblocked_announcer_count(&offer.announcers) > core.faults;
+                        let deadline = offer
+                            .earliest_open_deadline()
+                            .unwrap_or(now + offer.retry_duration);
+                        match open_holder {
+                            None => open_holder = Some((k, quorum_backed, deadline)),
+                            Some((_, prev_q, prev_d)) => {
+                                if (quorum_backed && !prev_q)
+                                    || (quorum_backed == prev_q && deadline < prev_d)
+                                {
+                                    open_holder = Some((k, quorum_backed, deadline));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Determine which single offer (if any) may send `Ask`s on this tick.
+                let chosen_key: Option<(SlotKey, [u8; 32])> = if let Some((
+                    active_k,
+                    active_quorum_backed,
+                    active_deadline,
+                )) = open_holder
+                {
+                    let active_due_and_needs_fill = {
+                        let o = &core.wanted[&active_k];
+                        now >= o.next_action_at && o.open_asks() < o.widen_width
+                    };
+                    if active_due_and_needs_fill {
+                        Some(active_k)
+                    } else if !active_quorum_backed {
+                        // Allow a newly `> faults`-corroborated due offer to preempt an
+                        // uncorroborated (`<= faults`) open ask without waiting for timeout.
+                        view_keys
+                            .iter()
+                            .copied()
+                            .filter(|&k| {
+                                let o = &core.wanted[&k];
+                                now >= o.next_action_at
+                                    && core.unblocked_announcer_count(&o.announcers) > core.faults
+                                    && o.unasked()
+                                        .iter()
+                                        .any(|&idx| !core.is_blocked(&core.peers[idx].pk))
+                            })
+                            .max_by_key(|&k| {
+                                let o = &core.wanted[&k];
+                                let unblocked = core.unblocked_announcer_count(&o.announcers);
+                                (
+                                    Reverse(o.passes),
+                                    unblocked,
+                                    o.slot.kind,
+                                    Reverse(o.first_seen),
+                                )
+                            })
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        for &k in &view_keys {
+                            if let Some(o) = core.wanted.get_mut(&k) {
+                                if now >= o.next_action_at {
+                                    o.next_action_at = active_deadline.max(now + RELAY_TICK_INTERVAL);
+                                }
+                            }
+                        }
+                        None
+                    })
+                } else {
+                    // No open asks in this view: pick the highest-ranked due offer with >= 1
+                    // unblocked candidate announcer.
+                    let mut best: Option<(
+                        (SlotKey, [u8; 32]),
+                        (bool, Reverse<u32>, usize, CertKind, Reverse<SystemTime>),
+                    )> = None;
+                    for &k in &view_keys {
+                        let is_due = now >= core.wanted[&k].next_action_at;
+                        if !is_due {
+                            continue;
+                        }
+                        let mut has_candidate = {
+                            let o = &core.wanted[&k];
+                            o.unasked()
+                                .iter()
+                                .any(|&idx| !core.is_blocked(&core.peers[idx].pk))
+                        };
+                        if !has_candidate && core.wanted[&k].open_asks() == 0 {
+                            let reset_retry = {
+                                let o = core.wanted.get_mut(&k).expect("checked");
+                                if !o.refused_by.is_empty() {
+                                    o.passes = o.passes.saturating_add(1);
+                                    o.refused_by.clear();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if reset_retry {
+                                let o = &core.wanted[&k];
+                                has_candidate = o
+                                    .unasked()
+                                    .iter()
+                                    .any(|&idx| !core.is_blocked(&core.peers[idx].pk));
+                            }
+                        }
+                        if !has_candidate {
+                            if let Some(o) = core.wanted.get_mut(&k) {
+                                o.next_action_at = now + o.retry_duration;
+                            }
+                            continue;
+                        }
+                        let unblocked =
+                            core.unblocked_announcer_count(&core.wanted[&k].announcers);
+                        let o = &core.wanted[&k];
+                        let score = (
+                            unblocked > core.faults,
+                            Reverse(o.passes),
+                            unblocked,
+                            o.slot.kind,
+                            Reverse(o.first_seen),
+                        );
+                        if best.is_none_or(|(_, b_score)| score > b_score) {
+                            best = Some((k, score));
+                        }
+                    }
+                    best.map(|(k, _)| k)
                 };
-                candidates.retain(|&idx| !core.is_blocked(&core.peers[idx].pk));
+
+                let Some(key) = chosen_key else {
+                    continue;
+                };
+                let mut candidates: Vec<usize> = core.wanted[&key]
+                    .unasked()
+                    .into_iter()
+                    .filter(|&idx| !core.is_blocked(&core.peers[idx].pk))
+                    .collect();
                 if candidates.is_empty() {
                     if let Some(offer) = core.wanted.get_mut(&key) {
-                        offer.next_action_at = now + ASK_RETRY_DURATION;
+                        offer.next_action_at = now + offer.retry_duration;
                     }
                     continue;
                 }
@@ -1975,7 +2347,9 @@ where
                     let offer = core.wanted.get(&key).expect("checked");
                     offer.widen_width.saturating_sub(offer.open_asks())
                 };
+                let mut max_peer_retry = core.wanted[&key].retry_duration;
                 for target_idx in candidates.into_iter().take(needed) {
+                    max_peer_retry = max_peer_retry.max(core.peers[target_idx].retry_interval);
                     let frame = core.build_ask_for_key(&key);
                     let target_pk = core.peers[target_idx].pk.clone();
                     if let Some(offer) = core.wanted.get_mut(&key) {
@@ -1991,8 +2365,24 @@ where
                         false,
                     );
                 }
-                if let Some(offer) = core.wanted.get_mut(&key) {
-                    offer.next_action_at = now + ASK_RETRY_DURATION;
+                let park_until = if let Some(offer) = core.wanted.get_mut(&key) {
+                    offer.retry_duration = max_peer_retry;
+                    let deadline = offer
+                        .earliest_open_deadline()
+                        .unwrap_or(now + offer.retry_duration);
+                    offer.next_action_at = deadline;
+                    deadline
+                } else {
+                    now + ASK_RETRY_DURATION
+                };
+                for &other_k in &view_keys {
+                    if other_k != key {
+                        if let Some(other) = core.wanted.get_mut(&other_k) {
+                            if now >= other.next_action_at {
+                                other.next_action_at = park_until.max(now + RELAY_TICK_INTERVAL);
+                            }
+                        }
+                    }
                 }
             }
         }

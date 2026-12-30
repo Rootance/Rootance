@@ -1708,7 +1708,7 @@ impl ConsensusState {
 
     /// Returns `Some(my_pk)` if [`BeaconShuffledElector`] schedules this validator as the leader of
     /// `(epoch, view)` (`RFC-004` §6.3).
-    pub fn is_local_round_robin_leader(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
+    pub fn is_local_scheduled_leader(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
         let my_pk = self.scheme.signing_key()?.public_key();
         (self.leader_of(epoch, view)? == my_pk).then_some(my_pk)
     }

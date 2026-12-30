@@ -216,6 +216,9 @@ def check_rootance_integration() -> list[InvariantCheck]:
     consensus_rs = (REPO_ROOT / "crates" / "rta-node" / "src" / "consensus_node.rs").read_text(
         encoding="utf-8"
     )
+    term_keys_rs = (REPO_ROOT / "crates" / "rta-node" / "src" / "term_keys.rs").read_text(
+        encoding="utf-8"
+    )
     validator_bin_rs = (
         REPO_ROOT / "crates" / "rta-node" / "src" / "bin" / "rta-validator.rs"
     ).read_text(encoding="utf-8")
@@ -258,10 +261,12 @@ def check_rootance_integration() -> list[InvariantCheck]:
             passed=(
                 "clockless_pq_iso_upgrader(" in validator_bin_rs
                 and "pq_hybrid_upgrader(" not in validator_bin_rs
+                and "LookupConfig::recommended(" in validator_bin_rs
                 and ".with_epoch_start(&epoch_start)" in validator_bin_rs
                 and "spawn_qmdb_committer_with_rollback_guard(" in validator_bin_rs
+                and "ChaCha20Poly1305" in term_keys_rs
             ),
-            detail="rta-validator runs clockless ISO P2P, EpochStart elector seed, and landmark rollback checkpoints",
+            detail="rta-validator runs clockless ISO P2P (LookupConfig::recommended), EpochStart elector seed, AEAD term keystore, and landmark rollback checkpoints",
         )
     )
     return checks

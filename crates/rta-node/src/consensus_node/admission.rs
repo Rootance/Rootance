@@ -213,7 +213,7 @@ where
 }
 
 /// The leader that [`BeaconShuffledElector`] elects for `(epoch, view)`.
-pub(super) fn round_robin_leader(
+pub(super) fn scheduled_leader(
     scheme: &MlDsa65SimplexScheme,
     epoch: u64,
     view: u64,
@@ -238,7 +238,7 @@ impl ConsensusState {
 
     /// The leader that [`BeaconShuffledElector`] elects for `(epoch, view)`.
     pub(super) fn leader_of(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
-        round_robin_leader(&self.scheme, epoch, view)
+        scheduled_leader(&self.scheme, epoch, view)
     }
 
     /// Follows the consensus view, and drops announced blocks of past views that nobody needs.

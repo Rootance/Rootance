@@ -209,8 +209,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify Core-SVP MLWE, PQ-TKD flooding & Plonky3 STARK security
-        run: python3 -B scripts/verify_lattice_security.py
+      - name: Verify Core-SVP MLWE, PQ-TKD flooding, Plonky3 STARK & Commonware Simplex invariants
+        run: |
+          python3 -B scripts/verify_lattice_security.py
+          python3 -B scripts/verify_commonware_invariants.py
       - name: Install PyCA cryptography >= 50.0 (OpenSSL 4.1+ ML-DSA-65)
         run: python3 -m pip install --upgrade "cryptography>=50.0"
       - name: Build the server and CLI for E2E (ci profile)
@@ -230,6 +232,8 @@ jobs:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
+      - name: Verify Commonware + Rootance Simplex ML-DSA-65 invariants
+        run: python3 -B scripts/verify_commonware_invariants.py
       - name: Check protocol parameters and acceptance runner safeguards
         if: github.event.repository.private
         run: |

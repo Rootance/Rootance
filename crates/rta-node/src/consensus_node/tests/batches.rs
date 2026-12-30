@@ -243,10 +243,10 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
                 states[i]
                     .lock()
                     .unwrap()
-                    .is_local_round_robin_leader(0, 1)
+                    .is_local_scheduled_leader(0, 1)
                     .is_some()
             })
-            .expect("view 1 must have a unique RoundRobin leader");
+            .expect("view 1 must have a unique scheduled leader");
         // Ensure leader1 also has tx1 & tx2 if leader1 == primary (whose mb actor was aborted before tx2):
         states[leader1_idx].lock().unwrap().submit_tx(tx2.clone());
         let genesis_d = states[leader1_idx].lock().unwrap().genesis_digest;
@@ -294,16 +294,16 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
         }
 
         // 4. Byzantine Ghost-Batch HoL test + Next-Leader Vote-Window Prebuild (`§6.3`):
-        //    Find the RoundRobin leader for `view = 2`!
+        //    Find the scheduled leader for `view = 2`!
         let leader2_idx = (0..4usize)
             .find(|&i| {
                 states[i]
                     .lock()
                     .unwrap()
-                    .is_local_round_robin_leader(0, 2)
+                    .is_local_scheduled_leader(0, 2)
                     .is_some()
             })
-            .expect("view 2 must have a unique RoundRobin leader");
+            .expect("view 2 must have a unique scheduled leader");
         // Ensure leader2 has observed both micro-batches (if leader2 == primary, copy tx2 batch into its store):
         if leader2_idx == primary {
             let backup_batches: Vec<MicroBatch> = {
@@ -391,7 +391,7 @@ fn wave_l1_4_primary_backup_silent_dedup_failover_ghost_batch_and_prebuilt_propo
                 states[i]
                     .lock()
                     .unwrap()
-                    .is_local_round_robin_leader(0, 3)
+                    .is_local_scheduled_leader(0, 3)
                     .is_some()
             })
             .unwrap();

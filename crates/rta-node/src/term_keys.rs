@@ -18,8 +18,10 @@
 //!    digest per height), and [`TurnHandoverCertificate`] requires a full **`T = N - f` quorum**
 //!    under the current term's indexed vote keys before crossing the turn and erasing old keys.
 //! 3. **Ping-pong [`TermVoteKeyStore`] & [`verify_validator_startup_rollback`]**:
-//!    Persists rotated and pending term vote seeds in an integrity-checked dual-slot (`left`/`right`,
-//!    `0600`) key store. The validator key that the operator supplies at start is never written.
+//!    Persists rotated and pending term vote seeds encrypted under `ChaCha20-Poly1305` (keyed via
+//!    `SHAKE256` from the operator's off-disk validator seed) in an integrity-checked dual-slot
+//!    (`left`/`right`, `0600`) key store. The validator key that the operator supplies at start is
+//!    never written to disk.
 //!    Tracks coupled monotonic sequence numbers (`write_seq` vs `chain_seq`) across the vote key
 //!    store and chain storage directory so wiping or restoring a stale VM/disk snapshot of either
 //!    one is caught at startup before a single double-vote can be signed. Both are only independent
@@ -27,6 +29,10 @@
 //!    `--data-dir`, and restoring or wiping that whole directory goes unnoticed.
 
 use crate::mldsa_scheme::{MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme, MLDSA65_SEED_LEN};
+use chacha20poly1305::{
+    aead::{Aead as _, KeyInit as _, Payload},
+    ChaCha20Poly1305,
+};
 use commonware_cryptography::{certificate::Roster as _, Signer as _};
 use commonware_utils::ordered::Set;
 use rand::rngs::SysRng;
@@ -51,7 +57,8 @@ const VOTE_KEY_POST_DOMAIN: &[u8] = b"RTA-SIMPLEX-VOTE-KEY-POST-V1|";
 const VOTE_KEY_POP_DOMAIN: &[u8] = b"RTA-SIMPLEX-VOTE-KEY-POP-V1|";
 const TURN_DIGEST_DOMAIN: &[u8] = b"RTA-SIMPLEX-TURN-DIGEST-V1|";
 const TURN_ATTEST_DOMAIN: &[u8] = b"RTA-SIMPLEX-TURN-ATTEST-V1|";
-const KEYSTORE_FILE_MAGIC: &[u8; 24] = b"RTA-TERM-VOTE-KEYSTORE01";
+const KEYSTORE_FILE_MAGIC: &[u8; 24] = b"RTA-TERM-VOTE-KEYSTORE02";
+const KEYSTORE_AEAD_KDF_DOMAIN: &[u8] = b"RTA-TERM-KEYSTORE-AEAD-V2|";
 const CHAIN_SEQ_FILE_MAGIC: &[u8; 16] = b"RTA-CHAIN-SEQ-01";
 const CHAIN_SEQ_FILENAME: &str = "rta-chain-consensus-seq-v1";
 
@@ -602,7 +609,7 @@ impl TurnHandoverCertificate {
 }
 
 #[derive(Serialize, Deserialize)]
-struct PersistedVoteKeyPayload {
+struct KeystoreSlotHeader {
     write_seq: u64,
     last_chain_seq: u64,
     chain_id: String,
@@ -610,24 +617,40 @@ struct PersistedVoteKeyPayload {
     identity_pk: ByteArray<PK_BYTES>,
     term_index: u64,
     active_turn_digest: Option<ByteArray<32>>,
-    /// `None` while the operator-supplied key is active, which must not end up on disk.
-    active_vote_seed: Option<ByteArray<MLDSA65_SEED_LEN>>,
-    pending_next_vote_seed: Option<ByteArray<MLDSA65_SEED_LEN>>,
     voted_in_active_term: bool,
     attested_turn_height: Option<u64>,
 }
 
-impl Drop for PersistedVoteKeyPayload {
+#[derive(Serialize, Deserialize)]
+enum PersistedActiveSeed {
+    /// Active vote key is the operator-supplied initial key (never written to disk).
+    OperatorSupplied,
+    /// Active vote key is a term-rotated seed (AEAD-encrypted at rest).
+    Rotated(ByteArray<MLDSA65_SEED_LEN>),
+    /// Validator rotated out of the consensus committee; no active vote key exists.
+    RotatedOut,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeystoreSecretPayload {
+    active_seed: PersistedActiveSeed,
+    pending_next_vote_seed: Option<ByteArray<MLDSA65_SEED_LEN>>,
+}
+
+impl Drop for KeystoreSecretPayload {
     fn drop(&mut self) {
-        let seeds = [&mut self.active_vote_seed, &mut self.pending_next_vote_seed];
-        for seed in seeds.into_iter().flatten() {
+        if let PersistedActiveSeed::Rotated(ref mut seed) = self.active_seed {
+            seed.zeroize();
+        }
+        if let Some(ref mut seed) = self.pending_next_vote_seed {
             seed.zeroize();
         }
     }
 }
 
-/// Dual-slot (`left`/`right` ping-pong, `0600` permissions, `SHA3-256` integrity seal) persistent
-/// term vote-key store with atomic retired-key erasure and chain-directory rollback detection.
+/// Dual-slot (`left`/`right` ping-pong, `0600` permissions, `SHA3-256` outer integrity seal +
+/// `ChaCha20-Poly1305` AEAD encryption of rotated/pending seeds) persistent term vote-key store
+/// with atomic retired-key erasure and chain-directory rollback detection.
 pub struct TermVoteKeyStore {
     key_dir: PathBuf,
     chain_dir: PathBuf,
@@ -638,9 +661,10 @@ pub struct TermVoteKeyStore {
     identity_pk: [u8; PK_BYTES],
     term_index: u64,
     active_turn_digest: Option<[u8; 32]>,
-    /// The key that the operator supplies at every start.
+    /// The key that the operator supplies at every start (never written to disk).
     operator_vote_seed: Zeroizing<[u8; MLDSA65_SEED_LEN]>,
-    active_vote_seed: Zeroizing<[u8; MLDSA65_SEED_LEN]>,
+    /// `None` after the validator rotates out of the consensus committee.
+    active_vote_seed: Option<Zeroizing<[u8; MLDSA65_SEED_LEN]>>,
     pending_next_vote_seed: Option<Zeroizing<[u8; MLDSA65_SEED_LEN]>>,
     voted_in_active_term: bool,
     attested_turn_height: Option<u64>,
@@ -669,27 +693,88 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn encode_sealed_keystore_slot(payload: &PersistedVoteKeyPayload) -> Result<Zeroizing<Vec<u8>>, String> {
-    let cbor = Zeroizing::new(cbor2::to_canonical_vec(payload).map_err(|e| e.to_string())?);
+fn derive_keystore_wrapping_key(
+    chain_id: &str,
+    genesis_digest: &[u8; 32],
+    identity_pk: &[u8; PK_BYTES],
+    operator_vote_seed: &[u8; MLDSA65_SEED_LEN],
+) -> Zeroizing<[u8; 32]> {
+    use shake::Update as _;
+    let mut xof = Shake256::default();
+    xof.update(KEYSTORE_AEAD_KDF_DOMAIN);
+    xof.update(&(chain_id.len() as u32).to_be_bytes());
+    xof.update(chain_id.as_bytes());
+    xof.update(genesis_digest);
+    xof.update(identity_pk);
+    xof.update(operator_vote_seed);
+    let mut key = Zeroizing::new([0u8; 32]);
+    xof.finalize_xof().read(key.as_mut_slice());
+    key
+}
+
+fn encode_sealed_keystore_slot(
+    header: &KeystoreSlotHeader,
+    secret: &KeystoreSecretPayload,
+    wrapping_key: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let mut nonce = [0u8; 12];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|e| format!("OS CSPRNG failure: {e}"))?;
+    let header_cbor = cbor2::to_canonical_vec(header).map_err(|e| e.to_string())?;
+    let header_len = u32::try_from(header_cbor.len()).map_err(|_| "keystore header too large")?;
+    let secret_cbor = Zeroizing::new(cbor2::to_canonical_vec(secret).map_err(|e| e.to_string())?);
+
+    let mut aad = Vec::with_capacity(KEYSTORE_FILE_MAGIC.len() + 12 + 4 + header_cbor.len());
+    aad.extend_from_slice(KEYSTORE_FILE_MAGIC);
+    aad.extend_from_slice(&nonce);
+    aad.extend_from_slice(&header_len.to_be_bytes());
+    aad.extend_from_slice(&header_cbor);
+
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(wrapping_key).map_err(|e| format!("AEAD init: {e}"))?;
+    let ciphertext = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: secret_cbor.as_slice(),
+                aad: aad.as_slice(),
+            },
+        )
+        .map_err(|_| "keystore AEAD encryption failed".to_string())?;
+
     let mut h = Sha3_256::new();
-    h.update(KEYSTORE_FILE_MAGIC);
-    h.update(cbor.as_slice());
+    h.update(&aad);
+    h.update(&ciphertext);
     let tag: [u8; 32] = h.finalize().into();
 
-    let mut out = Zeroizing::new(Vec::with_capacity(KEYSTORE_FILE_MAGIC.len() + 32 + cbor.len()));
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        KEYSTORE_FILE_MAGIC.len() + 32 + 12 + 4 + header_cbor.len() + ciphertext.len(),
+    ));
     out.extend_from_slice(KEYSTORE_FILE_MAGIC);
     out.extend_from_slice(&tag);
-    out.extend_from_slice(cbor.as_slice());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&header_len.to_be_bytes());
+    out.extend_from_slice(&header_cbor);
+    out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-fn decode_sealed_keystore_slot(raw: &[u8]) -> Result<PersistedVoteKeyPayload, String> {
-    let header_len = KEYSTORE_FILE_MAGIC.len() + 32;
-    if raw.len() <= header_len || &raw[..KEYSTORE_FILE_MAGIC.len()] != KEYSTORE_FILE_MAGIC {
+struct SealedSlotEnvelope {
+    header: KeystoreSlotHeader,
+    nonce: [u8; 12],
+    aad: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+fn decode_sealed_keystore_envelope(raw: &[u8]) -> Result<SealedSlotEnvelope, String> {
+    let prefix_len = KEYSTORE_FILE_MAGIC.len() + 32;
+    let fixed_len = prefix_len + 12 + 4;
+    if raw.len() <= fixed_len || &raw[..KEYSTORE_FILE_MAGIC.len()] != KEYSTORE_FILE_MAGIC {
         return Err("invalid vote keystore magic".into());
     }
-    let expected_tag = &raw[KEYSTORE_FILE_MAGIC.len()..header_len];
-    let body = &raw[header_len..];
+    let expected_tag = &raw[KEYSTORE_FILE_MAGIC.len()..prefix_len];
+    let body = &raw[prefix_len..];
     let mut h = Sha3_256::new();
     h.update(KEYSTORE_FILE_MAGIC);
     h.update(body);
@@ -697,7 +782,49 @@ fn decode_sealed_keystore_slot(raw: &[u8]) -> Result<PersistedVoteKeyPayload, St
     if actual_tag.as_slice() != expected_tag {
         return Err("corrupted vote keystore slot checksum".into());
     }
-    cbor2::from_slice(body).map_err(|e| format!("decode vote keystore cbor: {e}"))
+    let nonce: [u8; 12] = body[..12].try_into().unwrap();
+    let header_len = u32::from_be_bytes(body[12..16].try_into().unwrap()) as usize;
+    let header_end = 16usize
+        .checked_add(header_len)
+        .ok_or("keystore header length overflow")?;
+    if body.len() <= header_end {
+        return Err("truncated vote keystore ciphertext".into());
+    }
+    let header_cbor = &body[16..header_end];
+    let header: KeystoreSlotHeader =
+        cbor2::from_slice(header_cbor).map_err(|e| format!("decode vote keystore header: {e}"))?;
+    let mut aad = Vec::with_capacity(KEYSTORE_FILE_MAGIC.len() + header_end);
+    aad.extend_from_slice(KEYSTORE_FILE_MAGIC);
+    aad.extend_from_slice(&body[..header_end]);
+    let ciphertext = body[header_end..].to_vec();
+    Ok(SealedSlotEnvelope {
+        header,
+        nonce,
+        aad,
+        ciphertext,
+    })
+}
+
+fn decrypt_keystore_secret(
+    envelope: &SealedSlotEnvelope,
+    wrapping_key: &[u8; 32],
+) -> Result<KeystoreSecretPayload, String> {
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(wrapping_key).map_err(|e| format!("AEAD init: {e}"))?;
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                (&envelope.nonce).into(),
+                Payload {
+                    msg: envelope.ciphertext.as_slice(),
+                    aad: envelope.aad.as_slice(),
+                },
+            )
+            .map_err(|_| {
+                "VALIDATOR_KEYSTORE_DECRYPT_FAILED: operator vote seed mismatch or tampered keystore ciphertext".to_string()
+            })?,
+    );
+    cbor2::from_slice(pt.as_slice()).map_err(|e| format!("decode vote keystore secret cbor: {e}"))
 }
 
 fn read_chain_seq_file(chain_dir: &Path) -> Result<Option<(u64, [u8; 32])>, String> {
@@ -742,16 +869,29 @@ impl TermVoteKeyStore {
         key_dir.join("term_vote_keys.right")
     }
 
-    /// What to store for the active vote key: nothing if the operator supplies it.
+    /// Encodes the active vote-key state without ever writing `operator_vote_seed` to disk.
     fn persisted_active_seed(
         &self,
-        seed: &[u8; MLDSA65_SEED_LEN],
-    ) -> Option<ByteArray<MLDSA65_SEED_LEN>> {
-        (*seed != *self.operator_vote_seed).then(|| ByteArray::new(*seed))
+        seed: Option<&Zeroizing<[u8; MLDSA65_SEED_LEN]>>,
+    ) -> PersistedActiveSeed {
+        match seed {
+            None => PersistedActiveSeed::RotatedOut,
+            Some(s) if **s == *self.operator_vote_seed => PersistedActiveSeed::OperatorSupplied,
+            Some(s) => PersistedActiveSeed::Rotated(ByteArray::new(**s)),
+        }
     }
 
-    fn snapshot_payload(&self) -> PersistedVoteKeyPayload {
-        PersistedVoteKeyPayload {
+    fn wrapping_key(&self) -> Zeroizing<[u8; 32]> {
+        derive_keystore_wrapping_key(
+            &self.chain_id,
+            &self.genesis_digest,
+            &self.identity_pk,
+            &self.operator_vote_seed,
+        )
+    }
+
+    fn snapshot_parts(&self) -> (KeystoreSlotHeader, KeystoreSecretPayload) {
+        let header = KeystoreSlotHeader {
             write_seq: self.write_seq,
             last_chain_seq: self.last_chain_seq,
             chain_id: self.chain_id.clone(),
@@ -759,14 +899,17 @@ impl TermVoteKeyStore {
             identity_pk: ByteArray::new(self.identity_pk),
             term_index: self.term_index,
             active_turn_digest: self.active_turn_digest.map(ByteArray::new),
-            active_vote_seed: self.persisted_active_seed(&self.active_vote_seed),
+            voted_in_active_term: self.voted_in_active_term,
+            attested_turn_height: self.attested_turn_height,
+        };
+        let secret = KeystoreSecretPayload {
+            active_seed: self.persisted_active_seed(self.active_vote_seed.as_ref()),
             pending_next_vote_seed: self
                 .pending_next_vote_seed
                 .as_ref()
                 .map(|s| ByteArray::new(**s)),
-            voted_in_active_term: self.voted_in_active_term,
-            attested_turn_height: self.attested_turn_height,
-        }
+        };
+        (header, secret)
     }
 
     /// Writes to the next ping-pong slot (`write_seq % 2`). When `wipe_both_slots == true` (on
@@ -775,8 +918,9 @@ impl TermVoteKeyStore {
     fn persist(&mut self, wipe_both_slots: bool) -> Result<(), String> {
         fs::create_dir_all(&self.key_dir).map_err(|e| e.to_string())?;
         self.write_seq = self.write_seq.checked_add(1).ok_or("keystore write_seq overflow")?;
-        let payload = self.snapshot_payload();
-        let bytes = encode_sealed_keystore_slot(&payload)?;
+        let (header, secret) = self.snapshot_parts();
+        let wrap_key = self.wrapping_key();
+        let bytes = encode_sealed_keystore_slot(&header, &secret, &wrap_key)?;
         let primary = if self.write_seq % 2 == 1 {
             Self::left_path(&self.key_dir)
         } else {
@@ -820,7 +964,7 @@ impl TermVoteKeyStore {
             if path.exists() {
                 any_slot_file_exists = true;
                 let raw = Zeroizing::new(fs::read(path).map_err(|e| e.to_string())?);
-                if let Ok(slot) = decode_sealed_keystore_slot(&raw) {
+                if let Ok(slot) = decode_sealed_keystore_envelope(&raw) {
                     loaded_slots.push(slot);
                 }
             }
@@ -858,7 +1002,7 @@ impl TermVoteKeyStore {
                 identity_pk,
                 term_index: 0,
                 active_turn_digest: None,
-                active_vote_seed: operator_vote_seed.clone(),
+                active_vote_seed: Some(operator_vote_seed.clone()),
                 operator_vote_seed,
                 pending_next_vote_seed: None,
                 voted_in_active_term: false,
@@ -870,8 +1014,9 @@ impl TermVoteKeyStore {
         }
 
         // Select the intact ping-pong slot with the highest `write_seq`.
-        loaded_slots.sort_by_key(|s| s.write_seq);
-        let newest = loaded_slots.pop().expect("non-empty");
+        loaded_slots.sort_by_key(|s| s.header.write_seq);
+        let newest_env = loaded_slots.pop().expect("non-empty");
+        let newest = &newest_env.header;
         if newest.chain_id != chain_id
             || *newest.genesis_digest != genesis_digest
             || *newest.identity_pk != identity_pk
@@ -881,6 +1026,13 @@ impl TermVoteKeyStore {
                     .into(),
             );
         }
+        let wrap_key = derive_keystore_wrapping_key(
+            chain_id,
+            &genesis_digest,
+            &identity_pk,
+            &operator_vote_seed,
+        );
+        let secret = decrypt_keystore_secret(&newest_env, &wrap_key)?;
 
         match chain_seq_opt {
             None => {
@@ -921,9 +1073,10 @@ impl TermVoteKeyStore {
             .map(|(s, _)| s)
             .unwrap_or(1)
             .max(newest.last_chain_seq);
-        let active_vote_seed = match newest.active_vote_seed {
-            Some(rotated) => Zeroizing::new(*rotated),
-            None => operator_vote_seed.clone(),
+        let active_vote_seed = match &secret.active_seed {
+            PersistedActiveSeed::OperatorSupplied => Some(operator_vote_seed.clone()),
+            PersistedActiveSeed::Rotated(rotated) => Some(Zeroizing::new(**rotated)),
+            PersistedActiveSeed::RotatedOut => None,
         };
         let mut store = Self {
             key_dir,
@@ -937,9 +1090,10 @@ impl TermVoteKeyStore {
             active_turn_digest: newest.active_turn_digest.map(|b| *b),
             operator_vote_seed,
             active_vote_seed,
-            pending_next_vote_seed: newest
+            pending_next_vote_seed: secret
                 .pending_next_vote_seed
-                .map(|s| Zeroizing::new(*s)),
+                .as_ref()
+                .map(|s| Zeroizing::new(**s)),
             voted_in_active_term: newest.voted_in_active_term,
             attested_turn_height: newest.attested_turn_height,
         };
@@ -949,9 +1103,12 @@ impl TermVoteKeyStore {
         Ok(store)
     }
 
-    /// Returns the active term's `MlDsa65PrivateKey`.
-    pub fn active_vote_key(&self) -> MlDsa65PrivateKey {
-        MlDsa65PrivateKey::from_seed_bytes(*self.active_vote_seed)
+    /// Returns the active term's [`MlDsa65PrivateKey`], or `None` once this validator has rotated
+    /// out of the consensus committee.
+    pub fn active_vote_key(&self) -> Option<MlDsa65PrivateKey> {
+        self.active_vote_seed
+            .as_ref()
+            .map(|seed| MlDsa65PrivateKey::from_seed_bytes(**seed))
     }
 
     /// Returns the active term index (`0` at genesis).
@@ -988,7 +1145,14 @@ impl TermVoteKeyStore {
         current_participants: &Set<MlDsa65PublicKey>,
         tip_block_digest: &[u8; 32],
     ) -> Result<VoteKeyPost, String> {
-        let active_sk = self.active_vote_key();
+        let active_seed_bytes = self
+            .active_vote_seed
+            .as_ref()
+            .map(|s| Zeroizing::new(**s))
+            .ok_or_else(|| {
+                "validator has rotated out of committee and holds no active vote key".to_string()
+            })?;
+        let active_sk = MlDsa65PrivateKey::from_seed_bytes(*active_seed_bytes);
         let active_pk = active_sk.public_key();
         let validator_idx = current_participants
             .iter()
@@ -1007,7 +1171,7 @@ impl TermVoteKeyStore {
             let mut xof = Shake256::default();
             xof.update(b"RTA-TERM-VOTE-KEYGEN-V1|");
             xof.update(os_entropy.as_slice());
-            xof.update(&self.active_vote_seed[..]);
+            xof.update(&active_seed_bytes[..]);
             xof.update(&self.identity_pk);
             xof.update(&self.write_seq.to_be_bytes());
             xof.update(&self.term_index.to_be_bytes());
@@ -1066,17 +1230,19 @@ impl TermVoteKeyStore {
                 .any(|p| p == &pk)
                 .then_some((seed.clone(), sk))
         });
-        let (next_seed, next_signer_sk) = if let Some((seed, sk)) = pending_match {
-            (seed, Some(sk))
-        } else {
-            let cur_sk = MlDsa65PrivateKey::from_seed_bytes(*self.active_vote_seed);
+        let (next_seed_opt, next_signer_sk) = if let Some((seed, sk)) = pending_match {
+            (Some(seed), Some(sk))
+        } else if let Some(cur_seed) = &self.active_vote_seed {
+            let cur_sk = MlDsa65PrivateKey::from_seed_bytes(**cur_seed);
             let cur_pk = cur_sk.public_key();
             if next_participants.iter().any(|p| p == &cur_pk) {
-                (self.active_vote_seed.clone(), Some(cur_sk))
+                (Some(cur_seed.clone()), Some(cur_sk))
             } else {
-                // Rotated out of committee: zeroize retired seed before overwriting both slots.
-                (Zeroizing::new([0u8; MLDSA65_SEED_LEN]), None)
+                // Rotated out of committee: clear active vote key instead of fabricating a zero seed.
+                (None, None)
             }
+        } else {
+            (None, None)
         };
         let next_turn = *cert.next_turn_digest;
         let next_scheme = match next_signer_sk {
@@ -1104,7 +1270,7 @@ impl TermVoteKeyStore {
             .write_seq
             .checked_add(1)
             .ok_or("keystore write_seq overflow")?;
-        let next_payload = PersistedVoteKeyPayload {
+        let next_header = KeystoreSlotHeader {
             write_seq: next_write_seq,
             last_chain_seq: next_chain_seq,
             chain_id: self.chain_id.clone(),
@@ -1112,12 +1278,15 @@ impl TermVoteKeyStore {
             identity_pk: ByteArray::new(self.identity_pk),
             term_index: self.term_index.saturating_add(1),
             active_turn_digest: Some(ByteArray::new(next_turn)),
-            active_vote_seed: self.persisted_active_seed(&next_seed),
-            pending_next_vote_seed: None,
             voted_in_active_term: false,
             attested_turn_height: Some(cert.turn_height),
         };
-        let slot_bytes = encode_sealed_keystore_slot(&next_payload)?;
+        let next_secret = KeystoreSecretPayload {
+            active_seed: self.persisted_active_seed(next_seed_opt.as_ref()),
+            pending_next_vote_seed: None,
+        };
+        let wrap_key = self.wrapping_key();
+        let slot_bytes = encode_sealed_keystore_slot(&next_header, &next_secret, &wrap_key)?;
         fs::create_dir_all(&self.key_dir).map_err(|e| e.to_string())?;
         write_chain_seq_file(&self.chain_dir, next_chain_seq, &self.genesis_digest)?;
         let primary = if next_write_seq % 2 == 1 {
@@ -1138,7 +1307,7 @@ impl TermVoteKeyStore {
         active_scheme.erase_vote_key();
         self.write_seq = next_write_seq;
         self.last_chain_seq = next_chain_seq;
-        self.active_vote_seed = next_seed;
+        self.active_vote_seed = next_seed_opt;
         self.pending_next_vote_seed = None;
         self.term_index = self.term_index.saturating_add(1);
         self.active_turn_digest = Some(next_turn);
@@ -1423,7 +1592,7 @@ mod tests {
         assert!(!schemes[4].is_vote_key_live());
         assert!(Finalize::sign(&schemes[4], rival_prop.clone()).is_none());
 
-        // Neither ping-pong file on disk contains the retired vote seed bytes anymore!
+        // Neither ping-pong file on disk contains the retired seed OR the rotated seed in plaintext!
         for slot_path in [
             key_dir.join("term_vote_keys.left"),
             key_dir.join("term_vote_keys.right"),
@@ -1435,7 +1604,26 @@ mod tests {
                     .any(|w| w == sks[4].seed_bytes().as_slice()),
                 "retired term vote seed must be overwritten in both ping-pong slots"
             );
+            assert!(
+                !disk_bytes
+                    .windows(32)
+                    .any(|w| w == next_sks[4].seed_bytes().as_slice()),
+                "rotated active term vote seed must be AEAD-encrypted at rest on disk"
+            );
         }
+
+        // Reopening with the wrong operator seed fails AEAD authentication immediately.
+        let wrong_seed_err = TermVoteKeyStore::open_or_init_checked(
+            &key_dir,
+            &chain_dir,
+            chain_id,
+            [0x11; 32],
+            *sks[4].raw_pk_bytes(),
+            [0xFE; 32],
+        )
+        .err()
+        .expect("wrong operator vote seed must fail AEAD authentication");
+        assert!(wrong_seed_err.contains("VALIDATOR_KEYSTORE_DECRYPT_FAILED"));
 
         // A restart keeps voting with the rotated key, not with the one the operator supplies.
         let reopened = TermVoteKeyStore::open_or_init_checked(
@@ -1447,7 +1635,10 @@ mod tests {
             *sks[4].seed_bytes(),
         )
         .unwrap();
-        assert_eq!(reopened.active_vote_key().raw_pk_bytes(), next_sks[4].raw_pk_bytes());
+        assert_eq!(
+            reopened.active_vote_key().unwrap().raw_pk_bytes(),
+            next_sks[4].raw_pk_bytes()
+        );
 
         // And the new term scheme signs under `Some(next_turn_digest)` — which is domain-incompatible
         // with term 0's `None` turn_digest!
@@ -1504,11 +1695,15 @@ mod tests {
             )
             .expect("carried key handover");
         assert!(carried_scheme.is_vote_key_live());
-        assert_eq!(carried_store.active_vote_key().raw_pk_bytes(), sks[5].raw_pk_bytes());
+        assert_eq!(
+            carried_store.active_vote_key().unwrap().raw_pk_bytes(),
+            sks[5].raw_pk_bytes()
+        );
         assert!(carried_store.pending_next_vote_seed.is_none());
 
         // 5. Rotated-out case: a validator absent from `next_participants` with no pending seed
-        //    must have its retired seed zeroized across both ping-pong disk slots!
+        //    must have its retired seed zeroized across both ping-pong disk slots and return `None`
+        //    from `active_vote_key()` both immediately and across restarts!
         let out_dir = tmp_dir.join("rotated-out");
         let mut out_store = TermVoteKeyStore::open_or_init_checked(
             out_dir.join("keys"),
@@ -1528,6 +1723,10 @@ mod tests {
             )
             .expect("rotated-out handover");
         assert!(!out_scheme.is_vote_key_live());
+        assert!(out_store.active_vote_key().is_none());
+        assert!(out_store
+            .prepare_and_sign_next_vote_key_post(&plan.next_participants, &[0x99; 32])
+            .is_err());
         for slot_path in [
             out_dir.join("keys/term_vote_keys.left"),
             out_dir.join("keys/term_vote_keys.right"),
@@ -1536,10 +1735,20 @@ mod tests {
             assert!(
                 !disk_bytes
                     .windows(32)
-                    .any(|w| w == sks[6].seed_bytes().as_slice()),
-                "rotated-out validator's retired seed must be zeroized in both ping-pong slots"
+                    .any(|w| w == sks[6].seed_bytes().as_slice() || w == [0u8; 32]),
+                "rotated-out validator's retired seed and all-zero seed must never appear in disk slots"
             );
         }
+        let reopened_out = TermVoteKeyStore::open_or_init_checked(
+            out_dir.join("keys"),
+            out_dir.join("chain"),
+            chain_id,
+            [0x11; 32],
+            *sks[6].raw_pk_bytes(),
+            *sks[6].seed_bytes(),
+        )
+        .unwrap();
+        assert!(reopened_out.active_vote_key().is_none());
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -1563,7 +1772,10 @@ mod tests {
             )
             .unwrap();
             store.record_voting_checkpoint().unwrap();
-            assert_eq!(store.active_vote_key().raw_pk_bytes(), sk.raw_pk_bytes());
+            assert_eq!(
+                store.active_vote_key().unwrap().raw_pk_bytes(),
+                sk.raw_pk_bytes()
+            );
             for slot in [
                 TermVoteKeyStore::left_path(&key_dir),
                 TermVoteKeyStore::right_path(&key_dir),

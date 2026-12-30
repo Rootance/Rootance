@@ -24,6 +24,7 @@ use commonware_runtime::{
     Runner as _, Spawner, Storage, Supervisor,
 };
 use commonware_utils::{
+    net::IpAddrExt,
     ordered::{Map, Set},
     NZUsize, TryCollect, NZU32,
 };
@@ -72,6 +73,7 @@ OPTIONS:
   --p2p-bind <IP:PORT>             Authenticated PQ-hybrid P2P listen address (default: 127.0.0.1:26656)
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
+  --allow-private-ips              Allow private/VPC peer source & target IPs under production P2P limits
   --data-dir <DIR>                 StorageEngine + Simplex journal directory (default: ./rta-validator-data)
                                    Point RTA_VOTE_KEYSTORE_DIR at another volume to detect that this one was
                                    restored from a snapshot or wiped
@@ -257,6 +259,7 @@ fn main() {
     let mut genesis_file = None;
     let mut mtc_trust = BTreeMap::new();
     let mut dev = false;
+    let mut allow_private_ips_flag = false;
 
     let mut idx = 0;
     while idx < args.len() {
@@ -293,6 +296,10 @@ fn main() {
             }
             "--dev" => {
                 dev = true;
+                idx += 1;
+            }
+            "--allow-private-ips" => {
+                allow_private_ips_flag = true;
                 idx += 1;
             }
             "--print-pubkey" => {
@@ -852,6 +859,28 @@ fn main() {
     // halts instead of voting twice after one of the two was restored from a snapshot or wiped.
     // For the whole data_dir that only works if `RTA_VOTE_KEYSTORE_DIR` names another volume. The
     // committer task advances the opened store's checkpoints on L1 landmark boundaries.
+    if !dev {
+        let configured_key_dir = std::env::var("RTA_VOTE_KEYSTORE_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let shares_data_dir = match &configured_key_dir {
+            None => true,
+            Some(kd) => {
+                let canon_data = std::fs::canonicalize(&data_dir).unwrap_or_else(|_| data_dir.clone());
+                let canon_kd = std::fs::canonicalize(kd).unwrap_or_else(|_| kd.clone());
+                canon_kd.starts_with(&canon_data)
+            }
+        };
+        if shares_data_dir {
+            eprintln!(
+                "WARN: RTA_VOTE_KEYSTORE_DIR is not set outside --data-dir ({}); \
+                 point RTA_VOTE_KEYSTORE_DIR at a separate volume so whole-directory snapshot restores or wipes are detected",
+                data_dir.display()
+            );
+        }
+    }
     let vote_keystore = match rta_node::term_keys::verify_validator_startup_rollback(
         &data_dir,
         &template.chain_id,
@@ -918,9 +947,16 @@ fn main() {
         data_dir.display(),
     );
 
+    let allow_private_ips = allow_private_ips_flag
+        || !IpAddrExt::is_global(&p2p_bind.ip())
+        || peers_list
+            .iter()
+            .any(|(_, addr)| !IpAddrExt::is_global(&addr.ip()));
     let data_dir_display = data_dir.display().to_string();
     let runtime_args = ValidatorRuntimeArgs {
         sk,
+        dev,
+        allow_private_ips,
         p2p_bind,
         participants_len: participants.len(),
         peer_map,
@@ -958,6 +994,8 @@ fn main() {
 
 struct ValidatorRuntimeArgs {
     sk: MlDsa65PrivateKey,
+    dev: bool,
+    allow_private_ips: bool,
     p2p_bind: SocketAddr,
     participants_len: usize,
     peer_map: Map<MlDsa65PublicKey, Address>,
@@ -1042,6 +1080,8 @@ where
 {
     let ValidatorRuntimeArgs {
         sk,
+        dev,
+        allow_private_ips,
         p2p_bind,
         participants_len,
         peer_map,
@@ -1063,14 +1103,29 @@ where
         vote_keystore,
     } = args;
     {
-        let p2p_cfg = LookupConfig::local(
-            clockless_pq_iso_upgrader(sk),
-            b"RTA-P2P-VALIDATOR-V21",
-            p2p_bind,
-            NZUsize!(participants_len.max(4)),
-            4 * 1024 * 1024,
-            NZUsize!(256),
-        );
+        let p2p_cfg = if dev {
+            LookupConfig::local(
+                clockless_pq_iso_upgrader(sk),
+                b"RTA-P2P-VALIDATOR-V21",
+                p2p_bind,
+                NZUsize!(participants_len.max(4)),
+                4 * 1024 * 1024,
+                NZUsize!(256),
+            )
+        } else {
+            let mut cfg = LookupConfig::recommended(
+                clockless_pq_iso_upgrader(sk),
+                b"RTA-P2P-VALIDATOR-V21",
+                p2p_bind,
+                NZUsize!(participants_len.max(4)),
+                4 * 1024 * 1024,
+                NZUsize!(256),
+            );
+            if allow_private_ips {
+                cfg.allow_private_ips = true;
+            }
+            cfg
+        };
         let (mut p2p_net, mut oracle) = LookupNetwork::new(context.child("p2p"), p2p_cfg);
         oracle.track(0, peer_map);
 

@@ -158,7 +158,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
         let next_view = parent_view.saturating_add(1);
         let setup = {
             let mut st = self.state.lock().unwrap();
-            let Some(my_pk) = st.is_local_round_robin_leader(parent_epoch, next_view) else {
+            let Some(my_pk) = st.is_local_scheduled_leader(parent_epoch, next_view) else {
                 return false;
             };
             let Some(&parent_meta) = st.snapshots.get(&parent_digest) else {

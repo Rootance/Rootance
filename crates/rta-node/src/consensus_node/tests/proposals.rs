@@ -416,9 +416,9 @@ fn idle_leader_wakes_and_rejects_stale_empty_prebuild() {
         template.set_genesis_state_from_chain(&mut chain);
         let mut st = ConsensusState::new(template, schemes[0].clone());
         let view = (1..=4)
-            .find(|v| st.is_local_round_robin_leader(0, *v).is_some())
+            .find(|v| st.is_local_scheduled_leader(0, *v).is_some())
             .unwrap();
-        let leader = st.is_local_round_robin_leader(0, view).unwrap();
+        let leader = st.is_local_scheduled_leader(0, view).unwrap();
         let genesis = st.genesis_digest;
         let now = chain.last_block_timestamp_ms + 1;
         st.set_wall_clock(move || now);
