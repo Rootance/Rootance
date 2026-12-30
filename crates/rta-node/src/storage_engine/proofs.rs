@@ -670,12 +670,24 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
     ///    `L1HeaderTiledLog::root_hash()` / `MtcTiledLogStore::ct_mmb_root()`;
     /// 2. Streams active `StateDb` records, verifying key-preimage integrity (`decode_state_db_entry`)
     ///    and spot-checking `KeyValueProof`s against `StateDb::root()`;
-    /// 3. Flushes `L1HeaderTiledLog` & `MtcTiledLogStore` disk tile caches and re-verifies every
-    ///    sealed `8,192 B` hash tile and `256`-entry bundle from cold storage against its Merkle
-    ///    parent hash (including mirrored Commonware `Storage` tile blobs).
+    /// 3. Flushes `L1HeaderTiledLog` & `MtcTiledLogStore` disk tile caches across both current and
+    ///    draining non-retired generations, re-verifying every sealed `8,192 B` hash tile and
+    ///    `256`-entry bundle from cold storage against its Merkle parent hash (including mirrored
+    ///    Commonware `Storage` tile blobs);
+    /// 4. Verifies retained `ColdCanonicalArchive` block records against `L1HeaderTiledLog`
+    ///    inclusion proofs and canonical witness-free `SimplexBlock` body commitments.
     pub async fn scrub_storage_integrity(
         &self,
         max_proof_spot_checks: usize,
+    ) -> Result<StorageScrubReport, String> {
+        self.scrub_storage_integrity_with_options(max_proof_spot_checks, false)
+            .await
+    }
+
+    pub async fn scrub_storage_integrity_with_options(
+        &self,
+        max_proof_spot_checks: usize,
+        strict_canonical_blocks: bool,
     ) -> Result<StorageScrubReport, String> {
         self.check_not_poisoned()?;
         let db = self.try_db_ref()?;
@@ -717,6 +729,13 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             verified_state_proofs += 1;
         }
+        let expected_chain_id = self
+            .head_meta
+            .as_ref()
+            .and_then(|m| m.get(&meta_genesis_key()))
+            .and_then(|raw| cbor2::from_slice::<GenesisStaticAnchor>(raw).ok())
+            .map(|g| g.chain_id);
+        let mut verified_archive_blocks = 0u64;
         if let Some(ref anchor) = self.commit_anchor {
             if <[u8; 32]>::from(expected_root) != *anchor.state_root {
                 return Err("scrub CommitAnchor.state_root diverged from StateDb::root()".into());
@@ -742,12 +761,121 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             {
                 return Err("scrub L1HeaderTiledLog frontier diverged from CommitAnchor".into());
             }
-            if self.mtc_store.ct_mmb_root() != *anchor.ct_mmb_root {
-                return Err("scrub MtcTiledLogStore ct_mmb_root diverged from CommitAnchor".into());
+            if self.mtc_store.ct_mmb_root() != *anchor.ct_mmb_root
+                || self.mtc_store.inner().total_active_entries() != anchor.ct_mmb_leaves
+            {
+                return Err(
+                    "scrub MtcTiledLogStore ct_mmb_root / leaves diverged from CommitAnchor".into(),
+                );
+            }
+            if anchor.height > 0 {
+                let min_retained_h = match self.profile.archive_mode() {
+                    ArchiveMode::FullImmutable => 1,
+                    ArchiveMode::ValidatorPrunable { retention_blocks } => {
+                        let last_maint =
+                            anchor.height - anchor.height % self.profile.prune_interval_blocks();
+                        if last_maint > retention_blocks {
+                            (last_maint - retention_blocks).max(1)
+                        } else {
+                            1
+                        }
+                    }
+                };
+                let mut seen_first_present = false;
+                for h in min_retained_h..=anchor.height {
+                    let Some(rec) = self.get_cold_block_record(h).await? else {
+                        if h == anchor.height {
+                            return Err(format!(
+                                "scrub ColdCanonicalArchive missing committed tip block #{}",
+                                anchor.height
+                            ));
+                        }
+                        if seen_first_present {
+                            return Err(format!(
+                                "scrub ColdCanonicalArchive interior gap at height #{h}"
+                            ));
+                        }
+                        if matches!(self.profile.archive_mode(), ArchiveMode::FullImmutable) {
+                            return Err(format!(
+                                "scrub FullImmutable ColdCanonicalArchive missing block #{h}"
+                            ));
+                        }
+                        continue;
+                    };
+                    seen_first_present = true;
+                    rec.validate_encoded_size()?;
+                    if rec.summary.height != h || rec.block_mmb_leaf_index != h - 1 {
+                        return Err(format!(
+                            "scrub ColdCanonicalArchive coordinate mismatch at height #{h}"
+                        ));
+                    }
+                    let hdr_hash_bytes: [u8; 32] = hex::decode(&rec.summary.header_hash_hex)
+                        .map_err(|e| {
+                            format!("scrub ColdCanonicalArchive invalid header_hash_hex #{h}: {e}")
+                        })?
+                        .try_into()
+                        .map_err(|_| {
+                            format!("scrub ColdCanonicalArchive header_hash_hex #{h} != 32 bytes")
+                        })?;
+                    if h == anchor.height
+                        && (hdr_hash_bytes != *anchor.header_hash
+                            || *rec.simplex_digest != *anchor.simplex_digest)
+                    {
+                        return Err(format!(
+                            "scrub ColdCanonicalArchive tip #{h} diverged from CommitAnchor"
+                        ));
+                    }
+                    let proof_bytes = self
+                        .header_log
+                        .build_inclusion_proof_at_size(anchor.block_mmb_leaves, h - 1)?;
+                    let computed_hdr_root = evaluate_subtree_inclusion_proof(
+                        0,
+                        anchor.block_mmb_leaves,
+                        h - 1,
+                        &l1_header_leaf_hash(&rec.simplex_digest),
+                        &proof_bytes,
+                    )?;
+                    if computed_hdr_root != *anchor.block_mmb_root {
+                        return Err(format!(
+                            "scrub ColdCanonicalArchive simplex_digest #{h} failed L1HeaderTiledLog verification"
+                        ));
+                    }
+                    let should_verify_cbor_body = strict_canonical_blocks
+                        || cbor2::from_slice::<crate::consensus_node::SimplexBlock>(
+                            &rec.simplex_block,
+                        )
+                        .is_ok();
+                    if should_verify_cbor_body {
+                        let chain_id = match expected_chain_id.as_deref() {
+                            Some(cid) => cid.to_string(),
+                            None => {
+                                let parsed: crate::consensus_node::SimplexBlock =
+                                    cbor2::from_slice(&rec.simplex_block).map_err(|e| {
+                                        format!("scrub ColdCanonicalArchive decode #{h}: {e}")
+                                    })?;
+                                parsed.chain_id
+                            }
+                        };
+                        let hdr = retrievability::verify_cold_simplex_block_body(
+                            &rec.simplex_block,
+                            &chain_id,
+                            h,
+                        )?;
+                        if hdr.simplex_digest() != *rec.simplex_digest
+                            || *hdr.header_hash != hdr_hash_bytes
+                        {
+                            return Err(format!(
+                                "scrub ColdCanonicalArchive SimplexBlock body #{h} disagrees with StoredBlockRecord"
+                            ));
+                        }
+                    }
+                    verified_archive_blocks += 1;
+                }
             }
         }
 
-        // Flush disk LRU tile caches so every cold `.tile` is re-read and verified against its parent hash.
+        // Flush disk LRU tile caches so every cold `.tile` across BOTH current and draining
+        // non-retired MTC generations is re-read and verified against its parent hash.
         self.header_log.clear_disk_cache();
         let mut verified_header_tiles = 0u64;
         for lvl in 0..=5u8 {
@@ -764,25 +892,27 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             MtcCaTrack::TrackAPublicWebPki,
             MtcCaTrack::TrackBSovereignAgent,
         ] {
-            let cur = self.mtc_store.current_log(track);
-            cur.clear_disk_cache();
-            for lvl in 0..=5u8 {
-                let sealed = (cur.tree_size() >> (usize::from(lvl) * 8)) / 256;
-                for idx in 0..sealed {
-                    let _ = cur.read_hash_tile(lvl, idx, None)?;
+            for (_log_no, log) in self.mtc_store.inner().active_logs(track) {
+                log.clear_disk_cache();
+                for lvl in 0..=5u8 {
+                    let sealed = (log.tree_size() >> (usize::from(lvl) * 8)) / 256;
+                    for idx in 0..sealed {
+                        let _ = log.read_hash_tile(lvl, idx, None)?;
+                        verified_mtc_tiles += 1;
+                    }
+                }
+                let sealed_entries = log.tree_size() / 256;
+                for idx in 0..sealed_entries {
+                    let _ = log.read_entry_bundle(idx, None)?;
                     verified_mtc_tiles += 1;
                 }
-            }
-            let sealed_entries = cur.tree_size() / 256;
-            for idx in 0..sealed_entries {
-                let _ = cur.read_entry_bundle(idx, None)?;
-                verified_mtc_tiles += 1;
             }
         }
 
         Ok(StorageScrubReport {
             active_state_entries,
             verified_state_proofs,
+            verified_archive_blocks,
             verified_header_tiles,
             verified_blob_tiles,
             verified_mtc_tiles,
@@ -795,6 +925,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 pub struct StorageScrubReport {
     pub active_state_entries: u64,
     pub verified_state_proofs: u64,
+    pub verified_archive_blocks: u64,
     pub verified_header_tiles: u64,
     pub verified_blob_tiles: u64,
     pub verified_mtc_tiles: u64,

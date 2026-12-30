@@ -228,6 +228,7 @@ impl Chain {
                         *op_ts = timestamp_unix_ms;
                     }
                     let tsa_key = tsa_digest_state_key(&**digest);
+                    let _ = staged_beacon_entries.get_audited_paged_value(&tsa_key)?;
                     if let Some(BeaconNamespaceEntry::TimestampAnchor { timestamp_anchor }) =
                         staged_beacon_entries.get_mut(&tsa_key)
                     {
@@ -272,6 +273,7 @@ impl Chain {
                         }
                         None => timelock_utc_state_key(*unlock_unix_secs),
                     };
+                    let _ = staged_beacon_entries.get_audited_paged_value(&tl_key)?;
                     if let Some(BeaconNamespaceEntry::PublicTimelockKey { timelock_key }) =
                         staged_beacon_entries.get_mut(&tl_key)
                     {

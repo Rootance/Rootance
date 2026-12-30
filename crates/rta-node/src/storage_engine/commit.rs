@@ -855,6 +855,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             self.paged_core_index = Some(idx);
         }
+        if height.is_multiple_of(256) {
+            let _ = self.header_log.save_sealed_frontier();
+            let _ = self.mirror_sealed_header_tiles_to_blobs().await;
+        }
         {
             let mut meta = self.take_head_meta()?;
             meta.put(meta_commit_anchor_key(), anchor_bytes);
@@ -877,10 +881,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
         if !delta.mtc_lifecycle_ops.is_empty() {
             self.mtc_store.inner().sweep_retired_directories();
-        }
-        if height.is_multiple_of(256) {
-            let _ = self.header_log.save_sealed_frontier();
-            let _ = self.mirror_sealed_header_tiles_to_blobs().await;
         }
 
         Ok(StorageCommitSummary {

@@ -18,8 +18,8 @@
 //! `ExternalValueStore` (`Freezer`) blobs cannot pass [`ArchiveRetrievabilityProof::verify`].
 
 use super::{
-    CommitAnchor, L1HeaderInclusionProof, StateExclusionProof, StorageEngine, VerifiableStateProof,
-    MAX_DECODED_PROOF_DIGESTS,
+    ArchiveMode, CommitAnchor, L1HeaderInclusionProof, StateExclusionProof, StorageEngine,
+    VerifiableStateProof, MAX_DECODED_PROOF_DIGESTS,
 };
 use bytes::Bytes;
 use cbor2::Cbor;
@@ -361,6 +361,11 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         challenge: &ArchiveRetrievabilityChallenge,
     ) -> Result<ArchiveRetrievabilityProof, String> {
         self.check_not_poisoned()?;
+        if !matches!(self.profile.archive_mode(), ArchiveMode::FullImmutable) {
+            return Err(
+                "ARCHIVE_POR_DISABLED: node is not running in full immutable --archive-mode".into(),
+            );
+        }
         let anchor = self
             .commit_anchor
             .clone()

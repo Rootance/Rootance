@@ -3453,3 +3453,294 @@ fn phase3a_opt_in_collection_index_disabled_by_default_in_production_and_rebuild
         }
     });
 }
+
+#[test]
+fn phase1_f05_f06_scrub_covers_cold_archive_draining_mtc_generations_multi_crash_tile_mirror_and_archive_por_gate() {
+    use crate::storage_engine::retrievability::ArchiveRetrievabilityChallenge;
+    use commonware_parallel::Sequential;
+    use commonware_runtime::{Blob as _, Storage as _};
+    use rta_core::mtc_plants::{MtcCaTrack, MtcLogEntry};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rta_scrub_draining_mtc_{}_{}",
+        std::process::id(),
+        0xF06D_u64
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| {
+        let tile_dir = tmp.clone();
+        async move {
+            let mut chain = make_small_chain(913);
+            let proposer = AccountId::GATEWAY_PROPOSER;
+            chain.genesis_unix_ms = 1_750_000_000_000;
+            chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+
+            let mut store = StorageEngine::open_with_mtc_dir(
+                context.child("scrub_r1"),
+                "val-scrub-full",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .unwrap();
+            let gen_digest = [0x61; 32];
+            store
+                .seed_genesis_if_empty(&chain, gen_digest)
+                .await
+                .unwrap();
+
+            // 1. Non-`FullImmutable` (`ValidatorPrunable`) node MUST immediately reject
+            //    `build_archive_retrievability_proof` with `ARCHIVE_POR_DISABLED`:
+            let chal = ArchiveRetrievabilityChallenge {
+                chain_id: chain.chain_id.clone(),
+                challenge_slot: 1,
+                beacon_seed: ByteArray::new([0x11; 32]),
+                archive_node_account: proposer,
+                target_height: 1,
+                sample_count: 2,
+            };
+            let por_err = store
+                .build_archive_retrievability_proof(&chal)
+                .await
+                .unwrap_err();
+            assert!(
+                por_err.starts_with("ARCHIVE_POR_DISABLED"),
+                "expected ARCHIVE_POR_DISABLED on prunable validator, got: {por_err}"
+            );
+
+            // 2. Append 260 Track-A MTC entries into generation #1 (sealing tile #0 with 256 entries),
+            //    then rotate Track-A to generation #2 so generation #1 becomes a draining historical
+            //    generation, and commit 512 blocks with canonical `SimplexBlock` bodies!
+            let track_a = MtcCaTrack::TrackAPublicWebPki;
+            let ca_id = track_a.ca_id(rta_core::mtc_plants::RTA_DEFAULT_PEN);
+            let ica_ski = chain.ica_ski;
+            let mut parent_sd = gen_digest;
+            for h in 1..=512u64 {
+                let sys_ops = if h <= 260 {
+                    let idx = h - 1;
+                    let tbs = (rta_core::mtc_plants::TbsCertLogEntryParams {
+                        issuer_ca_id: ca_id.clone(),
+                        track: track_a,
+                        not_before_unix: 1_750_000_000,
+                        not_after_unix: 1_750_086_399,
+                        common_name: format!("draining-{idx}.example"),
+                        dns_sans: vec![format!("draining-{idx}.example")],
+                        ip_sans: vec![],
+                        uri_sans: vec![],
+                        email_sans: vec![],
+                        spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                        spki_sha256: [(idx as u8).wrapping_add(1); 32],
+                        subject_key_id: None,
+                        authority_key_id: None,
+                        aia_ca_issuers_url: None,
+                    })
+                    .encode_entry()
+                    .unwrap();
+                    let entry_tls = MtcLogEntry::new_tbs_cert(tbs).encode().unwrap();
+                    let serial_u64 = rta_core::mtc_plants::encode_mtc_serial(1, idx).unwrap();
+                    let serial_be = serial_u64.to_be_bytes().to_vec();
+                    let smt_key = rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(
+                        &ica_ski,
+                        rta_core::mtc_plants::RTA_DEFAULT_PEN,
+                        &serial_be,
+                    );
+                    vec![SystemOp::AppendMtcLogEntry {
+                        track: track_a,
+                        expected_log_number: 1,
+                        expected_index: idx,
+                        entry_tls: ByteBuf::from(entry_tls),
+                        record_key: ByteArray::new(smt_key),
+                        height: h,
+                        record: rta_core::mtc_plants::CtCertRecord {
+                            serial_bytes: ByteBuf::from(serial_be),
+                            subject_dn: format!("CN=draining-{idx}.example"),
+                            spki_sha256: ByteArray::new([(idx as u8).wrapping_add(1); 32]),
+                            logged_at_height: h,
+                            updated_at_height: h,
+                            expires_at_height: h + 43_200,
+                            status: rta_core::mtc_plants::CertLifecycleStatus::Active,
+                            expires_at_unix_secs: 1_750_086_399,
+                        },
+                        owner: AccountId::from_bytes([0x55; 16]),
+                    }]
+                } else if h == 261 {
+                    vec![SystemOp::RotateMtcLog {
+                        track: track_a,
+                        expected_new_log_number: 2,
+                        height: h,
+                    }]
+                } else {
+                    vec![]
+                };
+                let ts = chain.last_block_timestamp_ms + 2_000;
+                let parent_hdr_root = store.header_log.root_hash();
+                let prep = chain
+                    .prepare_simplex_block_speculative(
+                        proposer,
+                        h,
+                        ts,
+                        h,
+                        [h as u8; 32],
+                        sys_ops,
+                        vec![],
+                        false,
+                    )
+                    .unwrap();
+                let (tok, comm) = store
+                    .prepare_speculative_block(parent_sd, h, prep.state_delta())
+                    .await
+                    .unwrap();
+                let (blk, delta) = chain
+                    .finalize_prepared_simplex_block(prep, Some(comm))
+                    .unwrap();
+                chain
+                    .commit_finalized_state_delta(&delta, blk.header_hash(), blk.to_summary("sc"))
+                    .unwrap();
+                let mut hdr = blk.to_standalone_simplex_header(
+                    chain.latest_strong_beacon,
+                    chain.latest_strong_beacon_round,
+                    None,
+                );
+                hdr.parent_digest = ByteArray::new(parent_sd);
+                hdr.parent_header_log_root = ByteArray::new(parent_hdr_root);
+                let sd = hdr.simplex_digest();
+                let canonical =
+                    rta_core::block::StoredCanonicalBlock::from_finalized(hdr.clone(), &blk, "sc");
+                let (_, _, detached) = blk.split_canonical_body();
+                let cold_simplex = crate::consensus_node::SimplexBlock {
+                    epoch: hdr.epoch,
+                    view: hdr.view,
+                    parent_view: hdr.parent_view,
+                    parent_digest: hdr.parent_digest,
+                    proposer_pk: ByteArray::new([0u8; rta_core::ring::PK_BYTES]),
+                    proposer_account: hdr.proposer_account,
+                    height: hdr.height,
+                    timestamp_unix_ms: hdr.timestamp_unix_ms,
+                    block_entropy: hdr.block_entropy,
+                    system_ops: Vec::new(),
+                    txs: Vec::new(),
+                    expected_block_state_root: hdr.block_state_root,
+                    expected_header_hash: hdr.header_hash,
+                    randao_reveal: hdr.randao_reveal,
+                    next_randao_commit: hdr.next_randao_commit,
+                    latest_strong_beacon: hdr.latest_strong_beacon,
+                    latest_strong_beacon_round: hdr.latest_strong_beacon_round,
+                    settled_strong_beacon: hdr.settled_strong_beacon.clone(),
+                    chain_id: hdr.chain_id.clone(),
+                    header: Some(hdr),
+                    canonical_sys_ops: canonical.canonical_sys_ops,
+                    canonical_txs: canonical.canonical_txs,
+                    detached_witnesses: Some(detached),
+                };
+                let encoded_cold = cbor2::to_canonical_vec(&cold_simplex).unwrap();
+                store
+                    .register_speculative_block(tok, sd, blk.header_hash())
+                    .unwrap();
+                store
+                    .commit_block(
+                        FinalizedBlockArchive {
+                            ledger_block: &blk,
+                            simplex_digest: sd,
+                            simplex_block: &encoded_cold,
+                            certificate: b"qc",
+                            certified_digest: sd,
+                        },
+                        &delta,
+                    )
+                    .await
+                    .unwrap();
+                parent_sd = sd;
+            }
+            store.flush_head().await.unwrap();
+
+            // Full strict scrub verifies retained cold archive blocks AND draining generation #1's
+            // hash tile + entry bundle (`verified_mtc_tiles == 2`):
+            let report = store
+                .scrub_storage_integrity_with_options(16, true)
+                .await
+                .unwrap();
+            assert!(report.verified_archive_blocks > 0);
+            assert_eq!(report.verified_header_tiles, 2);
+            assert_eq!(report.verified_blob_tiles, 2);
+            assert_eq!(
+                report.verified_mtc_tiles, 2,
+                "draining Track-A generation #1 hash tile + entry bundle must be scrubbed"
+            );
+
+            // Simulate multi-crash watermark scenario: reset persisted tile-mirror watermark to 0
+            // (as if `#256` crashed mid-mirror AND `#512` crashed in Window B before mirror) while
+            // corrupting tile #0 (`L0/0`) on disk — reopening at `#512` MUST start from `0` and
+            // repair tile #0 instead of skipping `0` (`start_idx = 1`)!
+            {
+                let mut hm = store.take_head_meta().unwrap();
+                hm.remove(&crate::storage_engine::meta_tile_mirror_key());
+                store.head_meta = Some(hm.sync().await.unwrap());
+            }
+            drop(store);
+            {
+                let mut tile0 = vec![0u8];
+                tile0.extend_from_slice(&0u64.to_be_bytes());
+                let (blob, len) = context
+                    .child("tear_t0_at_512")
+                    .open("val-scrub-full-l1-header-tiles", &tile0)
+                    .await
+                    .unwrap();
+                assert_eq!(len, 8192);
+                blob.write_at(
+                    4096,
+                    vec![0xFFu8; 4096],
+                    commonware_runtime::WriteOptions::default(),
+                )
+                .await
+                .unwrap();
+                blob.sync().await.unwrap();
+            }
+
+            let mut reopened = StorageEngine::open_with_mtc_dir(
+                context.child("scrub_r2"),
+                "val-scrub-full",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(reopened
+                .scrub_storage_integrity_with_options(8, true)
+                .await
+                .is_err());
+            assert_eq!(
+                reopened.mirror_sealed_header_tiles_to_blobs().await.unwrap(),
+                1,
+                "unrecorded watermark at #512 must repair torn tile #0 instead of starting at idx 1"
+            );
+            reopened
+                .scrub_storage_integrity_with_options(8, true)
+                .await
+                .unwrap();
+
+            // Corrupting a draining historical MTC generation's hash tile file on disk MUST also be
+            // caught by `scrub_storage_integrity`!
+            let draining_tile = tile_dir
+                .join(track_a.slug())
+                .join("log-1")
+                .join(crate::mtc_tiled_store::format_c2sp_hash_tile_path(0, 0, None));
+            assert!(draining_tile.exists(), "expected draining log-1 tile on disk");
+            let mut raw_dt = std::fs::read(&draining_tile).unwrap();
+            raw_dt[128] ^= 0x5A;
+            std::fs::write(&draining_tile, &raw_dt).unwrap();
+            assert!(
+                reopened
+                    .scrub_storage_integrity_with_options(8, true)
+                    .await
+                    .is_err(),
+                "corrupted tile in draining MTC generation #1 must fail storage scrub"
+            );
+        }
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+}

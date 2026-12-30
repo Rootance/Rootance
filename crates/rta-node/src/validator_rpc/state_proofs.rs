@@ -620,6 +620,9 @@ pub(super) fn archive_retrievability(
     };
     match res {
         Ok(proof) => write_wire(stream, fmt, 200, "OK", &proof),
+        Err(e) if e.starts_with("ARCHIVE_POR_DISABLED") => {
+            write_wire_error(stream, fmt, 503, "Service Unavailable", e)
+        }
         Err(e) => write_wire_error(stream, fmt, 422, "Unprocessable Entity", e),
     }
 }

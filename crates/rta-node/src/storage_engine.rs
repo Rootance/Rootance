@@ -147,9 +147,14 @@ const META_PREFIX_MTC_AUX: u8 = 3;
 const META_PREFIX_LANDMARK: u8 = 4;
 const META_PREFIX_PENDING_MTC: u8 = 6;
 const META_PREFIX_PAGED_INDEX: u8 = 7;
+const META_PREFIX_TILE_MIRROR: u8 = 8;
 
 fn meta_paged_index_key() -> U64 {
     U64::new(META_PREFIX_PAGED_INDEX, 0)
+}
+
+fn meta_tile_mirror_key() -> U64 {
+    U64::new(META_PREFIX_TILE_MIRROR, 0)
 }
 
 /// Compact snapshot of core non-paged `StateDb` keys plus bounded stake-checkpoint/G3 active sets

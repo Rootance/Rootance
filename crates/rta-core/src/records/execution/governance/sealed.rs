@@ -66,7 +66,7 @@ impl Execution<'_, '_> {
             || master.activated_height > self.pos.height
             || entry.activated_epoch != master.activated_epoch
             || *r.master == [0; 32]
-            || ctx.beacon.contains_key(&r.archive_key())
+            || ctx.beacon.contains_paged_key(&r.archive_key())?
             || q.derivations_paused(self.pos.height)
         {
             return Err("G3 pulse unavailable".into());
@@ -250,7 +250,7 @@ impl Execution<'_, '_> {
         let now = self.pos.timestamp_ms;
         let mut failure = None;
         let s = p.sealed.as_mut().unwrap();
-        let archive = match ctx.beacon.get(&s.request.archive_key()) {
+        let archive = match ctx.beacon.get_paged(&s.request.archive_key())? {
             Some(BeaconNamespaceEntry::PublicTimelockKey { timelock_key }) => {
                 s.archive_open(timelock_key, self.pos.height, now)?
             }

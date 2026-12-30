@@ -928,8 +928,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         let max_covered = landmarks.values().map(|r| r.tree_size).max().unwrap_or(0);
         let hot_pruned_below_height = lm_meta.hot_pruned_below_height.min(max_covered + 1);
 
-        // Only the tiles sealed last can be torn, so do not reopen the whole mirror.
-        let mirrored_header_tree_size = header_log.tree_size().saturating_sub(256);
+        // Base the mirror cursor on the durably recorded watermark (stepping back one 256-leaf
+        // tile window so a crash before `HeadMeta::sync` re-verifies the last sealed tile, while
+        // an unrecorded earlier 256-block crash starts from the last durable watermark instead of
+        // skipping unrepaired tiles across multiple restarts).
+        let mirrored_header_tree_size = head_meta
+            .get(&meta_tile_mirror_key())
+            .and_then(|raw| <[u8; 8]>::try_from(raw.as_slice()).ok())
+            .map(u64::from_be_bytes)
+            .unwrap_or(0)
+            .min(header_log.tree_size())
+            .saturating_sub(256);
         let mut engine = Self {
             storage_ctx: context.child("engine_ext"),
             partition_prefix: partition_prefix.to_string(),

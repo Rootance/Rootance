@@ -1743,6 +1743,47 @@ fn records_g3_paged_replica_matches_full_state_through_reveal_and_close() {
         chain.collect_ambient_prefetch_beacon_keys(&[], txs, &[], &mut planned);
         assert!(planned.contains(&r.archive_key()));
     }
+    // Omitting the pulse archive key from the prefetch view MUST fail closed with
+    // `PAGED_PREFETCH_KEY_MISS` instead of silently treating the key as absent!
+    {
+        let mut missing_beacon_pf = c.build_in_memory_strict_prefetch_view(
+            PROPOSER,
+            open + 2_000,
+            std::slice::from_ref(&publish),
+            &[],
+            false,
+        );
+        missing_beacon_pf
+            .beacon
+            .remove_entry_for_test(&r.archive_key());
+        let h_next = paged.height + 1;
+        let randao = paged
+            .accounts
+            .get(&PROPOSER)
+            .map(|_| headless_gateway_randao(&paged));
+        let err = paged
+            .prepare_simplex_block_filtered_with_randao_hints_and_prefetch(
+                PROPOSER,
+                h_next,
+                open + 2_000,
+                h_next,
+                [0x55; 32],
+                randao,
+                vec![],
+                vec![],
+                vec![],
+                vec![publish.clone()],
+                None,
+                Some(&missing_beacon_pf),
+                false,
+            )
+            .err()
+            .expect("omitted paged beacon archive key must fail closed");
+        assert!(
+            err.starts_with("PAGED_PREFETCH_KEY_MISS"),
+            "expected PAGED_PREFETCH_KEY_MISS, got: {err}"
+        );
+    }
     paged_twin(&mut c, open + 2_000, vec![publish]);
     assert_eq!(pending(&c, &t, 1).tally.yes, 100);
 

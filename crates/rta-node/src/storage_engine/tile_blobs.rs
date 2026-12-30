@@ -80,6 +80,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
         }
         self.mirrored_header_tree_size = cur_size;
+        if let Some(ref mut meta) = self.head_meta {
+            meta.put(meta_tile_mirror_key(), cur_size.to_be_bytes().to_vec());
+            self.head_dirty = true;
+        }
         Ok(written)
     }
 

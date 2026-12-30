@@ -85,7 +85,7 @@ OPTIONS:
   --enable-collection-index        Enable in-RAM SecondaryCollectionIndex for GET /rpc/app-list/* (disabled by default on pure consensus validators)
   --stateless-validator            Enable lightweight stateless-oriented validator profile (forces standard P=2 minimal index + 64 MiB page/app caches)
   --verify-stateless-bundle        Verify a canonical CBOR StatelessVerificationEnvelope on stdin via CompactDb StatelessWitnessValidator and exit
-  --scrub-storage                  Run offline cryptographic integrity scrub across StateDb, ExternalValueStore, L1HeaderTiledLog & MtcTiledLogStore and exit
+  --scrub-storage                  Run offline cryptographic integrity scrub across StateDb, ExternalValueStore, ColdCanonicalArchive, L1HeaderTiledLog & MtcTiledLogStore and exit
   --runtime <tokio|iouring>        Commonware async/storage runtime backend (default: tokio; iouring requires Linux)
   --target-gas-per-window <GAS>    Initial 1-hour window Gas target (--dev without --genesis only)
   --archive-mode                   Retain full genesis-to-tip immutable BlockArchive (disables 28-day validator pruning)
@@ -951,7 +951,7 @@ where
     )
     .await
     .map_err(|e| format!("open StorageEngine in {data_dir_display}: {e}"))?;
-    let report = store.scrub_storage_integrity(64).await?;
+    let report = store.scrub_storage_integrity_with_options(64, true).await?;
     let (height, state_root_hex) = match store.commit_anchor() {
         Some(a) => (a.height, hex::encode(*a.state_root)),
         None => (0, hex::encode(store.state_root())),
@@ -964,6 +964,7 @@ where
         "stateRootHex": state_root_hex,
         "activeStateEntries": report.active_state_entries,
         "verifiedStateProofs": report.verified_state_proofs,
+        "verifiedArchiveBlocks": report.verified_archive_blocks,
         "verifiedHeaderTiles": report.verified_header_tiles,
         "verifiedBlobTiles": report.verified_blob_tiles,
         "verifiedMtcTiles": report.verified_mtc_tiles,

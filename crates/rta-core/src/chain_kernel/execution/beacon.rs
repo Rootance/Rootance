@@ -56,7 +56,11 @@ impl Chain {
             }
             SystemPrimitivePayload::AnchorTimestampDigest { digest } => {
                 let tsa_key = tsa_digest_state_key(&**digest);
-                if staged.maps.beacon_entries.contains_audited_paged_key(&tsa_key) {
+                if staged
+                    .maps
+                    .beacon_entries
+                    .contains_audited_paged_key_strict(&tsa_key)?
+                {
                     return Err("TSA_DIGEST_ALREADY_ANCHORED".into());
                 }
             }

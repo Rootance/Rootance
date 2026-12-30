@@ -241,7 +241,11 @@ impl Chain {
                                         timelock_utc_key_scoped_state_key(&key, *unlock_unix_secs)
                                     },
                                 );
-                                if staged.maps.beacon_entries.contains_audited_paged_key(&tl_key) {
+                                if staged
+                                    .maps
+                                    .beacon_entries
+                                    .contains_audited_paged_key_strict(&tl_key)?
+                                {
                                     return Err(format!(
                                         "TIMELOCK_ALREADY_ARCHIVED: public UTC timelock {} is already permanently archived in NS_BEACON",
                                         unlock_unix_secs

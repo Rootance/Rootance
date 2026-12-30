@@ -116,6 +116,22 @@ impl<K: Ord + Clone, V: Clone> Metered<'_, '_, K, V> {
     pub(super) fn contains_key(&self, key: &K) -> bool {
         self.get(key).is_some()
     }
+    pub(super) fn get_paged(&self, key: &K) -> Result<Option<&V>, String>
+    where
+        K: core::fmt::Debug,
+    {
+        let value = self.map.get_audited_paged_value(key)?;
+        self.budget.read((self.key)(key), || {
+            value.map_or(Ok(0), self.wire_len)
+        });
+        Ok(value)
+    }
+    pub(super) fn contains_paged_key(&self, key: &K) -> Result<bool, String>
+    where
+        K: core::fmt::Debug,
+    {
+        self.get_paged(key).map(|v| v.is_some())
+    }
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
         self.map.iter().map(|(k, v)| {
             self.budget.read((self.key)(k), || (self.wire_len)(v));
