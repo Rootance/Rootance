@@ -73,6 +73,8 @@ OPTIONS:
   --rpc-bind <IP:PORT>             Validator HTTP RPC listen address (default: 127.0.0.1:26657)
   --peers <PK_HEX@IP:PORT,...>     Comma-separated validator committee peers (including self)
   --data-dir <DIR>                 StorageEngine + Simplex journal directory (default: ./rta-validator-data)
+                                   Point RTA_VOTE_KEYSTORE_DIR at another volume to detect that this one was
+                                   restored from a snapshot or wiped
   --mtc-trust <FILE>               Pin a local JSON CA and mirror roster (repeat for each track)
   --genesis <FILE>                  Quorum-signed public protocol 21 genesis (canonical CBOR)
   --dev                             Loopback only. With --genesis allow 4..63 signed test validators
@@ -846,9 +848,10 @@ fn main() {
         eprintln!("error: {error}");
         std::process::exit(1);
     }
-    // Verify coupled vote-keystore vs. chain-directory monotonic sequence numbers so an
-    // undeclared VM/disk snapshot restore or wiped data_dir halts before double-voting, and hand
-    // the opened store to the committer task to advance checkpoints on L1 landmark boundaries.
+    // Compare the vote keystore's sequence number with the chain directory's, so that a validator
+    // halts instead of voting twice after one of the two was restored from a snapshot or wiped.
+    // For the whole data_dir that only works if `RTA_VOTE_KEYSTORE_DIR` names another volume. The
+    // committer task advances the opened store's checkpoints on L1 landmark boundaries.
     let vote_keystore = match rta_node::term_keys::verify_validator_startup_rollback(
         &data_dir,
         &template.chain_id,

@@ -18,11 +18,13 @@
 //!    digest per height), and [`TurnHandoverCertificate`] requires a full **`T = N - f` quorum**
 //!    under the current term's indexed vote keys before crossing the turn and erasing old keys.
 //! 3. **Ping-pong [`TermVoteKeyStore`] & [`verify_validator_startup_rollback`]**:
-//!    Persists active and pending term vote seeds in an integrity-checked dual-slot (`left`/`right`,
-//!    `0600`) key store physically separable from `--data-dir` (via `RTA_VOTE_KEYSTORE_DIR`).
+//!    Persists rotated and pending term vote seeds in an integrity-checked dual-slot (`left`/`right`,
+//!    `0600`) key store. The validator key that the operator supplies at start is never written.
 //!    Tracks coupled monotonic sequence numbers (`write_seq` vs `chain_seq`) across the vote key
 //!    store and chain storage directory so wiping or restoring a stale VM/disk snapshot of either
-//!    volume is caught immediately at startup before a single double-vote can be signed.
+//!    one is caught at startup before a single double-vote can be signed. Both are only independent
+//!    if `RTA_VOTE_KEYSTORE_DIR` names a different volume: by default the key store lies inside
+//!    `--data-dir`, and restoring or wiping that whole directory goes unnoticed.
 
 use crate::mldsa_scheme::{MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme, MLDSA65_SEED_LEN};
 use commonware_cryptography::{certificate::Roster as _, Signer as _};
@@ -43,7 +45,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 const VOTE_KEY_POST_DOMAIN: &[u8] = b"RTA-SIMPLEX-VOTE-KEY-POST-V1|";
 const VOTE_KEY_POP_DOMAIN: &[u8] = b"RTA-SIMPLEX-VOTE-KEY-POP-V1|";
@@ -608,10 +610,20 @@ struct PersistedVoteKeyPayload {
     identity_pk: ByteArray<PK_BYTES>,
     term_index: u64,
     active_turn_digest: Option<ByteArray<32>>,
-    active_vote_seed: ByteArray<MLDSA65_SEED_LEN>,
+    /// `None` while the operator-supplied key is active, which must not end up on disk.
+    active_vote_seed: Option<ByteArray<MLDSA65_SEED_LEN>>,
     pending_next_vote_seed: Option<ByteArray<MLDSA65_SEED_LEN>>,
     voted_in_active_term: bool,
     attested_turn_height: Option<u64>,
+}
+
+impl Drop for PersistedVoteKeyPayload {
+    fn drop(&mut self) {
+        let seeds = [&mut self.active_vote_seed, &mut self.pending_next_vote_seed];
+        for seed in seeds.into_iter().flatten() {
+            seed.zeroize();
+        }
+    }
 }
 
 /// Dual-slot (`left`/`right` ping-pong, `0600` permissions, `SHA3-256` integrity seal) persistent
@@ -626,6 +638,8 @@ pub struct TermVoteKeyStore {
     identity_pk: [u8; PK_BYTES],
     term_index: u64,
     active_turn_digest: Option<[u8; 32]>,
+    /// The key that the operator supplies at every start.
+    operator_vote_seed: Zeroizing<[u8; MLDSA65_SEED_LEN]>,
     active_vote_seed: Zeroizing<[u8; MLDSA65_SEED_LEN]>,
     pending_next_vote_seed: Option<Zeroizing<[u8; MLDSA65_SEED_LEN]>>,
     voted_in_active_term: bool,
@@ -728,6 +742,14 @@ impl TermVoteKeyStore {
         key_dir.join("term_vote_keys.right")
     }
 
+    /// What to store for the active vote key: nothing if the operator supplies it.
+    fn persisted_active_seed(
+        &self,
+        seed: &[u8; MLDSA65_SEED_LEN],
+    ) -> Option<ByteArray<MLDSA65_SEED_LEN>> {
+        (*seed != *self.operator_vote_seed).then(|| ByteArray::new(*seed))
+    }
+
     fn snapshot_payload(&self) -> PersistedVoteKeyPayload {
         PersistedVoteKeyPayload {
             write_seq: self.write_seq,
@@ -737,7 +759,7 @@ impl TermVoteKeyStore {
             identity_pk: ByteArray::new(self.identity_pk),
             term_index: self.term_index,
             active_turn_digest: self.active_turn_digest.map(ByteArray::new),
-            active_vote_seed: ByteArray::new(*self.active_vote_seed),
+            active_vote_seed: self.persisted_active_seed(&self.active_vote_seed),
             pending_next_vote_seed: self
                 .pending_next_vote_seed
                 .as_ref()
@@ -775,6 +797,9 @@ impl TermVoteKeyStore {
     /// Opens an existing [`TermVoteKeyStore`] or initializes a fresh one, verifying dual-store
     /// monotonic sequence consistency against `chain_dir` to catch any undeclared VM/disk snapshot
     /// rollback or wiped chain directory before voting!
+    ///
+    /// `initial_vote_seed` is the operator's key. It is the active vote key until the first rotation
+    /// and is needed at every start, since only a rotated seed is stored.
     pub fn open_or_init_checked(
         key_dir: impl AsRef<Path>,
         chain_dir: impl AsRef<Path>,
@@ -783,6 +808,7 @@ impl TermVoteKeyStore {
         identity_pk: [u8; PK_BYTES],
         initial_vote_seed: [u8; MLDSA65_SEED_LEN],
     ) -> Result<Self, String> {
+        let operator_vote_seed = Zeroizing::new(initial_vote_seed);
         let key_dir = key_dir.as_ref().to_path_buf();
         let chain_dir = chain_dir.as_ref().to_path_buf();
         let left = Self::left_path(&key_dir);
@@ -832,7 +858,8 @@ impl TermVoteKeyStore {
                 identity_pk,
                 term_index: 0,
                 active_turn_digest: None,
-                active_vote_seed: Zeroizing::new(initial_vote_seed),
+                active_vote_seed: operator_vote_seed.clone(),
+                operator_vote_seed,
                 pending_next_vote_seed: None,
                 voted_in_active_term: false,
                 attested_turn_height: None,
@@ -894,17 +921,22 @@ impl TermVoteKeyStore {
             .map(|(s, _)| s)
             .unwrap_or(1)
             .max(newest.last_chain_seq);
+        let active_vote_seed = match newest.active_vote_seed {
+            Some(rotated) => Zeroizing::new(*rotated),
+            None => operator_vote_seed.clone(),
+        };
         let mut store = Self {
             key_dir,
             chain_dir,
             write_seq: newest.write_seq,
             last_chain_seq: synced_chain_seq,
-            chain_id: newest.chain_id,
+            chain_id: chain_id.to_string(),
             genesis_digest: *newest.genesis_digest,
             identity_pk: *newest.identity_pk,
             term_index: newest.term_index,
             active_turn_digest: newest.active_turn_digest.map(|b| *b),
-            active_vote_seed: Zeroizing::new(*newest.active_vote_seed),
+            operator_vote_seed,
+            active_vote_seed,
             pending_next_vote_seed: newest
                 .pending_next_vote_seed
                 .map(|s| Zeroizing::new(*s)),
@@ -965,7 +997,7 @@ impl TermVoteKeyStore {
             as u32;
 
         let next_seed = if let Some(existing) = &self.pending_next_vote_seed {
-            **existing
+            existing.clone()
         } else {
             let mut os_entropy = Zeroizing::new([0u8; 32]);
             SysRng
@@ -984,10 +1016,10 @@ impl TermVoteKeyStore {
             xof.finalize_xof().read(derived.as_mut_slice());
             self.pending_next_vote_seed = Some(derived.clone());
             self.persist(false)?;
-            *derived
+            derived
         };
 
-        let next_sk = MlDsa65PrivateKey::from_seed_bytes(next_seed);
+        let next_sk = MlDsa65PrivateKey::from_seed_bytes(*next_seed);
         let raw_pks: Vec<[u8; PK_BYTES]> =
             current_participants.iter().map(|p| *p.as_array()).collect();
         let current_set_digest = compute_simplex_validator_set_digest(&raw_pks);
@@ -1080,7 +1112,7 @@ impl TermVoteKeyStore {
             identity_pk: ByteArray::new(self.identity_pk),
             term_index: self.term_index.saturating_add(1),
             active_turn_digest: Some(ByteArray::new(next_turn)),
-            active_vote_seed: ByteArray::new(*next_seed),
+            active_vote_seed: self.persisted_active_seed(&next_seed),
             pending_next_vote_seed: None,
             voted_in_active_term: false,
             attested_turn_height: Some(cert.turn_height),
@@ -1405,6 +1437,18 @@ mod tests {
             );
         }
 
+        // A restart keeps voting with the rotated key, not with the one the operator supplies.
+        let reopened = TermVoteKeyStore::open_or_init_checked(
+            &key_dir,
+            &chain_dir,
+            chain_id,
+            [0x11; 32],
+            *sks[4].raw_pk_bytes(),
+            *sks[4].seed_bytes(),
+        )
+        .unwrap();
+        assert_eq!(reopened.active_vote_key().raw_pk_bytes(), next_sks[4].raw_pk_bytes());
+
         // And the new term scheme signs under `Some(next_turn_digest)` — which is domain-incompatible
         // with term 0's `None` turn_digest!
         let mut rng = ChaCha20Rng::seed_from_u64(77);
@@ -1498,6 +1542,37 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// The operator's key comes from the environment. A copy of the data directory, such as a
+    /// backup, must not reveal it.
+    #[test]
+    fn operator_supplied_vote_key_is_not_written_to_disk() {
+        let sk = MlDsa65PrivateKey::from_seed_bytes([0x5C; 32]);
+        let base = std::env::temp_dir().join(format!("rta-operator-key-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (key_dir, chain_dir) = (base.join("keys"), base.join("chain"));
+        for _ in 0..2 {
+            let mut store = TermVoteKeyStore::open_or_init_checked(
+                &key_dir,
+                &chain_dir,
+                "rta-operator-key-test",
+                [0xAB; 32],
+                *sk.raw_pk_bytes(),
+                *sk.seed_bytes(),
+            )
+            .unwrap();
+            store.record_voting_checkpoint().unwrap();
+            assert_eq!(store.active_vote_key().raw_pk_bytes(), sk.raw_pk_bytes());
+            for slot in [
+                TermVoteKeyStore::left_path(&key_dir),
+                TermVoteKeyStore::right_path(&key_dir),
+            ] {
+                let bytes = fs::read(slot).unwrap();
+                assert!(!bytes.windows(32).any(|w| w == sk.seed_bytes().as_slice()));
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

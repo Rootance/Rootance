@@ -165,7 +165,7 @@ sequenceDiagram
     participant G as "rta-gateway (无状态边缘网关)"
     participant P as "Primary 主归属验证者"
     participant B as "Backup 备归属验证者"
-    participant N as "下一任 Leader (RoundRobin 预知)"
+    participant N as "下一任 Leader (排班可预知)"
 
     C->>G: "POST /chain/tx 或 /chain/tx/batch (HTTP/1.1 Keep-Alive)"
     G->>P: "按 hash(sender) % N 并发双投递 (2xx 优先返回，慢备不拖累主响应)"
@@ -180,12 +180,12 @@ sequenceDiagram
    - 网关后台自动拉取 `/rpc/validators` 与各节点 `/rpc/status` 对齐共识参与者下标，按 `primary = hash(tx.sender) % N`、`backup = (primary + 1) % N` 并发双路投递（兼顾抗单点审查与低延迟，任一侧落后 1 块或慢响应均自动择优）。批量交易若遇主、备任一方内存池已满，网关不再尝试其他验证者，因为全网共享同一批待处理交易；
    - `primary` 每 `50 ms` 将新交易打包进 `MicroBatch` 全网广播一次；`backup` 放入 `250 ms` 观察队列——只要看到 `primary` 已经广播过该 `tx_id`，立即静默丢弃（**稳态零重复全网广播**），仅在 `primary` 掉线或蓄意扣留时自动兜底广播；
    - 轮到 Leader 出块时，由于全网节点的 `VerifiedBatchStore` 里早已收齐并验完这些微批，Leader 只需广播 **`~1.35 KB`** 的 **`CompactProposal`**（每个微批仅占 `54 字节` 的摘要与 64 位接收位图掩码 `tx_accept_mask`）！即便个别节点偶发漏收某个微批，也会在后台独立异步并发向 Leader 与源节点补拉，绝不阻塞主接收循环。Leader 按微批选取交易，一个提案对每个微批大约只引用一次；64 个验证者、`250 ms` 出块时最多约 320 个微批（`~17 KB`）。尚未进入任何微批的交易，会随提案另发几个微批；只有单笔交易大到装不进微批时，才广播完整区块。
-   - 投票直接发给所有验证者。终局证书（64 个验证者时约 `142 KB`）不再转发给所有人，每次只随机转发给 `8` 个验证者，仍然缺失的节点会主动索取。
+   - 投票直接发给所有验证者。终局证书（64 个验证者时约 `142 KB`）只广播一条约 `100 字节` 的宣告：已收齐投票的验证者在本地自行拼出证书，缺票的验证者只索取缺少的签名。
 2. **锁外无锁快照并行验签 + 锁内单遍三态回滚点（`MapSavepoint`）**：
    - 每块终局时以 $O(|\Delta| \log A)$ 增量发布一份基于持久化红黑树（`rpds`）的只读无锁快照 **`ChainAuthSnapshot`**；RPC 线程与微批通道**完全在共识互斥锁之外**利用 `Rayon` 多核并行跑完繁重的 `ML-DSA-65`、`RegisterAccount` PoP 与 `dACME` 验签；
    - 主共识锁内使用泛型三态回滚点 **`MapSavepoint`**（精确恢复 `OverlayMap` 的“未修改 / 已写入 / 已删除墓碑”三态与 `len`），在**单遍 $O(K)$ 内存扫描（仅数毫秒）**内统一完成高达 `1,024` 笔用户交易与网关订单的试跑过滤——某笔交易余额不足瞬间精确回滚该笔，其余合法交易零重算直通打包。
-3. **RoundRobin 下一任 Leader 投票空窗期预构建（`PrebuiltNextProposal`）**：
-   - Commonware `simplex` 的轮询选举让每个节点都能提前知道下一视图 `view + 1` 是否轮到自己主政。当下一任 Leader 验证完父块、投出选票后，在等待全网选票聚合成公证证书的 `100–250 ms` 网络 RTT 空窗期里，独立后台预构建协程已经提前把下一块的交易过滤和 `StateDb` 投机 Merkle 化全部算完——真正触发 `propose()` 的那一刻，**接近 `0 ms` 零延迟直接吐出 `CompactProposal`**。
+3. **下一任 Leader 投票空窗期预构建（`PrebuiltNextProposal`）**：
+   - Leader 顺序每 `N` 个视图重新洗牌，但可以提前算出，所以每个节点都知道下一视图 `view + 1` 是否轮到自己主政。当下一任 Leader 验证完父块、投出选票后，在等待全网选票聚合成公证证书的 `100–250 ms` 网络 RTT 空窗期里，独立后台预构建协程已经提前把下一块的交易过滤和 `StateDb` 投机 Merkle 化全部算完——真正触发 `propose()` 的那一刻，**接近 `0 ms` 零延迟直接吐出 `CompactProposal`**。
 
 ---
 

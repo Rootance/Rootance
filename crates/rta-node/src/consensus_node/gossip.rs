@@ -1,7 +1,7 @@
-//! Certificate dissemination: legacy fanout helper & pull-based [`AnnouncedCertificateRelay`].
+//! Certificate dissemination: the pull-based `AnnouncedCertificateRelay`.
 //!
 //! At 64 validators, a `43-of-64` FIPS 204 `ML-DSA-65` Simplex certificate is `~142 KiB`. Even
-//! `CERTIFICATE_FANOUT = 8` blind whole-certificate push costs `8 * 142 KiB * 2 = ~2.27 MiB/block`
+//! pushing whole certificates to only 8 random peers costs `8 * 142 KiB * 2 = ~2.27 MiB/block`
 //! per validator (`~145 MiB/block` cluster-wide), even though individual votes already arrive on
 //! `CH_CONSENSUS_VOTES`!
 //!
@@ -12,14 +12,15 @@
 //!    case where peers already hold the constituent votes).
 //! 2. **0-pull local vote reconstruction + 25 ms grace**: Taps outbound and inbound votes on
 //!    `CH_CONSENSUS_VOTES` (enforcing `sender == signer`, caching up to 32 recent votes per
-//!    validator, pinning votes claimed by open asks, and replaying early peer votes up to 7 views
-//!    ahead once the local view advances). If all `signers` are already cached locally and match
-//!    `list_digest` byte-for-byte, the certificate is reconstructed immediately with **0 pull
-//!    bytes**; otherwise the relay waits `25 ms` for in-flight votes before asking.
+//!    validator, and replaying early peer votes up to 7 views ahead once the local view advances).
+//!    If all `signers` are already cached locally and match `list_digest` byte-for-byte, the
+//!    certificate is reconstructed immediately with **0 pull bytes**; otherwise the relay waits
+//!    `25 ms` for in-flight votes before asking.
 //! 3. **16-byte secret-salted 8-byte signature fingerprints (`0x81` `Ask`)**: Each pull request
 //!    generates a fresh random 16-byte salt and sends an 8-byte `SHA3-256` fingerprint for every
 //!    signature the requester claims to hold, preventing a Byzantine voter from poisoning a peer's
-//!    vote cache with a different signature and stalling `list_digest` reconstruction.
+//!    vote cache with a different signature and stalling `list_digest` reconstruction. An ask
+//!    unanswered for `120 ms` makes the relay ask more announcers, but its answer is still accepted.
 //! 4. **100 ms responder hold + `(a - f)` credit pricing (`0x82` `Fill` / `0x83` `Refuse`)**:
 //!    Responders hold pull replies for up to `100 ms` after first announcing (unless sole known
 //!    holder) and charge `missing_bytes * (announcers - f)` against the requester's credit balance.
@@ -61,9 +62,6 @@ use std::{
     time::SystemTime,
 };
 
-/// Legacy fanout constant retained for unit-test compatibility.
-pub const CERTIFICATE_FANOUT: usize = 8;
-
 /// Wire frame discriminants on `CH_CONSENSUS_CERTS` (disjoint from `SimplexCertificate` tags `0..=2`).
 pub const TAG_CERT_ANNOUNCE: u8 = 0x80;
 pub const TAG_CERT_ASK: u8 = 0x81;
@@ -86,7 +84,8 @@ const KEEP_MOST_CERTS: usize = 64;
 const KEEP_CERT_DURATION: Duration = Duration::from_secs(2);
 /// Grace window after an announcement before sending the first `Ask`, allowing in-flight votes to arrive.
 const ASK_GRACE_DURATION: Duration = Duration::from_millis(25);
-/// Timeout before widening an unanswered `Ask` to additional announcers.
+/// Time after which an unanswered `Ask` is overdue and additional announcers are asked. Its answer
+/// is still accepted, since a long round trip makes every answer this late.
 const ASK_RETRY_DURATION: Duration = Duration::from_millis(120);
 /// Responder hold after first announcing a certificate before answering `Ask`s when other holders exist.
 const ANSWER_HOLD_DURATION: Duration = Duration::from_millis(100);
@@ -98,50 +97,12 @@ const LIVENESS_HEARD_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_DEFERRED_ASKS_PER_PEER: usize = 4;
 /// Maximum distinct `Offer`s tracked concurrently for a single `(epoch, view, kind)` slot.
 const MAX_OFFERS_PER_SLOT: usize = 8;
+/// Maximum offers started by one peer, so that it cannot take the places of all others.
+const MAX_OFFERS_PER_PEER: usize = 8;
 /// Maximum total wanted certificate slots tracked concurrently.
 const MAX_WANTED_SLOTS: usize = 32;
-
-/// Sends what is meant for everyone to [`CERTIFICATE_FANOUT`] validators, drawn anew each time.
-#[derive(Clone)]
-pub(super) struct CertificateGossip<S> {
-    inner: S,
-    peers: Vec<MlDsa65PublicKey>,
-    rng: ChaCha20Rng,
-}
-
-impl<S> CertificateGossip<S> {
-    #[allow(dead_code)]
-    pub(super) fn new(inner: S, scheme: &MlDsa65SimplexScheme, rng: &mut impl CryptoRng) -> Self {
-        let own = scheme.signing_key().map(|sk| sk.public_key());
-        let peers = scheme.participants().iter();
-        Self {
-            inner,
-            peers: peers.filter(|pk| Some(*pk) != own.as_ref()).cloned().collect(),
-            rng: ChaCha20Rng::from_rng(rng),
-        }
-    }
-}
-
-impl<S: P2pSender<Name = MlDsa65PublicKey>> LimitedSender for CertificateGossip<S> {
-    type Name = MlDsa65PublicKey;
-    type Checked<'a> = S::Checked<'a>;
-
-    fn check(
-        &mut self,
-        recipients: Recipients<MlDsa65PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        let recipients = match recipients {
-            Recipients::All if self.peers.len() > CERTIFICATE_FANOUT => {
-                let (chosen, _) = self
-                    .peers
-                    .partial_shuffle(&mut self.rng, CERTIFICATE_FANOUT);
-                Recipients::Some(chosen.to_vec())
-            }
-            other => other,
-        };
-        self.inner.check(recipients)
-    }
-}
+/// Age at which an offer that nobody could fill is given up.
+const OFFER_EXPIRY_DURATION: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CertKind {
@@ -864,8 +825,9 @@ struct HeldCert {
 }
 
 struct InFlightAsk {
-    claimed: BTreeMap<usize, Box<[u8; SIG_BYTES]>>,
     sent_at: SystemTime,
+    /// Unanswered for [`ASK_RETRY_DURATION`]: others are asked, but the answer is still accepted.
+    overdue: bool,
 }
 
 struct WantedOffer {
@@ -879,10 +841,31 @@ struct WantedOffer {
     first_seen: SystemTime,
     first_announcer: MlDsa65PublicKey,
     announcers: Vec<usize>,
+    /// Announcers that refused or were overdue in the current pass over all of them.
     refused_by: BTreeSet<usize>,
+    /// Signatures our asks said we hold, by position in the certificate. Once named they never
+    /// change, so they complete the answer to any of our asks, also to an earlier one.
+    claimed: BTreeMap<usize, Box<[u8; SIG_BYTES]>>,
     in_flight: BTreeMap<usize, InFlightAsk>,
     widen_width: usize,
     next_action_at: SystemTime,
+}
+
+impl WantedOffer {
+    /// Asks that are not overdue, which count against `widen_width`.
+    fn open_asks(&self) -> usize {
+        self.in_flight.values().filter(|ask| !ask.overdue).count()
+    }
+
+    /// Announcers still to be asked in the current pass.
+    fn unasked(&self) -> Vec<usize> {
+        let open = |idx| self.in_flight.get(idx).is_some_and(|ask| !ask.overdue);
+        self.announcers
+            .iter()
+            .filter(|idx| !open(idx) && !self.refused_by.contains(idx))
+            .copied()
+            .collect()
+    }
 }
 
 struct DeferredAsk {
@@ -1048,17 +1031,7 @@ impl<ST: Strategy> RelayCore<ST> {
             return;
         }
         if q.len() >= VOTES_KEPT_PER_VALIDATOR {
-            // Avoid evicting a signature currently pinned by an in-flight Ask if possible.
-            let unpinned_pos = q.iter().position(|entry| {
-                !self.wanted.values().any(|offer| {
-                    offer.subject_bytes == entry.subject_bytes
-                        && offer
-                            .in_flight
-                            .values()
-                            .any(|ask| ask.claimed.contains_key(&voter_idx))
-                })
-            });
-            q.remove(unpinned_pos.unwrap_or(0));
+            q.pop_front();
         }
         q.push_back(CachedVoteSig { subject_bytes, sig });
     }
@@ -1174,35 +1147,38 @@ impl<ST: Strategy> RelayCore<ST> {
         LocalReconstruct::Valid(sigs, raw)
     }
 
-    fn build_ask_for_key(&mut self, key: &(SlotKey, [u8; 32])) -> (RelayControlFrame, InFlightAsk) {
+    /// Builds an `Ask` naming the signatures we hold: those that earlier asks for the same offer
+    /// named, and what has been cached since for the remaining positions.
+    fn build_ask_for_key(&mut self, key: &(SlotKey, [u8; 32])) -> RelayControlFrame {
         let mut salt = [0u8; 16];
         self.rng.fill_bytes(&mut salt);
         let offer = self.wanted.get(key).expect("checked");
         let signer_count = offer.signer_indices.len();
+        let newly_held: Vec<_> = offer
+            .signer_indices
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| !offer.claimed.contains_key(pos))
+            .filter_map(|(pos, &voter_idx)| {
+                let sig = self.lookup_cached_sig(voter_idx, &offer.subject_bytes)?;
+                Some((pos, Box::new(*sig)))
+            })
+            .collect();
+        let offer = self.wanted.get_mut(key).expect("checked");
+        offer.claimed.extend(newly_held);
         let mut have_bitmap = vec![0u8; signer_count.div_ceil(8)];
-        let mut have_tags = Vec::new();
-        let mut claimed = BTreeMap::new();
-        for (pos, &voter_idx) in offer.signer_indices.iter().enumerate() {
-            if let Some(sig) = self.lookup_cached_sig(voter_idx, &offer.subject_bytes) {
-                have_bitmap[pos / 8] |= 1u8 << (pos % 8);
-                have_tags.push(salted_part_tag(&salt, sig));
-                claimed.insert(pos, Box::new(*sig));
-            }
+        let mut have_tags = Vec::with_capacity(offer.claimed.len());
+        for (&pos, sig) in &offer.claimed {
+            have_bitmap[pos / 8] |= 1u8 << (pos % 8);
+            have_tags.push(salted_part_tag(&salt, sig));
         }
-        let frame = RelayControlFrame::Ask {
+        RelayControlFrame::Ask {
             list_digest: offer.list_digest,
             salt,
             signer_count: signer_count as u16,
             have_bitmap,
             have_tags,
-        };
-        (
-            frame,
-            InFlightAsk {
-                claimed,
-                sent_at: SystemTime::UNIX_EPOCH,
-            },
-        )
+        }
     }
 
     fn evaluate_deferred_ask(
@@ -1401,6 +1377,7 @@ where
         block_notify_tx,
     );
     let engine_blocker = actor_blocker.clone();
+    let mut p2p_blocked_rx = actor_blocker.blocked();
 
     let own_pk = scheme.signing_key().map(|sk| sk.public_key());
     let peers: Vec<MlDsa65PublicKey> = scheme
@@ -1416,6 +1393,7 @@ where
     context.child("cert_relay").spawn(move |ctx| async move {
         let mut votes_out = votes_to_engine_tx;
         let mut certs_out = certs_to_engine_tx;
+        let mut p2p_blocked = BTreeSet::new();
 
         loop {
             let mut tick = std::pin::pin!(ctx.sleep(RELAY_TICK_INTERVAL).fuse());
@@ -1427,12 +1405,26 @@ where
                     if let Some(&peer_idx) = core.peer_index_by_pk.get(&peer_pk) {
                         core.peers[peer_idx].deferred_asks.clear();
                         let now = ctx.current();
-                        for offer in core.wanted.values_mut() {
+                        // Offers that nobody else announced go with the blocked peer.
+                        core.wanted.retain(|_, offer| {
                             offer.announcers.retain(|&idx| idx != peer_idx);
                             if offer.in_flight.remove(&peer_idx).is_some() {
                                 offer.next_action_at = now;
                             }
-                        }
+                            !offer.announcers.is_empty()
+                        });
+                    }
+                }
+                blocked_now = p2p_blocked_rx.next() => {
+                    // P2P lifts a block after its `block_duration`: listen to the peer again. One
+                    // that P2P has not reported as blocked yet stays blocked.
+                    if let Some(blocked_now) = blocked_now {
+                        let blocked_now: BTreeSet<_> = blocked_now.iter().cloned().collect();
+                        core.blocked
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .retain(|pk| blocked_now.contains(pk) || !p2p_blocked.contains(pk));
+                        p2p_blocked = blocked_now;
                     }
                 }
                 tapped = own_vote_tap_rx.next() => {
@@ -1556,11 +1548,13 @@ where
                             // Direct raw SimplexCertificate (tags 0, 1, 2): verify before caching
                             // so a forged certificate can never poison `covered_slots`, `kept`,
                             // or `voter_cache` (invalid certs still reach batcher to block sender).
+                            // One for a covered slot is of no use here, so it is only passed on.
                             let now = ctx.current();
                             if let Some(parsed) =
                                 parse_certificate(bytes, core.participants.len(), core.quorum)
                             {
                                 if parsed.slot.epoch == core.epoch
+                                    && !core.slot_is_covered(parsed.slot)
                                     && verify_certificate_parts(
                                         &core.scheme,
                                         &mut core.rng,
@@ -1640,13 +1634,25 @@ where
                                     }
                                     break 'handle_cert;
                                 }
-                                let same_slot_count = core
-                                    .wanted
-                                    .keys()
-                                    .filter(|(s, _)| *s == parsed_subj.slot)
-                                    .count();
+                                // One offer per slot is enough from the same peer, and beyond
+                                // `MAX_OFFERS_PER_PEER` a new one replaces its own oldest.
+                                let mut same_slot_count = 0;
+                                let mut from_sender = Vec::new();
+                                for (key, offer) in &core.wanted {
+                                    let same_slot = key.0 == parsed_subj.slot;
+                                    same_slot_count += usize::from(same_slot);
+                                    if offer.first_announcer == sender {
+                                        if same_slot {
+                                            break 'handle_cert;
+                                        }
+                                        from_sender.push(*key);
+                                    }
+                                }
                                 if same_slot_count >= MAX_OFFERS_PER_SLOT {
                                     break 'handle_cert;
+                                }
+                                if from_sender.len() >= MAX_OFFERS_PER_PEER {
+                                    core.wanted.remove(&from_sender[0]);
                                 }
                                 while core.wanted.len() >= MAX_WANTED_SLOTS {
                                     let oldest_key = *core.wanted.keys().next().expect("non-empty");
@@ -1664,6 +1670,7 @@ where
                                     first_announcer: sender.clone(),
                                     announcers: vec![sender_idx],
                                     refused_by: BTreeSet::new(),
+                                    claimed: BTreeMap::new(),
                                     in_flight: BTreeMap::new(),
                                     widen_width: 1,
                                     next_action_at: now + ASK_GRACE_DURATION,
@@ -1743,23 +1750,21 @@ where
                                 let Some(key) = matching_key else {
                                     break 'handle_cert;
                                 };
-                                let Some(ask_state) = core
-                                    .wanted
-                                    .get_mut(&key)
-                                    .and_then(|o| o.in_flight.remove(&sender_idx))
-                                else {
+                                let offer = core.wanted.get_mut(&key).expect("checked");
+                                if offer.in_flight.remove(&sender_idx).is_none() {
                                     break 'handle_cert;
-                                };
+                                }
                                 let offer = core.wanted.get(&key).expect("checked");
                                 let signer_count = offer.signer_indices.len();
                                 if entries.iter().any(|(pos, _)| (*pos as usize) >= signer_count) {
                                     let _ = actor_blocker.block(sender);
                                     break 'handle_cert;
                                 }
-                                let mut by_pos: BTreeMap<usize, [u8; SIG_BYTES]> = BTreeMap::new();
-                                for (&pos, sig) in &ask_state.claimed {
-                                    by_pos.insert(pos, **sig);
-                                }
+                                let mut by_pos: BTreeMap<usize, [u8; SIG_BYTES]> = offer
+                                    .claimed
+                                    .iter()
+                                    .map(|(&pos, sig)| (pos, **sig))
+                                    .collect();
                                 for (pos, sig) in entries {
                                     by_pos.insert(pos as usize, *sig);
                                 }
@@ -1858,7 +1863,11 @@ where
                                     if let Some(offer) = core.wanted.get_mut(&key) {
                                         if offer.in_flight.remove(&sender_idx).is_some() {
                                             offer.refused_by.insert(sender_idx);
-                                            offer.next_action_at = now;
+                                            // Ask the next announcer at once. If there is none, the
+                                            // next pass starts when due, not after a round trip.
+                                            if !offer.unasked().is_empty() {
+                                                offer.next_action_at = now;
+                                            }
                                         }
                                     }
                                 }
@@ -1899,63 +1908,52 @@ where
                 .filter_map(|(k, offer)| (now >= offer.next_action_at).then_some(*k))
                 .collect();
             for key in due_keys {
-                if core.slot_is_covered(key.0) {
-                    core.wanted.remove(&key);
+                let Some(offer) = core.wanted.remove(&key) else {
+                    continue;
+                };
+                let age = now.duration_since(offer.first_seen).unwrap_or_default();
+                if core.slot_is_covered(key.0) || age > OFFER_EXPIRY_DURATION {
                     continue;
                 }
-                if let Some(offer) = core.wanted.remove(&key) {
-                    if finish_or_park_local_offer(
-                        &mut core,
-                        now,
-                        key,
-                        offer,
-                        false,
-                        &mut actor_blocker,
-                        &mut certs_net_tx,
-                        &mut certs_out,
-                    )
-                    .await
-                    {
-                        continue;
-                    }
+                if finish_or_park_local_offer(
+                    &mut core,
+                    now,
+                    key,
+                    offer,
+                    false,
+                    &mut actor_blocker,
+                    &mut certs_net_tx,
+                    &mut certs_out,
+                )
+                .await
+                {
+                    continue;
                 }
 
-                // Expire timed-out in-flight asks and widen width (`1 -> 2 -> 4`) up to 2 certs' budget.
+                // Mark overdue asks and widen width (`1 -> 2 -> 4`) up to 2 certs' budget.
                 let mut candidates: Vec<usize> = {
                     let Some(offer) = core.wanted.get_mut(&key) else {
                         continue;
                     };
-                    let timed_out: Vec<usize> = offer
-                        .in_flight
-                        .iter()
-                        .filter_map(|(&idx, ask)| {
-                            now.duration_since(ask.sent_at)
-                                .ok()
-                                .is_some_and(|d| d >= ASK_RETRY_DURATION)
-                                .then_some(idx)
-                        })
-                        .collect();
-                    if !timed_out.is_empty() {
-                        for idx in timed_out {
-                            offer.in_flight.remove(&idx);
+                    let mut newly_overdue = false;
+                    for (&idx, ask) in &mut offer.in_flight {
+                        let age = now.duration_since(ask.sent_at).unwrap_or_default();
+                        if !ask.overdue && age >= ASK_RETRY_DURATION {
+                            ask.overdue = true;
                             offer.refused_by.insert(idx);
+                            newly_overdue = true;
                         }
+                    }
+                    if newly_overdue {
                         offer.widen_width = (offer.widen_width * 2).min(4);
                     }
-                    let mut avail: Vec<usize> = offer
-                        .announcers
-                        .iter()
-                        .copied()
-                        .filter(|idx| {
-                            !offer.in_flight.contains_key(idx) && !offer.refused_by.contains(idx)
-                        })
-                        .collect();
-                    if avail.is_empty() && offer.in_flight.is_empty() {
-                        // All known announcers refused or timed out once: clear `refused_by` for a fresh pass.
+                    let mut unasked = offer.unasked();
+                    if unasked.is_empty() && offer.open_asks() == 0 {
+                        // All known announcers refused or are overdue: start a fresh pass.
                         offer.refused_by.clear();
-                        avail = offer.announcers.clone();
+                        unasked = offer.announcers.clone();
                     }
-                    avail
+                    unasked
                 };
                 candidates.retain(|&idx| !core.is_blocked(&core.peers[idx].pk));
                 if candidates.is_empty() {
@@ -1975,14 +1973,17 @@ where
                 }
                 let needed = {
                     let offer = core.wanted.get(&key).expect("checked");
-                    offer.widen_width.saturating_sub(offer.in_flight.len())
+                    offer.widen_width.saturating_sub(offer.open_asks())
                 };
                 for target_idx in candidates.into_iter().take(needed) {
-                    let (frame, mut in_flight) = core.build_ask_for_key(&key);
-                    in_flight.sent_at = now;
+                    let frame = core.build_ask_for_key(&key);
                     let target_pk = core.peers[target_idx].pk.clone();
                     if let Some(offer) = core.wanted.get_mut(&key) {
-                        offer.in_flight.insert(target_idx, in_flight);
+                        let ask = InFlightAsk {
+                            sent_at: now,
+                            overdue: false,
+                        };
+                        offer.in_flight.insert(target_idx, ask);
                     }
                     let _ = certs_net_tx.send(
                         Recipients::One(target_pk),
@@ -1991,12 +1992,7 @@ where
                     );
                 }
                 if let Some(offer) = core.wanted.get_mut(&key) {
-                    let age = now.duration_since(offer.first_seen).unwrap_or_default();
-                    if age > Duration::from_secs(10) {
-                        core.wanted.remove(&key);
-                    } else {
-                        offer.next_action_at = now + ASK_RETRY_DURATION;
-                    }
+                    offer.next_action_at = now + ASK_RETRY_DURATION;
                 }
             }
         }

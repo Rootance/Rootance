@@ -55,7 +55,7 @@ rootance/
 │   │       ├── pq_transport.rs# Multiplexed commonware-p2p over X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65 PQ-hybrid Upgrader (channels 0..=10 incl. CH_MEMPOOL_BATCH=9 & CH_LANDMARK_WOTS=10)
 │   │       ├── mtc_tiled_store.rs # Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog` dual-track store (`Track A log 1..=0x8000`, `Track B log 0x8001..=0xFFFF`) & `MtcMirrorCosignerNode`
 │   │       ├── storage_engine.rs # Four-pillar StorageEngine<E, S> (StateDb p64k/mmb, ColdCanonicalArchive + 24h PrunableAuthArchive + permanent LandmarkAnchorStore, height-8 RFC 9162 L1HeaderTiledLog, dual-track MtcTiledLogStore + journal, HeadMeta)
-│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter (1,024-tx single-pass MapSavepoint filter, sender-hashed primary/backup MicroBatch, CompactProposal, RoundRobin PrebuiltNextProposal & LandmarkAnchored cold catch-up)
+│   │       ├── consensus_node.rs # Simplex Automaton/Relay/Reporter (1,024-tx single-pass MapSavepoint filter, sender-hashed primary/backup MicroBatch, CompactProposal, BeaconShuffledElector PrebuiltNextProposal & LandmarkAnchored cold catch-up)
 │   │       ├── signer_vault.rs# Commonware ping-pong Metadata Argon2id (64 MiB) encrypted vault + 128B fixed::Journal<E, ConsumedNonceFrame> WAL + epoch erasure
 │   │       ├── local_tbs.rs   # Independent local X.509/CRL TBS reconstruction (no blind signing)
 │   │       ├── mpc_offline.rs # Signed `CH_MPC_OFFLINE` Profile P2 runtime & two-layer asymmetric 58-query `FinalityAggregateAir` landmark checkpoints

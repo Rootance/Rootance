@@ -1,9 +1,7 @@
-//! How little is sent for a block: compact proposals under load, and certificate forwarding.
+//! How little is sent for a block: compact proposals under load, and announced certificates.
 
 use super::*;
-use crate::consensus_node::gossip::CertificateGossip;
 use crate::pq_transport::CH_MEMPOOL_BATCH;
-use commonware_p2p::{CheckedSender, LimitedSender};
 use proposals::synthetic_block;
 
 const VALIDATORS: u16 = 64;
@@ -272,77 +270,6 @@ fn requested_batch_is_kept_but_forged_transactions_are_not_indexed() {
         assert_eq!(store.batch_of(&real.signing_digest()), None);
         assert!(!store.has_observed_tx(&real.signing_digest()));
     });
-}
-
-/// Reports whom a message would go to.
-#[derive(Clone)]
-struct Addressed(Vec<MlDsa65PublicKey>);
-
-impl LimitedSender for Addressed {
-    type Name = MlDsa65PublicKey;
-    type Checked<'a> = Addressed;
-
-    fn check(
-        &mut self,
-        recipients: Recipients<MlDsa65PublicKey>,
-    ) -> Result<Addressed, std::time::SystemTime> {
-        Ok(match recipients {
-            Recipients::All => self.clone(),
-            Recipients::AllBut(excluded) => Addressed(
-                self.0
-                    .iter()
-                    .filter(|pk| **pk != excluded)
-                    .cloned()
-                    .collect(),
-            ),
-            Recipients::Some(pks) => Addressed(pks),
-            Recipients::One(pk) => Addressed(vec![pk]),
-        })
-    }
-}
-
-impl CheckedSender for Addressed {
-    type Name = MlDsa65PublicKey;
-
-    fn recipients(&self) -> Vec<MlDsa65PublicKey> {
-        self.0.clone()
-    }
-
-    fn send(
-        self,
-        _: impl Into<commonware_runtime::IoBufs> + Send,
-        _: bool,
-    ) -> commonware_actor::Unreliable<commonware_actor::Feedback> {
-        unreachable!("only asked for recipients")
-    }
-}
-
-#[test]
-fn certificates_go_to_a_few_validators_that_change_each_time() {
-    let (_, schemes) = validator_setup(0x10, 64);
-    let own = schemes[5].signing_key().unwrap().public_key();
-    let pks: Vec<_> = schemes[5].participants().iter().cloned().collect();
-    let inner = Addressed(pks.clone());
-    let mut rng = ChaCha20Rng::seed_from_u64(7);
-    let mut gossip = CertificateGossip::new(inner.clone(), &schemes[5], &mut rng);
-    let mut reached = BTreeSet::new();
-    for _ in 0..60 {
-        let recipients = gossip.check(Recipients::All).unwrap().recipients();
-        let distinct: BTreeSet<_> = recipients.iter().cloned().collect();
-        assert_eq!(recipients.len(), CERTIFICATE_FANOUT);
-        assert_eq!(distinct.len(), CERTIFICATE_FANOUT);
-        reached.extend(distinct);
-    }
-    assert!(!reached.contains(&own));
-    assert_eq!(reached.len(), 63);
-    let one = Recipients::One(pks[0].clone());
-    assert_eq!(gossip.check(one).unwrap().recipients(), pks[..1]);
-
-    // Too few validators to leave any out.
-    let (_, schemes) = validator_setup(0x10, 4);
-    let mut gossip = CertificateGossip::new(inner, &schemes[0], &mut rng);
-    let everyone = gossip.check(Recipients::All).unwrap().recipients();
-    assert_eq!(everyone.len(), pks.len());
 }
 
 /// Forwarding exists for validators that miss votes. One that gets none at all still keeps up.

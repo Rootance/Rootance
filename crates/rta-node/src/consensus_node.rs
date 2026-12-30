@@ -116,7 +116,6 @@ mod committer;
 pub use committer::*;
 mod finalization;
 mod gossip;
-pub use gossip::CERTIFICATE_FANOUT;
 mod landmark;
 pub use landmark::*;
 mod microbatch;
@@ -1707,8 +1706,8 @@ impl ConsensusState {
             .and_then(|i| u16::try_from(i).ok())
     }
 
-    /// Returns `Some(my_pk)` if this validator is Commonware `RoundRobin::<Sha256>`'s scheduled
-    /// leader for `(epoch, view)` (`RFC-004` §6.3).
+    /// Returns `Some(my_pk)` if [`BeaconShuffledElector`] schedules this validator as the leader of
+    /// `(epoch, view)` (`RFC-004` §6.3).
     pub fn is_local_round_robin_leader(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
         let my_pk = self.scheme.signing_key()?.public_key();
         (self.leader_of(epoch, view)? == my_pk).then_some(my_pk)

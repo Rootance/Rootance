@@ -147,7 +147,7 @@ impl<S: P2pSender<Name = MlDsa65PublicKey>> SimplexAutomaton<S> {
     }
 
     /// Speculatively pre-builds this validator's `view + 1` proposal during the `100–250 ms`
-    /// Notarize vote-aggregation RTT window whenever `RoundRobin::<Sha256>` schedules us as the
+    /// Notarize vote-aggregation RTT window whenever [`BeaconShuffledElector`] schedules us as the
     /// next leader (`RFC-004` §6.3).
     pub async fn prebuild_next_leader_proposal(
         &self,

@@ -253,6 +253,9 @@ impl MlDsa65PrivateKey {
                 if self.latch_process || std::thread::panicking() {
                     PROCESS_SIGNER_FAULTED.store(true, Ordering::SeqCst);
                 }
+                eprintln!(
+                    "FATAL: ML-DSA-65 signing fault detected, this process signs nothing more: check the hardware, then restart"
+                );
             }
         }
         #[cfg(test)]
@@ -1285,11 +1288,6 @@ pub fn activity_to_l1_equivocation<D: Digest>(
         }
         _ => None,
     }
-}
-
-/// Default chain ID helper for standalone unit-test Simplex schemes.
-pub const fn default_simplex_chain_id() -> &'static str {
-    rta_core::chain_kernel::DEFAULT_CHAIN_ID
 }
 
 #[cfg(test)]

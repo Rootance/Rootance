@@ -28,10 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for single-layer quorum-gated `GasRateState`, cap-at-mint pool settlement,
-/// single-row `DelegatedStake` with `max_commission_bps`, L1 active validator roster binding,
-/// L2 `liveness_sig` heartbeat, `active_l2_workload_units` reward caps, and `TkdDelivery` wall-clock deadlines.
-pub const STORAGE_SCHEMA_VERSION: u32 = 51;
+/// Bumped for the `RTA-SIMPLEX-V2|` vote domain: stored certificates and vote journals signed under
+/// the previous one no longer verify, and `L1ConsensusEquivocation` evidence now names its domain.
+pub const STORAGE_SCHEMA_VERSION: u32 = 52;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]
