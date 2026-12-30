@@ -60,10 +60,10 @@ fn v3_lightweight_byzantine_chaos_silent_exclusion_active_slashing_and_faulty_mt
     };
     use rta_mpc::{
         aead_channel::verify_broadcast_equivocation_evidence, run_aead_online_sign_attempt,
-        run_aead_online_sign_with_fault_isolation, run_profile_p2_dkg_for_ids,
-        OnlineFaultInjection, ProfileP2NoncePreprocessor, SignAttemptOutcome,
+        run_aead_online_sign_with_fault_isolation, OnlineFaultInjection, SignAttemptOutcome,
         ThresholdDisputeEvidence,
     };
+    use rta_testkit::{run_profile_p2_dkg_for_ids, ProfileP2NoncePreprocessor};
     use rta_zk::{threshold::hash, tkd_air::pair};
     use rand::RngExt;
     use std::collections::BTreeSet;

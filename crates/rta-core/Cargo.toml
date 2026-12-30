@@ -22,12 +22,9 @@ default = ["standalone-gateway"]
 # The standalone HTTP simulator and its snapshot types are unused by
 # multi-host validators, MPC workers and the lightweight acceptance binary.
 standalone-gateway = []
-# Exposes single-process simulation reshare helpers strictly for tests and dev examples (`VK-05`).
-dev-single-host = []
-# Exposes centralized `PqPreSignatureStash` bundle dealing strictly for tests and dev fixtures (`TS-10`).
-dev-dealer = []
 
 [dependencies]
+rta-ct.workspace = true
 rta-zk.workspace = true
 aes.workspace = true
 chacha20poly1305.workspace = true
@@ -53,4 +50,4 @@ base64.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-rta-core = { path = ".", features = ["dev-single-host"] }
+rta-testkit.workspace = true

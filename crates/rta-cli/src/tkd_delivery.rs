@@ -195,8 +195,9 @@ mod tests {
     use super::*;
     use rta_core::pq_tkd::{
         aggregate_encrypted_tkd_shares, derive_quorum_encrypted_tkd_shares,
-        reshare_pq_tkd_committee_with_ids, run_pq_tkd_dkg_with_ids,
+        run_pq_tkd_dkg_with_ids,
     };
+    use rta_testkit::reshare_pq_tkd_committee_with_ids;
     use rta_core::shamir::setup_pairwise_prf_network_for_ids;
     use rand::{rngs::StdRng, SeedableRng};
 

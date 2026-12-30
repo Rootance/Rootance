@@ -19,11 +19,12 @@ use rta_core::{
     stash::NonceSamplingMode,
     threshold::{Id, SELF_TEST_CTX},
 };
-use rta_mpc::{
-    active::{
-        ceremony::Plan, consistent_open, LocalMpcParticipant, MpcTransport, Packet, Qc3, Scalar,
-    },
-    mpc_sign_bundle_private, run_profile_p2_dkg, ProfileP2NoncePreprocessor,
+use rta_mpc::active::{
+    ceremony::Plan, consistent_open, LocalMpcParticipant, MpcTransport, Packet, Qc3, Scalar,
+};
+use rta_testkit::{
+    mpc_sign_bundle_private, reshare_pq_tkd_committee, reshare_pq_tkd_committee_with_ids,
+    run_profile_p2_dkg, ProfileP2NoncePreprocessor,
 };
 use rta_node::{
     ceremony_net::{Mesh, Network, Peer, SealedDelivery},

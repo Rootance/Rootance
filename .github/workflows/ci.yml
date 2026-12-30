@@ -37,22 +37,20 @@ jobs:
           - os: macos-latest
         # Split suites across runners and run tests via cargo-nextest (`--cargo-profile ci`,
         # `-O2` + 16 codegen units + `.config/nextest.toml` `heavy-mem` serialization).
-        # Pass `--features simulation` on `rta-node` so `rta-signer`'s Profile P2 self-test runs
-        # inside the single nextest build without a second multi-minute recompilation.
         suite:
           - name: core-cli
             args: >-
-              --workspace --exclude rta-node --exclude rta-mpc --exclude rta-zk
+              --workspace --exclude rta-node --exclude rta-mpc --exclude rta-zk --exclude rta-testkit
               --tool-config-file "rta-ci:$GITHUB_WORKSPACE/.config/nextest-core-cli.toml"
             macos_pr_filter: >-
               test(/(simd_cbd4|mtc_plants::|account_id::|offline_ibe|beacon_pke::|p2p_cose_rpc_auth)/)
               | test(/bitsliced_mpc::tests::(in_memory_exchange_|test_r2_ts_01_04_)/)
               | binary(rta-cli)
           - name: mpc-zk
-            args: -p rta-mpc -p rta-zk
+            args: -p rta-mpc -p rta-zk -p rta-testkit
             macos_pr_filter: "not test(/(dealerless_aead_mp12_dkg|cached_epoch_factor_refills|pinned_plan_three_of_five|profile_p2_traits_hit_rate|aead_9_node_offline_presig|on_chain_slashing_executes|sign_and_share_hides_the_constant|bind_proofs_require_the_frozen_coin)/)"
           - name: node
-            args: -p rta-node --features simulation
+            args: -p rta-node
             macos_pr_filter: "test(/(signer_vault::|storage_engine::|mtc_tiled_store::|mpc_self_test|mldsa_scheme::|pq_transport::|local_tbs::)/)"
     steps:
       - uses: actions/checkout@v5

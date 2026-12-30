@@ -1003,7 +1003,6 @@ fn checked_out_rotation_worker_preserves_inflight_and_delivers_deferred_orphan_c
     assert_eq!(health.warm.len(), 24);
 }
 
-#[cfg(feature = "simulation")]
 #[test]
 fn mpc_self_test_profile_p2_3_of_5_passes() {
     let report = run_mpc_self_test().expect("Profile P2 3-of-5 self-test must pass");

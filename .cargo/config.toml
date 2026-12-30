@@ -1,15 +1,22 @@
-# Hardware SIMD & carry-less multiplication acceleration for Plonky3 31-bit KoalaBear
-# `Packing` (`PackedKoalaBearAVX2` / `PackedKoalaBearNeon`) and `rta-mpc` GF(2^128).
+# Hardware SIMD, carry-less multiplication acceleration & LLVM anti-branch constant-time hardening
+# for Plonky3 31-bit KoalaBear `Packing`, `rta-mpc` GF(2^128), and `rta-core` / `rta-ct`.
 #
-# Minimum CPU ISA baseline for default workspace builds (`Z08`):
-# - `x86_64`: AVX2 + PCLMULQDQ (Intel Haswell 2013+ / AMD Excavator 2015+)
-# - `aarch64`: NEON + FEAT_AES / PMULL (Apple Silicon M1+ / ARMv8-A+Crypto)
-# For generic portable binaries without target-feature elevation (in isolated release packaging CI),
-# build with `--config 'target.cfg(target_arch="x86_64").rustflags=[]'`; `rta-mpc::gf2_128_hw`
-# automatically falls back to constant-time software carry-less multiplication when hardware
-# intrinsics are unavailable at compile time or runtime.
+# Minimum CPU ISA baseline & constant-time codegen flags (`Z08` + `RTA-CN-UPGRADE`):
+# - `x86_64`: AVX2 + PCLMULQDQ + `-x86-cmov-converter=false` (prevents LLVM from turning branchless
+#   `cmov` masks back into secret-dependent conditional jumps)
+# - `aarch64`: NEON + FEAT_AES / PMULL + `-disable-cgp` + `-aarch64-select-opt=false` (prevents
+#   LLVM CodeGenPrepare / AArch64 select optimization from splitting `csel` masks into branches)
+# Note: `FEAT_SHA3` on AArch64 is dispatched via per-function `#[target_feature(enable = "sha3")]`
+# + runtime detection so generic ARMv8.0-A Linux hosts without `FEAT_SHA3` never SIGILL.
 [target.'cfg(target_arch = "x86_64")']
-rustflags = ["-C", "target-feature=+avx2,+pclmulqdq"]
+rustflags = [
+    "-C", "target-feature=+avx2,+pclmulqdq",
+    "-C", "llvm-args=-x86-cmov-converter=false",
+]
 
 [target.'cfg(target_arch = "aarch64")']
-rustflags = ["-C", "target-feature=+neon,+aes"]
+rustflags = [
+    "-C", "target-feature=+neon,+aes",
+    "-C", "llvm-args=-disable-cgp",
+    "-C", "llvm-args=-aarch64-select-opt=false",
+]

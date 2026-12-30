@@ -151,13 +151,8 @@ pub enum QmdbStateProof {
 }
 
 impl QmdbStateProof {
-    /// Verifies this StateDb proof against an independently authenticated `expected_state_root`.
-    /// Returns `Some(encoded_value)` for inclusion, or `None` for proven absence.
-    pub fn verify(
-        &self,
-        expected_key: &Hash256,
-        expected_state_root: &Hash256,
-    ) -> Result<Option<Vec<u8>>, String> {
+    /// Reconstructs and returns the verified `StateDb` root committed by this proof for `expected_key`.
+    pub fn compute_verified_root(&self, expected_key: &Hash256) -> Result<Hash256, String> {
         let (value, bytes) = match self {
             Self::Inclusion {
                 encoded_value,
@@ -172,20 +167,31 @@ impl QmdbStateProof {
                 (Some(encoded_value.as_slice()), proof_bytes.as_slice())
             }
             Self::Exclusion { proof_bytes } => {
-                // Fixed-leaf (`64 B`) ordered QMDB gap exclusion proofs embed only the
-                // predecessor's `128 B` `(prev_key, fixed_leaf_64B, next_key)` record alongside
-                // the MMB peaks, siblings, and graft bitmap (`< 1.2 KiB` worst case).
                 if proof_bytes.len() > 8192 {
                     return Err("QMDB_PROOF_TOO_LARGE".into());
                 }
                 (None, proof_bytes.as_slice())
             }
         };
-        let root = reconstruct_root(expected_key, value, bytes).ok_or("QMDB_INVALID_PROOF")?;
+        reconstruct_root(expected_key, value, bytes)
+            .ok_or_else(|| "QMDB_INVALID_PROOF".to_string())
+    }
+
+    /// Verifies this StateDb proof against an independently authenticated `expected_state_root`.
+    /// Returns `Some(encoded_value)` for inclusion, or `None` for proven absence.
+    pub fn verify(
+        &self,
+        expected_key: &Hash256,
+        expected_state_root: &Hash256,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let root = self.compute_verified_root(expected_key)?;
         if &root != expected_state_root {
             return Err("QMDB_ROOT_MISMATCH".into());
         }
-        Ok(value.map(<[u8]>::to_vec))
+        match self {
+            Self::Inclusion { encoded_value, .. } => Ok(Some(encoded_value.to_vec())),
+            Self::Exclusion { .. } => Ok(None),
+        }
     }
 }
 
@@ -472,52 +478,6 @@ fn reconstruct_root(key: &Hash256, value: Option<&[u8]>, bytes: &[u8]) -> Option
         h.update(d);
     }
     Some(h.finalize().into())
-}
-
-/// Deterministic 1-leaf QMDB inclusion proof fixture for offline light-client and CLI unit tests.
-#[cfg(feature = "dev-single-host")]
-#[doc(hidden)]
-pub fn test_single_leaf_qmdb_inclusion_proof(
-    key: &Hash256,
-    value: &[u8],
-) -> (Hash256, QmdbStateProof) {
-    let mut bitmap = [0u8; 32];
-    bitmap[0] = 1;
-    let mut proof = vec![0]; // loc = 0
-    proof.extend_from_slice(&bitmap);
-    proof.extend_from_slice(&[1, 0, 0, 0, 1]); // leaves=1, inactive=0, n=0, pending=None, partial=Some
-    proof.extend_from_slice(&Sha256::digest(bitmap));
-    proof.extend_from_slice(&[8u8; 32]); // ops_root
-    proof.extend_from_slice(key); // next_key wraps to key
-    let root = reconstruct_root(key, Some(value), &proof).expect("1-leaf inclusion proof");
-    (
-        root,
-        QmdbStateProof::Inclusion {
-            encoded_value: value.to_vec().into(),
-            proof_bytes: proof.into(),
-        },
-    )
-}
-
-/// Deterministic 1-leaf QMDB empty-commit exclusion proof fixture for offline light-client unit tests.
-#[cfg(feature = "dev-single-host")]
-#[doc(hidden)]
-pub fn test_single_leaf_qmdb_exclusion_proof(key: &Hash256) -> (Hash256, QmdbStateProof) {
-    let mut bitmap = [0u8; 32];
-    bitmap[0] = 1;
-    let mut proof = vec![1, 0]; // Claim::Empty, loc = 0
-    proof.extend_from_slice(&bitmap);
-    proof.extend_from_slice(&[1, 0, 0, 0, 1]);
-    proof.extend_from_slice(&Sha256::digest(bitmap));
-    proof.extend_from_slice(&[8u8; 32]);
-    proof.push(0);
-    let root = reconstruct_root(key, None, &proof).expect("1-leaf exclusion proof");
-    (
-        root,
-        QmdbStateProof::Exclusion {
-            proof_bytes: proof.into(),
-        },
-    )
 }
 
 #[cfg(test)]

@@ -692,7 +692,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
             .unwrap();
 
     let mut shares2_repl = shares2.clone();
-    let added = rta_core::pq_tkd::replenish_tkd_perturbation_pool_dev(
+    let added = rta_testkit::replenish_tkd_perturbation_pool_dev(
         &mut shares2_repl,
         2,
         &mut rng,
@@ -713,7 +713,7 @@ fn reshare_ceremony_preserves_inflight_multi_master_orders_across_batch_handover
     .unwrap();
     // Back-to-back second early replenishment (`5 -> 6`) with zero authorizations in between
     // (`epoch_slots_used == 2`) must preserve `anchors2` at cutoff `2` without clobbering it!
-    let added2 = rta_core::pq_tkd::replenish_tkd_perturbation_pool_dev(
+    let added2 = rta_testkit::replenish_tkd_perturbation_pool_dev(
         &mut shares2_repl,
         1,
         &mut rng,

@@ -7,9 +7,8 @@ fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
     use commonware_utils::channel::fallible::OneshotExt as _;
     use futures::StreamExt;
     use rta_core::block::L1LandmarkAuthProof;
-    use rta_core::light_client::{
-        test_stark_landmark, SimplexProofAuthCbor, SimplexVerifierTrust,
-    };
+    use rta_core::light_client::{SimplexProofAuthCbor, SimplexVerifierTrust};
+    use rta_testkit::test_stark_landmark;
 
     let sk = MlDsa65PrivateKey::from_seed_bytes([0x67; 32]);
     let pk = sk.public_key();

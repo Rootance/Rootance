@@ -112,7 +112,7 @@ fn staged_master_replenishment_compacts_expired_slots_and_preserves_inflight_ide
             share.perturbation_pool.remove(&0);
         }
         let added =
-            rta_core::pq_tkd::replenish_tkd_perturbation_pool_dev(&mut committee, 2, &mut rng)
+            rta_testkit::replenish_tkd_perturbation_pool_dev(&mut committee, 2, &mut rng)
                 .unwrap();
         assert_eq!(added, vec![4, 5]);
 
@@ -313,7 +313,7 @@ fn staged_master_index_does_not_pin_expired_historical_chunks() {
         );
 
         // Stage slots `2, 3` in chunk 1 while slots `0, 1` remain live in chunk 0.
-        let added = rta_core::pq_tkd::replenish_tkd_perturbation_pool_dev(
+        let added = rta_testkit::replenish_tkd_perturbation_pool_dev(
             &mut committee,
             2,
             &mut rng,

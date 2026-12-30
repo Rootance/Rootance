@@ -23,8 +23,6 @@ use crate::aead_channel::{
     AeadRoundFrame, EchoDisputeTrigger, EchoPermitVote, EchoTranscriptHasher,
     MpcAeadHandshakeMsg, MpcPeerPrivateIdentity, SignedDisputeBroadcastFrame,
 };
-#[cfg(any(test, feature = "simulation"))]
-use crate::shamir_mpc::{FqBatch, MpcSession};
 use crate::MpcMetrics;
 use cbor2::Cbor;
 use rta_core::bitsliced_mpc::{
@@ -36,17 +34,11 @@ use rta_core::ring::{
     sample_in_ball, sig_encode, vec_inf_norm, Poly, BETA, GAMMA1, GAMMA2, K, L, OMEGA, PK_BYTES, Q,
 };
 use rta_core::shamir::{validate_signer_set, NodeId};
-#[cfg(any(test, feature = "simulation"))]
-use rta_core::signer::{
-    identify_single_slot_culprits, RejectionEvaluator, SlotMaskOpening, ThresholdSignError,
-};
 use rta_core::signer::{
     release_gate_accepts, replica_create_single_slot_share, CombinedThresholdSignature,
     SingleSlotSigShare,
 };
 use rta_core::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
-#[cfg(any(test, feature = "simulation"))]
-use rand::Rng;
 use serde_bytes::ByteBuf;
 use sha3::{Digest, Sha3_256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,43 +118,6 @@ pub enum OnlineWalEvent {
     },
 }
 
-/// Pure-Rust dealerless private MPC [`RejectionEvaluator`] (zero ring-Pedersen blinders).
-#[derive(Clone, Copy, Debug, Default)]
-#[cfg(any(test, feature = "simulation"))]
-pub struct ProfileP2RejectionEvaluator;
-
-/// Computes `[v]_p = [w - c * s_2]_p = A * [z]_p - c * t_full (mod q)` locally (`0` rounds).
-#[cfg(any(test, feature = "simulation"))]
-fn local_w_minus_cs2(
-    transcript: &PqKeyTranscript,
-    z_sh: &FqBatch,
-    ct_full: &[Poly; K],
-    additive_2pc: bool,
-) -> FqBatch {
-    let m = z_sh.num_parties();
-    let mut v_shares = vec![Vec::with_capacity(K * 256); m];
-    for p in 0..m {
-        let mut z_p: [Poly; L] = core::array::from_fn(|j| {
-            Poly(core::array::from_fn(|n| z_sh.shares[p][j * 256 + n]))
-        });
-        let lhs_a = mat_vec_mul(&transcript.a_hat, &z_p);
-        for poly in &mut z_p {
-            poly.zeroize();
-        }
-        for k_idx in 0..K {
-            for n in 0..256 {
-                let ct_val = if additive_2pc && p != 0 {
-                    0
-                } else {
-                    ct_full[k_idx].0[n]
-                };
-                v_shares[p].push(mod_q(lhs_a[k_idx].0[n] as i64 - ct_val as i64));
-            }
-        }
-    }
-    FqBatch::new(v_shares)
-}
-
 /// Exact per-coefficient shift & limit for checking `decompose(x).0 == w1` via
 /// `((x - w1 * 2*GAMMA2 + shift) mod q) < limit`.
 fn build_bucket_shifts_and_limits(expected_w1: &[Poly; K]) -> (Vec<i32>, Vec<u32>) {
@@ -205,374 +160,6 @@ fn build_envelope_shifts_and_limits(expected_w1: &[Poly; K]) -> (Vec<i32>, Vec<u
         }
     }
     (shifts, limits)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "simulation"))]
-fn evaluate_single_slot_private_mpc<R: Rng>(
-    transcript: &PqKeyTranscript,
-    pub_bundle: &PreSignatureBundlePublic,
-    signer_set: &[NodeId],
-    mu: &[u8; 64],
-    slot: usize,
-    per_signer_z: &[&[Poly; L]],
-    msg: &[u8],
-    ctx: &[u8],
-    report: &mut MpcPrivateRejectionReport,
-    rng: &mut R,
-) -> Result<Option<CombinedThresholdSignature>, ThresholdSignError> {
-    let t = signer_set.len();
-    let f_online = (t - 1) / 2;
-    let dealer_count = (f_online + 1).max(2).min(t);
-    let mut sess = MpcSession::new(signer_set, f_online.max(1), dealer_count, rng)
-        .map_err(ThresholdSignError::InvalidInput)?;
-
-    // 1. Each online signer re-shares its PRF-masked additive response across `signer_set`.
-    //    Summing the `t` Shamir sharings cancels pairwise zero-sum masks inside MPC without ever
-    //    reconstructing `z` in plaintext!
-    let mut z_sh = FqBatch::zeros(t, L * 256);
-    for p in 0..t {
-        let mut z_flat = Vec::with_capacity(L * 256);
-        for poly in per_signer_z[p] {
-            z_flat.extend_from_slice(&poly.0);
-        }
-        let z_term = sess.dealer_share_fq(p, &z_flat);
-        z_flat.zeroize();
-        z_sh = sess.add_fq_batch(&z_sh, &z_term);
-    }
-
-    let c_tilde = compute_c_tilde(mu, &pub_bundle.slots_w1_encoded[slot]);
-    let c_poly = sample_in_ball(&c_tilde);
-
-    // 2. Local `[v] = [w - c * s_2] = A * [z] - c * t_full (mod q)` (`0` rounds).
-    let ct_full: [Poly; K] =
-        core::array::from_fn(|k_idx| poly_mul(&c_poly, &transcript.t_full[k_idx]));
-    let v_sh = local_w_minus_cs2(transcript, &z_sh, &ct_full, sess.additive_2pc);
-
-    // 3. Deterministic In-MPC Carry-Envelope Gate (`HighBits(v) ∈ {w1 - 1, w1, w1 + 1} mod 16`):
-    //    Catches any tampered share privately inside MPC BEFORE opening `accept_slot` or `z`!
-    let expected_w1 = &pub_bundle.slots_w1_polys[slot];
-    let (env_shifts, env_limits) = build_envelope_shifts_and_limits(expected_w1);
-    let env_v = sess.add_fq_const_batch(&v_sh, &env_shifts);
-    let env_bits = sess
-        .a2b_mod_q(&env_v)
-        .map_err(ThresholdSignError::InvalidInput)?;
-    let env_lt = sess
-        .lt_const_batch(&env_bits, &env_limits)
-        .map_err(ThresholdSignError::InvalidInput)?;
-    let env_all_ok = sess
-        .and_reduce_all(&env_lt)
-        .map_err(ThresholdSignError::InvalidInput)?;
-    let env_open = sess
-        .open_bits(&env_all_ok)
-        .map_err(ThresholdSignError::InvalidInput)?;
-    if env_open[0] != 1 {
-        accumulate_metrics(&mut report.metrics, sess.metrics);
-        return Err(ThresholdSignError::MaliciousShareDetected {
-            disputed_slot: slot,
-            culprits: Vec::new(),
-        });
-    }
-
-    // 4. Public FIPS 204 Check 3a: `||c * t_0||_∞ < GAMMA2`.
-    let ct0: [Poly; K] = core::array::from_fn(|k_idx| poly_mul(&c_poly, &transcript.t0[k_idx]));
-    let ct0_ok = vec_inf_norm(&ct0) < GAMMA2;
-    let (bucket_shifts, bucket_limits) = build_bucket_shifts_and_limits(expected_w1);
-
-    let mut accepted = false;
-    if ct0_ok {
-        let z_shift_const = vec![GAMMA1 - BETA - 1; L * 256];
-        let z_shift = sess.add_fq_const_batch(&z_sh, &z_shift_const);
-        let z_bits = sess
-            .a2b_mod_q(&z_shift)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let z_limits = vec![(2 * (GAMMA1 - BETA) - 1) as u32; L * 256];
-        let z_lt = sess
-            .lt_const_batch(&z_bits, &z_limits)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let ok_z = sess
-            .and_reduce_all(&z_lt)
-            .map_err(ThresholdSignError::InvalidInput)?;
-
-        let two_g2 = 2 * GAMMA2;
-        let mut r0_shifts = Vec::with_capacity(K * 256);
-        for k_idx in 0..K {
-            for &w1 in &expected_w1[k_idx].0 {
-                r0_shifts.push(mod_q(
-                    -(w1 as i64) * (two_g2 as i64) + (GAMMA2 - BETA - 1) as i64,
-                ));
-            }
-        }
-        let r0_shift = sess.add_fq_const_batch(&v_sh, &r0_shifts);
-        let r0_bits = sess
-            .a2b_mod_q(&r0_shift)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let r0_limits = vec![(2 * (GAMMA2 - BETA) - 1) as u32; K * 256];
-        let r0_lt = sess
-            .lt_const_batch(&r0_bits, &r0_limits)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let ok_r0_w1 = sess
-            .and_reduce_all(&r0_lt)
-            .map_err(ThresholdSignError::InvalidInput)?;
-
-        let mut ct0_plus_shift = Vec::with_capacity(K * 256);
-        for k_idx in 0..K {
-            for n in 0..256 {
-                let idx = k_idx * 256 + n;
-                ct0_plus_shift.push(mod_q(ct0[k_idx].0[n] as i64 + bucket_shifts[idx] as i64));
-            }
-        }
-        let h_shift = sess.add_fq_const_batch(&v_sh, &ct0_plus_shift);
-        let h_bits = sess
-            .a2b_mod_q(&h_shift)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let h_same = sess
-            .lt_const_batch(&h_bits, &bucket_limits)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let hint_bits = sess.not_batch(&h_same);
-        let hint_weight_bits = sess
-            .popcount_bits(&hint_bits, 11)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let ok_hint = sess
-            .lt_const_batch(&hint_weight_bits, &[(OMEGA + 1) as u32])
-            .map_err(ThresholdSignError::InvalidInput)?;
-
-        let ok_12 = sess
-            .and_batch(&ok_z, &ok_r0_w1)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let accept_bit = sess
-            .and_batch(&ok_12, &ok_hint)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        let accept_open = sess
-            .open_bits(&accept_bit)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        accepted = accept_open[0] == 1;
-    }
-
-    if !accepted {
-        // Honestly rejected slot: `z_sh` and `v_sh` drop & zeroize without EVER opening `z_sum`!
-        report.rejected_slots_zeroized += 1;
-        accumulate_metrics(&mut report.metrics, sess.metrics);
-        return Ok(None);
-    }
-
-    // 5. WINNING SLOT ONLY: open `z_sum`, reconstruct hints, and verify independent `fips204` gate!
-    let mut z_flat = sess
-        .open_fq(&z_sh)
-        .map_err(ThresholdSignError::InvalidInput)?;
-    report.opened_z_slots += 1;
-    report.winning_slot = Some(slot);
-    accumulate_metrics(&mut report.metrics, sess.metrics);
-
-    let mut z_sum: [Poly; L] = core::array::from_fn(|j| {
-        Poly(core::array::from_fn(|n| z_flat[j * 256 + n]))
-    });
-    z_flat.zeroize();
-
-    let lhs_a = mat_vec_mul(&transcript.a_hat, &z_sum);
-    let w_minus_cs2: [Poly; K] = core::array::from_fn(|k_idx| lhs_a[k_idx].sub(&ct_full[k_idx]));
-    let neg_ct0: [Poly; K] = core::array::from_fn(|k_idx| Poly::ZERO.sub(&ct0[k_idx]));
-    let w_minus_cs2_plus_ct0: [Poly; K] =
-        core::array::from_fn(|k_idx| w_minus_cs2[k_idx].add(&ct0[k_idx]));
-    let (h_vec, hint_weight) = make_hint_vec(&neg_ct0, &w_minus_cs2_plus_ct0);
-    if hint_weight > OMEGA {
-        for p in &mut z_sum {
-            p.zeroize();
-        }
-        return Err(ThresholdSignError::SelfVerificationFailed { slot });
-    }
-
-    let mut sig_bytes = sig_encode(&c_tilde, &z_sum, &h_vec);
-    for p in &mut z_sum {
-        p.zeroize();
-    }
-    if !release_gate_accepts(transcript, msg, ctx, &sig_bytes) {
-        sig_bytes.zeroize();
-        return Err(ThresholdSignError::SelfVerificationFailed { slot });
-    }
-    Ok(Some(CombinedThresholdSignature {
-        signature: sig_bytes,
-        winning_slot: slot,
-        evaluated_slots: slot + 1,
-    }))
-}
-
-#[cfg(any(test, feature = "simulation"))]
-fn accumulate_metrics(dst: &mut MpcMetrics, src: MpcMetrics) {
-    dst.logical_rounds += src.logical_rounds;
-    dst.gf256_and_gates += src.gf256_and_gates;
-    dst.fq_multiplications += src.fq_multiplications;
-    dst.dabits_consumed += src.dabits_consumed;
-    dst.edabits_consumed += src.edabits_consumed;
-    dst.wire_bytes_exchanged += src.wire_bytes_exchanged;
-}
-
-#[cfg(any(test, feature = "simulation"))]
-impl RejectionEvaluator for ProfileP2RejectionEvaluator {
-    fn evaluate_single_slot(
-        &self,
-        transcript: &PqKeyTranscript,
-        pub_bundle: &PreSignatureBundlePublic,
-        signer_set: &[NodeId],
-        slot_idx: usize,
-        shares: &[SingleSlotSigShare],
-        slot_openings_for_audit: Option<&BTreeMap<NodeId, SlotMaskOpening>>,
-        replicas_for_audit: Option<&BTreeMap<NodeId, ReplicaState>>,
-        nonce_shares_for_audit: Option<&BTreeMap<NodeId, ReplicaNonceBundleShare>>,
-        msg: &[u8],
-        ctx: &[u8],
-    ) -> Result<Option<CombinedThresholdSignature>, ThresholdSignError> {
-        validate_signer_set(signer_set, transcript.threshold)
-            .map_err(ThresholdSignError::InvalidInput)?;
-        if shares.len() != transcript.threshold {
-            return Err(ThresholdSignError::InvalidInput(format!(
-                "expected {} shares, got {}",
-                transcript.threshold,
-                shares.len()
-            )));
-        }
-        let expected_set: BTreeSet<NodeId> = signer_set.iter().copied().collect();
-        let mut by_node: BTreeMap<NodeId, &SingleSlotSigShare> = BTreeMap::new();
-        for sh in shares {
-            if sh.bundle_id != pub_bundle.bundle_id || sh.slot_idx != slot_idx {
-                return Err(ThresholdSignError::InvalidInput(
-                    "share (bundle_id, slot_idx) mismatch".into(),
-                ));
-            }
-            if !expected_set.contains(&sh.node_id) || by_node.insert(sh.node_id, sh).is_some() {
-                return Err(ThresholdSignError::InvalidInput(format!(
-                    "unexpected or duplicate node_id {}",
-                    sh.node_id
-                )));
-            }
-        }
-        let mu = compute_mu(&transcript.tr, msg, ctx);
-        let per_z: Vec<&[Poly; L]> = signer_set.iter().map(|id| &by_node[id].masked_z).collect();
-        let mut rng = os_seeded_rng();
-        let mut report = MpcPrivateRejectionReport::default();
-        match evaluate_single_slot_private_mpc(
-            transcript,
-            pub_bundle,
-            signer_set,
-            &mu,
-            slot_idx,
-            &per_z,
-            msg,
-            ctx,
-            &mut report,
-            &mut rng,
-        ) {
-            Ok(res) => Ok(res),
-            Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
-                let c_tilde = compute_c_tilde(&mu, &pub_bundle.slots_w1_encoded[disputed_slot]);
-                let c_poly = sample_in_ball(&c_tilde);
-                let culprits = identify_single_slot_culprits(
-                    transcript,
-                    pub_bundle,
-                    signer_set,
-                    disputed_slot,
-                    shares,
-                    &c_poly,
-                    slot_openings_for_audit,
-                    replicas_for_audit,
-                    nonce_shares_for_audit,
-                );
-                Err(ThresholdSignError::MaliciousShareDetected {
-                    disputed_slot,
-                    culprits,
-                })
-            }
-            Err(e) => Err(e),
-        }
-    }
-}
-
-/// True zero-gateway-exposure Profile P2 signing ceremony: each replica lazily computes ONLY one
-/// candidate slot share at a time and re-shares it directly into the `t`-signer MPC session.
-///
-/// No gateway or aggregator EVER receives a multi-slot share bundle or observes any rejected `z_sum`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(any(test, feature = "simulation"))]
-pub fn mpc_sign_bundle_private<R: Rng>(
-    transcript: &PqKeyTranscript,
-    replicas: &BTreeMap<NodeId, ReplicaState>,
-    pub_bundle: &PreSignatureBundlePublic,
-    nonce_shares: &BTreeMap<NodeId, ReplicaNonceBundleShare>,
-    signer_set: &[NodeId],
-    msg: &[u8],
-    ctx: &[u8],
-    rng: &mut R,
-) -> Result<(CombinedThresholdSignature, MpcPrivateRejectionReport), ThresholdSignError> {
-    validate_signer_set(signer_set, transcript.threshold)
-        .map_err(ThresholdSignError::InvalidInput)?;
-    for &id in signer_set {
-        if !replicas.contains_key(&id) || !nonce_shares.contains_key(&id) {
-            return Err(ThresholdSignError::InvalidInput(format!(
-                "missing replica or nonce share for signer {}",
-                id
-            )));
-        }
-    }
-
-    let mu = compute_mu(&transcript.tr, msg, ctx);
-    let mut report = MpcPrivateRejectionReport::default();
-
-    for slot in 0..pub_bundle.bundle_width {
-        let mut slot_shares = Vec::with_capacity(signer_set.len());
-        for &id in signer_set {
-            let single = replica_create_single_slot_share(
-                transcript,
-                &replicas[&id],
-                pub_bundle,
-                &nonce_shares[&id],
-                signer_set,
-                slot,
-                msg,
-                ctx,
-            )?;
-            slot_shares.push(single);
-        }
-        let per_z: Vec<&[Poly; L]> = slot_shares.iter().map(|s| &s.masked_z).collect();
-        let res = evaluate_single_slot_private_mpc(
-            transcript,
-            pub_bundle,
-            signer_set,
-            &mu,
-            slot,
-            &per_z,
-            msg,
-            ctx,
-            &mut report,
-            rng,
-        );
-        match res {
-            Ok(Some(sig)) => return Ok((sig, report)),
-            Ok(None) => continue,
-            Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
-                let c_tilde = compute_c_tilde(&mu, &pub_bundle.slots_w1_encoded[disputed_slot]);
-                let c_poly = sample_in_ball(&c_tilde);
-                let culprits = identify_single_slot_culprits(
-                    transcript,
-                    pub_bundle,
-                    signer_set,
-                    disputed_slot,
-                    &slot_shares,
-                    &c_poly,
-                    None,
-                    Some(replicas),
-                    Some(nonce_shares),
-                );
-                return Err(ThresholdSignError::MaliciousShareDetected {
-                    disputed_slot,
-                    culprits,
-                });
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Err(ThresholdSignError::AllSlotsRejected {
-        bundle_width: pub_bundle.bundle_width,
-    })
 }
 
 // ============================================================================
@@ -818,6 +405,8 @@ pub fn run_aead_online_sign_attempt_with_identities(
             }
 
             handles.push(scope.spawn(move || -> Result<(NodeId, ActorResult), String> {
+                let _hw = rta_ct::hw::HardwareCtGuard::enter();
+                rta_ct::wiped!(65536, {
                 let mut wal = Vec::new();
                 if is_silent {
                     return Ok((
@@ -1695,6 +1284,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
                         sig.zeroize();
                         return Err("FIPS204_RELEASE_GATE_FAILED".into());
                     }
+                    rta_ct::open_slice(&sig);
                     return Ok((
                         my_id,
                         ActorResult::Signed(
@@ -1713,6 +1303,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
                     my_id,
                     ActorResult::AllRejected(pub_bundle.bundle_width, wal),
                 ))
+                });
             }));
         }
 

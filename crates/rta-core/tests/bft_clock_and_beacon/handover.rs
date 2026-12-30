@@ -1069,9 +1069,10 @@ fn zero_budget_handover_anchor_consent_tpk_registry_and_reservations() {
     use rta_core::committee::CommitteeEpochState;
     use rta_core::pq_tkd::lifecycle::{MasterBudget, MasterLifecycleStatus, Purpose};
     use rta_core::pq_tkd::{
-        compute_transport_key_id, generate_transport_keypair, reshare_pq_tkd_committee_with_ids,
-        run_pq_tkd_dkg_with_rho, TransportKeyRef,
+        compute_transport_key_id, generate_transport_keypair, run_pq_tkd_dkg_with_rho,
+        TransportKeyRef,
     };
+    use rta_testkit::reshare_pq_tkd_committee_with_ids;
     use rta_core::state_delta::{
         registered_tpk_state_key, tkd_plan_state_key, tkd_reservation_state_key,
         TkdMasterRecord,

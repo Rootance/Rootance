@@ -4076,6 +4076,7 @@ dependencies = [
  "p256",
  "rand 0.10.5",
  "rta-core",
+ "rta-testkit",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -4101,7 +4102,8 @@ dependencies = [
  "rand_chacha 0.10.0",
  "rayon",
  "rpds",
- "rta-core",
+ "rta-ct",
+ "rta-testkit",
  "rta-zk",
  "serde",
  "serde_bytes",
@@ -4111,6 +4113,10 @@ dependencies = [
  "shake",
  "zeroize",
 ]
+
+[[package]]
+name = "rta-ct"
+version = "0.5.0"
 
 [[package]]
 name = "rta-mpc"
@@ -4126,6 +4132,8 @@ dependencies = [
  "rand_chacha 0.10.0",
  "rayon",
  "rta-core",
+ "rta-ct",
+ "rta-testkit",
  "rta-zk",
  "serde",
  "serde_bytes",
@@ -4162,8 +4170,10 @@ dependencies = [
  "rand_core 0.10.1",
  "rayon",
  "rta-core",
+ "rta-ct",
  "rta-mpc",
  "rta-records",
+ "rta-testkit",
  "rta-zk",
  "serde",
  "serde_bytes",
@@ -4192,6 +4202,26 @@ dependencies = [
  "sha2",
  "sha3 0.12.0",
  "uniffi",
+ "zeroize",
+]
+
+[[package]]
+name = "rta-testkit"
+version = "0.5.0"
+dependencies = [
+ "cbor2",
+ "fips204",
+ "rand 0.10.5",
+ "rand_chacha 0.10.0",
+ "rayon",
+ "rta-core",
+ "rta-ct",
+ "rta-mpc",
+ "rta-zk",
+ "serde",
+ "serde_bytes",
+ "sha2",
+ "sha3 0.12.0",
  "zeroize",
 ]
 

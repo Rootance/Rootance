@@ -276,6 +276,7 @@ fn handover_key(
     rng: &mut ChaCha20Rng,
 ) -> rta_core::pq_tkd::PackedTkdIdentityKeyV3 {
     use rta_core::pq_tkd::*;
+    use rta_testkit::replenish_tkd_perturbation_pool_dev;
     // Generate separate fixture material so no user slot is ever used for a test.
     let mut dedicated = shares.clone();
     let slot = replenish_tkd_perturbation_pool_dev(&mut dedicated, 1, rng).unwrap()[0];

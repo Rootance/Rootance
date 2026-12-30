@@ -500,8 +500,9 @@ fn cached_epoch_factor_refills_after_vault_reload() {
 
 #[test]
 fn three_epoch_9_of_13_to_11_of_16_to_8_of_12_reshare_updates_quorum_and_preserves_mpk() {
-    use rta_core::pq_tkd::{reshare_pq_tkd_committee_with_ids, run_pq_tkd_dkg_with_ids};
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
     use rta_core::shamir::setup_pairwise_prf_network_for_ids;
+    use rta_testkit::reshare_pq_tkd_committee_with_ids;
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
 

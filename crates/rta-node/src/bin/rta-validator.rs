@@ -209,6 +209,7 @@ fn stop_for_upgrade(id: u64) {
 }
 
 fn main() {
+    let _hardening = rta_ct::hw::init_process_security_modes(false);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--verify-threshold-status"] {
         use std::io::Read;

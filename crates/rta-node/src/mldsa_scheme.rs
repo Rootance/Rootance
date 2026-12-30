@@ -84,9 +84,9 @@ pub const MLDSA65_SEED_LEN: usize = 32;
 /// committee participant (`2` votes per view => covers `>= 8` views of retries & re-checks).
 pub const REMEMBERED_SIGNATURES: usize = 16;
 
-/// Stack scratch wipe size (`32 KiB`) overwritten via volatile writes when a signing call aborts
-/// or detects a fault.
-const STACK_WIPE_BYTES: usize = 32 * 1024;
+/// Stack scratch wipe size (`128 KiB`, covering `ML-DSA-65`'s ~105 KiB peak stack depth)
+/// overwritten via volatile writes on every signing return and fault abort.
+const STACK_WIPE_BYTES: usize = 128 * 1024;
 
 /// Process-wide latched fault indicator tripped if a deterministic `ML-DSA-65` double-sign
 /// mismatch or post-sign self-verification failure ever occurs on real hardware.
@@ -193,6 +193,7 @@ impl MlDsa65PrivateKey {
 
     #[inline(never)]
     fn sign_twice_and_verify(&self, payload: &[u8]) -> Option<[u8; SIG_BYTES]> {
+        rta_ct::secret_slice(&**self.sk_bytes);
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut sig_a = self
             .sk_expanded
@@ -215,12 +216,15 @@ impl MlDsa65PrivateKey {
                 }
             }
         }
-        if sig_a != sig_b
-            || !sig_within_sample_in_ball_limit(&sig_a)
-            || !self.pk.verify_raw_payload(payload, &sig_a)
-        {
+        let ok = rta_ct::open(
+            rta_ct::ct_eq_slice(&sig_a, &sig_b)
+                && sig_within_sample_in_ball_limit(&sig_a)
+                && self.pk.verify_raw_payload(payload, &sig_a),
+        );
+        if !ok {
             return None;
         }
+        rta_ct::open_slice(&sig_a);
         Some(sig_a)
     }
 
@@ -263,11 +267,14 @@ impl MlDsa65PrivateKey {
         #[cfg(not(test))]
         let latch_process = true;
 
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
         let wipe_guard = FaultWipeGuard {
             local_faulted: &self.local_faulted,
             latch_process,
         };
-        let raw_sig = self.sign_twice_and_verify(payload)?;
+        let raw_sig = rta_ct::run_and_wipe_stack::<STACK_WIPE_BYTES, _>(|| {
+            self.sign_twice_and_verify(payload)
+        })?;
         core::mem::forget(wipe_guard);
 
         let sig = MlDsa65Signature(Arc::new(raw_sig));

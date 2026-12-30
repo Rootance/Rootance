@@ -20,10 +20,10 @@ name = "rta-gateway"
 path = "src/bin/rta-gateway.rs"
 
 [features]
-simulation = ["rta-mpc/simulation"]
 iouring = []
 
 [dependencies]
+rta-ct = { workspace = true, features = ["hw-mode"] }
 rta-core.workspace = true
 rta-mpc.workspace = true
 rta-zk.workspace = true
@@ -62,5 +62,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rta-records.workspace = true
-rta-mpc = { workspace = true, features = ["simulation"] }
-rta-core = { workspace = true, features = ["dev-single-host"] }
+rta-testkit.workspace = true

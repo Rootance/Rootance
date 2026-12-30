@@ -1,0 +1,20 @@
+[package]
+name = "rta-ct"
+version.workspace = true
+edition.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Zero-dependency constant-time declassification annotations, deterministic child-frame stack scrubbing, and CPU hardware timing guards (PSTATE.DIT / MXCSR / SSBD)"
+
+[features]
+default = []
+# Enables OS/CPU hardware constant-time execution guards (`PSTATE.DIT` on AArch64,
+# `MXCSR` DAZ/FTZ on x86_64, and Linux `SSBD` / `PR_SET_DUMPABLE` daemon hardening).
+hw-mode = []
+# Enables Valgrind Memcheck `UNDEFINED`/`DEFINED` client-request taint tracking without
+# overriding workspace `RUSTFLAGS`. Must never be enabled in production binaries.
+valgrind-taint = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rta_valgrind)'] }

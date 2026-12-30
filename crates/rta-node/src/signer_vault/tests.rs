@@ -879,10 +879,8 @@ fn detached_tkd_slots_survive_restart_and_expire_only_after_disputes() {
 
 #[test]
 fn staged_pool_survives_restart_and_needs_finalized_commitment() {
-    use rta_core::pq_tkd::{
-        replenish_tkd_perturbation_pool_dev, run_pq_tkd_dkg,
-        try_replica_tkd_share_to_vault_bytes,
-    };
+    use rta_core::pq_tkd::{run_pq_tkd_dkg, try_replica_tkd_share_to_vault_bytes};
+    use rta_testkit::replenish_tkd_perturbation_pool_dev;
     use rand::SeedableRng;
     let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(3921);
     let books = rta_core::shamir::setup_pairwise_prf_network(4, &mut rng);

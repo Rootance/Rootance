@@ -55,7 +55,7 @@ enum HandoverCase {
 
 fn run_batch_handover(case: HandoverCase) {
     use fips203::traits::KeyGen as _;
-    use rta_core::pq_tkd::reshare_pq_tkd_committee_with_ids;
+    use rta_testkit::reshare_pq_tkd_committee_with_ids;
     use crate::worker_rpc::maintenance_tests;
 
     let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(505);
@@ -591,7 +591,7 @@ fn run_batch_handover(case: HandoverCase) {
             .anchor_commitment(2, 1)
             .unwrap();
         let mut e2_k1_committee = e2_k1_all.take().unwrap();
-        rta_core::pq_tkd::replenish_tkd_perturbation_pool_dev(
+        rta_testkit::replenish_tkd_perturbation_pool_dev(
             &mut e2_k1_committee,
             4,
             &mut rng,

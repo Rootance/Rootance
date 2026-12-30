@@ -59,7 +59,7 @@ OPTIONS:
                                Restores reward counting after missed duties. Stop the worker on this vault first, then
                                submit within a minute using `rta-cli tx register-l2-signer --file <payload.cbor>`
   --endpoint <HOST:PORT>       Endpoint hint to publish with --register-l2
-  --mpc-self-test              Run the 3-of-5 self-test (requires --features simulation)
+  --mpc-self-test              Run the 3-of-5 dealerless AEAD + hardware CT/SPDZ self-test
   --node-id <U32>              1-based replica NodeId for --init-vault (default: 1)
   --slot <root|ica|tkd>      Threshold key slot for --init-vault (default: ica)
   --epoch <U64>                Initial committee epoch for --init-vault (default: 1)
@@ -244,6 +244,7 @@ fn latest_strong_beacon(rpc: &str, chain: &str) -> Result<(u64, [u8; 32]), Strin
 }
 
 fn main() {
+    let _hardening = rta_ct::hw::init_process_security_modes(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut vault_dir = PathBuf::from("./rta-signer-vault");
     let mut passphrase_src: Option<PassphraseSource> = None;
@@ -592,12 +593,6 @@ fn main() {
         }
         return;
     }
-    #[cfg(not(feature = "simulation"))]
-    if mpc_self_test {
-        eprintln!("--mpc-self-test requires a build with --features simulation");
-        std::process::exit(2);
-    }
-    #[cfg(feature = "simulation")]
     if mpc_self_test {
         match run_mpc_self_test() {
             Ok(report_json) => {
@@ -3514,48 +3509,80 @@ fn run_autonomous_order_driver(
 #[path = "signer/tests.rs"]
 mod tests;
 
-#[cfg(feature = "simulation")]
 fn run_mpc_self_test() -> Result<serde_json::Value, String> {
-    use rta_node::mpc_offline::ProfileP2CommitteeRuntime;
+    use fips204::ml_dsa_65;
+    use fips204::traits::{SerDes, Verifier};
     use rand::SeedableRng;
     use rand_chacha::ChaCha20Rng;
+    use rta_mpc::{
+        run_aead_online_sign_attempt, run_aead_presig_bundle_ceremony, OnlineFaultInjection,
+        SignAttemptOutcome,
+    };
+
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
+    let caps = rta_ct::hw::cpu_ct_capabilities();
     let mut rng = ChaCha20Rng::seed_from_u64(0x5174_6E50);
-    let mut keys = BTreeMap::new();
-    for id in 1..=5u32 {
-        let mut seed = [0u8; 32];
-        seed[0..4].copy_from_slice(&id.to_be_bytes());
-        seed[4] = 0xA4;
-        keys.insert(id, MlDsa65PrivateKey::from_seed_bytes(seed));
+    let (mut tr, replicas) = rta_core::dkg::run_distributed_keygen("selftest-ica", 3, 5, &mut rng);
+    tr.key_slot_tag = 2;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(tr.pk_bytes)
+        .map_err(|e| format!("invalid self-test ML-DSA-65 public key: {e}"))?;
+    let roster = [1u32, 2, 3, 4, 5];
+    let tbs = b"rta-signer AEAD Profile P2 self-test TBS";
+
+    for bid in 1..=6u64 {
+        let outs = run_aead_presig_bundle_ceremony(
+            "rta-mpc-selftest",
+            1,
+            bid,
+            &tr,
+            &roster,
+            std::time::Duration::ZERO,
+        )
+        .map_err(|e| format!("AEAD 16-slot offline Nonce MPC failed: {e}"))?;
+        let pub_bundle = outs[0].public_bundle.clone();
+        let shares: BTreeMap<_, _> = outs
+            .into_iter()
+            .map(|o| (o.node_id, o.local_share))
+            .collect();
+        let (outcome, _) = run_aead_online_sign_attempt(
+            "rta-mpc-selftest",
+            1,
+            0,
+            &tr,
+            &replicas,
+            &pub_bundle,
+            &shares,
+            &[1, 3, 5],
+            tbs,
+            b"",
+            &OnlineFaultInjection::default(),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::ZERO,
+        )
+        .map_err(|e| format!("AEAD private rejection signing failed: {e}"))?;
+        match outcome {
+            SignAttemptOutcome::Signed(sig, report) => {
+                if !pk.verify(tbs, &sig.signature, b"") {
+                    return Err("FIPS 204 ML-DSA-65 release verification failed".into());
+                }
+                return Ok(json!({
+                    "status": "ok",
+                    "protocol_version": 21,
+                    "signing_ready": false,
+                    "mpc_profile": "aead-bitsliced-spdz-mac",
+                    "committee": "3-of-5",
+                    "in_process_self_test": true,
+                    "private_rejection_mpc": true,
+                    "aarch64_dit": caps.aarch64_dit,
+                    "winning_slot": sig.winning_slot,
+                    "rejected_slots_zeroized": report.rejected_slots_zeroized,
+                    "opened_z_slots": report.opened_z_slots,
+                    "fips204_release_gate_verified": true,
+                }));
+            }
+            SignAttemptOutcome::AllSlotsRejected { .. } => continue,
+            other => return Err(format!("unexpected self-test outcome: {other:?}")),
+        }
     }
-    let mut rt = ProfileP2CommitteeRuntime::bootstrap_dealerless(
-        "rta-mpc-selftest",
-        "selftest-ica",
-        2,
-        3,
-        5,
-        keys,
-        &mut rng,
-    )
-    .map_err(|e| format!("Profile P2 dealerless DKG failed: {e}"))?;
-    let (bundle, _) = rt
-        .preprocess_offline_bundle(16, &mut rng)
-        .map_err(|e| format!("Profile P2 offline Nonce MPC failed: {e}"))?;
-    let tbs = b"rta-signer Profile P2 self-test TBS";
-    let (sig, report, _) = rt
-        .sign_private(&bundle, &[1, 3, 5], tbs, b"", &mut rng)
-        .map_err(|e| format!("Profile P2 private rejection signing failed: {e:?}"))?;
-    Ok(json!({
-        "status": "ok",
-        "protocol_version": 21,
-        "signing_ready": false,
-        "mpc_profile": "profile-p2-in-process-simulation",
-        "committee": "3-of-5",
-        "simulation": true,
-        "in_process_self_test": true,
-        "private_rejection_mpc": true,
-        "winning_slot": sig.winning_slot,
-        "rejected_slots_zeroized": report.rejected_slots_zeroized,
-        "opened_z_slots": report.opened_z_slots,
-        "fips204_release_gate_verified": true,
-    }))
+    Err("AEAD 16-slot self-test exhausted 6 bundle retries".into())
 }

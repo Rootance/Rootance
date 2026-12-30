@@ -1,12 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/rta-ct",
     "crates/rta-zk",
     "crates/rta-core",
     "crates/rta-mpc",
     "crates/rta-cli",
     "sdks/rust",
     "crates/rta-node",
+    "crates/rta-testkit",
 ]
 
 [workspace.package]
@@ -17,6 +19,8 @@ repository = "https://github.com/Rootance/rootance"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+rta-ct = { path = "crates/rta-ct", version = "0.5.0" }
+rta-testkit = { path = "crates/rta-testkit" }
 rta-records = { path = "sdks/rust" }
 rta-zk = { path = "crates/rta-zk", version = "0.5.0" }
 rta-core = { path = "crates/rta-core", version = "0.5.0", default-features = false }
@@ -80,6 +84,7 @@ commonware-utils = "2026.12.0"
 [profile.release]
 codegen-units = 1
 lto = "thin"
+overflow-checks = true
 
 # Keep `dev` lean for fast checks and the build RSS budget in scripts/accept_threshold_light.py.
 [profile.dev]
@@ -102,3 +107,4 @@ opt-level = 2
 codegen-units = 16
 lto = false
 debug = false
+overflow-checks = true

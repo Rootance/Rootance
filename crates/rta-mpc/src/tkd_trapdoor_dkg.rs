@@ -1828,15 +1828,18 @@ pub fn run_participant_mp12_trapdoor_dkg<C: TrapdoorMpcChannel>(
     pool_slots: usize,
     prf_book: PairwisePrfBook,
 ) -> Result<DistributedMp12EpochMemberOut, String> {
-    participant_dkg(
-        ch,
-        epoch,
-        threshold,
-        pool_slots,
-        prf_book,
-        None,
-        Custody::Independent,
-    )
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
+    rta_ct::run_and_wipe_stack::<65536, _>(|| {
+        participant_dkg(
+            ch,
+            epoch,
+            threshold,
+            pool_slots,
+            prf_book,
+            None,
+            Custody::Independent,
+        )
+    })
 }
 
 /// Independent dealerless DKG under a genesis-pinned matrix. The caller must
@@ -1854,15 +1857,18 @@ pub fn run_participant_mp12_trapdoor_dkg_for_plan<C: TrapdoorMpcChannel>(
     if plan_id == [0; 32] || epoch == 0 {
         return Err("INVALID_TKD_PLAN".into());
     }
-    participant_dkg(
-        ch,
-        epoch,
-        threshold,
-        pool_slots,
-        prf_book,
-        Some((plan_id, *genesis.raw_mpk().rho_a)),
-        Custody::Independent,
-    )
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
+    rta_ct::run_and_wipe_stack::<65536, _>(|| {
+        participant_dkg(
+            ch,
+            epoch,
+            threshold,
+            pool_slots,
+            prf_book,
+            Some((plan_id, *genesis.raw_mpk().rho_a)),
+            Custody::Independent,
+        )
+    })
 }
 
 fn participant_dkg<C: TrapdoorMpcChannel>(

@@ -408,7 +408,8 @@ pub fn build_chaos_fixtures(seed: u64) -> Box<ChaosFixtures> {
     let qset_9: Vec<NodeId> = (1..=9).collect();
     let tbs = b"rta-chaos-64l1-13l2-tbs-cert";
     let (pub_b, nonces_map) =
-        rta_mpc::ProfileP2NoncePreprocessor::new(ThresholdKeySlot::Ica.tag_byte()).generate_bundle(
+        rta_testkit::ProfileP2NoncePreprocessor::new(ThresholdKeySlot::Ica.tag_byte())
+            .generate_bundle(
             disp_bundle_id,
             &ica_tr,
             1,

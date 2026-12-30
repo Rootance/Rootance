@@ -593,36 +593,44 @@ pub(super) fn encrypt_cached<R: Rng>(
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<TkdIbeCiphertextV3, String> {
-    let u_cached = get_cached_identity_syndrome_ntt(mpk_digest, canister_scope, identity);
-
     let mut seed_m = [0u8; 32];
     rng.fill(&mut seed_m);
-    let (mut r_coins, mut k_aead, nonce_bytes) =
-        derive_fo_g_coins(binding, canister_scope, identity, &seed_m);
-    let kem_packed =
-        pack_deterministic_kem_streaming(cached, &u_cached.u_mont_centered, &seed_m, &r_coins);
-    let aad = build_ibe_aad(binding, canister_scope, identity);
+    rta_ct::wiped!(65536, {
+        rta_ct::secret_slice(&seed_m);
+        let u_cached = get_cached_identity_syndrome_ntt(mpk_digest, canister_scope, identity);
+        let (mut r_coins, mut k_aead, nonce_bytes) =
+            derive_fo_g_coins(binding, canister_scope, identity, &seed_m);
+        rta_ct::secret_slice(&r_coins);
+        rta_ct::secret_slice(&k_aead);
+        let kem_packed =
+            pack_deterministic_kem_streaming(cached, &u_cached.u_mont_centered, &seed_m, &r_coins);
+        let aad = build_ibe_aad(binding, canister_scope, identity);
 
-    let mut buf = plaintext.to_vec();
-    let cipher = ChaCha20Poly1305::new((&k_aead).into());
-    let tag = cipher
-        .encrypt_inout_detached((&nonce_bytes).into(), &aad, buf.as_mut_slice().into())
-        .map_err(|_| "TKD_AEAD_ENCRYPT_FAILED".to_string());
+        let mut buf = plaintext.to_vec();
+        let cipher = ChaCha20Poly1305::new((&k_aead).into());
+        let tag = cipher
+            .encrypt_inout_detached((&nonce_bytes).into(), &aad, buf.as_mut_slice().into())
+            .map_err(|_| "TKD_AEAD_ENCRYPT_FAILED".to_string());
 
-    seed_m.zeroize();
-    r_coins.zeroize();
-    k_aead.zeroize();
-    let tag = tag?;
+        seed_m.zeroize();
+        r_coins.zeroize();
+        k_aead.zeroize();
+        let tag = tag?;
+        let tag_arr: [u8; 16] = tag.into();
+        rta_ct::open_slice(&kem_packed);
+        rta_ct::open_slice(&buf);
+        rta_ct::open_slice(&tag_arr);
 
-    Ok(TkdIbeCiphertextV3 {
-        version: TKD_IBE_CT_VERSION,
-        canister_scope: canister_scope.to_string(),
-        identity: identity.to_string(),
-        kem_packed: ByteBuf::from(kem_packed),
-        encrypted_payload: ByteBuf::from(buf),
-        aead_tag: ByteArray::new(tag.into()),
-        beacon_master_key_id: None,
-    })
+        Ok(TkdIbeCiphertextV3 {
+            version: TKD_IBE_CT_VERSION,
+            canister_scope: canister_scope.to_string(),
+            identity: identity.to_string(),
+            kem_packed: ByteBuf::from(kem_packed),
+            encrypted_payload: ByteBuf::from(buf),
+            aead_tag: ByteArray::new(tag_arr),
+            beacon_master_key_id: None,
+        })
+    });
 }
 
 /// Pure offline Fujisaki-Okamoto identity-based encryption for pre-validated MPKs.
@@ -872,8 +880,12 @@ pub(super) fn decrypt_cached_owned(
         kem_packed,
     );
     let (mut k_rej, n_rej) = derive_fo_reject_key_nonce(&sk_id.fo_reject_seed, &seed_m);
+    rta_ct::secret_slice(&seed_m);
+    rta_ct::secret_slice(&r_coins);
+    rta_ct::secret_slice(&k_honest);
+    rta_ct::secret_slice(&k_rej);
 
-    let ok_mask = 0u8.wrapping_sub((diff_acc == 0) as u8);
+    let ok_mask = rta_ct::black_box_mask(0u8.wrapping_sub((diff_acc == 0) as u8));
     let mut k_use = [0u8; 32];
     let mut n_use = [0u8; 12];
     for i in 0..32 {
@@ -899,10 +911,12 @@ pub(super) fn decrypt_cached_owned(
     k_use.zeroize();
     n_use.zeroize();
 
-    if res.is_err() || diff_acc != 0 {
+    let auth_ok = rta_ct::open(res.is_ok() && diff_acc == 0);
+    if !auth_ok {
         buf.zeroize();
         return Err("TKD_IBE_DECRYPT_AUTH_FAILED".into());
     }
+    rta_ct::open_slice(&buf);
     Ok(buf)
 }
 

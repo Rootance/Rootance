@@ -21,4 +21,4 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-rta-core = { workspace = true, features = ["dev-single-host"] }
+rta-testkit.workspace = true

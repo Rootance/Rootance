@@ -98,22 +98,35 @@ impl MpcPeerPrivateIdentity {
     }
 
     pub fn sign_context(&self, ctx: &[u8], msg: &[u8]) -> Result<[u8; SIG_BYTES], String> {
-        let sk = ml_dsa_65::PrivateKey::try_from_bytes(*self.auth_sk)
-            .map_err(|e| format!("INVALID_AUTH_SK: {e}"))?;
-        sk.try_sign(msg, ctx)
-            .map_err(|e| format!("MLDSA65_SIGN_FAILED: {e}"))
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
+        rta_ct::wiped!(65536, {
+            rta_ct::secret_slice(&*self.auth_sk);
+            let sk = ml_dsa_65::PrivateKey::try_from_bytes(*self.auth_sk)
+                .map_err(|e| format!("INVALID_AUTH_SK: {e}"))?;
+            let sig = sk
+                .try_sign(msg, ctx)
+                .map_err(|e| format!("MLDSA65_SIGN_FAILED: {e}"))?;
+            rta_ct::open_slice(&sig);
+            Ok(sig)
+        });
     }
 
     pub fn decaps_kem(&self, kem_ct: &[u8; MLKEM768_CT_BYTES]) -> Result<Zeroizing<[u8; 32]>, String> {
-        let dk = ml_kem_768::DecapsKey::try_from_bytes(*self.kem_dk)
-            .map_err(|e| format!("INVALID_LOCAL_KEM_DK: {e}"))?;
-        let ct = ml_kem_768::CipherText::try_from_bytes(*kem_ct)
-            .map_err(|e| format!("INVALID_INCOMING_KEM_CT: {e}"))?;
-        Ok(Zeroizing::new(
-            dk.try_decaps(&ct)
-                .map_err(|e| format!("MLKEM768_DECAPS_FAILED: {e}"))?
-                .into_bytes(),
-        ))
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
+        rta_ct::wiped!(65536, {
+            rta_ct::secret_slice(&*self.kem_dk);
+            let dk = ml_kem_768::DecapsKey::try_from_bytes(*self.kem_dk)
+                .map_err(|e| format!("INVALID_LOCAL_KEM_DK: {e}"))?;
+            let ct = ml_kem_768::CipherText::try_from_bytes(*kem_ct)
+                .map_err(|e| format!("INVALID_INCOMING_KEM_CT: {e}"))?;
+            let ss = Zeroizing::new(
+                dk.try_decaps(&ct)
+                    .map_err(|e| format!("MLKEM768_DECAPS_FAILED: {e}"))?
+                    .into_bytes(),
+            );
+            rta_ct::secret_slice(&*ss);
+            Ok(ss)
+        });
     }
 
     /// Borrows this actor's isolated `ML-DSA-65` secret key inside its own actor thread for

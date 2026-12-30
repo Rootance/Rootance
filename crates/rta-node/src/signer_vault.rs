@@ -955,9 +955,12 @@ fn derive_vault_key(
     domain_salt.copy_from_slice(&h.finalize());
 
     let mut out_key = Zeroizing::new([0u8; 32]);
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
+    rta_ct::secret_slice(passphrase);
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase, domain_salt.as_slice(), &mut *out_key)
         .map_err(|e| format!("VAULT_ARGON2ID_FAILED: {e}"))?;
+    rta_ct::secret_slice(&*out_key);
     Ok(out_key)
 }
 
@@ -967,42 +970,47 @@ pub fn encrypt_vault_bytes(
     passphrase: &[u8],
     kdf_rounds: u32,
 ) -> Result<Vec<u8>, String> {
-    data.validate_share_semantics()?;
-    let mut rng = os_seeded_rng();
-    let mut salt = [0u8; 16];
-    let mut nonce_bytes = [0u8; 12];
-    rng.fill(&mut salt);
-    rng.fill(&mut nonce_bytes);
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
+    rta_ct::wiped!(65536, {
+        data.validate_share_semantics()?;
+        let mut rng = os_seeded_rng();
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        rng.fill(&mut salt);
+        rng.fill(&mut nonce_bytes);
 
-    let mut header = Vec::with_capacity(VAULT_HEADER_LEN);
-    header.extend_from_slice(VAULT_MAGIC);
-    header.extend_from_slice(&VAULT_FORMAT_VERSION.to_be_bytes());
-    header.extend_from_slice(&salt);
-    header.extend_from_slice(&nonce_bytes);
+        let mut header = Vec::with_capacity(VAULT_HEADER_LEN);
+        header.extend_from_slice(VAULT_MAGIC);
+        header.extend_from_slice(&VAULT_FORMAT_VERSION.to_be_bytes());
+        header.extend_from_slice(&salt);
+        header.extend_from_slice(&nonce_bytes);
 
-    let plaintext = Zeroizing::new(
-        cbor2::to_canonical_vec(data).map_err(|e| format!("vault CBOR encode failed: {e}"))?,
-    );
-    if plaintext.len() > MAX_ENCRYPTED_VAULT_BYTES - VAULT_HEADER_LEN - 16 {
-        return Err("vault exceeds recoverable metadata limit".into());
-    }
-    let key = derive_vault_key(passphrase, &salt, kdf_rounds)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&*key)
-        .map_err(|_| "vault AEAD key init failed".to_string())?;
-    let ciphertext = cipher
-        .encrypt(
-            (&nonce_bytes).into(),
-            Payload {
-                msg: plaintext.as_slice(),
-                aad: &header,
-            },
-        )
-        .map_err(|_| "vault AEAD encryption failed".to_string())?;
+        let plaintext = Zeroizing::new(
+            cbor2::to_canonical_vec(data).map_err(|e| format!("vault CBOR encode failed: {e}"))?,
+        );
+        rta_ct::secret_slice(&plaintext);
+        if plaintext.len() > MAX_ENCRYPTED_VAULT_BYTES - VAULT_HEADER_LEN - 16 {
+            return Err("vault exceeds recoverable metadata limit".into());
+        }
+        let key = derive_vault_key(passphrase, &salt, kdf_rounds)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&*key)
+            .map_err(|_| "vault AEAD key init failed".to_string())?;
+        let ciphertext = cipher
+            .encrypt(
+                (&nonce_bytes).into(),
+                Payload {
+                    msg: plaintext.as_slice(),
+                    aad: &header,
+                },
+            )
+            .map_err(|_| "vault AEAD encryption failed".to_string())?;
+        rta_ct::open_slice(&ciphertext);
 
-    let mut out = Vec::with_capacity(header.len() + ciphertext.len());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&ciphertext);
-    Ok(out)
+        let mut out = Vec::with_capacity(header.len() + ciphertext.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    });
 }
 
 /// Decrypts and authenticates `RTAVLT21` ciphertext bytes using `passphrase`.
@@ -1011,39 +1019,42 @@ pub fn decrypt_vault_bytes(
     passphrase: &[u8],
     kdf_rounds: u32,
 ) -> Result<SignerVaultData, String> {
-    if raw.len() < VAULT_HEADER_LEN + 16 || raw.len() > MAX_ENCRYPTED_VAULT_BYTES {
-        return Err("VAULT_CORRUPT: payload shorter than header + AEAD tag".into());
-    }
-    if &raw[..8] != VAULT_MAGIC {
-        return Err("VAULT_CORRUPT: invalid magic header".into());
-    }
-    let ver = u16::from_be_bytes([raw[8], raw[9]]);
-    if ver != VAULT_FORMAT_VERSION {
-        return Err(format!("VAULT_UNSUPPORTED_VERSION: {ver}"));
-    }
-    let salt: [u8; 16] = raw[10..26].try_into().unwrap();
-    let nonce_bytes: [u8; 12] = raw[26..38].try_into().unwrap();
-    let header = &raw[..VAULT_HEADER_LEN];
-    let ciphertext = &raw[VAULT_HEADER_LEN..];
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
+    rta_ct::wiped!(65536, {
+        if raw.len() < VAULT_HEADER_LEN + 16 || raw.len() > MAX_ENCRYPTED_VAULT_BYTES {
+            return Err("VAULT_CORRUPT: payload shorter than header + AEAD tag".into());
+        }
+        if &raw[..8] != VAULT_MAGIC {
+            return Err("VAULT_CORRUPT: invalid magic header".into());
+        }
+        let ver = u16::from_be_bytes([raw[8], raw[9]]);
+        if ver != VAULT_FORMAT_VERSION {
+            return Err(format!("VAULT_UNSUPPORTED_VERSION: {ver}"));
+        }
+        let salt: [u8; 16] = raw[10..26].try_into().unwrap();
+        let nonce_bytes: [u8; 12] = raw[26..38].try_into().unwrap();
+        let header = &raw[..VAULT_HEADER_LEN];
+        let ciphertext = &raw[VAULT_HEADER_LEN..];
 
-    let key = derive_vault_key(passphrase, &salt, kdf_rounds)?;
-    let cipher = ChaCha20Poly1305::new_from_slice(&*key)
-        .map_err(|_| "vault AEAD key init failed".to_string())?;
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt(
-                (&nonce_bytes).into(),
-                Payload {
-                    msg: ciphertext,
-                    aad: header,
-                },
-            )
-            .map_err(|_| "VAULT_AUTH_FAILED: wrong passphrase or tampered vault".to_string())?,
-    );
-    let decoded: SignerVaultData = cbor2::from_slice(&plaintext)
-        .map_err(|e| format!("VAULT_CORRUPT: CBOR decode failed: {e}"))?;
-    decoded.validate_share_semantics()?;
-    Ok(decoded)
+        let key = derive_vault_key(passphrase, &salt, kdf_rounds)?;
+        let cipher = ChaCha20Poly1305::new_from_slice(&*key)
+            .map_err(|_| "vault AEAD key init failed".to_string())?;
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    (&nonce_bytes).into(),
+                    Payload {
+                        msg: ciphertext,
+                        aad: header,
+                    },
+                )
+                .map_err(|_| "VAULT_AUTH_FAILED: wrong passphrase or tampered vault".to_string())?,
+        );
+        let decoded: SignerVaultData = cbor2::from_slice(&plaintext)
+            .map_err(|e| format!("VAULT_CORRUPT: CBOR decode failed: {e}"))?;
+        decoded.validate_share_semantics()?;
+        Ok(decoded)
+    });
 }
 
 fn vault_blob_meta_key() -> U64 {

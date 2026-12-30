@@ -619,7 +619,7 @@ fn chaos_13_l2_signers_malicious_reshare_dealing_and_compensated_sign_dispute_ti
     tr2.s1_poseidon_commitments = new_comms_e2.clone();
 
     let e2_qset: Vec<NodeId> = (1..=9).collect();
-    let pre_e2 = rta_mpc::ProfileP2NoncePreprocessor::new(ThresholdKeySlot::Ica.tag_byte());
+    let pre_e2 = rta_testkit::ProfileP2NoncePreprocessor::new(ThresholdKeySlot::Ica.tag_byte());
     let mut selftest_sig = None;
     for try_bid in 1..=8u64 {
         let (st_pub, st_nonces) = pre_e2.generate_bundle(

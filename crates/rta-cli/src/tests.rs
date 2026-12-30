@@ -336,8 +336,9 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
         RTA_COMMONWARE_MLDSA65_CTX,
     };
     use rta_core::light_client::{
-        test_stark_landmark, AccountProofResponse, QmdbStateProof, SimplexProofAuthCbor,
+        AccountProofResponse, QmdbStateProof, SimplexProofAuthCbor,
     };
+    use rta_testkit::test_stark_landmark;
     use rta_core::state_delta::{acct_state_key, decode_acct_value};
 
     // Real one-account vector from storage_engine::tests::portable_qmdb_matches_native_across_graft_boundaries.
@@ -614,9 +615,8 @@ fn allow_unpinned_tofu_still_rejects_forged_or_empty_stark_landmarks() {
 #[test]
 fn verify_tkd_key_accepts_wots_root_landmarks_and_reports_retired_k0() {
     use rta_core::chain_kernel::GasRateState;
-    use rta_core::light_client::{
-        test_single_leaf_qmdb_inclusion_proof, test_stark_landmark, SimplexProofAuthCbor,
-    };
+    use rta_core::light_client::SimplexProofAuthCbor;
+    use rta_testkit::{test_single_leaf_qmdb_inclusion_proof, test_stark_landmark};
     use rta_core::pq_tkd::run_pq_tkd_dkg_with_rho;
     use rta_core::shamir::setup_pairwise_prf_network;
     use rta_core::state_delta::{encode_global_value, global_state_key, GlobalEconomicsState};

@@ -342,7 +342,7 @@ impl ReplicaTkdShare {
         }
     }
 
-    pub(super) fn load_slot_clone(&self, slot_id: u64) -> Result<Mp12ReplicaPerturbationSlot, String> {
+    pub fn load_slot_clone(&self, slot_id: u64) -> Result<Mp12ReplicaPerturbationSlot, String> {
         if let Some(slot) = self.perturbation_pool.get(&slot_id) {
             return Ok(slot.clone());
         }
@@ -374,97 +374,6 @@ impl ReplicaTkdShare {
         rt.loaded_spill_cache.insert(slot_id, slot.clone());
         Ok(slot)
     }
-}
-
-/// Appends `add_slots` fresh masked perturbation slots to an existing committee's replicas (`VK-03`),
-/// automatically spilling excess slots to disk if a spill directory is attached.
-#[cfg(any(test, feature = "dev-single-host"))]
-pub fn replenish_tkd_perturbation_pool_dev<R: Rng>(
-    reps: &mut BTreeMap<NodeId, ReplicaTkdShare>,
-    add_slots: usize,
-    rng: &mut R,
-) -> Result<Vec<u64>, String> {
-    if add_slots == 0 {
-        return Ok(Vec::new());
-    }
-    let Some((_, first)) = reps.iter().next() else {
-        return Err("EMPTY_TKD_REPLICA_MAP".into());
-    };
-    let mpk = first.mpk.clone();
-    let epoch = first.epoch;
-    let threshold = mpk.threshold;
-    let member_ids: Vec<NodeId> = reps.keys().copied().collect();
-    if member_ids.len() < threshold {
-        return Err("INSUFFICIENT_REPLICAS_FOR_POOL_REPLENISH".into());
-    }
-    let next_slot_id = first
-        .public_anchor
-        .perturb_commitments
-        .keys()
-        .copied()
-        .filter(|&sid| sid != TKD_RESHARE_SELFTEST_SLOT_ID)
-        .max()
-        .map_or(0, |m| m + 1);
-
-    // Reconstruct short signed `R` in single-host dev/test mode to calibrate Schur covariance:
-    let check_ids = &member_ids[..threshold];
-    let check_lams = lagrange_mp12_at_zero(check_ids)?;
-    let mut r_signed: Box<[[[i32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
-        box_array([[0i32; MP12_N]; TKD_M1_MP12]);
-    for l in 0..TKD_M0_MP12 {
-        for n in 0..TKD_M1_MP12 {
-            for m in 0..MP12_N {
-                let mut sum = 0u32;
-                for &cid in check_ids {
-                    sum = add_mp12(
-                        sum,
-                        mul_fast_mp12(check_lams[&cid], reps[&cid].r_trap_share[l][n][m]),
-                    );
-                }
-                r_signed[l][n][m] = center_mp12(sum);
-            }
-        }
-    }
-    let cached = get_cached_mpk_ntt(&mpk)?;
-    let lr_q20 = compute_schur_factor_lr_q20_for_draws(&r_signed, 1);
-    let mut r_ntt: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_M0_MP12]> = box_array_from_fn(|l| {
-        core::array::from_fn(|n| {
-            PolyMp12(core::array::from_fn(|m| signed_to_mp12(r_signed[l][n][m] as i64))).ntt()
-        })
-    });
-
-    let mut added_ids = Vec::with_capacity(add_slots);
-    for offset in 0..add_slots {
-        let slot_id = next_slot_id + (offset as u64);
-        let (mut slot_map, _) = generate_masked_perturbation_slot_for_members(
-            epoch,
-            slot_id,
-            threshold,
-            &member_ids,
-            &cached,
-            &r_signed,
-            &r_ntt,
-            &lr_q20,
-            rng,
-        )?;
-        for (&id, rep) in reps.iter_mut() {
-            let sl = slot_map.remove(&id).unwrap();
-            rep.public_anchor
-                .perturb_commitments
-                .insert(slot_id, ByteArray::new(sl.perturbation_commitment));
-            rep.public_anchor
-                .pool_v_off_packed
-                .insert(slot_id, ByteBuf::from(sl.v_off_packed.clone()));
-            rep.perturbation_pool.insert(slot_id, sl);
-        }
-        added_ids.push(slot_id);
-    }
-    r_signed.zeroize();
-    r_ntt.zeroize();
-    for rep in reps.values_mut() {
-        let _ = rep.spill_excess_perturbation_slots()?;
-    }
-    Ok(added_ids)
 }
 
 /// Serializes a Module-MP12 [`ReplicaTkdShare`] directly into a zeroizing canonical RFC 8949

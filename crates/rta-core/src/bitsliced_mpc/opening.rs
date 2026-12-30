@@ -979,6 +979,7 @@ where
         // Phase 3: Verified Degree-`f` Opening of `packed_bits` (ONLY after Phases 1–2 pass!)
         // ====================================================================
         let out_bits = self.rs_open_boolean_packed_bits(packed_bits)?;
+        rta_ct::open_slice(&out_bits);
         let my_pb = build_piggyback(&out_bits)?;
         let pb_rows = if my_pb.is_empty() {
             vec![Vec::new(); self.roster.len()]

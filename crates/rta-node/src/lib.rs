@@ -5,7 +5,7 @@
 
 pub mod authorization;
 pub mod ceremony_net;
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(test)]
 pub mod chaos_sim;
 pub mod consensus_node;
 pub mod finality_wire;

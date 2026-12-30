@@ -111,17 +111,10 @@ pub fn hedged_rng(label: &str, secret: &[u8]) -> ChaCha20Rng {
     rng
 }
 
-/// Constant-time byte-slice equality comparison.
+/// Constant-time byte-slice equality comparison (delegating to `rta_ct::ct_eq_slice`).
 #[inline]
 pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    rta_ct::ct_eq_slice(a, b)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,10 +228,10 @@ impl Poly {
         let mut max_v = 0i32;
         for &c in &self.0 {
             let cc = center_mod(c);
-            let sign = cc >> 31;
+            let sign = rta_ct::black_box_mask(cc >> 31);
             let abs_c = (cc ^ sign) - sign;
-            let gt = (max_v - abs_c) >> 31; // -1 if abs_c > max_v
-            max_v = (abs_c & gt) | (max_v & !gt);
+            let gt = rta_ct::black_box_mask((max_v - abs_c) >> 31); // -1 if abs_c > max_v
+            max_v = rta_ct::ct_select_i32(gt, abs_c, max_v);
         }
         max_v
     }

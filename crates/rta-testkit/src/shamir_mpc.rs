@@ -17,14 +17,14 @@
 //!   additive Beaver triples so every valid threshold committee shape (`t >= 2, n >= 3`) works.
 //! - All secret share batches (`BitBatch`, `FqBatch`) implement `Drop` with `Zeroize`.
 
-use crate::gf256::{gf256_mul, gf256_mul_xor_slice, sample_gf256_bytes, Gf256ShamirContext};
+use rta_mpc::gf256::{gf256_mul, gf256_mul_xor_slice, sample_gf256_bytes, Gf256ShamirContext};
 use rta_core::ring::{mod_q, Q};
 use rta_core::shamir::{inv_mod_q, NodeId};
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use zeroize::Zeroize;
 
-pub use crate::MpcMetrics;
+pub use rta_mpc::MpcMetrics;
 
 /// Precomputed Shamir / Reed-Solomon linear-algebra context over `F_q` (`q = 8,380,417`).
 #[derive(Clone, Debug)]

@@ -1302,11 +1302,11 @@ fn dev_epoch_refills_and_repairs_a_single_missing_factor() {
         pq_tkd::{
             aggregate_encrypted_tkd_shares, client_decrypt_with_tkd_share,
             derive_quorum_encrypted_tkd_shares, generate_transport_keypair,
-            replica_tkd_share_from_vault_bytes, reshare_pq_tkd_committee_with_ids,
-            run_pq_tkd_dkg_with_ids, tkd_ibe_encrypt,
+            replica_tkd_share_from_vault_bytes, run_pq_tkd_dkg_with_ids, tkd_ibe_encrypt,
         },
         shamir::setup_pairwise_prf_network_for_ids,
     };
+    use rta_testkit::reshare_pq_tkd_committee_with_ids;
     use rta_mpc::{
         aead_channel::MpcPeerPrivateIdentity, tkd_trapdoor_dkg::build_scoped_aead_endpoints,
     };

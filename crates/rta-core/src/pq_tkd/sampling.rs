@@ -174,6 +174,7 @@ fn unit_gauss_cdt_table() -> &'static UnitGaussCdtTable {
 /// from 12 random bytes via 512-interval pure-integer CDT + sub-bin Q20 linear interpolation (`VK-11`).
 #[inline]
 pub fn sample_unit_gauss_cdt_q20_bytes(r_bytes: &[u8; 12]) -> i64 {
+    rta_ct::secret_slice(r_bytes);
     let u = u64::from_le_bytes(r_bytes[0..8].try_into().unwrap());
     let aux = u32::from_le_bytes(r_bytes[8..12].try_into().unwrap());
     let table = &unit_gauss_cdt_table().half_cdf;
@@ -214,10 +215,10 @@ pub fn sample_unit_gauss_cdt_q20_bytes(r_bytes: &[u8; 12]) -> i64 {
     let div_clamped = (quot & 0i64.wrapping_sub(diff_lt_width))
         | (16_383i64 & 0i64.wrapping_sub(1 - diff_lt_width));
     let fallback_frac = ((aux >> 1) & 0x3FFF) as i64;
-    let zero_mask = 0i64.wrapping_sub(width_is_zero as i64);
+    let zero_mask = rta_ct::black_box_mask(0i64.wrapping_sub(width_is_zero as i64));
     let frac_q14 = (div_clamped & !zero_mask) | (fallback_frac & zero_mask);
     let mag_q20 = (bin as i64) * 16_384 + frac_q14;
-    let neg_mask = 0i64.wrapping_sub((aux & 1) as i64);
+    let neg_mask = rta_ct::black_box_mask(0i64.wrapping_sub((aux & 1) as i64));
     (mag_q20 ^ neg_mask).wrapping_sub(neg_mask)
 }
 
@@ -319,40 +320,42 @@ pub fn sample_g_syndrome(
     w_syndrome: &[PolyMp12; TKD_K_MP12],
     seed_g: &[u8; 32],
 ) -> (Box<[[i32; MP12_N]; TKD_M1_MP12]>, Box<[[u32; MP12_N]; TKD_M1_MP12]>) {
-    let mut h = Shake256::default();
-    h.update(b"RTA-TKD-MP12-SAMPLEG-V3|");
-    h.update(seed_g);
-    for p in w_syndrome {
-        for &c in &p.0 {
-            h.update(&c.to_le_bytes());
+    rta_ct::run_and_wipe_stack::<65536, _>(|| {
+        rta_ct::secret_slice(seed_g);
+        let mut h = Shake256::default();
+        h.update(b"RTA-TKD-MP12-SAMPLEG-V3|");
+        h.update(seed_g);
+        for p in w_syndrome {
+            for &c in &p.0 {
+                h.update(&c.to_le_bytes());
+            }
         }
-    }
-    let mut xof = h.finalize_xof();
+        let mut xof = h.finalize_xof();
 
-    let mut z_signed = box_array([0i32; MP12_N]);
-    let mut z_modq = box_array([0u32; MP12_N]);
-    for row in 0..TKD_K_MP12 {
-        for coeff_idx in 0..MP12_N {
-            let digits = sample_g_5_integer(w_syndrome[row].0[coeff_idx], &mut xof);
-            for d in 0..TKD_GADGET_DIGITS {
-                let col = row * TKD_GADGET_DIGITS + d;
-                z_signed[col][coeff_idx] = digits[d];
-                z_modq[col][coeff_idx] = signed_to_mp12(digits[d] as i64);
+        let mut z_signed = box_array([0i32; MP12_N]);
+        let mut z_modq = box_array([0u32; MP12_N]);
+        for row in 0..TKD_K_MP12 {
+            for coeff_idx in 0..MP12_N {
+                let digits = sample_g_5_integer(w_syndrome[row].0[coeff_idx], &mut xof);
+                for d in 0..TKD_GADGET_DIGITS {
+                    let col = row * TKD_GADGET_DIGITS + d;
+                    z_signed[col][coeff_idx] = digits[d];
+                    z_modq[col][coeff_idx] = signed_to_mp12(digits[d] as i64);
+                }
             }
         }
-    }
-    // Guard against the negligible (`< 2^{-2000}`) event of an identically zero polynomial for AIR sanity.
-    for col in 0..TKD_M1_MP12 {
-        if z_modq[col].iter().all(|&c| c == 0) {
-            z_signed[col][0] += 64;
-            z_modq[col][0] = 64;
-            if col + 1 < TKD_M1_MP12 {
-                z_signed[col + 1][0] -= 1;
-                z_modq[col + 1][0] = Q_MP12 - 1;
+        for col in 0..TKD_M1_MP12 {
+            if z_modq[col].iter().all(|&c| c == 0) {
+                z_signed[col][0] += 64;
+                z_modq[col][0] = 64;
+                if col + 1 < TKD_M1_MP12 {
+                    z_signed[col + 1][0] -= 1;
+                    z_modq[col + 1][0] = Q_MP12 - 1;
+                }
             }
         }
-    }
-    (z_signed, z_modq)
+        (z_signed, z_modq)
+    })
 }
 
 /// Pre-warms both pure-integer CDT `OnceLock` tables (`D_{Z, 2.20}` and `N(0, 1)`) so multi-core

@@ -1,0 +1,17 @@
+# Explicit allowlist of human-readable CLI / HTTP / Serde formatting symbols permitted to emit
+# floating-point instructions in `librta_core.rlib` (`AGENTS.md` §3.1 & `RTA-CN-UPGRADE` §2.4).
+#
+# CRITICAL INVARIANT:
+# Consensus state transitions (`chain_kernel`, `state_delta`, `state_tree`, `block`, `clock`,
+# `committee`, `rewards`, `stake`) and cryptographic / ZK / MPC modules (`rta_ct`, `rta_zk`,
+# `rta_mpc`, `ring`, `pq_tkd`, `mp12_mpc`, `bitsliced_mpc`, `mtc_plants`, `fast_plane`, `dkg`,
+# `stash`, `signer`, `shamir`) MUST NEVER be added to this allowlist!
+
+rta_core::account_id::VanityFilter::expected_attempts
+rta_core::account_id::VanityPattern::expected_attempts
+rta_core::wire_codec::
+serde_json::
+cbor2::
+core::num::flt2dec::
+core::num::dec2flt::
+std::time::Duration::as_secs_f
