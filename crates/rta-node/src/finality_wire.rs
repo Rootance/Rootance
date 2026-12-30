@@ -220,7 +220,7 @@ impl FinalityPacket {
 /// Verify historical inclusion against caller-pinned keys. No network access
 /// or validator signing material is needed. Never echo unverified JSON.
 pub fn verify_status_bundle(j: &serde_json::Value) -> Result<serde_json::Value, String> {
-    use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey};
+    use crate::mldsa_scheme::MlDsa65PublicKey;
     use commonware_utils::{ordered::Set, TryCollect};
     use rta_core::state_delta::{
         decode_state_db_entry, receipt_state_key, syscall_state_key, DecodedStateEntry,
@@ -228,6 +228,10 @@ pub fn verify_status_bundle(j: &serde_json::Value) -> Result<serde_json::Value, 
     let raw = |v: &serde_json::Value| {
         hex::decode(v.as_str().ok_or("missing hex")?).map_err(|_| "invalid hex")
     };
+    let chain = j["chain"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .ok_or("missing chain")?;
     let keys = j["keys"].as_array().ok_or("missing pins")?;
     if keys.len() != 64 && !(j["dev"] == true && (4..64).contains(&keys.len())) {
         return Err("invalid validator count".into());
@@ -242,7 +246,7 @@ pub fn verify_status_bundle(j: &serde_json::Value) -> Result<serde_json::Value, 
         .into_iter()
         .try_collect()
         .map_err(|_| "duplicate validator")?;
-    let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), keys);
+    let scheme = MlDsa65SimplexScheme::verifier(chain, keys);
     let suffix = j["suffix"].as_array().ok_or("missing ancestry")?;
     if suffix.len() > 32 {
         return Err("oversized ancestry".into());
@@ -251,10 +255,6 @@ pub fn verify_status_bundle(j: &serde_json::Value) -> Result<serde_json::Value, 
         .iter()
         .map(|s| rta_zk::threshold::decode(&raw(s)?, 4 * 1024 * 1024))
         .collect::<Result<Vec<SimplexBlock>, String>>()?;
-    let chain = j["chain"]
-        .as_str()
-        .filter(|c| !c.is_empty())
-        .ok_or("missing chain")?;
     let id = j["id"]
         .as_u64()
         .filter(|i| (1..1 << 56).contains(i))

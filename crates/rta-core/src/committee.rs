@@ -168,8 +168,30 @@ pub fn verify_l2_liveness_signature(
     Ok(())
 }
 
-/// Base Commonware Simplex namespace used by RTA L1 validators.
-pub const RTA_SIMPLEX_BASE_NAMESPACE: &[u8] = b"RTA-SIMPLEX-V1";
+/// Domain-separated Simplex base namespace prefix (`V2`: binds `chain_id`, `validator_set_digest`,
+/// and `turn_digest` so cross-chain / rival-turn `Nullify` or `Notarize` votes can never replay
+/// or trigger false `L1ConsensusEquivocation` slashing).
+pub const RTA_SIMPLEX_DOMAIN_PREFIX: &[u8] = b"RTA-SIMPLEX-V2|";
+
+/// Derives the canonical Simplex base namespace binding `chain_id`, `validator_set_digest`, and
+/// optional committee handover `turn_digest` (`[0u8; 32]` for the genesis term before any turn).
+///
+/// Injectively encodes:
+/// `RTA-SIMPLEX-V2| || len(chain_id) as u32 BE || chain_id || validator_set_digest || turn_digest`.
+pub fn derive_simplex_namespace(
+    chain_id: &str,
+    validator_set_digest: &[u8; 32],
+    turn_digest: Option<&[u8; 32]>,
+) -> Vec<u8> {
+    let turn = turn_digest.copied().unwrap_or([0u8; 32]);
+    let mut out = Vec::with_capacity(RTA_SIMPLEX_DOMAIN_PREFIX.len() + 4 + chain_id.len() + 64);
+    out.extend_from_slice(RTA_SIMPLEX_DOMAIN_PREFIX);
+    out.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
+    out.extend_from_slice(chain_id.as_bytes());
+    out.extend_from_slice(validator_set_digest);
+    out.extend_from_slice(&turn);
+    out
+}
 
 /// Canonical injective payload encoding `(len(namespace) as u32 BE || namespace || msg)` used by
 /// RTA's Commonware `ML-DSA-65` `Signer` and on-chain `L1ConsensusEquivocation` verification.
@@ -179,6 +201,20 @@ pub fn rta_mldsa65_namespaced_payload(namespace: &[u8], msg: &[u8]) -> Vec<u8> {
     out.extend_from_slice(namespace);
     out.extend_from_slice(msg);
     out
+}
+
+/// Canonical Simplex vote payload binding the voter's 0-based `signer_index` (`Participant`)
+/// ahead of Commonware's vote `subject_msg` (`signer_index as u32 BE || subject_msg`), preventing
+/// rogue-seat key-copying and cross-index replay.
+pub fn rta_simplex_vote_payload(
+    namespace: &[u8],
+    signer_index: u32,
+    subject_msg: &[u8],
+) -> Vec<u8> {
+    let mut indexed = Vec::with_capacity(4 + subject_msg.len());
+    indexed.extend_from_slice(&signer_index.to_be_bytes());
+    indexed.extend_from_slice(subject_msg);
+    rta_mldsa65_namespaced_payload(namespace, &indexed)
 }
 
 /// Unsigned LEB128 varint encoding matching `commonware_codec::varint::UInt(u64)`.
@@ -619,6 +655,18 @@ pub enum SigningFraudEvidence {
         msg_b: ByteBuf,
         #[cbor(key = 19)]
         sig_b: ByteArray<SIG_BYTES>,
+        /// Domain-bound `chain_id` under which both votes were cast (`V2` cross-chain replay guard).
+        #[cbor(key = 40)]
+        chain_id: String,
+        /// `compute_simplex_validator_set_digest` of the committee term (`32 B`).
+        #[cbor(key = 41)]
+        validator_set_digest: ByteArray<32>,
+        /// Optional handover `turn_digest` (`None` at genesis term 0; handover header digest on rotated terms).
+        #[cbor(key = 42)]
+        turn_digest: Option<ByteArray<32>>,
+        /// 0-based `Participant` index of the equivocating voter inside the committee.
+        #[cbor(key = 43)]
+        signer_index: u32,
     },
     /// Non-repudiable V3 active MPC broadcast equivocation (`SignedDisputeBroadcastFrame`, `T07`):
     /// two valid `ML-DSA-65` signatures under [`MPC_DISPUTE_FRAME_CTX`] from `sender` for the
@@ -1518,6 +1566,34 @@ pub fn verify_signing_fraud_evidence_full<'a>(
     l2_signer_lookup: Option<&'a dyn Fn(&AccountId) -> Option<&'a L2SignerRegistration>>,
     evidence_bytes: &[u8],
 ) -> Result<(), String> {
+    verify_signing_fraud_evidence_for_chain(
+        None,
+        key_slot,
+        bundle_id,
+        slot_idx,
+        culprit_account,
+        culprit_auth_pk,
+        committee_state,
+        l2_signer_lookup,
+        evidence_bytes,
+    )
+}
+
+/// Full on-chain fraud-evidence verifier enforcing exact `expected_chain_id` domain matching on
+/// [`SigningFraudEvidence::L1ConsensusEquivocation`] so cross-chain / testnet votes can never
+/// slash an honest mainnet validator.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn verify_signing_fraud_evidence_for_chain<'a>(
+    expected_chain_id: Option<&str>,
+    key_slot: ThresholdKeySlot,
+    bundle_id: u64,
+    slot_idx: u32,
+    culprit_account: Option<AccountId>,
+    culprit_auth_pk: &[u8; PK_BYTES],
+    committee_state: Option<&CommitteeEpochState>,
+    l2_signer_lookup: Option<&'a dyn Fn(&AccountId) -> Option<&'a L2SignerRegistration>>,
+    evidence_bytes: &[u8],
+) -> Result<(), String> {
     if evidence_bytes.is_empty() || evidence_bytes.len() > MAX_SIGNING_FRAUD_EVIDENCE_BYTES {
         return Err("INVALID_FRAUD_EVIDENCE: empty or oversized payload".into());
     }
@@ -1624,7 +1700,32 @@ pub fn verify_signing_fraud_evidence_full<'a>(
             sig_a,
             msg_b,
             sig_b,
+            chain_id,
+            validator_set_digest,
+            turn_digest,
+            signer_index,
         } => {
+            if chain_id.is_empty() {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: L1 equivocation requires non-empty chain_id".into(),
+                );
+            }
+            if let Some(expected) = expected_chain_id {
+                if chain_id != expected {
+                    return Err(format!(
+                        "FRAUD_EVIDENCE_REJECTED: cross-chain L1 equivocation replay rejected (evidence chain_id='{}', local='{}')",
+                        chain_id, expected
+                    ));
+                }
+            }
+            if !crate::ring::sig_within_sample_in_ball_limit(&sig_a)
+                || !crate::ring::sig_within_sample_in_ball_limit(&sig_b)
+            {
+                return Err(
+                    "FRAUD_EVIDENCE_REJECTED: L1 equivocation signature exceeds 256 B SampleInBall bound"
+                        .into(),
+                );
+            }
             let pk = ml_dsa_65::PublicKey::try_from_bytes(*culprit_auth_pk)
                 .map_err(|_| "INVALID_AUTH_PK: malformed ML-DSA-65 public key")?;
             let mut round_prefix = Vec::with_capacity(20);
@@ -1654,15 +1755,20 @@ pub fn verify_signing_fraud_evidence_full<'a>(
                     "FRAUD_EVIDENCE_REJECTED: identical Simplex votes are not equivocation".into(),
                 );
             }
-            let mut ns_a = Vec::with_capacity(RTA_SIMPLEX_BASE_NAMESPACE.len() + suffix_a.len());
-            ns_a.extend_from_slice(RTA_SIMPLEX_BASE_NAMESPACE);
+            let base_ns = derive_simplex_namespace(
+                &chain_id,
+                &validator_set_digest,
+                turn_digest.as_ref().map(|d| &**d),
+            );
+            let mut ns_a = Vec::with_capacity(base_ns.len() + suffix_a.len());
+            ns_a.extend_from_slice(&base_ns);
             ns_a.extend_from_slice(suffix_a);
-            let mut ns_b = Vec::with_capacity(RTA_SIMPLEX_BASE_NAMESPACE.len() + suffix_b.len());
-            ns_b.extend_from_slice(RTA_SIMPLEX_BASE_NAMESPACE);
+            let mut ns_b = Vec::with_capacity(base_ns.len() + suffix_b.len());
+            ns_b.extend_from_slice(&base_ns);
             ns_b.extend_from_slice(suffix_b);
 
-            let payload_a = rta_mldsa65_namespaced_payload(&ns_a, &msg_a);
-            let payload_b = rta_mldsa65_namespaced_payload(&ns_b, &msg_b);
+            let payload_a = rta_simplex_vote_payload(&ns_a, signer_index, &msg_a);
+            let payload_b = rta_simplex_vote_payload(&ns_b, signer_index, &msg_b);
             if !pk.verify(&payload_a, &sig_a, RTA_COMMONWARE_MLDSA65_CTX) {
                 return Err(
                     "FRAUD_EVIDENCE_REJECTED: L1 equivocation signature A failed ML-DSA-65 check"

@@ -332,8 +332,8 @@ pub(super) fn first_header() -> rta_core::block::SimplexHeader {
 #[test]
 fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
     use rta_core::committee::{
-        encode_commonware_varint_u64, rta_mldsa65_namespaced_payload, RTA_COMMONWARE_MLDSA65_CTX,
-        RTA_SIMPLEX_BASE_NAMESPACE,
+        derive_simplex_namespace, encode_commonware_varint_u64, rta_simplex_vote_payload,
+        RTA_COMMONWARE_MLDSA65_CTX,
     };
     use rta_core::light_client::{
         test_stark_landmark, AccountProofResponse, QmdbStateProof, SimplexProofAuthCbor,
@@ -493,8 +493,9 @@ fn verify_account_proof_offline_authenticates_all_simplex_tiers() {
         encode_commonware_varint_u64(n, &mut subject);
     }
     subject.extend_from_slice(&header.simplex_digest());
-    let ns = [RTA_SIMPLEX_BASE_NAMESPACE, b"_FINALIZE"].concat();
-    let payload = rta_mldsa65_namespaced_payload(&ns, &subject);
+    let mut ns = derive_simplex_namespace(&header.chain_id, &digest, None);
+    ns.extend_from_slice(b"_FINALIZE");
+    let payload = rta_simplex_vote_payload(&ns, 0, &subject);
     let signature = sk.try_sign(&payload, RTA_COMMONWARE_MLDSA65_CTX).unwrap();
     env.auth = SimplexProofAuthCbor::Mldsa65 {
         validator_set_digest: digest.into(),

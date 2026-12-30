@@ -13,7 +13,7 @@ use crate::{
     finality_wire::FinalityPacket,
     gateway_edge::UpstreamKeepAlivePool,
     genesis::{LoadPublicGenesis, PublicGenesis},
-    mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme},
+    mldsa_scheme::{MlDsa65PublicKey, MlDsa65SimplexScheme},
     signer_beacon::{BeaconReceiptRoots, StagedBeaconAccept},
     signer_vault::{ConsumedNonceFrame, IsolatedSignerVault, NonceTombstoneKind as Kind, SignerVaultData},
     signer_worker::action_digest,
@@ -1013,7 +1013,7 @@ impl WorkerNetwork {
             .cloned()
             .try_collect()
             .map_err(|_| "invalid validator set")?;
-        let scheme = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), roster);
+        let scheme = MlDsa65SimplexScheme::verifier(chain, roster);
         let (genesis, dev_tkd) = if dev {
             let verified = PublicGenesis::load_local_testnet(genesis, chain, keys)?;
             let document: PublicGenesis = decode(genesis, 8 * 1024 * 1024)?;

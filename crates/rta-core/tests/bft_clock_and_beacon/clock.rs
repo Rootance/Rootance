@@ -389,16 +389,21 @@ fn r2_tb_clock_jump_recovery_wall_block_verify_cross_day_burn_and_portable_simpl
         settled_strong_beacon: None,
     };
     let hdr_digest = simplex_hdr.simplex_digest();
-    let mut fin_ns = rta_core::committee::RTA_SIMPLEX_BASE_NAMESPACE.to_vec();
+    let mut fin_ns = rta_core::committee::derive_simplex_namespace(
+        &simplex_hdr.chain_id,
+        &val_set_digest,
+        None,
+    );
     fin_ns.extend_from_slice(b"_FINALIZE");
     let mut fin_msg = Vec::new();
     fin_msg.push(0u8); // epoch = 0
     fin_msg.push(1u8); // view = 1
     fin_msg.push(0u8); // parent_view = 0
     fin_msg.extend_from_slice(&hdr_digest);
-    let fin_payload = rta_core::committee::rta_mldsa65_namespaced_payload(&fin_ns, &fin_msg);
     let mut signatures = Vec::new();
     for (idx, (_, sk)) in vals.iter().take(3).enumerate() {
+        let fin_payload =
+            rta_core::committee::rta_simplex_vote_payload(&fin_ns, idx as u32, &fin_msg);
         let sig = sk
             .try_sign(&fin_payload, rta_core::committee::RTA_COMMONWARE_MLDSA65_CTX)
             .unwrap();

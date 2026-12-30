@@ -150,7 +150,7 @@ pub(crate) async fn certified_worker(
     let pk = sk.public_key();
     let pins: Set<_> = [pk.clone()].into_iter().try_collect().unwrap();
     let scheme =
-        MlDsa65SimplexScheme::signer(default_simplex_namespace(), pins.clone(), sk.clone())
+        MlDsa65SimplexScheme::signer(&genesis.chain_id, pins.clone(), sk.clone())
             .unwrap();
     let mut chain = genesis
         .instantiate_chain(&genesis.genesis_snapshot)
@@ -387,11 +387,12 @@ pub(crate) async fn certified_worker(
         })
     });
     let http = UpstreamKeepAlivePool::new();
+    let chain_id = genesis.chain_id.clone();
     let worker = WorkerNetwork {
         reports: head_readers(&http, 1).unwrap(),
         http,
         genesis,
-        scheme: MlDsa65SimplexScheme::verifier(default_simplex_namespace(), pins),
+        scheme: MlDsa65SimplexScheme::verifier(&chain_id, pins),
         dev_tkd: None,
         validators: vec![(pk, address)],
         peers: BTreeMap::new(),

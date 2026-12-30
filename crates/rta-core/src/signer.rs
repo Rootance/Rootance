@@ -124,8 +124,9 @@ pub fn release_gate_accepts(
     ctx: &[u8],
     sig: &[u8; SIG_BYTES],
 ) -> bool {
-    ml_dsa_65::PublicKey::try_from_bytes(transcript.pk_bytes)
-        .is_ok_and(|pk| pk.verify(msg, sig, ctx))
+    crate::ring::sig_within_sample_in_ball_limit(sig)
+        && ml_dsa_65::PublicKey::try_from_bytes(transcript.pk_bytes)
+            .is_ok_and(|pk| pk.verify(msg, sig, ctx))
 }
 
 /// Returns `true` iff every coefficient of `r1` lies within the deterministic `+-1 (mod 16)` honest

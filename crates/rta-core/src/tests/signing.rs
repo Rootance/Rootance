@@ -4,10 +4,9 @@ use super::*;
 fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivocation_replay() {
     use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
     use crate::committee::{
-        compute_mldsa_share_commitment, encode_commonware_varint_u64, mldsa_share_to_u64,
-        rta_mldsa65_namespaced_payload, CommitteeEpochState, SigningFraudEvidence,
-        ThresholdKeySlot, RTA_COMMONWARE_MLDSA65_CTX, RTA_SIMPLEX_BASE_NAMESPACE,
-        SIGNING_DISPUTE_WINDOW_BLOCKS,
+        compute_mldsa_share_commitment, derive_simplex_namespace, encode_commonware_varint_u64,
+        mldsa_share_to_u64, rta_simplex_vote_payload, CommitteeEpochState, SigningFraudEvidence,
+        ThresholdKeySlot, RTA_COMMONWARE_MLDSA65_CTX, SIGNING_DISPUTE_WINDOW_BLOCKS,
     };
     use crate::p2p_node::{WirePairwiseMaskOpening, WireSigShareBundle};
     use crate::ring::{compute_c_tilde, compute_mu, mod_q, sample_in_ball, Poly, L};
@@ -563,7 +562,15 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
     );
 
     // (6) L1ConsensusEquivocation: L1-only validator signs conflicting Notarize proposals in
-    //     the same Commonware Simplex (epoch=1, view=7) -> slashed 50% on-chain!
+    //     the same Commonware Simplex (epoch=1, view=7) -> slashed 50% on-chain, while a
+    //     cross-chain NullifyFinalize replay from another chain_id is strictly rejected!
+    let l1_pk_bytes: [u8; PK_BYTES] = chain.accounts[&l1_val_acct].credentials["l1-only-val"]
+        .public_key_bytes
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let l1_val_set_digest =
+        crate::light_client::compute_simplex_validator_set_digest(&[l1_pk_bytes]);
     let mut msg_a = Vec::new();
     encode_commonware_varint_u64(1, &mut msg_a);
     encode_commonware_varint_u64(7, &mut msg_a);
@@ -572,12 +579,88 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
     encode_commonware_varint_u64(1, &mut msg_b);
     encode_commonware_varint_u64(7, &mut msg_b);
     msg_b.extend_from_slice(&[0xBB; 32]);
-    let ns = [RTA_SIMPLEX_BASE_NAMESPACE, b"_NOTARIZE"].concat();
+
+    // (6a) Cross-chain Nullify(epoch=1, view=7) signed on "rta-other-testnet" + Finalize on
+    //      local chain MUST be rejected and NEVER slash the honest validator!
+    let mut nullify_msg = Vec::new();
+    encode_commonware_varint_u64(1, &mut nullify_msg);
+    encode_commonware_varint_u64(7, &mut nullify_msg);
+    let foreign_nullify_ns = [
+        derive_simplex_namespace("rta-other-testnet", &l1_val_set_digest, None).as_slice(),
+        b"_NULLIFY",
+    ]
+    .concat();
+    let local_finalize_ns = [
+        derive_simplex_namespace(&chain.chain_id, &l1_val_set_digest, None).as_slice(),
+        b"_FINALIZE",
+    ]
+    .concat();
+    let foreign_nullify_sig = l1_sk
+        .try_sign_with_seed(
+            &[0u8; 32],
+            &rta_simplex_vote_payload(&foreign_nullify_ns, 0, &nullify_msg),
+            RTA_COMMONWARE_MLDSA65_CTX,
+        )
+        .unwrap();
+    let local_finalize_sig = l1_sk
+        .try_sign_with_seed(
+            &[0u8; 32],
+            &rta_simplex_vote_payload(&local_finalize_ns, 0, &msg_b),
+            RTA_COMMONWARE_MLDSA65_CTX,
+        )
+        .unwrap();
+    let local_cid = chain.chain_id.clone();
+    for claimed_chain in ["rta-other-testnet", local_cid.as_str()] {
+        let cross_chain_ev = SigningFraudEvidence::L1ConsensusEquivocation {
+            epoch: 1,
+            view: 7,
+            kind: 3,
+            msg_a: ByteBuf::from(nullify_msg.clone()),
+            sig_a: ByteArray::new(foreign_nullify_sig),
+            msg_b: ByteBuf::from(msg_b.clone()),
+            sig_b: ByteArray::new(local_finalize_sig),
+            chain_id: claimed_chain.to_string(),
+            validator_set_digest: ByteArray::new(l1_val_set_digest),
+            turn_digest: None,
+            signer_index: 0,
+        };
+        let bad_tx = sign_passkey_tx(
+            signers[0].0,
+            &signers[0].1,
+            signers[0].4,
+            SystemPrimitivePayload::SubmitSigningFraudProof {
+                key_slot: ThresholdKeySlot::Root,
+                bundle_id: 7,
+                slot_idx: 1,
+                culprit_account: l1_val_acct,
+                evidence: ByteBuf::from(cbor2::to_canonical_vec(&cross_chain_ev).unwrap()),
+            },
+            Some(&signers[0].3),
+            None,
+        );
+        assert!(
+            chain
+                .produce_and_finalize_block(val_acct, vec![bad_tx])
+                .is_err(),
+            "cross-chain NullifyFinalize replay under claimed_chain='{claimed_chain}' must fail closed"
+        );
+    }
+
+    let base_ns = derive_simplex_namespace(&chain.chain_id, &l1_val_set_digest, None);
+    let ns = [base_ns.as_slice(), b"_NOTARIZE"].concat();
     let sig_a = l1_sk
-        .try_sign_with_seed(&[0u8; 32], &rta_mldsa65_namespaced_payload(&ns, &msg_a), RTA_COMMONWARE_MLDSA65_CTX)
+        .try_sign_with_seed(
+            &[0u8; 32],
+            &rta_simplex_vote_payload(&ns, 0, &msg_a),
+            RTA_COMMONWARE_MLDSA65_CTX,
+        )
         .unwrap();
     let sig_b = l1_sk
-        .try_sign_with_seed(&[0u8; 32], &rta_mldsa65_namespaced_payload(&ns, &msg_b), RTA_COMMONWARE_MLDSA65_CTX)
+        .try_sign_with_seed(
+            &[0u8; 32],
+            &rta_simplex_vote_payload(&ns, 0, &msg_b),
+            RTA_COMMONWARE_MLDSA65_CTX,
+        )
         .unwrap();
     let l1_ev = SigningFraudEvidence::L1ConsensusEquivocation {
         epoch: 1,
@@ -587,6 +670,10 @@ fn test_online_signing_dispute_sign_dispute_air_pairwise_forgery_and_l1_equivoca
         sig_a: ByteArray::new(sig_a),
         msg_b: ByteBuf::from(msg_b),
         sig_b: ByteArray::new(sig_b),
+        chain_id: chain.chain_id.clone(),
+        validator_set_digest: ByteArray::new(l1_val_set_digest),
+        turn_digest: None,
+        signer_index: 0,
     };
     let l1_bond_before = chain.accounts[&l1_val_acct].validator_bond();
     let l1_slash_tx = sign_passkey_tx(

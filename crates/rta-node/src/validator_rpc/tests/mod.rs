@@ -4,9 +4,7 @@ use crate::consensus_node::{
     SimplexBlock,
 };
 use crate::gateway_edge::{forward_http_once, spawn_gateway_edge_server, GatewayEdgeConfig};
-use crate::mldsa_scheme::{
-    default_simplex_namespace, MlDsa65Certificate, MlDsa65PrivateKey, MlDsa65SimplexScheme,
-};
+use crate::mldsa_scheme::{MlDsa65Certificate, MlDsa65PrivateKey, MlDsa65SimplexScheme};
 use crate::storage_engine::{AnchoredMtcInclusionProof, CommitAnchor, StorageEngine};
 use commonware_codec::{Decode, Encode};
 use commonware_consensus::{

@@ -219,7 +219,7 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
 
         for i in 0..n {
             let scheme = MlDsa65SimplexScheme::signer(
-                default_simplex_namespace(),
+                &template.chain_id,
                 participants.clone(),
                 sks[i].clone(),
             )
@@ -239,7 +239,7 @@ fn simplex_4_validators_finalize_blocks_with_mldsa65_certs_and_qmdb_mmr() {
         context.sleep(Duration::from_millis(50)).await;
 
         let verifier =
-            MlDsa65SimplexScheme::verifier(default_simplex_namespace(), participants);
+            MlDsa65SimplexScheme::verifier(&template.chain_id, participants);
         let ref_entries = states[0].lock().unwrap().finalized_entries();
         assert!(ref_entries.len() >= 3);
         for e in &ref_entries[..3] {
@@ -336,7 +336,7 @@ fn proposals_evict_failing_txs_and_verifiers_pin_block_time() {
         )
     };
     let scheme =
-        MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants.clone(), sk)
+        MlDsa65SimplexScheme::signer(&template.chain_id, participants.clone(), sk)
             .unwrap();
     let mut proposer = ConsensusState::new(template.clone(), scheme.clone());
     assert!(proposer.submit_tx(burn(25)));

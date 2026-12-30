@@ -1,5 +1,5 @@
 use super::*;
-use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey};
+use crate::mldsa_scheme::MlDsa65PrivateKey;
 use crate::pq_transport::{
     CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER, CH_CONSENSUS_VOTES,
 };
@@ -254,8 +254,7 @@ fn validator_setup(seed: u8, count: u8) -> (GenesisTemplate, Vec<MlDsa65SimplexS
     let schemes = sks
         .into_iter()
         .map(|sk| {
-            MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants.clone(), sk)
-                .unwrap()
+            MlDsa65SimplexScheme::signer(&template.chain_id, participants.clone(), sk).unwrap()
         })
         .collect();
     (template, schemes)

@@ -367,7 +367,7 @@ fn client_order_quotes(
     use crate::{
         consensus_node::{ConsensusState, GenesisTemplate},
         gateway_edge::{forward_http_once, spawn_gateway_edge_server, GatewayEdgeConfig},
-        mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme},
+        mldsa_scheme::{MlDsa65PrivateKey, MlDsa65SimplexScheme},
         validator_rpc::{spawn_validator_rpc_server, write_http_response},
     };
     use commonware_cryptography::Signer as _;
@@ -386,7 +386,7 @@ fn client_order_quotes(
     let sk = MlDsa65PrivateKey::from_seed_bytes([11; 32]);
     let pk = sk.public_key();
     let scheme = MlDsa65SimplexScheme::signer(
-        default_simplex_namespace(),
+        &chain.chain_id,
         [pk.clone()].into_iter().try_collect().unwrap(),
         sk,
     )

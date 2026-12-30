@@ -35,7 +35,7 @@ use commonware_codec::{Decode, Encode};
 use commonware_consensus::{
     simplex::{
         self,
-        elector::{Config as ElectorConfig, Elector as _, RoundRobin},
+        elector::Config as ElectorConfig,
         types::{Activity, Context as SimplexContext, Proposal, Subject as SimplexSubject},
         ForwardPolicy, Plan, SkipBudget, SkipPolicy,
     },
@@ -2200,6 +2200,8 @@ impl Default for SimplexTimingConfig {
     }
 }
 
+pub use admission::{BeaconShuffledElector, BeaconShuffledElectorConfig};
+
 /// Starts a Commonware `simplex::Engine` parameterized over an explicit [`Strategy`] (`Rayon` in
 /// `rta-validator`, `Sequential` in deterministic simulations, `RFC-002 §7.2`).
 #[allow(clippy::too_many_arguments)]
@@ -2232,10 +2234,18 @@ where
     let automaton = automaton
         .with_background(context.child("automaton"))
         .with_prebuild_worker(context.child("prebuild"));
-    let certs = (gossip::CertificateGossip::new(certs.0, &scheme, &mut context), certs.1);
+    let elector = BeaconShuffledElectorConfig::from_scheme(&scheme);
+    let (votes, certs, blocker) = gossip::start_announced_certificate_relay(
+        &mut context,
+        &scheme,
+        timing.epoch,
+        votes,
+        certs,
+        blocker,
+    );
     let cfg = simplex::Config {
         scheme,
-        elector: RoundRobin::<Sha256>::default(),
+        elector,
         blocker,
         automaton: automaton.clone(),
         relay: automaton.clone(),

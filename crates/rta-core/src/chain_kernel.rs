@@ -57,7 +57,7 @@ use crate::committee::{
     compute_reshare_selftest_digest, compute_slash_amount_urta, fraud_proof_replay_key,
     validate_committee_membership_for_slot,
     validate_endpoint_hint, validate_ml_kem_768_ek, verify_sign_dispute_proof,
-    verify_signing_fraud_evidence_full, CommitteeEpochPhase, CommitteeEpochState,
+    CommitteeEpochPhase, CommitteeEpochState,
     L2SignerRegistration, Plonky3ReshareProofVerifier, ReshareComplaintRecord, ReshareDealingRecord,
     ReshareProofVerifier, ReshareSession, SigningDisputeSession, ThresholdKeySlot,
     HIGH_BITS_ADJACENT_MIN_COEFFS, RESHARE_ACCUMULATE_WINDOW_BLOCKS,

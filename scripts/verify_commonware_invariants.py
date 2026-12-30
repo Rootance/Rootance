@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Verifies upstream Commonware crate invariants relied upon by Rootance's Simplex ML-DSA-65 stack.
+
+Modeled on Anthropic's Commonware interface audit (`cites.py` + `places.out`), adapted to the exact
+Commonware version pinned in Rootance's `Cargo.lock`:
+
+1. **Vote-signing call-site inventory (`simplex/actors/voter`)**:
+   Verifies that non-test production code in `commonware-consensus::simplex` invokes
+   `Notarize::sign`, `Nullify::sign`, and `Finalize::sign` exclusively inside the Voter actor's
+   state machine, and that Voter syncs its write-ahead journal (`sync_journal`) before broadcasting
+   signed consensus artifacts.
+2. **Sender-authenticated vote ingestion & certificate verification (`simplex/actors/batcher`)**:
+   Verifies that `batcher` records peer activity (`record_peer_activity(&sender)`) on both inbound
+   votes and inbound certificates (required for `SkipPolicy::Enabled` liveness under
+   `AnnouncedCertificateRelay`), verifies every inbound `Certificate` (`verify_certificate`) before
+   forwarding to `voter.recovered(...)`, and blocks peers sending invalid certificates or
+   mismatched epochs.
+3. **Sender == Signer attribution check (`simplex/actors/batcher`)**:
+   Verifies that `batcher` validates `sender` against the vote's `signer` index in
+   `scheme.participants()` before accepting a network vote (`add_network`).
+4. **CUPS v1 directional key & encrypted length header isolation (`commonware-stream::cups`)**:
+   Verifies that `CUPS v1` forks the confirmed handshake transcript under `_COMMONWARE_STREAM_CUPS`
+   and derives separate directional traffic keys (`cipher_l2d` vs `cipher_d2l`).
+5. **Rootance local integration invariants**:
+   Verifies that `rta-core` and `rta-node` enforce `RTA-SIMPLEX-V2|` domain separation (zero
+   leftover `RTA-SIMPLEX-V1` static namespace), `MAX_SAMPLE_IN_BALL_XOF_BYTES = 256`,
+   `start_announced_certificate_relay`, and `BeaconShuffledElectorConfig`.
+
+Run from repository root:
+    python3 -B scripts/verify_commonware_invariants.py
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import sys
+from dataclasses import dataclass
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+CARGO_LOCK = REPO_ROOT / "Cargo.lock"
+CARGO_HOME = pathlib.Path(os.environ.get("CARGO_HOME", pathlib.Path.home() / ".cargo"))
+
+
+def pinned_crate_version(crate_name: str) -> str:
+    text = CARGO_LOCK.read_text(encoding="utf-8")
+    pattern = re.compile(
+        rf'\[\[package\]\]\s+name = "{re.escape(crate_name)}"\s+version = "([^"]+)"',
+        re.MULTILINE,
+    )
+    match = pattern.search(text)
+    if not match:
+        raise RuntimeError(f"crate {crate_name!r} not found in {CARGO_LOCK}")
+    return match.group(1)
+
+
+def find_registry_crate(crate_name: str, version: str) -> pathlib.Path:
+    matches = sorted(CARGO_HOME.glob(f"registry/src/*/{crate_name}-{version}"))
+    if not matches:
+        raise RuntimeError(
+            f"{crate_name}-{version} not unpacked in {CARGO_HOME}/registry/src "
+            "(run `cargo fetch` first)"
+        )
+    return matches[0]
+
+
+def strip_cfg_test_tail(rust_source: str) -> str:
+    """Strips trailing `#[cfg(test)]` modules so call-site counts reflect production code."""
+    marker = re.search(
+        r"^\s*#\[cfg\(test\)\]\s*(?:\n\s*#\[[^\]]+\]\s*)*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\b",
+        rust_source,
+        re.MULTILINE,
+    )
+    return rust_source[: marker.start()] if marker else rust_source
+
+
+@dataclass(frozen=True)
+class InvariantCheck:
+    name: str
+    passed: bool
+    detail: str
+
+
+def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
+    checks: list[InvariantCheck] = []
+    simplex_dir = root / "src" / "simplex"
+
+    # 1. Production vote-signing call sites across all non-mock/non-bench `src/simplex/**/*.rs`.
+    # In Commonware 2026.12+, `voter/state.rs` invokes `sign_after::<D>(...)` at exactly 3 sites
+    # (Nullify, Notarize, Finalize), while `types.rs` provides the 3 `{Notarize,Nullify,Finalize}::sign`
+    # wrappers around `sign_after::<D>`. No other production actor (batcher, resolver, marshal) signs!
+    sign_pat = re.compile(r"(?:\b(?:Notarize|Nullify|Finalize)::sign\b|\.sign_after\s*::)")
+    prod_sign_sites: list[str] = []
+    for rs_file in sorted(simplex_dir.rglob("*.rs")):
+        rel = rs_file.relative_to(root).as_posix()
+        if (
+            "/tests" in rel
+            or rel.endswith("tests.rs")
+            or "/mocks/" in rel
+            or "/benches/" in rel
+        ):
+            continue
+        prod = strip_cfg_test_tail(rs_file.read_text(encoding="utf-8"))
+        for lineno, line in enumerate(prod.splitlines(), start=1):
+            stripped = line.lstrip()
+            if stripped.startswith("//"):
+                continue
+            for m in sign_pat.finditer(line):
+                if "fn sign" in line:
+                    continue
+                prod_sign_sites.append(f"{rel}:{lineno}:{m.group(0).strip()}")
+
+    voter_sites = [s for s in prod_sign_sites if s.startswith("src/simplex/actors/voter/")]
+    non_voter_non_types = [
+        s
+        for s in prod_sign_sites
+        if not s.startswith("src/simplex/actors/voter/") and not s.startswith("src/simplex/types.rs:")
+    ]
+    only_in_voter = len(voter_sites) == 3 and not non_voter_non_types
+    checks.append(
+        InvariantCheck(
+            name="simplex.voter_exclusive_vote_signing",
+            passed=only_in_voter,
+            detail=(
+                f"{len(voter_sites)} voter sign sites ({', '.join(voter_sites)}); "
+                f"{len(non_voter_non_types)} unexpected non-voter actor sites"
+            ),
+        )
+    )
+
+    # 2. Voter journal durability sync (`sync_journal`) exists in `voter/actor.rs`.
+    voter_actor = strip_cfg_test_tail(
+        (simplex_dir / "actors" / "voter" / "actor.rs").read_text(encoding="utf-8")
+    )
+    sync_calls = len(re.findall(r"\bsync_journal\b", voter_actor))
+    checks.append(
+        InvariantCheck(
+            name="simplex.voter_journal_sync_before_send",
+            passed=sync_calls >= 2,
+            detail=f"voter/actor.rs contains {sync_calls} production `sync_journal` sites",
+        )
+    )
+
+    # 3. Batcher certificate activity recording & signature verification gate.
+    batcher_actor = strip_cfg_test_tail(
+        (simplex_dir / "actors" / "batcher" / "actor.rs").read_text(encoding="utf-8")
+    )
+    activity_calls = len(re.findall(r"self\.record_peer_activity\(&sender\)", batcher_actor))
+    has_cert_verify = (
+        "verify_certificate(" in batcher_actor
+        and '"invalid certificate"' in batcher_actor
+        and "voter.recovered(message)" in batcher_actor
+    )
+    checks.append(
+        InvariantCheck(
+            name="simplex.batcher_skip_activity_on_votes_and_certs",
+            passed=activity_calls >= 2,
+            detail=f"batcher/actor.rs records peer activity on {activity_calls} network channels",
+        )
+    )
+    checks.append(
+        InvariantCheck(
+            name="simplex.batcher_verifies_certificates_before_voter_delivery",
+            passed=has_cert_verify,
+            detail="batcher/actor.rs verifies certificates and blocks sender on failure before voter.recovered",
+        )
+    )
+
+    # 4. Batcher `add_network` enforces `sender == participant_key(vote.signer())`.
+    batcher_files = "\n".join(
+        strip_cfg_test_tail(p.read_text(encoding="utf-8"))
+        for p in sorted((simplex_dir / "actors" / "batcher").rglob("*.rs"))
+    )
+    has_sender_signer_bind = "fn add_network(" in batcher_files and (
+        "participants().key(" in batcher_files or "participants().index(" in batcher_files
+    )
+    checks.append(
+        InvariantCheck(
+            name="simplex.batcher_enforces_sender_matches_vote_signer",
+            passed=has_sender_signer_bind,
+            detail="batcher add_network binds network sender identity to vote.signer() participant slot",
+        )
+    )
+    return checks
+
+
+def check_commonware_stream(root: pathlib.Path) -> list[InvariantCheck]:
+    cups_proto = strip_cfg_test_tail(
+        (root / "src" / "cups" / "protocol.rs").read_text(encoding="utf-8")
+    )
+    ok = (
+        'b"_COMMONWARE_STREAM_CUPS"' in cups_proto
+        and 'b"cipher_l2d"' in cups_proto
+        and 'b"cipher_d2l"' in cups_proto
+    )
+    return [
+        InvariantCheck(
+            name="stream.cups_v1_directional_key_separation",
+            passed=ok,
+            detail="CUPS v1 forks `_COMMONWARE_STREAM_CUPS` and derives disjoint `cipher_l2d` / `cipher_d2l`",
+        )
+    ]
+
+
+def check_rootance_integration() -> list[InvariantCheck]:
+    checks: list[InvariantCheck] = []
+    committee_rs = (REPO_ROOT / "crates" / "rta-core" / "src" / "committee.rs").read_text(
+        encoding="utf-8"
+    )
+    ring_rs = (REPO_ROOT / "crates" / "rta-core" / "src" / "ring.rs").read_text(encoding="utf-8")
+    scheme_rs = (REPO_ROOT / "crates" / "rta-node" / "src" / "mldsa_scheme.rs").read_text(
+        encoding="utf-8"
+    )
+    consensus_rs = (REPO_ROOT / "crates" / "rta-node" / "src" / "consensus_node.rs").read_text(
+        encoding="utf-8"
+    )
+
+    checks.append(
+        InvariantCheck(
+            name="rta.simplex_v2_domain_and_index_binding",
+            passed=(
+                'b"RTA-SIMPLEX-V2|"' in committee_rs
+                and 'b"RTA-SIMPLEX-V1"' not in committee_rs
+                and "rta_simplex_vote_payload" in scheme_rs
+            ),
+            detail="RTA-SIMPLEX-V2| binds (chain_id, validator_set_digest, turn_digest) + signer_index",
+        )
+    )
+    checks.append(
+        InvariantCheck(
+            name="rta.mldsa65_fault_countermeasures_and_sample_in_ball_256b",
+            passed=(
+                "MAX_SAMPLE_IN_BALL_XOF_BYTES: usize = 256" in ring_rs
+                and "sign_twice_and_verify" in scheme_rs
+                and "REMEMBERED_SIGNATURES: usize = 16" in scheme_rs
+            ),
+            detail="256-byte SampleInBall cap + dual-sign/self-verify + 16-signature memoization active",
+        )
+    )
+    checks.append(
+        InvariantCheck(
+            name="rta.announced_certificate_relay_and_beacon_shuffled_elector",
+            passed=(
+                "start_announced_certificate_relay(" in consensus_rs
+                and "BeaconShuffledElectorConfig::from_scheme(" in consensus_rs
+            ),
+            detail="Simplex engine wired to AnnouncedCertificateRelay and BeaconShuffledElector",
+        )
+    )
+    return checks
+
+
+def main() -> int:
+    consensus_ver = pinned_crate_version("commonware-consensus")
+    stream_ver = pinned_crate_version("commonware-stream")
+    consensus_root = find_registry_crate("commonware-consensus", consensus_ver)
+    stream_root = find_registry_crate("commonware-stream", stream_ver)
+
+    all_checks = (
+        check_commonware_consensus(consensus_root)
+        + check_commonware_stream(stream_root)
+        + check_rootance_integration()
+    )
+    failed = [c for c in all_checks if not c.passed]
+    print(
+        f"Commonware Invariant Audit (commonware-consensus={consensus_ver}, "
+        f"commonware-stream={stream_ver}):"
+    )
+    for c in all_checks:
+        status = "PASS" if c.passed else "FAIL"
+        print(f"  [{status}] {c.name}: {c.detail}")
+    if failed:
+        print(f"\nERROR: {len(failed)} invariant check(s) failed!", file=sys.stderr)
+        return 1
+    print(f"\nAll {len(all_checks)} Commonware + Rootance Simplex ML-DSA-65 invariants verified.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

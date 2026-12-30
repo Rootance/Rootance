@@ -39,7 +39,7 @@ use crate::consensus_node::{
     SimplexTimingConfig,
 };
 use crate::mldsa_scheme::{
-    default_simplex_namespace, MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
+    MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
 };
 use crate::pq_transport::{
     CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER, CH_CONSENSUS_VOTES,
@@ -690,7 +690,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             .unwrap();
         let _byz_bf = byz_ctrl.register(CH_BACKFILL, quota).await.unwrap();
         let byz_scheme = MlDsa65SimplexScheme::signer(
-            default_simplex_namespace(),
+            &template.chain_id,
             participants.clone(),
             l1_sks[0].clone(),
         )
@@ -715,7 +715,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             let (bf_tx, bf_rx) = ctrl.register(CH_BACKFILL, quota).await.unwrap();
 
             let scheme = MlDsa65SimplexScheme::signer(
-                default_simplex_namespace(),
+                &template.chain_id,
                 participants.clone(),
                 l1_sks[i].clone(),
             )
@@ -835,7 +835,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
             let (bf_tx, bf_rx) = ctrl.register(CH_BACKFILL, quota).await.unwrap();
 
             let scheme = MlDsa65SimplexScheme::signer(
-                default_simplex_namespace(),
+                &template.chain_id,
                 participants.clone(),
                 l1_sks[r].clone(),
             )
@@ -965,7 +965,7 @@ pub fn run_64_l1_13_l2_byzantine_chaos_with_fixtures(
         //    43-of-64 FIPS 204 ML-DSA-65 certificates + exact slashing!
         // ---------------------------------------------------------------------
         let verifier =
-            MlDsa65SimplexScheme::verifier(default_simplex_namespace(), participants.clone());
+            MlDsa65SimplexScheme::verifier(&template.chain_id, participants.clone());
         let ref_entries = states[&21].lock().unwrap().finalized_entries();
         assert!(
             ref_entries.len() >= heal_target,

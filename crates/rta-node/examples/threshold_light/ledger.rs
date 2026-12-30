@@ -31,7 +31,7 @@ use rta_core::{
 use rta_node::{
     consensus_node::{FinalizedSimplexEntry, GenesisTemplate, SimplexBlock},
     finality_wire::FinalityPacket,
-    mldsa_scheme::{default_simplex_namespace, MlDsa65PublicKey, MlDsa65SimplexScheme as Scheme},
+    mldsa_scheme::{MlDsa65PublicKey, MlDsa65SimplexScheme as Scheme},
 };
 
 const START: u64 = 1_780_000_000_000;
@@ -159,7 +159,7 @@ pub(super) fn order(
     let mut follower = genesis.instantiate_chain(&genesis.genesis_snapshot)?;
     let schemes: Vec<_> = keys
         .into_iter()
-        .map(|key| Scheme::signer(default_simplex_namespace(), participants.clone(), key).unwrap())
+        .map(|key| Scheme::signer(&genesis.chain_id, participants.clone(), key).unwrap())
         .collect();
     let caller = account(wallet);
     let sk =

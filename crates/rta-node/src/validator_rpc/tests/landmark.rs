@@ -34,7 +34,7 @@ fn wave_l1_3_cbor_zero_signature_landmark_beacon_tsa_and_tx_proofs() {
     template.set_genesis_state_from_chain(&mut genesis_chain);
 
     let scheme =
-        MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk.clone())
+        MlDsa65SimplexScheme::signer(&template.chain_id, participants, sk.clone())
             .unwrap();
     let state = Arc::new(Mutex::new(ConsensusState::new(
         template.clone(),

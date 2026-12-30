@@ -1275,7 +1275,7 @@ fn records_paged_unfinalized_ancestor_write_survives_cache_eviction() {
         spawn_qmdb_committer, ConsensusState, GenesisTemplate, SimplexAutomaton,
     };
     use crate::mldsa_scheme::{
-        default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme,
+        MlDsa65PrivateKey, MlDsa65SimplexScheme,
     };
     use commonware_cryptography::{sha256::Digest as Sha256Digest, Signer as _};
     use commonware_p2p::simulated::{Config as SimNetCfg, Network as SimNet};
@@ -1341,7 +1341,7 @@ fn records_paged_unfinalized_ancestor_write_survives_cache_eviction() {
         let anchor0 = anchor0.unwrap();
 
         let scheme =
-            MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk0.clone())
+            MlDsa65SimplexScheme::signer(&template.chain_id, participants, sk0.clone())
                 .unwrap();
         let state = Arc::new(std::sync::Mutex::new(ConsensusState::new(
             template.clone(),

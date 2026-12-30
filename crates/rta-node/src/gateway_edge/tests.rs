@@ -1,6 +1,6 @@
 use super::*;
 use crate::consensus_node::{ConsensusState, GenesisTemplate};
-use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey, MlDsa65SimplexScheme};
+use crate::mldsa_scheme::{MlDsa65PrivateKey, MlDsa65SimplexScheme};
 use crate::validator_rpc::{spawn_validator_rpc_server, write_json};
 use commonware_cryptography::Signer as _;
 use commonware_utils::{ordered::Set, TryCollect};
@@ -447,7 +447,7 @@ fn stateless_gateway_proxies_to_validator_with_failover_and_verifies_passkey_tx(
     template.set_genesis_state_from_chain(&mut chain);
 
     let scheme =
-        MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sks[0].clone())
+        MlDsa65SimplexScheme::signer(&template.chain_id, participants, sks[0].clone())
             .unwrap();
     let state = Arc::new(Mutex::new(ConsensusState::new(template, scheme)));
 
@@ -678,7 +678,7 @@ fn wave_l1_4_gateway_keepalive_pool_and_sender_hashed_batch_dual_delivery() {
     let mut upstream_urls = Vec::new();
     for i in 0..3 {
         let scheme = MlDsa65SimplexScheme::signer(
-            default_simplex_namespace(),
+            &template.chain_id,
             participants.clone(),
             sks[i].clone(),
         )
@@ -973,7 +973,7 @@ fn mempool_sender_full_returns_429_without_spraying_other_validators_and_mempool
     let mut upstream_urls = Vec::new();
     for i in 0..4 {
         let scheme = MlDsa65SimplexScheme::signer(
-            default_simplex_namespace(),
+            &template.chain_id,
             participants.clone(),
             sks[i].clone(),
         )

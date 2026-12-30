@@ -65,8 +65,10 @@ impl Chain {
                 }
                 let committee_state = staged.maps.committee_epochs.get(key_slot);
                 let lookup_fn = |a: &AccountId| staged.maps.l2_signers.get(a);
+                let local_chain_id = self.chain_id.as_str();
                 if let Some(reg) = staged.maps.l2_signers.get(culprit_account) {
-                    verify_signing_fraud_evidence_full(
+                    crate::committee::verify_signing_fraud_evidence_for_chain(
+                        Some(local_chain_id),
                         *key_slot,
                         *bundle_id,
                         *slot_idx,
@@ -87,7 +89,8 @@ impl Chain {
                             if let Ok(pk_arr) =
                                 <[u8; PK_BYTES]>::try_from(cred.public_key_bytes.as_ref())
                             {
-                                match verify_signing_fraud_evidence_full(
+                                match crate::committee::verify_signing_fraud_evidence_for_chain(
+                                    Some(local_chain_id),
                                     *key_slot,
                                     *bundle_id,
                                     *slot_idx,

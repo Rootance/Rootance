@@ -717,3 +717,116 @@ fn displaced_transaction_reaches_every_validator_when_submitted_again() {
         assert_eq!(holders(&highest), 4);
     });
 }
+
+#[test]
+fn announced_relay_frames_shrink_broadcasts_and_reject_forged_fills() {
+    use crate::consensus_node::gossip::{
+        compute_cert_list_digest, salted_part_tag, RelayControlFrame, TAG_CERT_ANNOUNCE,
+    };
+
+    let subject_bytes = vec![0u8; 46];
+    let signers_bytes = vec![0xFFu8; 9];
+    let sigs: Vec<[u8; rta_core::ring::SIG_BYTES]> = (0..43u8)
+        .map(|i| [i.wrapping_add(1); rta_core::ring::SIG_BYTES])
+        .collect();
+    let list_digest = compute_cert_list_digest(&subject_bytes, &signers_bytes, &sigs);
+
+    let announce = RelayControlFrame::Announce {
+        subject_bytes: subject_bytes.clone(),
+        signers_bytes: signers_bytes.clone(),
+        list_digest,
+    };
+    let wire = announce.encode_frame();
+    assert_eq!(wire[0], TAG_CERT_ANNOUNCE);
+    // 43-of-64 full ML-DSA-65 certificate is ~142,350 B; Announce frame is < 100 B (>1,400x smaller)!
+    assert!(wire.len() < 100, "announce frame was {} bytes", wire.len());
+    assert_eq!(
+        RelayControlFrame::decode_frame(&wire, 64).unwrap(),
+        announce
+    );
+
+    // Per-ask secret salt + 8-byte tags distinguish poisoned local vote signatures from the
+    // certificate's committed signature.
+    let salt = [0x42u8; 16];
+    let honest_tag = salted_part_tag(&salt, &sigs[0]);
+    let mut poisoned_sig = sigs[0];
+    poisoned_sig[17] ^= 0x80;
+    assert_ne!(salted_part_tag(&salt, &poisoned_sig), honest_tag);
+
+    let mut have_bitmap = vec![0u8; 43usize.div_ceil(8)];
+    have_bitmap[0] = 0b0000_0011;
+    let ask = RelayControlFrame::Ask {
+        list_digest,
+        salt,
+        signer_count: 43,
+        have_bitmap,
+        have_tags: vec![honest_tag, salted_part_tag(&salt, &sigs[1])],
+    };
+    let ask_wire = ask.encode_frame();
+    assert_eq!(RelayControlFrame::decode_frame(&ask_wire, 64).unwrap(), ask);
+
+    // Non-zero trailing padding bits in Ask bitmap must be rejected.
+    let bad_ask = RelayControlFrame::Ask {
+        list_digest,
+        salt,
+        signer_count: 43,
+        have_bitmap: vec![0, 0, 0, 0, 0, 0b1000_0000],
+        have_tags: vec![],
+    };
+    assert!(RelayControlFrame::decode_frame(&bad_ask.encode_frame(), 64).is_err());
+
+    // Any tampered Fill signature changes `compute_cert_list_digest`, failing closed before Simplex.
+    let mut tampered = sigs.clone();
+    tampered[5][0] ^= 0x01;
+    assert_ne!(
+        compute_cert_list_digest(&subject_bytes, &signers_bytes, &tampered),
+        list_digest
+    );
+}
+
+#[test]
+fn beacon_shuffled_elector_visits_every_validator_per_window_and_repermutes_across_windows() {
+    let (_, schemes) = validator_setup(0x30, 13);
+    let participants = schemes[0].participants();
+    let cfg_a = BeaconShuffledElectorConfig::new([0xA5; 32]);
+    let cfg_b = BeaconShuffledElectorConfig::new([0x5A; 32]);
+    let elector_a =
+        <BeaconShuffledElectorConfig as ElectorConfig<MlDsa65SimplexScheme>>::build(cfg_a, participants);
+    let elector_b =
+        <BeaconShuffledElectorConfig as ElectorConfig<MlDsa65SimplexScheme>>::build(cfg_b, participants);
+
+    let mut prev_window_order = None;
+    let mut changed_across_windows = false;
+    for window in 0..4u64 {
+        let start_view = window * 13 + 1;
+        let order: Vec<usize> = (start_view..start_view + 13)
+            .map(|v| usize::from(elector_a.elect_round(Round::new(Epoch::new(0), View::new(v)))))
+            .collect();
+        let unique: BTreeSet<usize> = order.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            13,
+            "every 13-view window starting at view 1 must be a full bijection over 0..13"
+        );
+        if let Some(prev) = prev_window_order.replace(order.clone()) {
+            if prev != order {
+                changed_across_windows = true;
+            }
+        }
+    }
+    assert!(
+        changed_across_windows,
+        "consecutive N-view windows must re-permute leader order instead of repeating static cyclic rotation"
+    );
+
+    let order_a: Vec<usize> = (1..=13)
+        .map(|v| usize::from(elector_a.elect_round(Round::new(Epoch::new(0), View::new(v)))))
+        .collect();
+    let order_b: Vec<usize> = (1..=13)
+        .map(|v| usize::from(elector_b.elect_round(Round::new(Epoch::new(0), View::new(v)))))
+        .collect();
+    assert_ne!(
+        order_a, order_b,
+        "distinct StrongBeacon seeds must produce distinct window permutations"
+    );
+}

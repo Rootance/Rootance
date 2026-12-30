@@ -61,7 +61,158 @@ impl ViewCursor {
     }
 }
 
-/// The leader that Commonware's `RoundRobin::<Sha256>` elects for `(epoch, view)`.
+/// Deterministic `StrongBeacon`-seeded window-shuffled Simplex leader elector (`Mode = Scheduled`).
+///
+/// Unlike static `RoundRobin::<Sha256>::default()` (where validator `0..N-1` always propose in fixed
+/// index order, allowing an adversary controlling `f` consecutive seats to stall `f` consecutive
+/// views on demand and letting targeted DDoS pre-position minutes ahead across windows),
+/// [`BeaconShuffledElector`] derives an independent unbiased Fisher-Yates permutation over `0..N`
+/// for each `N`-view window `w = (view.saturating_sub(1)) / N` from:
+/// `SHA3-256("RTA-SIMPLEX-LEADER-WINDOW-V1|" || seed || epoch_be64 || window_be64)`.
+///
+/// Properties:
+/// - **Window fairness / bijection**: Views `1..=N` (and every subsequent `k*N + 1 ..= (k+1)*N`
+///   window) visit each of the `N` validators **exactly once**.
+/// - **Pipelined `Scheduled` handoff**: Because `Mode = Scheduled` depends only on the term's
+///   agreed `leader_beacon_seed` (not on non-canonical `ML-DSA-65` quorum certificate bytes, which
+///   would break consensus determinism under `Dynamic` mode), `ConsensusState::leader_of`,
+///   `schedule_prebuild`, and `microbatch` routing stay 100% aligned with `simplex::Engine`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeaconShuffledElectorConfig {
+    seed: [u8; 32],
+}
+
+impl BeaconShuffledElectorConfig {
+    /// Creates an elector configuration seeded with an explicit 32-byte `StrongBeacon` / term seed.
+    pub const fn new(seed: [u8; 32]) -> Self {
+        Self { seed }
+    }
+
+    /// Reads the bound leader-election seed from `scheme`.
+    pub fn from_scheme(scheme: &MlDsa65SimplexScheme) -> Self {
+        Self {
+            seed: scheme.leader_beacon_seed(),
+        }
+    }
+
+    /// Returns the 32-byte seed driving per-window leader permutations.
+    pub const fn seed(&self) -> [u8; 32] {
+        self.seed
+    }
+}
+
+/// Initialized [`BeaconShuffledElectorConfig`] bound to a committee size `num_participants`.
+#[derive(Clone, Debug)]
+pub struct BeaconShuffledElector {
+    seed: [u8; 32],
+    num_participants: u32,
+    cached_window: Arc<Mutex<Option<((u64, u64), Arc<[u32]>)>>>,
+}
+
+#[inline]
+fn uniform_u32_lemire(rng: &mut ChaCha20Rng, bound: u32) -> u32 {
+    use rand::Rng as _;
+    debug_assert!(bound > 0);
+    let threshold = bound.wrapping_neg() % bound;
+    loop {
+        let r = rng.next_u32();
+        let m = (r as u64) * (bound as u64);
+        if (m as u32) >= threshold {
+            return (m >> 32) as u32;
+        }
+    }
+}
+
+impl BeaconShuffledElector {
+    fn window_permutation(&self, epoch: u64, window: u64) -> Arc<[u32]> {
+        {
+            let guard = self
+                .cached_window
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(((e, w), ref perm)) = *guard {
+                if e == epoch && w == window {
+                    return Arc::clone(perm);
+                }
+            }
+        }
+        let n = self.num_participants as usize;
+        let mut order: Vec<u32> = (0..self.num_participants).collect();
+        if n > 1 {
+            use rand::SeedableRng as _;
+            use sha3::{Digest as _, Sha3_256};
+            let mut h = Sha3_256::new();
+            h.update(b"RTA-SIMPLEX-LEADER-WINDOW-V1|");
+            h.update(self.seed);
+            h.update(epoch.to_be_bytes());
+            h.update(window.to_be_bytes());
+            let rng_seed: [u8; 32] = h.finalize().into();
+            let mut rng = ChaCha20Rng::from_seed(rng_seed);
+            for i in (1..n).rev() {
+                let j = uniform_u32_lemire(&mut rng, (i + 1) as u32) as usize;
+                order.swap(i, j);
+            }
+        }
+        let arc: Arc<[u32]> = Arc::from(order);
+        *self
+            .cached_window
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(((epoch, window), Arc::clone(&arc)));
+        arc
+    }
+
+    /// Selects the scheduled leader participant index for `round` directly without requiring
+    /// turbofish disambiguation on `<Self as Elector<S>>`.
+    pub fn elect_round(&self, round: Round) -> commonware_utils::Participant {
+        if self.num_participants <= 1 {
+            return commonware_utils::Participant::new(0);
+        }
+        let n = self.num_participants as u64;
+        let zero_based = round.view().get().saturating_sub(1);
+        let window = zero_based / n;
+        let slot = (zero_based % n) as usize;
+        let perm = self.window_permutation(round.epoch().get(), window);
+        commonware_utils::Participant::new(perm[slot])
+    }
+}
+
+impl<S> ElectorConfig<S> for BeaconShuffledElectorConfig
+where
+    S: commonware_cryptography::certificate::Roster,
+{
+    type Elector = BeaconShuffledElector;
+
+    fn build(self, participants: &commonware_utils::ordered::Set<S::Name>) -> Self::Elector {
+        assert!(
+            !participants.is_empty(),
+            "BeaconShuffledElector requires at least one participant"
+        );
+        let num_participants =
+            u32::try_from(participants.len()).expect("participant count fits in u32");
+        BeaconShuffledElector {
+            seed: self.seed,
+            num_participants,
+            cached_window: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl<S> commonware_consensus::simplex::elector::Elector<S> for BeaconShuffledElector
+where
+    S: commonware_cryptography::certificate::Roster,
+{
+    type Mode = commonware_consensus::simplex::elector::Scheduled;
+
+    fn terms(&self) -> commonware_consensus::simplex::elector::Terms {
+        commonware_consensus::simplex::elector::Terms::rotating()
+    }
+
+    fn elect(&self, round: Round, (): ()) -> commonware_utils::Participant {
+        self.elect_round(round)
+    }
+}
+
+/// The leader that [`BeaconShuffledElector`] elects for `(epoch, view)`.
 pub(super) fn round_robin_leader(
     scheme: &MlDsa65SimplexScheme,
     epoch: u64,
@@ -71,11 +222,11 @@ pub(super) fn round_robin_leader(
     if participants.is_empty() {
         return None;
     }
-    let elector = <RoundRobin<Sha256> as ElectorConfig<MlDsa65SimplexScheme>>::build(
-        RoundRobin::<Sha256>::default(),
+    let elector = <BeaconShuffledElectorConfig as ElectorConfig<MlDsa65SimplexScheme>>::build(
+        BeaconShuffledElectorConfig::from_scheme(scheme),
         participants,
     );
-    let leader = elector.elect(Round::new(Epoch::new(epoch), View::new(view)), ());
+    let leader = elector.elect_round(Round::new(Epoch::new(epoch), View::new(view)));
     participants.get(usize::from(leader)).cloned()
 }
 
@@ -85,7 +236,7 @@ impl ConsensusState {
             .set(self.active_simplex_epoch(), self.current_view);
     }
 
-    /// The leader that Commonware's `RoundRobin::<Sha256>` elects for `(epoch, view)`.
+    /// The leader that [`BeaconShuffledElector`] elects for `(epoch, view)`.
     pub(super) fn leader_of(&self, epoch: u64, view: u64) -> Option<MlDsa65PublicKey> {
         round_robin_leader(&self.scheme, epoch, view)
     }

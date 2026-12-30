@@ -22,5 +22,6 @@ pub mod signer_vault;
 pub mod signer_worker;
 pub mod stateless_witness;
 pub mod storage_engine;
+pub mod term_keys;
 pub mod validator_rpc;
 pub mod worker_rpc;

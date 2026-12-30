@@ -41,9 +41,7 @@ use rta_node::{
         spawn_qmdb_committer, start_simplex_engine_with_strategy, LandmarkWotsNodeConfig,
         ConsensusState, GenesisTemplate, SimplexAutomaton, SimplexTimingConfig,
     },
-    mldsa_scheme::{
-        default_simplex_namespace, MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme,
-    },
+    mldsa_scheme::{MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme},
     pq_transport::{
         pq_hybrid_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
         CH_CONSENSUS_VOTES, CH_DACME, CH_LANDMARK_WOTS, CH_MEMPOOL_BATCH, CH_MPC_OFFLINE,
@@ -846,8 +844,19 @@ fn main() {
         eprintln!("error: {error}");
         std::process::exit(1);
     }
+    // Verify coupled vote-keystore vs. chain-directory monotonic sequence numbers so an
+    // undeclared VM/disk snapshot restore or wiped data_dir halts before double-voting.
+    if let Err(error) = rta_node::term_keys::verify_validator_startup_rollback(
+        &data_dir,
+        &template.chain_id,
+        genesis_digest_bytes,
+        &sk,
+    ) {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
     let scheme = MlDsa65SimplexScheme::signer(
-        default_simplex_namespace(),
+        &template.chain_id,
         participants.clone(),
         sk.clone(),
     )

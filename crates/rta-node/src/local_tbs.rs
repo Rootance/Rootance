@@ -353,7 +353,7 @@ pub fn verify_and_reconstruct_crl_tbs(
 mod tests {
     use super::*;
     use crate::consensus_node::{GenesisTemplate, SimplexBlock};
-    use crate::mldsa_scheme::{default_simplex_namespace, MlDsa65PrivateKey};
+    use crate::mldsa_scheme::MlDsa65PrivateKey;
     use commonware_codec::Encode;
     use commonware_consensus::{
         simplex::types::{Proposal, Subject as SimplexSubject},
@@ -386,15 +386,11 @@ mod tests {
         let schemes: Vec<_> = sks
             .iter()
             .map(|s| {
-                MlDsa65SimplexScheme::signer(
-                    default_simplex_namespace(),
-                    participants.clone(),
-                    s.clone(),
-                )
-                .unwrap()
+                MlDsa65SimplexScheme::signer("rta-tbs-test", participants.clone(), s.clone())
+                    .unwrap()
             })
             .collect();
-        let verifier = MlDsa65SimplexScheme::verifier(default_simplex_namespace(), participants);
+        let verifier = MlDsa65SimplexScheme::verifier("rta-tbs-test", participants);
 
         let template = GenesisTemplate::deterministic(
             "rta-tbs-test",

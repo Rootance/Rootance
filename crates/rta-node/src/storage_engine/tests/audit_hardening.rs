@@ -1616,7 +1616,9 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
     use crate::storage_engine::state_sync::{SharedEngineQmdbSource, StateSyncPeer};
     use rta_core::{
         block::{L1LandmarkAuthProof, L1LandmarkRecord, SimplexHeader, SIMPLEX_HEADER_VERSION},
-        committee::{rta_mldsa65_namespaced_payload, RTA_COMMONWARE_MLDSA65_CTX, RTA_SIMPLEX_BASE_NAMESPACE},
+        committee::{
+            derive_simplex_namespace, rta_simplex_vote_payload, RTA_COMMONWARE_MLDSA65_CTX,
+        },
         records::{
             AppBlueprint, BondAccountingMode, CollectionDraft, CollectionPolicy, CollectionRef,
             MutationMode, NamespaceOwner, RecordAction, RecordInput, RecordRequest, ScalarAttr,
@@ -1990,14 +1992,16 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
 
         let tip_hdr = tip_header.unwrap();
         let tip_sd = tip_hdr.simplex_digest();
-        let mut finalize_ns = RTA_SIMPLEX_BASE_NAMESPACE.to_vec();
+        let val_set_digest =
+            rta_core::light_client::compute_simplex_validator_set_digest(&validator_pks);
+        let mut finalize_ns = derive_simplex_namespace(&tip_hdr.chain_id, &val_set_digest, None);
         finalize_ns.extend_from_slice(b"_FINALIZE");
         let mut msg = Vec::new();
         encode_varint(1, &mut msg);
         encode_varint(3, &mut msg);
         encode_varint(2, &mut msg);
         msg.extend_from_slice(&tip_sd);
-        let payload = rta_mldsa65_namespaced_payload(&finalize_ns, &msg);
+        let payload = rta_simplex_vote_payload(&finalize_ns, 0, &msg);
         let sig = val_sk
             .try_sign(&payload, RTA_COMMONWARE_MLDSA65_CTX)
             .unwrap();

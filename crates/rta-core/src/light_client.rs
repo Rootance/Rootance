@@ -20,7 +20,7 @@ use crate::chain_kernel::{
     AccountState, FinalizedPublicBlock, SignedPasskeyTx, StateRootInputs, SystemPrimitivePayload,
 };
 use crate::committee::{
-    rta_mldsa65_namespaced_payload, RTA_COMMONWARE_MLDSA65_CTX, RTA_SIMPLEX_BASE_NAMESPACE,
+    derive_simplex_namespace, rta_simplex_vote_payload, RTA_COMMONWARE_MLDSA65_CTX,
 };
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose};
 use crate::mtc_plants::{evaluate_subtree_inclusion_proof, Hash256};
@@ -721,6 +721,7 @@ pub fn verify_l1_landmark_record(
                 return Err("L1_LANDMARK_DIRECT_SUBJECT_MISMATCH".into());
             }
             verify_raw_simplex_quorum_signatures(
+                &record.header.chain_id,
                 pks,
                 *certified_epoch,
                 *certified_view,
@@ -738,7 +739,9 @@ pub fn verify_l1_landmark_record(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_raw_simplex_quorum_signatures(
+    chain_id: &str,
     raw_pks: &[[u8; PK_BYTES]],
     epoch: u64,
     view: u64,
@@ -746,20 +749,23 @@ fn verify_raw_simplex_quorum_signatures(
     certified_digest: &[u8; 32],
     signatures: &[(u16, ByteBuf)],
 ) -> Result<(), String> {
+    if chain_id.is_empty() {
+        return Err("SIMPLEX_PROOF_MALFORMED: missing chain_id".into());
+    }
     let mut parsed_pks = Vec::with_capacity(raw_pks.len());
     for (i, raw) in raw_pks.iter().enumerate() {
         let pk = crate::chain_kernel::cached_ml_dsa_65_pk(raw)
             .map_err(|_| format!("SIMPLEX_PROOF_MALFORMED: validator PK[{i}] invalid"))?;
         parsed_pks.push(pk);
     }
-    let mut finalize_ns = RTA_SIMPLEX_BASE_NAMESPACE.to_vec();
+    let val_set_digest = compute_simplex_validator_set_digest(raw_pks);
+    let mut finalize_ns = derive_simplex_namespace(chain_id, &val_set_digest, None);
     finalize_ns.extend_from_slice(b"_FINALIZE");
     let mut msg = Vec::with_capacity(64);
     encode_commonware_varint_u64(epoch, &mut msg);
     encode_commonware_varint_u64(view, &mut msg);
     encode_commonware_varint_u64(parent_view, &mut msg);
     msg.extend_from_slice(certified_digest);
-    let payload = rta_mldsa65_namespaced_payload(&finalize_ns, &msg);
 
     let required_quorum = bft_quorum(parsed_pks.len());
     let mut seen = BTreeSet::new();
@@ -775,6 +781,12 @@ fn verify_raw_simplex_quorum_signatures(
             .as_slice()
             .try_into()
             .map_err(|_| "SIMPLEX_PROOF_MALFORMED: signature must be 3309 B".to_string())?;
+        if !crate::ring::sig_within_sample_in_ball_limit(&sig_arr) {
+            return Err(format!(
+                "SIMPLEX_PROOF_INVALID: signature for validator {idx} exceeds 256 B SampleInBall bound"
+            ));
+        }
+        let payload = rta_simplex_vote_payload(&finalize_ns, idx as u32, &msg);
         if !parsed_pks[idx].verify(&payload, &sig_arr, RTA_COMMONWARE_MLDSA65_CTX) {
             return Err(format!(
                 "SIMPLEX_PROOF_INVALID: ML-DSA-65 finality signature failed for validator {idx}"
@@ -973,7 +985,15 @@ impl SimplexProofAuthCbor {
                         target_header.simplex_digest(),
                     )
                 };
-                verify_raw_simplex_quorum_signatures(pks_slice, ep, vw, pvw, &cert_d, signatures)?;
+                verify_raw_simplex_quorum_signatures(
+                    &target_header.chain_id,
+                    pks_slice,
+                    ep,
+                    vw,
+                    pvw,
+                    &cert_d,
+                    signatures,
+                )?;
                 Ok((
                     cert_h,
                     computed_digest,

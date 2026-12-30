@@ -14,8 +14,7 @@ fn validator_rpc_falls_back_to_verified_stark_across_epochs_without_cut() {
     let sk = MlDsa65PrivateKey::from_seed_bytes([0x67; 32]);
     let pk = sk.public_key();
     let participants = [pk.clone()].into_iter().try_collect().unwrap();
-    let scheme =
-        MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
+    let scheme = MlDsa65SimplexScheme::signer("epoch-rpc", participants, sk).unwrap();
     let account = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, pk.as_array(), 0);
     let template = GenesisTemplate::deterministic(
         "epoch-rpc",
@@ -332,7 +331,7 @@ fn validator_rpc_serves_verifiable_state_and_mmb_proofs() {
     let ica_ski = genesis_chain.ica_ski;
 
     let scheme =
-        MlDsa65SimplexScheme::signer(default_simplex_namespace(), participants, sk).unwrap();
+        MlDsa65SimplexScheme::signer(&template.chain_id, participants, sk).unwrap();
     let verifier_scheme = scheme.clone();
     let state = Arc::new(Mutex::new(ConsensusState::new(
         template.clone(),
@@ -1178,7 +1177,7 @@ fn http_bare_lf_smuggling_cbor_batch_precheck_and_rpc_recovery_gate() {
         BTreeMap::from([(pk.clone(), val_acct)]),
     );
     let scheme =
-        MlDsa65SimplexScheme::signer(b"RTA-SIMPLEX-V1", participants, sk).unwrap();
+        MlDsa65SimplexScheme::signer(&template.chain_id, participants, sk).unwrap();
     let state = Arc::new(Mutex::new(ConsensusState::new(template, scheme)));
     state.lock().unwrap().set_rpc_ready(false);
 
@@ -1263,7 +1262,7 @@ fn validator_rpc_account_lookup_falls_back_to_archive_when_paged_and_evicted() {
         BTreeMap::from([(pk.clone(), val_acct)]),
     );
     let scheme =
-        MlDsa65SimplexScheme::signer(b"RTA-SIMPLEX-V1", participants, sk).unwrap();
+        MlDsa65SimplexScheme::signer(&template.chain_id, participants, sk).unwrap();
     let mut paged_chain = template
         .instantiate_chain(&template.genesis_snapshot)
         .unwrap();
