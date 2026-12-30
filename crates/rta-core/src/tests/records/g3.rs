@@ -1723,13 +1723,38 @@ fn paged_twin(c: &mut Chain, ms: u64, txs: Vec<SignedPasskeyTx>) -> Box<Chain> {
 #[test]
 fn records_g3_paged_replica_matches_full_state_through_reveal_and_close() {
     let (mut c, u) = g2::boot_profile(false, true);
-    let t = team(&mut c, &u, false);
+    let mut t = u[0].request("dao-config", 0, create(0)).target;
+    let mut cfg = g1::config(&u[0]);
+    cfg.weight_source = VoteWeightSource::FixedAccountWeights {
+        weights: BTreeMap::from([(u[0].0, 100), (u[1].0, 10)]),
+    };
+    cfg.allow_sealed_ballots = true;
+    cfg.voting_period_ms = 2 * DAY_MS;
+    cfg.timelock_delay_ms = DAY_MS;
+    let install = tx(
+        &c,
+        &u[0],
+        &t,
+        Cmd::InstallAppModule {
+            config: Box::new(cfg),
+            vault_bond_gas: 500,
+        },
+        &[],
+    );
+    t.expected_instance_id = c.records_economics().unwrap().next_collection_instance_id;
+    t.expected_policy_seq = 1;
+    step(&mut c, vec![install]).unwrap();
     let p = start(&mut c, &u, &t, 8);
     let r = p.seal().unwrap().request;
     let o = opening(&u[0], Role::Member, Choice::Yes);
     let vote = cast(&c, &u, &t, &p, &o, 2);
     let ms = c.last_block_timestamp_ms + 2_000;
     paged_twin(&mut c, ms, vec![vote]);
+    // Cast a second sealed ballot that will intentionally remain unrevealed when the proposal
+    // closes, verifying that closing the proposal evicts abandoned unrevealed ballots too.
+    let o_unrevealed = opening(&u[1], Role::Member, Choice::No);
+    let vote_unrevealed = cast(&c, &u, &t, &p, &o_unrevealed, 2);
+    paged_twin(&mut c, ms + 2_000, vec![vote_unrevealed]);
 
     let open = p.deadline_ms + 3_600_000;
     archive(&mut c, r, open);
@@ -1737,6 +1762,24 @@ fn records_g3_paged_replica_matches_full_state_through_reveal_and_close() {
     // Full and paged nodes must plan the same key: a stateless verifier rejects any difference.
     let mut paged = cold(&c);
     paged.enable_paged_row_cache(0, true, false);
+    assert_eq!(
+        paged.paged_cache_ref().unwrap().active_sealed_ballots.size(),
+        2
+    );
+    // Mempool admission on a freshly restarted paged node MUST admit `RevealGovernanceVote`
+    // for ballots cast before the restart!
+    {
+        let auth_snap = crate::chain_kernel::ChainAuthSnapshot::from_chain(&paged);
+        let missing_ids = auth_snap.missing_cold_accounts_for_txs(std::slice::from_ref(&publish));
+        let seeded: Vec<_> = missing_ids
+            .into_iter()
+            .map(|id| (id, c.accounts.get(&id).cloned()))
+            .collect();
+        auth_snap.seed_cold_accounts(&seeded);
+        auth_snap
+            .verify_mempool_tx_admission(&publish)
+            .expect("paged cold restart ChainAuthSnapshot must admit RevealGovernanceVote");
+    }
     for chain in [&*c, &*paged] {
         let mut planned = std::collections::BTreeSet::new();
         let txs = std::slice::from_ref(&publish);
@@ -1784,8 +1827,13 @@ fn records_g3_paged_replica_matches_full_state_through_reveal_and_close() {
             "expected PAGED_PREFETCH_KEY_MISS, got: {err}"
         );
     }
-    paged_twin(&mut c, open + 2_000, vec![publish]);
+    let revealed = paged_twin(&mut c, open + 2_000, vec![publish]);
     assert_eq!(pending(&c, &t, 1).tally.yes, 100);
+    assert_eq!(
+        revealed.paged_cache_ref().unwrap().active_sealed_ballots.size(),
+        1,
+        "revealed ballot must leave active_sealed_ballots while unrevealed ballot stays until close"
+    );
 
     service(&mut c, open);
     let close = tx(&c, &u[3], &t, execute(&p), &[]);
@@ -1793,6 +1841,8 @@ fn records_g3_paged_replica_matches_full_state_through_reveal_and_close() {
     assert_eq!(pending(&c, &t, 1).status, GOV_TIMELOCK);
     let pc = closed.paged_cache_ref().unwrap();
     assert!(pc.active_sealed_proposals.is_empty());
+    assert!(pc.active_sealed_ballots.is_empty());
+    assert!(pc.sealed_ballots_by_proposal.is_empty());
     assert!(!pc.active_sealed_timelock_keys.contains(&r.archive_key()));
     assert!(!pc.active_sealed_timelocks.contains_key(&r.archive_key()));
 }

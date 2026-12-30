@@ -1,5 +1,7 @@
 use super::*;
 
+const MTC_TILE_REBUILD_SENTINEL: &str = ".mtc_rebuild_in_progress";
+
 fn reset_mtc_only_tile_entries(tile_dir: &std::path::Path) -> Result<(), String> {
     if !tile_dir.exists() {
         return Ok(());
@@ -345,10 +347,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .map(rta_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::read_disk_publications)
             .unwrap_or_default();
 
-        // A new replica has the generation layout but no tiles yet. Use the same
-        // journal replay as an in-memory replica, targeting a fresh disk store.
+        // A new replica (or an interrupted prior tile rebuild marked by `.mtc_rebuild_in_progress`)
+        // has the generation layout in `HeadMeta` (`MTDA`) but incomplete/absent tiles on disk.
+        // Stream-replay `mtc_journal` into a clean disk store and clear the sentinel only after
+        // root verification and `persist_mtc_aux_metadata` succeed.
         let rebuild_tiles = mtc_tile_dir.as_ref().is_some_and(|dir| {
-            !dir.join("store_index.cbor").exists()
+            (dir.join(MTC_TILE_REBUILD_SENTINEL).exists() || !dir.join("store_index.cbor").exists())
                 && persisted_mtc_aux
                     .as_ref()
                     .is_some_and(|aux| aux.portable_store_bytes.starts_with(b"MTDA"))
@@ -442,7 +446,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 // Stream the journal, skipping retired generations, and apply metadata at
                 // the exact ordinal covered by the anchor.
                 let store = match &mtc_tile_dir {
-                    Some(dir) => MtcTiledLogStore::open_or_init(dir, RTA_DEFAULT_PEN)?,
+                    Some(dir) => {
+                        std::fs::create_dir_all(dir)
+                            .map_err(|e| format!("CREATE_MTC_REBUILD_DIR_FAILED: {e}"))?;
+                        reset_mtc_only_tile_entries(dir)?;
+                        std::fs::write(dir.join(MTC_TILE_REBUILD_SENTINEL), b"1")
+                            .map_err(|e| format!("WRITE_MTC_REBUILD_SENTINEL_FAILED: {e}"))?;
+                        MtcTiledLogStore::open_or_init(dir, RTA_DEFAULT_PEN)?
+                    }
                     None => MtcTiledLogStore::new_in_memory(RTA_DEFAULT_PEN),
                 };
                 (
@@ -731,8 +742,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         .await
         .map_err(|e| format!("PrunableAuthArchive init failed: {e}"))?;
 
-        let replayed_disk_tails =
-            mtc_store.inner().is_disk_backed() && replay_from_ord < target_journal_ordinals;
+        let replayed_disk_tails = mtc_store.inner().is_disk_backed()
+            && (rebuild_tiles || replay_from_ord < target_journal_ordinals);
 
         // 5. Reconcile `CommitAnchor` & roll `HeadMeta` forward if a Window-B crash interrupted
         //    execution between Step 4 (`StateDb::commit`) and Step 5 (`HeadMeta::sync`).
@@ -1012,8 +1023,17 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if replayed_disk_tails || repair_mtc {
             engine.persist_mtc_aux_metadata().await?;
         }
-        if repair_mtc {
+        if rebuild_tiles || repair_mtc {
             engine.mtc_store.inner().sweep_retired_directories();
+        }
+        if rebuild_tiles {
+            if let Some(ref dir) = mtc_tile_dir {
+                let sentinel = dir.join(MTC_TILE_REBUILD_SENTINEL);
+                if sentinel.exists() {
+                    std::fs::remove_file(&sentinel)
+                        .map_err(|e| format!("REMOVE_MTC_REBUILD_SENTINEL_FAILED: {e}"))?;
+                }
+            }
         }
         Ok(engine)
     }
@@ -1152,7 +1172,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         paged_beacon_delta: i64,
     ) -> PagedIndexDeltaEntry {
         use rta_core::chain_kernel::paged_cache::{
-            is_resident_core_beacon_entry, sealed_archive_key, RESIDENT_STRONG_BEACON_ROUNDS,
+            is_resident_core_beacon_entry, sealed_archive_key, sealed_ballot_target_proposal,
+            RESIDENT_STRONG_BEACON_ROUNDS,
         };
         use rta_core::stake::StakeKey;
         let app_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
@@ -1241,6 +1262,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 entry.core_deletes.push(kb);
             }
         }
+        let ballot_map = idx
+            .active_sealed_ballots_by_proposal
+            .get_or_insert_with(BTreeMap::new);
         for (&k, opt) in &delta.app_rows {
             let kb = ByteArray::new(k);
             match opt {
@@ -1250,12 +1274,55 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             entry.sealed_upserts.push(kb);
                         }
                     } else if idx.active_sealed_proposal_keys.remove(&kb) {
+                        ballot_map.remove(&kb);
                         entry.sealed_deletes.push(kb);
                     }
                 }
                 None => {
                     if idx.active_sealed_proposal_keys.remove(&kb) {
+                        ballot_map.remove(&kb);
                         entry.sealed_deletes.push(kb);
+                    }
+                }
+            }
+        }
+        for (&k, opt) in &delta.app_rows {
+            let kb = ByteArray::new(k);
+            match opt {
+                Some(val) => {
+                    if let Some((p_key, is_unrevealed)) = sealed_ballot_target_proposal(val) {
+                        let p_kb = ByteArray::new(p_key);
+                        if is_unrevealed && idx.active_sealed_proposal_keys.contains(&p_kb) {
+                            if ballot_map.entry(p_kb).or_default().insert(kb) {
+                                entry.sealed_ballot_upserts.push((p_kb, kb));
+                            }
+                        } else {
+                            let mut removed = false;
+                            if let Some(set) = ballot_map.get_mut(&p_kb) {
+                                removed = set.remove(&kb);
+                                if set.is_empty() {
+                                    ballot_map.remove(&p_kb);
+                                }
+                            }
+                            if removed {
+                                entry.sealed_ballot_deletes.push((p_kb, kb));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    let mut hit_prop = None;
+                    for (p_kb, set) in ballot_map.iter_mut() {
+                        if set.remove(&kb) {
+                            hit_prop = Some(*p_kb);
+                            break;
+                        }
+                    }
+                    if let Some(p_kb) = hit_prop {
+                        if ballot_map.get(&p_kb).is_some_and(BTreeSet::is_empty) {
+                            ballot_map.remove(&p_kb);
+                        }
+                        entry.sealed_ballot_deletes.push((p_kb, kb));
                     }
                 }
             }
@@ -1313,6 +1380,27 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         }
         for kb in d.sealed_deletes {
             idx.active_sealed_proposal_keys.remove(&kb);
+            if let Some(ref mut bm) = idx.active_sealed_ballots_by_proposal {
+                bm.remove(&kb);
+            }
+        }
+        if !d.sealed_ballot_upserts.is_empty() || !d.sealed_ballot_deletes.is_empty() {
+            let bm = idx
+                .active_sealed_ballots_by_proposal
+                .get_or_insert_with(BTreeMap::new);
+            for (p_kb, b_kb) in d.sealed_ballot_upserts {
+                if idx.active_sealed_proposal_keys.contains(&p_kb) {
+                    bm.entry(p_kb).or_default().insert(b_kb);
+                }
+            }
+            for (p_kb, b_kb) in d.sealed_ballot_deletes {
+                if let Some(set) = bm.get_mut(&p_kb) {
+                    set.remove(&b_kb);
+                    if set.is_empty() {
+                        bm.remove(&p_kb);
+                    }
+                }
+            }
         }
         if d.paged_accounts_delta >= 0 {
             idx.total_paged_accounts = idx
@@ -1382,6 +1470,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 core_keys: BTreeSet::new(),
                 checkpoint_keys: idx.checkpoint_keys.clone(),
                 active_sealed_proposal_keys: idx.active_sealed_proposal_keys.clone(),
+                active_sealed_ballots_by_proposal: idx.active_sealed_ballots_by_proposal.clone(),
                 ..*idx
             };
             journal = append_index_frame(
@@ -1556,10 +1645,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             idx.height == anchor.height
                 && idx.state_root == anchor.state_root
                 && idx.total_paged_beacon_entries.is_some()
+                && (idx.active_sealed_proposal_keys.is_empty()
+                    || idx.active_sealed_ballots_by_proposal.is_some())
         });
 
         let used_fast_index = saved_idx.is_some();
         if let Some(mut idx) = saved_idx {
+            idx.active_sealed_ballots_by_proposal
+                .get_or_insert_with(BTreeMap::new);
             let db = self.try_db_ref()?;
             let val_store = self.try_value_store_ref()?;
             let mut pc = PagedChainCache::new(cache_budget_bytes, strict_audit, panic_on_miss);
@@ -1598,6 +1691,54 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     } else {
                         // Older snapshots included proposals after their reveal window closed.
                         idx.active_sealed_proposal_keys.remove(kb);
+                        if let Some(ref mut bm) = idx.active_sealed_ballots_by_proposal {
+                            bm.remove(kb);
+                        }
+                    }
+                }
+                if let Some(ref mut bm) = idx.active_sealed_ballots_by_proposal {
+                    bm.retain(|p_kb, _| pc.active_sealed_proposals.contains_key(p_kb.as_ref()));
+                    let ballot_pairs: Vec<(ByteArray<32>, ByteArray<32>)> = bm
+                        .iter()
+                        .flat_map(|(p_kb, set)| set.iter().map(move |b_kb| (*p_kb, *b_kb)))
+                        .collect();
+                    if !ballot_pairs.is_empty() {
+                        let ballot_fbs: Vec<FixedBytes<32>> = ballot_pairs
+                            .iter()
+                            .map(|(_, b_kb)| FixedBytes::new(**b_kb))
+                            .collect();
+                        let b_leaves = db.get_many(&ballot_fbs).await.map_err(|e| {
+                            format!("StateDb fast-index sealed ballot get_many failed: {e}")
+                        })?;
+                        let b_raws = val_store.resolve_leaves_batch(&b_leaves).await?;
+                        for ((p_kb, b_kb), raw_opt) in ballot_pairs.iter().zip(b_raws) {
+                            let raw = raw_opt.ok_or(
+                                "corrupt PersistedPagedCoreIndex: missing sealed ballot key",
+                            )?;
+                            let DecodedStateEntry::App(val) = decode_state_db_entry(b_kb, &raw)?
+                            else {
+                                return Err(
+                                    "corrupt PersistedPagedCoreIndex: non-App entry under sealed ballot key"
+                                        .into(),
+                                );
+                            };
+                            if rta_core::chain_kernel::paged_cache::sealed_ballot_target_proposal(
+                                &val,
+                            ) == Some((*p_kb.as_ref(), true))
+                                && pc.insert_active_sealed_ballot(
+                                    *p_kb.as_ref(),
+                                    *b_kb.as_ref(),
+                                    val,
+                                )
+                            {
+                                // Restored pending unrevealed ballot.
+                            } else if let Some(set) = bm.get_mut(p_kb) {
+                                set.remove(b_kb);
+                                if set.is_empty() {
+                                    bm.remove(p_kb);
+                                }
+                            }
+                        }
                     }
                 }
                 pc.rebuild_active_sealed_timelock_keys();
@@ -1701,6 +1842,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 height: anchor.height,
                 state_root: anchor.state_root,
                 total_paged_beacon_entries: Some(0),
+                active_sealed_ballots_by_proposal: Some(BTreeMap::new()),
                 ..Default::default()
             };
             {
@@ -1793,6 +1935,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         "corrupt StateDb: account gas {account_gas} + locked {bonds} != total_gas_supply {}",
                         global.total_gas_supply
                     ));
+                }
+            }
+            pc.finalize_seeded_sealed_rows();
+            if let Some(ref mut bm) = built_idx.active_sealed_ballots_by_proposal {
+                for (&p_k, b_set) in pc.sealed_ballots_by_proposal.iter() {
+                    let entry_set = bm.entry(ByteArray::new(p_k)).or_default();
+                    for &b_k in b_set.iter() {
+                        entry_set.insert(ByteArray::new(b_k));
+                    }
                 }
             }
             if !pc.active_sealed_timelock_keys.is_empty() {

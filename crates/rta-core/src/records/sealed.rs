@@ -536,6 +536,7 @@ impl RecordRequest {
 pub(crate) struct RevealIndex {
     now: u64,
     rows: rpds::RedBlackTreeMapSync<Hash256, std::sync::Arc<AppRecordValueWire>>,
+    by_proposal: rpds::RedBlackTreeMapSync<Hash256, rpds::RedBlackTreeSetSync<Hash256>>,
     archives: rpds::RedBlackTreeMapSync<Hash256, (u64, u64, ByteArray<32>)>,
 }
 impl RevealIndex {
@@ -547,23 +548,93 @@ impl RevealIndex {
     ) {
         self.now = now;
         for (key, value) in apps {
-            let keep = match value {
-                Some(AppValue::Record(v)) => match v.record.module_role {
-                    Some(ModuleRole::Proposals) => {
-                        GovernanceProposal::decode(&v.record).is_ok_and(|p| p.reserves_capacity())
+            if let Some(prev) = self.rows.get(key).cloned() {
+                if prev.record.module_role == Some(ModuleRole::Ballots) {
+                    let prev_app = AppValue::Record((*prev).clone());
+                    if let Some((p_key, _)) =
+                        crate::chain_kernel::paged_cache::sealed_ballot_target_proposal(&prev_app)
+                    {
+                        if let Some(mut set) = self.by_proposal.get(&p_key).cloned() {
+                            set.remove_mut(key);
+                            if set.is_empty() {
+                                self.by_proposal.remove_mut(&p_key);
+                            } else {
+                                self.by_proposal.insert_mut(p_key, set);
+                            }
+                        }
                     }
-                    Some(ModuleRole::Ballots) => matches!(
-                        GovernanceBallot::decode(&v.record),
-                        Ok(GovernanceBallot::Sealed { opening: None, .. })
-                    ),
+                }
+            }
+            let mut ballot_parent = None;
+            let keep = match value {
+                Some(v @ AppValue::Record(w)) => match w.record.module_role {
+                    Some(ModuleRole::Proposals) => {
+                        GovernanceProposal::decode(&w.record).is_ok_and(|p| p.reserves_capacity())
+                    }
+                    Some(ModuleRole::Ballots) => {
+                        match crate::chain_kernel::paged_cache::sealed_ballot_target_proposal(v) {
+                            Some((p_key, true)) => {
+                                ballot_parent = Some(p_key);
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
                     _ => false,
                 },
                 _ => false,
             };
             if let Some(AppValue::Record(v)) = value.filter(|_| keep) {
                 self.rows.insert_mut(*key, std::sync::Arc::new(v.clone()));
+                if let Some(p_key) = ballot_parent {
+                    let mut set = self
+                        .by_proposal
+                        .get(&p_key)
+                        .cloned()
+                        .unwrap_or_else(rpds::RedBlackTreeSetSync::new_sync);
+                    set.insert_mut(*key);
+                    self.by_proposal.insert_mut(p_key, set);
+                }
             } else {
                 self.rows.remove_mut(key);
+            }
+        }
+        let tracked_props: Vec<Hash256> = self.by_proposal.keys().copied().collect();
+        for p_key in tracked_props {
+            let valid_prop_inst = self
+                .rows
+                .get(&p_key)
+                .filter(|r| r.record.module_role == Some(ModuleRole::Proposals))
+                .map(|r| r.instance_id);
+            let Some(b_set) = self.by_proposal.get(&p_key).cloned() else {
+                continue;
+            };
+            if let Some(p_inst) = valid_prop_inst {
+                let mut next_set = b_set.clone();
+                let mut changed = false;
+                for bk in b_set.iter() {
+                    let ok = self
+                        .rows
+                        .get(bk)
+                        .is_some_and(|br| p_inst.checked_add(1) == Some(br.instance_id));
+                    if !ok {
+                        self.rows.remove_mut(bk);
+                        next_set.remove_mut(bk);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if next_set.is_empty() {
+                        self.by_proposal.remove_mut(&p_key);
+                    } else {
+                        self.by_proposal.insert_mut(p_key, next_set);
+                    }
+                }
+            } else {
+                self.by_proposal.remove_mut(&p_key);
+                for bk in b_set.iter() {
+                    self.rows.remove_mut(bk);
+                }
             }
         }
         for (k, entry) in entries {

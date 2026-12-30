@@ -4007,3 +4007,560 @@ fn phase1_f05_f06_scrub_covers_cold_archive_draining_mtc_generations_multi_crash
     });
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn phase1_mtc_rebuild_sentinel_recovers_interrupted_tile_rebuild_and_g3_paged_index_tracks_ballots() {
+    use crate::mtc_tiled_store::MtcDualTrackTiledStore;
+    use commonware_parallel::Sequential;
+    use rta_core::mtc_plants::{MtcCaTrack, MtcLogEntry, RTA_DEFAULT_PEN};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rta_mtc_rebuild_sentinel_{}_{}",
+        std::process::id(),
+        0xF06E_u64
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let executor = deterministic::Runner::default();
+    executor.start(|context| {
+        let tile_dir = tmp.clone();
+        async move {
+            let mut chain = make_small_chain(917);
+            let proposer = AccountId::GATEWAY_PROPOSER;
+            let cert_owner = AccountId::from_bytes([0x57; 16]);
+            chain.genesis_unix_ms = 1_750_000_000_000;
+            chain.last_block_timestamp_ms = chain.genesis_unix_ms;
+            let mut snap = chain.export_ledger_snapshot();
+            snap.schedule_records(1).unwrap();
+            snap.schedule_records_q1(1).unwrap();
+            snap.schedule_records_g1(1).unwrap();
+            chain.restore_ledger_snapshot(snap).unwrap();
+
+            let mut store = StorageEngine::open_with_mtc_dir(
+                context.child("sentinel_boot"),
+                "val-sentinel",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .unwrap();
+            let gen_digest = [0x67; 32];
+            store
+                .seed_genesis_if_empty(&chain, gen_digest)
+                .await
+                .unwrap();
+
+            let track_a = MtcCaTrack::TrackAPublicWebPki;
+            let ca_id = track_a.ca_id(RTA_DEFAULT_PEN);
+            let ica_ski = chain.ica_ski;
+            let mut parent_sd = gen_digest;
+            for h in 1..=2u64 {
+                let sys_ops = if h == 1 {
+                    let tbs = (rta_core::mtc_plants::TbsCertLogEntryParams {
+                        issuer_ca_id: ca_id.clone(),
+                        track: track_a,
+                        not_before_unix: 1_750_000_000,
+                        not_after_unix: 1_750_086_399,
+                        common_name: "sentinel.example".into(),
+                        dns_sans: vec!["sentinel.example".into()],
+                        ip_sans: vec![],
+                        uri_sans: vec![],
+                        email_sans: vec![],
+                        spki_alg_tlv: DER_ALG_ID_ML_DSA_65.to_vec(),
+                        spki_sha256: [0x31; 32],
+                        subject_key_id: None,
+                        authority_key_id: None,
+                        aia_ca_issuers_url: None,
+                    })
+                    .encode_entry()
+                    .unwrap();
+                    let entry_tls = MtcLogEntry::new_tbs_cert(tbs).encode().unwrap();
+                    let serial_be = rta_core::mtc_plants::encode_mtc_serial(1, 0)
+                        .unwrap()
+                        .to_be_bytes()
+                        .to_vec();
+                    let smt_key = rta_core::mtc_plants::leaf_or_mtc_cert_smt_key(
+                        &ica_ski,
+                        RTA_DEFAULT_PEN,
+                        &serial_be,
+                    );
+                    vec![SystemOp::AppendMtcLogEntry {
+                        track: track_a,
+                        expected_log_number: 1,
+                        expected_index: 0,
+                        entry_tls: ByteBuf::from(entry_tls),
+                        record_key: ByteArray::new(smt_key),
+                        height: h,
+                        record: rta_core::mtc_plants::CtCertRecord {
+                            serial_bytes: ByteBuf::from(serial_be),
+                            subject_dn: "CN=sentinel.example".into(),
+                            spki_sha256: ByteArray::new([0x31; 32]),
+                            logged_at_height: h,
+                            updated_at_height: h,
+                            expires_at_height: h + 43_200,
+                            status: rta_core::mtc_plants::CertLifecycleStatus::Active,
+                            expires_at_unix_secs: 1_750_086_399,
+                        },
+                        owner: cert_owner,
+                    }]
+                } else {
+                    vec![SystemOp::RotateMtcLog {
+                        track: track_a,
+                        expected_new_log_number: 2,
+                        height: h,
+                    }]
+                };
+                let ts = chain.last_block_timestamp_ms + 2_000;
+                let parent_hdr_root = store.header_log.root_hash();
+                let prep = chain
+                    .prepare_simplex_block_speculative(
+                        proposer,
+                        h,
+                        ts,
+                        h,
+                        [h as u8; 32],
+                        sys_ops,
+                        vec![],
+                        false,
+                    )
+                    .unwrap();
+                let (tok, comm) = store
+                    .prepare_speculative_block(parent_sd, h, prep.state_delta())
+                    .await
+                    .unwrap();
+                let (blk, delta) = chain
+                    .finalize_prepared_simplex_block(prep, Some(comm))
+                    .unwrap();
+                chain
+                    .commit_finalized_state_delta(&delta, blk.header_hash(), blk.to_summary("sn"))
+                    .unwrap();
+                let mut hdr = blk.to_standalone_simplex_header(
+                    chain.latest_strong_beacon,
+                    chain.latest_strong_beacon_round,
+                    None,
+                );
+                hdr.parent_digest = ByteArray::new(parent_sd);
+                hdr.parent_header_log_root = ByteArray::new(parent_hdr_root);
+                let sd = hdr.simplex_digest();
+                store
+                    .register_speculative_block(tok, sd, blk.header_hash())
+                    .unwrap();
+                store
+                    .commit_block(
+                        FinalizedBlockArchive {
+                            ledger_block: &blk,
+                            simplex_digest: sd,
+                            simplex_block: b"sn",
+                            certificate: b"qc",
+                            certified_digest: sd,
+                        },
+                        &delta,
+                    )
+                    .await
+                    .unwrap();
+                parent_sd = sd;
+            }
+            store.flush_head().await.unwrap();
+            let expected_ct_root = store.mtc_tiled_store().ct_mmb_root();
+            drop(store);
+
+            // Simulate a crash mid-way through `rebuild_tiles`: wipe `tile_dir` to an empty
+            // initialized `MtcDualTrackTiledStore` (`store_index.cbor` present at log 1 / size 0,
+            // missing log 2 and log 1's entry!) WITH `.mtc_rebuild_in_progress` left on disk!
+            let _ = std::fs::remove_dir_all(&tile_dir);
+            std::fs::create_dir_all(&tile_dir).unwrap();
+            let _partial =
+                MtcDualTrackTiledStore::open_or_init(&tile_dir, RTA_DEFAULT_PEN).unwrap();
+            drop(_partial);
+            assert!(tile_dir.join("store_index.cbor").exists());
+            let sentinel = tile_dir.join(".mtc_rebuild_in_progress");
+            std::fs::write(&sentinel, b"1").unwrap();
+
+            // Reopening MUST detect `.mtc_rebuild_in_progress`, reset partial MTC files, replay
+            // `mtc_journal` + `MTDA` rotation to log 2, verify `ct_mmb_root`, and remove the sentinel!
+            let mut reopened = StorageEngine::open_with_mtc_dir(
+                context.child("sentinel_recover"),
+                "val-sentinel",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .expect("interrupted MTC tile rebuild with sentinel must recover cleanly");
+            assert!(!sentinel.exists(), "rebuild sentinel must be removed after recovery");
+            assert_eq!(reopened.mtc_tiled_store().current_log_number(track_a), 2);
+            assert_eq!(reopened.mtc_tiled_store().ct_mmb_root(), expected_ct_root);
+
+            // Also verify `PersistedPagedCoreIndex` tracks G3 pending unrevealed sealed ballots
+            // across BOTH initial build AND fast-index cold restart (`used_fast == true`), and
+            // cascade-evicts them when the parent proposal closes!
+            use rta_core::records::{NamespaceOwner, RecordLifecycleStatus};
+            let ns_owner = NamespaceOwner::Account {
+                owner_account: cert_owner,
+            };
+            let prop_rec_key = 1u64.to_be_bytes().to_vec();
+            let prop_state_key = rta_core::records::app_record_state_key(
+                &ns_owner,
+                "dao-proposals",
+                0,
+                &prop_rec_key,
+            )
+            .unwrap();
+            let active_prop = rta_core::records::GovernanceProposal {
+                id: 1,
+                config_instance: 1,
+                config_version: 1,
+                proposer: cert_owner,
+                action: rta_core::records::GovernanceAction::Signaling {
+                    memo_digest: ByteArray::new([0xAA; 32]),
+                },
+                created_height: 2,
+                created_tx_idx: 0,
+                start_ms: 1_750_000_002_000,
+                deadline_ms: 1_750_086_400_000,
+                executable_after_unix_ms: 0,
+                expires_ms: 1_750_600_000_000,
+                deposit_gas: 20,
+                status: rta_core::records::GOV_VOTING,
+                tally: Default::default(),
+                ballot_rows: 1,
+                burned: false,
+                native: false,
+                control: None,
+                sealed: Some(Box::new(rta_core::records::SealedProposal {
+                    request: rta_core::records::SealRequest {
+                        master: ByteArray::new([0xBB; 32]),
+                        end_secs: 1_750_086_400,
+                        reveal_period_ms: 86_400_000,
+                        slots: 4,
+                    },
+                    chain: chain.chain_id.clone(),
+                    mpk_digest: ByteArray::new([0xCC; 32]),
+                    mirrors: [
+                        AccountId::from_bytes([0x71; 16]),
+                        AccountId::from_bytes([0x72; 16]),
+                        AccountId::from_bytes([0x73; 16]),
+                    ],
+                    delay_ms: 0,
+                    retain_until_ms: 1_750_600_000_000,
+                    pulse_paid: false,
+                    committed: 1,
+                    opened_ms: 0,
+                    failure: None,
+                })),
+                grant_veto: None,
+            };
+            let ballot_rec_key = rta_core::records::governance_ballot_key(
+                1,
+                cert_owner,
+                rta_core::records::VoteRole::Member,
+            );
+            let ballot_state_key = rta_core::records::app_record_state_key(
+                &ns_owner,
+                "dao-ballots",
+                0,
+                &ballot_rec_key,
+            )
+            .unwrap();
+            let pending_ballot = rta_core::records::GovernanceBallot::Sealed {
+                voter: cert_owner,
+                role: rta_core::records::VoteRole::Member,
+                weight: 100,
+                ticket: rta_core::records::MirrorTicket {
+                    commitment: ByteArray::new([0xDD; 32]),
+                    envelope_digest: ByteArray::new([0xEE; 32]),
+                    envelope_len: 1024,
+                    mirrors: [
+                        AccountId::from_bytes([0x71; 16]),
+                        AccountId::from_bytes([0x72; 16]),
+                    ],
+                    retain_until_ms: 1_750_600_000_000,
+                },
+                opening: None,
+            };
+            let mut prop_val = rta_core::records::AppValue::Record(
+                rta_core::records::AppRecordValueWire::new(
+                    ns_owner.clone(),
+                    "dao-proposals".into(),
+                    0,
+                    ByteBuf::from(prop_rec_key.clone()),
+                    rta_core::records::AppStateRecord {
+                        schema_id: ByteArray::new(rta_core::records::GOV_PROPOSAL_SCHEMA),
+                        seq_no: 1,
+                        status: RecordLifecycleStatus::Active,
+                        updated_at_unix_ms: 1_750_000_004_000,
+                        updated_at_height: 3,
+                        updated_at_tx_idx: 0,
+                        expires_at_unix_ms: 0,
+                        attrs: vec![
+                            rta_core::records::ScalarAttr::Uint64 {
+                                val: active_prop.status.into(),
+                            },
+                            rta_core::records::ScalarAttr::Bytes32 {
+                                digest: ByteArray::new(active_prop.action.digest().unwrap()),
+                            },
+                            rta_core::records::ScalarAttr::Account { id: cert_owner },
+                            rta_core::records::ScalarAttr::ShortAscii {
+                                text: String::new(),
+                            },
+                            rta_core::records::ScalarAttr::Uint64 { val: 0 },
+                        ],
+                        body: ByteBuf::from(cbor2::to_canonical_vec(&active_prop).unwrap()),
+                        locked_bond_gas: 0,
+                        bond_payer: None,
+                        revocable: false,
+                        module_role: Some(rta_core::records::ModuleRole::Proposals),
+                        storage_bytes_per_gas: 0,
+                    },
+                    2,
+                ),
+            );
+            let prop_bond3 = prop_val.required_bond().unwrap();
+            if let rta_core::records::AppValue::Record(ref mut w) = prop_val {
+                w.record.locked_bond_gas = prop_bond3;
+            }
+            let mut ballot_val = rta_core::records::AppValue::Record(
+                rta_core::records::AppRecordValueWire::new(
+                    ns_owner.clone(),
+                    "dao-ballots".into(),
+                    0,
+                    ByteBuf::from(ballot_rec_key),
+                    rta_core::records::AppStateRecord {
+                        schema_id: ByteArray::new(rta_core::records::GOV_BALLOT_SCHEMA),
+                        seq_no: 1,
+                        status: RecordLifecycleStatus::Active,
+                        updated_at_unix_ms: 1_750_000_004_000,
+                        updated_at_height: 3,
+                        updated_at_tx_idx: 0,
+                        expires_at_unix_ms: 0,
+                        attrs: vec![],
+                        body: ByteBuf::from(cbor2::to_canonical_vec(&pending_ballot).unwrap()),
+                        locked_bond_gas: 0,
+                        bond_payer: None,
+                        revocable: false,
+                        module_role: Some(rta_core::records::ModuleRole::Ballots),
+                        storage_bytes_per_gas: 0,
+                    },
+                    3,
+                ),
+            );
+            let ballot_bond3 = ballot_val.required_bond().unwrap();
+            if let rta_core::records::AppValue::Record(ref mut w) = ballot_val {
+                w.record.locked_bond_gas = ballot_bond3;
+            }
+
+            // Initial paged restore seeds `paged_core_index` at height 2:
+            let mut paged_chain = Box::new(make_small_chain(917));
+            let (_, used_fast0) = reopened
+                .restore_chain_paged(&mut paged_chain, 4096, false, false)
+                .await
+                .unwrap();
+            assert!(!used_fast0);
+
+            // Commit Block #3 inserting BOTH the active sealed proposal AND pending sealed ballot:
+            let ts3 = chain.last_block_timestamp_ms + 2_000;
+            let parent_hdr3 = reopened.header_log.root_hash();
+            let prep3 = chain
+                .prepare_simplex_block_speculative(proposer, 3, ts3, 3, [3u8; 32], vec![], vec![], false)
+                .unwrap();
+            let mut delta3 = prep3.state_delta().clone();
+            delta3.app_rows.insert(prop_state_key, Some(prop_val));
+            delta3.app_rows.insert(ballot_state_key, Some(ballot_val));
+            delta3
+                .global_economics
+                .records
+                .as_mut()
+                .unwrap()
+                .locked_storage_gas_supply += prop_bond3 + ballot_bond3;
+            delta3.global_economics.total_gas_supply += prop_bond3 + ballot_bond3;
+            let (tok3, comm3) = reopened
+                .prepare_speculative_block(parent_sd, 3, &delta3)
+                .await
+                .unwrap();
+            let (blk3, _) = chain
+                .finalize_prepared_simplex_block(prep3, Some(comm3))
+                .unwrap();
+            chain
+                .commit_finalized_state_delta(&delta3, blk3.header_hash(), blk3.to_summary("b3"))
+                .unwrap();
+            let mut hdr3 = blk3.to_standalone_simplex_header(
+                chain.latest_strong_beacon,
+                chain.latest_strong_beacon_round,
+                None,
+            );
+            hdr3.parent_digest = ByteArray::new(parent_sd);
+            hdr3.parent_header_log_root = ByteArray::new(parent_hdr3);
+            let sd3 = hdr3.simplex_digest();
+            reopened
+                .register_speculative_block(tok3, sd3, blk3.header_hash())
+                .unwrap();
+            reopened
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk3,
+                        simplex_digest: sd3,
+                        simplex_block: b"b3",
+                        certificate: b"qc",
+                        certified_digest: sd3,
+                    },
+                    &delta3,
+                )
+                .await
+                .unwrap();
+            reopened.flush_head().await.unwrap();
+            drop(reopened);
+
+            // Fast-index reopen at height 3 MUST restore BOTH `active_sealed_proposals` AND
+            // `active_sealed_ballots` (`used_fast == true`)!
+            let mut reopened3 = StorageEngine::open_with_mtc_dir(
+                context.child("sentinel_fast3"),
+                "val-sentinel",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .unwrap();
+            let mut paged3 = Box::new(make_small_chain(917));
+            let (_, used_fast3) = reopened3
+                .restore_chain_paged(&mut paged3, 4096, false, false)
+                .await
+                .unwrap();
+            assert!(used_fast3, "expected fast paged index restore at height 3");
+            let pc3 = paged3.paged_cache_ref().unwrap();
+            assert!(pc3.active_sealed_proposals.contains_key(&prop_state_key));
+            assert!(pc3.active_sealed_ballots.contains_key(&ballot_state_key));
+
+            // Commit Block #4 closing the proposal (`GOV_REJECTED`) WITHOUT touching the ballot:
+            // cascade eviction MUST drop the unrevealed ballot across another fast-index restart!
+            let mut closed_prop = active_prop;
+            closed_prop.status = rta_core::records::GOV_REJECTED;
+            let mut closed_prop_val = rta_core::records::AppValue::Record(
+                rta_core::records::AppRecordValueWire::new(
+                    ns_owner,
+                    "dao-proposals".into(),
+                    0,
+                    ByteBuf::from(prop_rec_key),
+                    rta_core::records::AppStateRecord {
+                        schema_id: ByteArray::new(rta_core::records::GOV_PROPOSAL_SCHEMA),
+                        seq_no: 2,
+                        status: RecordLifecycleStatus::Active,
+                        updated_at_unix_ms: 1_750_000_006_000,
+                        updated_at_height: 4,
+                        updated_at_tx_idx: 0,
+                        expires_at_unix_ms: 0,
+                        attrs: vec![
+                            rta_core::records::ScalarAttr::Uint64 {
+                                val: closed_prop.status.into(),
+                            },
+                            rta_core::records::ScalarAttr::Bytes32 {
+                                digest: ByteArray::new(closed_prop.action.digest().unwrap()),
+                            },
+                            rta_core::records::ScalarAttr::Account { id: cert_owner },
+                            rta_core::records::ScalarAttr::ShortAscii {
+                                text: String::new(),
+                            },
+                            rta_core::records::ScalarAttr::Uint64 { val: 0 },
+                        ],
+                        body: ByteBuf::from(cbor2::to_canonical_vec(&closed_prop).unwrap()),
+                        locked_bond_gas: 0,
+                        bond_payer: None,
+                        revocable: false,
+                        module_role: Some(rta_core::records::ModuleRole::Proposals),
+                        storage_bytes_per_gas: 0,
+                    },
+                    2,
+                ),
+            );
+            let prop_bond4 = closed_prop_val.required_bond().unwrap();
+            if let rta_core::records::AppValue::Record(ref mut w) = closed_prop_val {
+                w.record.locked_bond_gas = prop_bond4;
+            }
+            let ts4 = chain.last_block_timestamp_ms + 2_000;
+            let parent_hdr4 = reopened3.header_log.root_hash();
+            let prep4 = chain
+                .prepare_simplex_block_speculative(proposer, 4, ts4, 4, [4u8; 32], vec![], vec![], false)
+                .unwrap();
+            let mut delta4 = prep4.state_delta().clone();
+            delta4.app_rows.insert(prop_state_key, Some(closed_prop_val));
+            if prop_bond4 >= prop_bond3 {
+                let diff = prop_bond4 - prop_bond3;
+                delta4
+                    .global_economics
+                    .records
+                    .as_mut()
+                    .unwrap()
+                    .locked_storage_gas_supply += diff;
+                delta4.global_economics.total_gas_supply += diff;
+            } else {
+                let diff = prop_bond3 - prop_bond4;
+                delta4
+                    .global_economics
+                    .records
+                    .as_mut()
+                    .unwrap()
+                    .locked_storage_gas_supply -= diff;
+                delta4.global_economics.total_gas_supply -= diff;
+            }
+            let (tok4, comm4) = reopened3
+                .prepare_speculative_block(sd3, 4, &delta4)
+                .await
+                .unwrap();
+            let (blk4, _) = chain
+                .finalize_prepared_simplex_block(prep4, Some(comm4))
+                .unwrap();
+            chain
+                .commit_finalized_state_delta(&delta4, blk4.header_hash(), blk4.to_summary("b4"))
+                .unwrap();
+            let mut hdr4 = blk4.to_standalone_simplex_header(
+                chain.latest_strong_beacon,
+                chain.latest_strong_beacon_round,
+                None,
+            );
+            hdr4.parent_digest = ByteArray::new(sd3);
+            hdr4.parent_header_log_root = ByteArray::new(parent_hdr4);
+            let sd4 = hdr4.simplex_digest();
+            reopened3
+                .register_speculative_block(tok4, sd4, blk4.header_hash())
+                .unwrap();
+            reopened3
+                .commit_block(
+                    FinalizedBlockArchive {
+                        ledger_block: &blk4,
+                        simplex_digest: sd4,
+                        simplex_block: b"b4",
+                        certificate: b"qc",
+                        certified_digest: sd4,
+                    },
+                    &delta4,
+                )
+                .await
+                .unwrap();
+            reopened3.flush_head().await.unwrap();
+            drop(reopened3);
+
+            let mut reopened4 = StorageEngine::open_with_mtc_dir(
+                context.child("sentinel_fast4"),
+                "val-sentinel",
+                Sequential,
+                StorageProfile::simulation_default(),
+                Some(tile_dir.clone()),
+            )
+            .await
+            .unwrap();
+            let mut paged4 = Box::new(make_small_chain(917));
+            let (_, used_fast4) = reopened4
+                .restore_chain_paged(&mut paged4, 4096, false, false)
+                .await
+                .unwrap();
+            assert!(used_fast4, "expected fast paged index restore at height 4");
+            let pc4 = paged4.paged_cache_ref().unwrap();
+            assert!(pc4.active_sealed_proposals.is_empty());
+            assert!(pc4.active_sealed_ballots.is_empty());
+            assert!(pc4.sealed_ballots_by_proposal.is_empty());
+        }
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+}

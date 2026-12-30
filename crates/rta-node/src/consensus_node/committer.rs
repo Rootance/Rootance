@@ -844,7 +844,7 @@ where
                             }
                             if !lookup_keys.is_empty() {
                                 let raws = store
-                                    .get_authenticated_states_batch(&lookup_keys)
+                                    .get_raw_states_batch(&lookup_keys)
                                     .await
                                     .map_err(|e| {
                                         format!("pre-commit accounts batch #{}: {e}", entry.height)
@@ -1101,25 +1101,22 @@ where
                             .iter()
                             .map(rta_core::state_delta::acct_state_key)
                             .collect();
-                        let rows =
-                            store
-                                .get_authenticated_states_batch(&keys)
-                                .await
-                                .and_then(|raws| {
-                                    ids.into_iter()
-                                        .zip(raws)
-                                        .map(|(id, (_, opt))| {
-                                            let dec = opt
-                                                .map(|r| {
-                                                    rta_core::state_delta::decode_acct_value(
-                                                        &id, &r,
-                                                    )
-                                                })
-                                                .transpose()?;
-                                            Ok((id, dec))
-                                        })
-                                        .collect::<Result<Vec<_>, String>>()
-                                });
+                        // Mempool pre-admission lookups run before signature verification on
+                        // untrusted sender IDs: use `get_raw_states_batch` (`0` disk I/O on
+                        // nonexistent accounts via the in-RAM `Partitioned` prefix index, and
+                        // constant-time leaf SHA-256 verification on existing external accounts)
+                        // instead of building `O(log N)` QMDB exclusion proofs per spam sender.
+                        let rows = store.get_raw_states_batch(&keys).await.and_then(|raws| {
+                            ids.into_iter()
+                                .zip(raws)
+                                .map(|(id, (_, opt))| {
+                                    let dec = opt
+                                        .map(|r| rta_core::state_delta::decode_acct_value(&id, &r))
+                                        .transpose()?;
+                                    Ok((id, dec))
+                                })
+                                .collect::<Result<Vec<_>, String>>()
+                        });
                         reply.send_lossy(rows.ok());
                     } else if anchor_height > height
                         && recent_pre_commit_accounts
@@ -1151,22 +1148,15 @@ where
                         let ok = if miss_keys.is_empty() {
                             Ok(out.into_iter().map(|x| x.unwrap()).collect())
                         } else {
-                            store
-                                .get_authenticated_states_batch(&miss_keys)
-                                .await
-                                .and_then(|raws| {
-                                    for ((pos, id), (_, opt)) in
-                                        miss_positions.into_iter().zip(raws)
-                                    {
-                                        let dec = opt
-                                            .map(|r| {
-                                                rta_core::state_delta::decode_acct_value(&id, &r)
-                                            })
-                                            .transpose()?;
-                                        out[pos] = Some((id, dec));
-                                    }
-                                    Ok(out.into_iter().map(|x| x.unwrap()).collect())
-                                })
+                            store.get_raw_states_batch(&miss_keys).await.and_then(|raws| {
+                                for ((pos, id), (_, opt)) in miss_positions.into_iter().zip(raws) {
+                                    let dec = opt
+                                        .map(|r| rta_core::state_delta::decode_acct_value(&id, &r))
+                                        .transpose()?;
+                                    out[pos] = Some((id, dec));
+                                }
+                                Ok(out.into_iter().map(|x| x.unwrap()).collect())
+                            })
                         };
                         reply.send_lossy(ok.ok());
                     } else {

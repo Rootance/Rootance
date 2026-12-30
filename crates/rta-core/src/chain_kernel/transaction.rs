@@ -2214,7 +2214,10 @@ impl ChainAuthSnapshot {
             if chain.records.is_some_and(|q| q.g3.is_some()) {
                 reveals.apply(
                     chain.last_block_timestamp_ms,
-                    pc.active_sealed_proposals.iter().map(|(k, v)| (k, Some(v))),
+                    pc.active_sealed_proposals
+                        .iter()
+                        .chain(pc.active_sealed_ballots.iter())
+                        .map(|(k, v)| (k, Some(v))),
                     chain
                         .beacon_entries
                         .iter()

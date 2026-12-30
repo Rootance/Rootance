@@ -386,6 +386,28 @@ pub struct AppRecordValueWire {
     pub(crate) cache: AppWireCache,
 }
 
+impl AppRecordValueWire {
+    #[inline]
+    pub fn new(
+        ns_owner: NamespaceOwner,
+        collection_slug: String,
+        slot_kind: u8,
+        record_key: ByteBuf,
+        record: AppStateRecord,
+        instance_id: u64,
+    ) -> Self {
+        Self {
+            ns_owner,
+            collection_slug,
+            slot_kind,
+            record_key,
+            record,
+            instance_id,
+            cache: AppWireCache::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Cbor)]
 pub struct AppStagedValueWire {
     #[cbor(key = 1)]

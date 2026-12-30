@@ -174,6 +174,14 @@ pub struct PagedChainCache {
     /// Active G3 sealed-ballot proposal rows (`<= 4,096`) retained so `ChainAuthSnapshot::from_chain`
     /// can rebuild `RevealIndex` on fast paged restart without scanning all `app_rows`.
     pub active_sealed_proposals: BTreeMap<Hash256, AppValue>,
+    /// Pending unrevealed G3 sealed-ballot rows (`<= MAX_RESERVED_REVEALS = 4,096`) belonging to
+    /// currently active `active_sealed_proposals`, retained so `ChainAuthSnapshot::from_chain`
+    /// admits `RevealGovernanceVote` transactions after a paged cold restart.
+    pub active_sealed_ballots: rpds::RedBlackTreeMapSync<Hash256, AppValue>,
+    /// Reverse index `proposal_state_key -> pending ballot_state_keys` so closing a proposal
+    /// immediately evicts any unrevealed ballots without scanning.
+    pub sealed_ballots_by_proposal:
+        rpds::RedBlackTreeMapSync<Hash256, rpds::RedBlackTreeSetSync<Hash256>>,
     /// Archive keys (`TL|`/`TL2|...`) referenced by `active_sealed_proposals` so `RevealIndex` observes them.
     pub active_sealed_timelock_keys: BTreeSet<Hash256>,
     /// Share packed timelock keys with speculative undo snapshots. Only proposals
@@ -193,6 +201,9 @@ pub struct PagedCacheUndo {
         Hash256,
         Option<Option<crate::state_delta::BeaconNamespaceEntry>>,
     )>,
+    prev_active_sealed_ballots: rpds::RedBlackTreeMapSync<Hash256, AppValue>,
+    prev_sealed_ballots_by_proposal:
+        rpds::RedBlackTreeMapSync<Hash256, rpds::RedBlackTreeSetSync<Hash256>>,
     prev_active_sealed_timelocks:
         rpds::RedBlackTreeMapSync<Hash256, crate::state_delta::BeaconNamespaceEntry>,
     prev_total_paged_accounts: usize,
@@ -215,6 +226,38 @@ pub fn sealed_archive_key(row: &AppValue) -> Option<Hash256> {
         return None;
     }
     Some(proposal.sealed.as_ref()?.request.archive_key())
+}
+
+/// For a G3 sealed ballot row (`ModuleRole::Ballots`), returns `(parent_proposal_state_key, is_unrevealed)`
+/// (`is_unrevealed == opening.is_none()`), or `None` for any non-sealed-ballot row.
+pub fn sealed_ballot_target_proposal(row: &AppValue) -> Option<(Hash256, bool)> {
+    let AppValue::Record(r) = row else {
+        return None;
+    };
+    if r.slot_kind != 0
+        || r.record.module_role != Some(ModuleRole::Ballots)
+        || r.record_key.len() < 8
+    {
+        return None;
+    }
+    let crate::records::GovernanceBallot::Sealed { opening, .. } =
+        crate::records::GovernanceBallot::decode(&r.record).ok()?
+    else {
+        return None;
+    };
+    let props_slug = if r.ns_owner.is_gov() {
+        if r.collection_slug != "ballots" {
+            return None;
+        }
+        "proposals".to_string()
+    } else {
+        let name = r.collection_slug.strip_suffix("-ballots")?;
+        ModuleRole::Proposals.slug(name).ok()?
+    };
+    let prop_key =
+        crate::records::app_record_state_key(&r.ns_owner, &props_slug, 0, &r.record_key[..8])
+            .ok()?;
+    Some((prop_key, opening.is_none()))
 }
 
 pub fn account_cache_row_bytes(acct: &PasskeyAccountState) -> usize {
@@ -240,6 +283,8 @@ impl PagedChainCache {
             total_stake_rows: 0,
             total_paged_beacon_entries: 0,
             active_sealed_proposals: BTreeMap::new(),
+            active_sealed_ballots: rpds::RedBlackTreeMapSync::new_sync(),
+            sealed_ballots_by_proposal: rpds::RedBlackTreeMapSync::new_sync(),
             active_sealed_timelock_keys: BTreeSet::new(),
             active_sealed_timelocks: rpds::RedBlackTreeMapSync::new_sync(),
             strict_audit,
@@ -264,19 +309,139 @@ impl PagedChainCache {
         self.beacon_cache.clear();
     }
 
-    /// Mirrors one app row into `active_sealed_proposals` and the archive keys derived from it.
+    /// Mirrors one app row into `active_sealed_proposals` and the archive keys derived from it,
+    /// evicting any pending unrevealed ballots mapped under `key` when the proposal closes.
     pub(crate) fn update_sealed_proposal(&mut self, key: Hash256, opt: Option<&AppValue>) {
         let sealed = opt.and_then(|row| Some((row, sealed_archive_key(row)?)));
         let old = match sealed {
             Some((row, _)) => self.active_sealed_proposals.insert(key, row.clone()),
             None => self.active_sealed_proposals.remove(&key),
         };
+        match sealed {
+            None => {
+                if let Some(b_set) = self.sealed_ballots_by_proposal.get(&key).cloned() {
+                    self.sealed_ballots_by_proposal.remove_mut(&key);
+                    for bk in b_set.iter() {
+                        self.active_sealed_ballots.remove_mut(bk);
+                    }
+                }
+            }
+            Some((AppValue::Record(new_p), _)) => {
+                if let Some(b_set) = self.sealed_ballots_by_proposal.get(&key).cloned() {
+                    let mut next_set = b_set.clone();
+                    let mut changed = false;
+                    for bk in b_set.iter() {
+                        let ok = self.active_sealed_ballots.get(bk).is_some_and(|b| {
+                            matches!(b, AppValue::Record(br) if new_p.instance_id.checked_add(1) == Some(br.instance_id))
+                        });
+                        if !ok {
+                            self.active_sealed_ballots.remove_mut(bk);
+                            next_set.remove_mut(bk);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        if next_set.is_empty() {
+                            self.sealed_ballots_by_proposal.remove_mut(&key);
+                        } else {
+                            self.sealed_ballots_by_proposal.insert_mut(key, next_set);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         let archive_key = sealed.map(|(_, k)| k);
         if old.is_some_and(|row| sealed_archive_key(&row) != archive_key) {
             // Another proposal may still use the old key, so derive the set again.
             self.rebuild_active_sealed_timelock_keys();
         } else if let Some(k) = archive_key {
             self.track_sealed_timelock_key(k);
+        }
+    }
+
+    pub fn insert_active_sealed_ballot(
+        &mut self,
+        proposal_key: Hash256,
+        ballot_key: Hash256,
+        val: AppValue,
+    ) -> bool {
+        let Some(AppValue::Record(p_rec)) = self.active_sealed_proposals.get(&proposal_key) else {
+            return false;
+        };
+        let AppValue::Record(ref b_rec) = val else {
+            return false;
+        };
+        if p_rec.instance_id.checked_add(1) != Some(b_rec.instance_id) {
+            return false;
+        }
+        self.active_sealed_ballots.insert_mut(ballot_key, val);
+        let mut set = self
+            .sealed_ballots_by_proposal
+            .get(&proposal_key)
+            .cloned()
+            .unwrap_or_else(rpds::RedBlackTreeSetSync::new_sync);
+        set.insert_mut(ballot_key);
+        self.sealed_ballots_by_proposal.insert_mut(proposal_key, set);
+        true
+    }
+
+    pub fn remove_active_sealed_ballot(&mut self, ballot_key: &Hash256) {
+        if let Some(old_val) = self.active_sealed_ballots.get(ballot_key).cloned() {
+            self.active_sealed_ballots.remove_mut(ballot_key);
+            if let Some((p_key, _)) = sealed_ballot_target_proposal(&old_val) {
+                if let Some(mut set) = self.sealed_ballots_by_proposal.get(&p_key).cloned() {
+                    set.remove_mut(ballot_key);
+                    if set.is_empty() {
+                        self.sealed_ballots_by_proposal.remove_mut(&p_key);
+                    } else {
+                        self.sealed_ballots_by_proposal.insert_mut(p_key, set);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reconciles pending unrevealed ballots seeded in arbitrary `Sha256` key order so only
+    /// ballots belonging to currently active `active_sealed_proposals` remain resident.
+    pub fn finalize_seeded_sealed_rows(&mut self) {
+        let all_props: Vec<Hash256> = self.sealed_ballots_by_proposal.keys().copied().collect();
+        for p_key in all_props {
+            let valid_prop_inst = self.active_sealed_proposals.get(&p_key).and_then(|p| {
+                let AppValue::Record(r) = p else {
+                    return None;
+                };
+                Some(r.instance_id)
+            });
+            let Some(b_set) = self.sealed_ballots_by_proposal.get(&p_key).cloned() else {
+                continue;
+            };
+            if let Some(p_inst) = valid_prop_inst {
+                let mut next_set = b_set.clone();
+                let mut changed = false;
+                for bk in b_set.iter() {
+                    let ok = self.active_sealed_ballots.get(bk).is_some_and(|b| {
+                        matches!(b, AppValue::Record(br) if p_inst.checked_add(1) == Some(br.instance_id))
+                    });
+                    if !ok {
+                        self.active_sealed_ballots.remove_mut(bk);
+                        next_set.remove_mut(bk);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if next_set.is_empty() {
+                        self.sealed_ballots_by_proposal.remove_mut(&p_key);
+                    } else {
+                        self.sealed_ballots_by_proposal.insert_mut(p_key, next_set);
+                    }
+                }
+            } else {
+                self.sealed_ballots_by_proposal.remove_mut(&p_key);
+                for bk in b_set.iter() {
+                    self.active_sealed_ballots.remove_mut(bk);
+                }
+            }
         }
     }
 
@@ -327,6 +492,16 @@ impl PagedChainCache {
     pub fn seed_app_row(&mut self, key: Hash256, val: AppValue) {
         self.total_app_rows += 1;
         self.update_sealed_proposal(key, Some(&val));
+        if let Some((p_key, true)) = sealed_ballot_target_proposal(&val) {
+            self.active_sealed_ballots.insert_mut(key, val.clone());
+            let mut set = self
+                .sealed_ballots_by_proposal
+                .get(&p_key)
+                .cloned()
+                .unwrap_or_else(rpds::RedBlackTreeSetSync::new_sync);
+            set.insert_mut(key);
+            self.sealed_ballots_by_proposal.insert_mut(p_key, set);
+        }
         let wlen = val.wire_len().unwrap_or(256);
         self.app_cache.put(key, wlen, Some(val));
     }
@@ -359,6 +534,8 @@ impl PagedChainCache {
             prev_apps: Vec::with_capacity(app_delta.len()),
             prev_stakes: Vec::with_capacity(stake_delta.len()),
             prev_beacons: Vec::with_capacity(paged_beacon_delta.len()),
+            prev_active_sealed_ballots: self.active_sealed_ballots.clone(),
+            prev_sealed_ballots_by_proposal: self.sealed_ballots_by_proposal.clone(),
             prev_active_sealed_timelocks: self.active_sealed_timelocks.clone(),
             prev_total_paged_accounts: self.total_paged_accounts,
             prev_total_app_rows: self.total_app_rows,
@@ -371,6 +548,14 @@ impl PagedChainCache {
         for (&k, opt) in app_delta {
             prev_sealed.push(self.active_sealed_proposals.get(&k).cloned());
             self.update_sealed_proposal(k, opt.as_ref());
+        }
+        for (&k, opt) in app_delta {
+            self.remove_active_sealed_ballot(&k);
+            if let Some(val) = opt.as_ref() {
+                if let Some((p_key, true)) = sealed_ballot_target_proposal(val) {
+                    self.insert_active_sealed_ballot(p_key, k, (*val).clone());
+                }
+            }
         }
         if paged_beacon_count_delta >= 0 {
             self.total_paged_beacon_entries = self
@@ -460,7 +645,11 @@ impl PagedChainCache {
                     self.app_cache.put(k, wlen, Some(val.clone()));
                 }
                 None => {
-                    if old_sealed.is_some() || matches!(old_cached, Some(Some(_))) {
+                    let had_sealed_ballot = undo.prev_active_sealed_ballots.contains_key(&k);
+                    if old_sealed.is_some()
+                        || had_sealed_ballot
+                        || matches!(old_cached, Some(Some(_)))
+                    {
                         self.total_app_rows = self.total_app_rows.saturating_sub(1);
                     }
                     self.app_cache.put(k, 0, None);
@@ -552,6 +741,8 @@ impl PagedChainCache {
         if sealed_changed {
             self.rebuild_active_sealed_timelock_keys();
         }
+        self.active_sealed_ballots = undo.prev_active_sealed_ballots;
+        self.sealed_ballots_by_proposal = undo.prev_sealed_ballots_by_proposal;
         self.active_sealed_timelocks = undo.prev_active_sealed_timelocks;
     }
 }
@@ -1502,6 +1693,7 @@ impl Chain {
         for (k, v) in old_apps.into_map() {
             pc.seed_app_row(k, v);
         }
+        pc.finalize_seeded_sealed_rows();
         let old_stake = std::mem::take(&mut self.stake_rows);
         for (k, v) in old_stake.into_map() {
             pc.seed_stake_row(k, v);

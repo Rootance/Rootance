@@ -186,6 +186,9 @@ struct PersistedPagedCoreIndex {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     total_paged_beacon_entries: Option<u64>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_sealed_ballots_by_proposal: Option<BTreeMap<ByteArray<32>, BTreeSet<ByteArray<32>>>>,
 }
 
 /// Incremental `O(|delta|)` per-block journal frame (`~100–400 B`) appended to
@@ -226,6 +229,12 @@ struct PagedIndexDeltaEntry {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     paged_beacon_delta: i64,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sealed_ballot_upserts: Vec<(ByteArray<32>, ByteArray<32>)>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sealed_ballot_deletes: Vec<(ByteArray<32>, ByteArray<32>)>,
 }
 
 #[inline]

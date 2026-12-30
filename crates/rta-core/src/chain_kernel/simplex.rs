@@ -1792,7 +1792,10 @@ impl Chain {
                 cached.is_some()
             } else if let Some(fetched) = prefetch.and_then(|pf| pf.apps.fetched_value(k)) {
                 fetched.is_some()
-            } else if pc_opt.is_some_and(|pc| pc.active_sealed_proposals.contains_key(k)) {
+            } else if pc_opt.is_some_and(|pc| {
+                pc.active_sealed_proposals.contains_key(k)
+                    || pc.active_sealed_ballots.contains_key(k)
+            }) {
                 true
             } else if pc_opt.is_some_and(|pc| pc.total_app_rows == 0) {
                 false
@@ -1956,6 +1959,7 @@ impl Chain {
                     Some(pf) => pf.apps.get_borrowed(k).is_some(),
                     None => {
                         pc.active_sealed_proposals.contains_key(k)
+                            || pc.active_sealed_ballots.contains_key(k)
                             || matches!(pc.app_cache.peek(k), Some(Some(_)))
                     }
                 };
@@ -1972,6 +1976,14 @@ impl Chain {
                         pc.app_cache.put(*k, wlen, Some(val.clone()));
                     }
                     None => pc.app_cache.put(*k, 0, None),
+                }
+            }
+            for (k, opt) in &delta.app_rows {
+                pc.remove_active_sealed_ballot(k);
+                if let Some(val) = opt.as_ref() {
+                    if let Some((p_key, true)) = paged_cache::sealed_ballot_target_proposal(val) {
+                        pc.insert_active_sealed_ballot(p_key, *k, (*val).clone());
+                    }
                 }
             }
             self.stake_rows = TrackedMap::default();
