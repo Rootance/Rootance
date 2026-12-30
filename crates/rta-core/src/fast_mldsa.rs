@@ -2,7 +2,7 @@
 //! (`RTA-CN-UPGRADE` §4.2).
 //!
 //! Combines all four `crypto-notes/notes/000003-fast-mlkem-mldsa` post-quantum accelerations:
-//! 1. **One-time pre-expanded matrix `Â` via 4-way SIMD [`Shake128x4`]**: eliminates `fips204`'s
+//! 1. **One-time pre-expanded matrix `Â` via 4-way SIMD [`Shake128x4`](crate::keccak_simd::Shake128x4)**: eliminates `fips204`'s
 //!    per-`verify()` and per-`sign()` 30-stream / 16-stream scalar `ExpandA` bottleneck.
 //! 2. **Fused 64-bit lazy-reduction verification (`dot_ntt_row_sub_ct1_mont`)**: merges
 //!    `A * z - c * (t_1 * 2^13)` into one 64-bit row accumulator in the NTT domain before a single

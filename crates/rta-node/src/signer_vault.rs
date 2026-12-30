@@ -178,6 +178,10 @@ pub const fn slot_from_u8(raw: u8) -> Result<ThresholdKeySlot, CodecError> {
 }
 
 pub const ALL_SLOTS: u32 = (1 << (rta_zk::threshold::SLOTS as u32)) - 1;
+/// Compact `Moulin` 6-slot pre-signature bundle slot count (`RTA-CN-UPGRADE` §4.4.1, `-62.5%` slots).
+pub const MOULIN_COMPACT_SLOTS: usize = 6;
+/// Full slot bitmap (`0x3F`) for compact 6-slot `Moulin` pre-signature bundles.
+pub const ALL_MOULIN_COMPACT_SLOTS: u32 = (1 << (MOULIN_COMPACT_SLOTS as u32)) - 1;
 
 /// Protocol 21 fixed journal record. Integer fields are big endian. Version,
 /// flags and reserved bytes are implicit constants in the in-memory type.
@@ -230,6 +234,31 @@ impl ConsumedNonceFrame {
             bitmap: 0,
             ..Self::mldsa_bundle_slot(key_slot, epoch, primary_id, 0, tag)
         }
+    }
+    /// Constructs a compact 6-slot `Moulin` pre-signature WAL tombstone (`sub_slot < 6` or
+    /// [`WHOLE_BUNDLE_SUB_SLOT`], `RTA-CN-UPGRADE` §4.4.1).
+    pub fn moulin_compact_bundle_slot(
+        key_slot: ThresholdKeySlot,
+        epoch: u64,
+        bundle_id: u64,
+        sub_slot: u32,
+        tag: [u8; 7],
+    ) -> Result<Self, String> {
+        if key_slot == ThresholdKeySlot::Tkd {
+            return Err("MOULIN_COMPACT_SLOT_REQUIRES_MLDSA_KEY_SLOT".into());
+        }
+        if sub_slot != WHOLE_BUNDLE_SUB_SLOT && (sub_slot as usize) >= MOULIN_COMPACT_SLOTS {
+            return Err(format!(
+                "MOULIN_COMPACT_SUB_SLOT_OUT_OF_RANGE: {sub_slot} >= {MOULIN_COMPACT_SLOTS}"
+            ));
+        }
+        Ok(Self::mldsa_bundle_slot(
+            key_slot,
+            epoch,
+            bundle_id,
+            sub_slot,
+            tag,
+        ))
     }
     fn canonical(&self) -> bool {
         use NonceTombstoneKind::*;

@@ -36,7 +36,7 @@ use p3_symmetric::Permutation;
 use p3_uni_stark::{prove, verify};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use serde_bytes::{ByteArray, ByteBuf};
+use serde_bytes::ByteArray;
 use sha3::{Digest, Sha3_256};
 use zeroize::Zeroize;
 
@@ -1714,14 +1714,7 @@ fn seal_finality_stark_proof(
         postcard::to_allocvec(&proof).map_err(|e| format!("FINALITY_PROOF_ENCODE_FAILED: {e}"))?;
     let env = FinalityAggregateProofV3 {
         target_sum_salt,
-        stark_proof: ZkStarkProofV3 {
-            air_id: AIR_ID_FINALITY_AGGREGATE,
-            public_values_digest: ByteArray::new(ZkStarkProofV3::digest_public_values(
-                AIR_ID_FINALITY_AGGREGATE,
-                &pi,
-            )),
-            fri_proof_bytes: ByteBuf::from(fri_proof_bytes),
-        },
+        stark_proof: ZkStarkProofV3::new(AIR_ID_FINALITY_AGGREGATE, &pi, fri_proof_bytes),
     };
     cbor2::to_canonical_vec(&env).map_err(|e| format!("FINALITY_ENVELOPE_ENCODE_FAILED: {e}"))
 }
@@ -1798,6 +1791,9 @@ pub fn verify_finality_aggregate(
     let env: FinalityAggregateProofV3 = crate::threshold::decode(proof_bytes, crate::threshold::MAX_PROOF)?;
     let params = prepare_finality_params(stmt, env.target_sum_salt)?;
     let pi = params.to_public_values();
+    if env.stark_proof.version != crate::stark_config::ZK_STARK_PROOF_VERSION {
+        return Err("FINALITY_PROOF_VERSION_MISMATCH".into());
+    }
     if env.stark_proof.air_id != AIR_ID_FINALITY_AGGREGATE {
         return Err("FINALITY_AIR_ID_MISMATCH".into());
     }

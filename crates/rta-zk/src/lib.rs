@@ -26,6 +26,7 @@ pub mod lookup_range;
 pub mod mldsa_air;
 pub mod poseidon;
 pub mod reshare;
+pub mod rs_poly_multiplier;
 pub(crate) mod secret_trace;
 pub mod stark_config;
 pub mod threshold;
@@ -72,7 +73,16 @@ pub use reshare::{
     SignDisputeProofV3, SignDisputeStatement, SignDisputeWitness, ZkSignDisputeProofV4,
     ZkSignDisputeStatementV4, ZkSignDisputeWitnessV4,
 };
-pub use stark_config::ZkStarkProofV3;
+pub use rs_poly_multiplier::{
+    commit_rs_table, derive_ood_evaluation_point, evaluate_committed_rows,
+    prove_rs_poly_multiplier_opening, verify_rs_poly_multiplier_opening,
+    RsPolyMultiplierCommitmentV1, RsPolyMultiplierConfig, RsPolyMultiplierProofV1,
+    RsPolyMultiplierProverData, RsQueriedColumnV1, RS_PM_DEFAULT_AGREEMENT_A,
+    RS_PM_DEFAULT_LOG_BLOWUP, RS_PM_DEFAULT_LOG_K, RS_PM_DEFAULT_MAX_ROWS,
+    RS_PM_DEFAULT_MULT_DEG, RS_PM_DEFAULT_NUM_QUERIES, RS_PM_DEFAULT_QUERY_POW_BITS,
+    RS_POLY_PCS_VERSION,
+};
+pub use stark_config::{ZkStarkProofEnvelope, ZkStarkProofV3, ZK_STARK_PROOF_VERSION};
 pub use tkd_air::share::{
     add_mp12, classify_tkd_extract_share_mismatch, compute_mp12_fq5_combined_quotient_ntt512,
     inv_mp12, mp12_ntt512_forward, mp12_ntt512_inverse, mp12_poly_mul_with_quotient, mul_mp12,

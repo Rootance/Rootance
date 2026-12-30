@@ -1323,14 +1323,11 @@ pub fn prove_logup_stark_v3_with_config(
     };
     let fri_proof_bytes =
         postcard::to_allocvec(&payload).map_err(|e| format!("FRI_PAYLOAD_ENCODE: {e}"))?;
-    Ok(ZkStarkProofV3 {
+    Ok(ZkStarkProofV3::new(
         air_id,
-        public_values_digest: serde_bytes::ByteArray::new(ZkStarkProofV3::digest_public_values(
-            air_id,
-            envelope_public_values,
-        )),
-        fri_proof_bytes: serde_bytes::ByteBuf::from(fri_proof_bytes),
-    })
+        envelope_public_values,
+        fri_proof_bytes,
+    ))
 }
 
 /// Proves 1 or more co-committed [`LogUpAirInstance`]s sharing the global LogUp Bus and seals the
@@ -1385,6 +1382,13 @@ pub fn verify_logup_stark_v3_with_config(
     envelope_public_values: &[Val],
     env: &ZkStarkProofV3,
 ) -> Result<(), String> {
+    if env.version != crate::stark_config::ZK_STARK_PROOF_VERSION {
+        return Err(format!(
+            "ZK_PROOF_VERSION_MISMATCH: expected {}, got {}",
+            crate::stark_config::ZK_STARK_PROOF_VERSION,
+            env.version
+        ));
+    }
     if env.air_id != expected_air_id {
         return Err(format!(
             "ZK_PROOF_V3_AIR_ID_MISMATCH: expected {}, got {}",
@@ -2022,6 +2026,7 @@ mod column_tamper_tests {
         let reseal = |payload: &LogUpBatchFriPayload| -> Vec<u8> {
             let fri_bytes = postcard::to_allocvec(payload).unwrap();
             let env = ZkStarkProofV3 {
+                version: crate::stark_config::ZK_STARK_PROOF_VERSION,
                 air_id: AIR_ID_SIGN_DISPUTE,
                 public_values_digest: base_env.public_values_digest,
                 fri_proof_bytes: serde_bytes::ByteBuf::from(fri_bytes),

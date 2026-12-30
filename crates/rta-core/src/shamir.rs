@@ -404,6 +404,237 @@ pub fn compute_pairwise_seed_commitments_map(
     out
 }
 
+// ============================================================================
+// Cyclotomic Roots-of-Unity Short Lagrange Interpolation Over `Z[X]/(X^256 + 1)`
+// (`RTA-CN-UPGRADE` §4.4.2, Albrecht–Lai / Tulva / `000001` `seeds-from-one-key.md`)
+// ============================================================================
+
+/// Order of the monomial group `<X>` in `Z[X]/(X^256 + 1)` (`X^256 = -1`, `X^512 = 1`).
+pub const CYCLOTOMIC_MONOMIAL_ORDER: usize = 512;
+/// Exponent stride (`16`) placing up to `32` dynamic committee slots at roots `\omega_i = X^{16(i - 1)}`
+/// so every pairwise exponent difference `d = (e_i - e_j) mod 512` has `2^4 | d` (`v >= 4`),
+/// bounding every cleared factor `2 / (1 - X^d) = \sum_{m=0}^{2^{8-v}-1} X^{m d}` to `<= 16` unit terms!
+pub const CYCLOTOMIC_SHORT_LAGRANGE_STRIDE: usize = 16;
+/// Maximum committee size supported at stride `16` (`512 / 16 = 32 >= MAX_TKD_THRESHOLD = 21`).
+pub const CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES: usize = 32;
+const _: () = assert!(
+    CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES * CYCLOTOMIC_SHORT_LAGRANGE_STRIDE
+        == CYCLOTOMIC_MONOMIAL_ORDER
+);
+
+/// Multiplies a signed integer polynomial `p(X) \in Z[X]/(X^256 + 1)` by the monomial `X^{exp mod 512}`.
+#[inline]
+pub fn cyclotomic_monomial_mul_z(p: &[i64; 256], exp: isize) -> [i64; 256] {
+    let e = exp.rem_euclid(CYCLOTOMIC_MONOMIAL_ORDER as isize) as usize;
+    let (neg, shift) = if e >= 256 { (true, e - 256) } else { (false, e) };
+    let mut out = [0i64; 256];
+    for m in 0..256 {
+        let v = if neg { -p[m] } else { p[m] };
+        if m + shift < 256 {
+            out[m + shift] += v;
+        } else {
+            out[m + shift - 256] -= v;
+        }
+    }
+    out
+}
+
+/// Negacyclic schoolbook multiplication in `Z[X]/(X^256 + 1)` over exact `i64` integers.
+pub fn cyclotomic_poly_mul_z(a: &[i64; 256], b: &[i64; 256]) -> [i64; 256] {
+    let mut out = [0i64; 256];
+    for i in 0..256 {
+        if a[i] == 0 {
+            continue;
+        }
+        let ai = a[i];
+        for j in 0..256 {
+            if b[j] == 0 {
+                continue;
+            }
+            let prod = ai * b[j];
+            if i + j < 256 {
+                out[i + j] += prod;
+            } else {
+                out[i + j - 256] -= prod;
+            }
+        }
+    }
+    out
+}
+
+/// Maps `party_slot \in 1..=CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES` to its cyclotomic exponent
+/// `e_i = 16 * (party_slot - 1) \in {0, 16, ..., 496}`.
+#[inline]
+pub fn cyclotomic_party_exponent(party_slot: NodeId) -> Result<usize, String> {
+    if party_slot == 0 || (party_slot as usize) > CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES {
+        return Err(format!(
+            "CYCLOTOMIC_PARTY_SLOT_OUT_OF_RANGE: {party_slot} not in 1..={CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES}"
+        ));
+    }
+    Ok(((party_slot as usize) - 1) * CYCLOTOMIC_SHORT_LAGRANGE_STRIDE)
+}
+
+/// Computes exact modulus-independent cleared short Lagrange basis polynomials
+/// `\tilde{\lambda}_{i, S}(X) = 2^{|S| - 1} \prod_{j \in S \setminus \{i\}} \frac{-\omega_j}{\omega_i - \omega_j} \in Z[X]/(X^256 + 1)`
+/// for evaluation points `\omega_i = X^{16(i - 1)}`.
+///
+/// Using the exact cyclotomic identity
+/// `\frac{-2 \omega_j}{\omega_i - \omega_j} = \frac{2}{1 - X^{e_i - e_j}} = \sum_{m=0}^{2^{8-v}-1} X^{m(e_i - e_j) \bmod 512}`,
+/// every pairwise factor has `<= 16` coefficients in `{-1, 0, +1}`, eliminating `O(Q)` modular
+/// inverse noise explosion completely and satisfying `\sum_{i \in S} \tilde{\lambda}_{i, S}(X) == 2^{|S| - 1}` over `Z`!
+pub fn cyclotomic_cleared_lagrange_polys(
+    signer_slots: &[NodeId],
+) -> Result<(i64, BTreeMap<NodeId, [i64; 256]>), String> {
+    if signer_slots.is_empty() || signer_slots.len() > 21 {
+        return Err(format!(
+            "INVALID_CYCLOTOMIC_QUORUM_LEN: {}",
+            signer_slots.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut exps = BTreeMap::new();
+    for &id in signer_slots {
+        if !seen.insert(id) {
+            return Err(format!("DUPLICATE_CYCLOTOMIC_PARTY_SLOT: {id}"));
+        }
+        exps.insert(id, cyclotomic_party_exponent(id)?);
+    }
+
+    let clearing_scalar = 1i64 << (signer_slots.len() - 1);
+    let mut out = BTreeMap::new();
+    for &i in signer_slots {
+        let ei = exps[&i] as isize;
+        let mut acc = [0i64; 256];
+        acc[0] = 1;
+        for &j in signer_slots {
+            if i == j {
+                continue;
+            }
+            let ej = exps[&j] as isize;
+            let d = (ei - ej).rem_euclid(CYCLOTOMIC_MONOMIAL_ORDER as isize) as usize;
+            let v = d.trailing_zeros() as usize;
+            debug_assert!((4..=8).contains(&v));
+            let terms = 1usize << (8 - v);
+            let mut factor = [0i64; 256];
+            for m in 0..terms {
+                let exp = (m * d) % CYCLOTOMIC_MONOMIAL_ORDER;
+                if exp < 256 {
+                    factor[exp] += 1;
+                } else {
+                    factor[exp - 256] -= 1;
+                }
+            }
+            acc = cyclotomic_poly_mul_z(&acc, &factor);
+        }
+        out.insert(i, acc);
+    }
+    Ok((clearing_scalar, out))
+}
+
+/// Shares `secret \in R_q` (`q = modulus`) across `party_slots \subseteq 1..=32` by evaluating a
+/// degree-`< threshold` polynomial `F(Y) \in R_q[Y]` at cyclotomic roots `Y = \omega_i = X^{16(i - 1)}`.
+pub fn share_poly_cyclotomic_roots<R: Rng>(
+    secret: &[i64; 256],
+    threshold: usize,
+    party_slots: &[NodeId],
+    modulus: i64,
+    rng: &mut R,
+) -> Result<BTreeMap<NodeId, [i64; 256]>, String> {
+    if threshold == 0 || threshold > party_slots.len() || modulus <= 2 {
+        return Err("INVALID_CYCLOTOMIC_SHARE_PARAMS".into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut exps = Vec::with_capacity(party_slots.len());
+    for &id in party_slots {
+        if !seen.insert(id) {
+            return Err(format!("DUPLICATE_CYCLOTOMIC_PARTY_SLOT: {id}"));
+        }
+        exps.push((id, cyclotomic_party_exponent(id)? as isize));
+    }
+
+    let mut coeffs: Vec<[i64; 256]> = Vec::with_capacity(threshold);
+    coeffs.push(core::array::from_fn(|k| secret[k].rem_euclid(modulus)));
+    for _ in 1..threshold {
+        coeffs.push(core::array::from_fn(|_| rng.random_range(0..modulus)));
+    }
+
+    let mut shares = BTreeMap::new();
+    for (id, exp) in exps {
+        let mut acc = [0i64; 256];
+        for deg in (0..threshold).rev() {
+            acc = cyclotomic_monomial_mul_z(&acc, exp);
+            for k in 0..256 {
+                acc[k] = (acc[k] + coeffs[deg][k]).rem_euclid(modulus);
+            }
+        }
+        shares.insert(id, acc);
+    }
+    for c in &mut coeffs {
+        c.zeroize();
+    }
+    Ok(shares)
+}
+
+/// Reconstructs a noisy lattice secret `s \in [-modulus / 4, modulus / 4]^{256}` from `threshold`
+/// noisy cyclotomic shares `y_i = \Delta \cdot F(\omega_i) + e_i \pmod{modulus}` by applying the
+/// short integer Lagrange weights `\tilde{\lambda}_{i, S}(X)` mod `modulus`, centering into
+/// `(-modulus/2, modulus/2]`, and rounding by `2^{|S| - 1} * signal_scale` without `O(modulus)` noise blow-up!
+pub fn reconstruct_noisy_cyclotomic_shares(
+    noisy_shares: &BTreeMap<NodeId, [i64; 256]>,
+    subset: &[NodeId],
+    modulus: i64,
+    signal_scale: i64,
+) -> Result<[i64; 256], String> {
+    if signal_scale <= 0 || modulus <= 2 {
+        return Err("INVALID_CYCLOTOMIC_RECONSTRUCT_SCALE".into());
+    }
+    let (clearing_scalar, lambdas) = cyclotomic_cleared_lagrange_polys(subset)?;
+    let denom = clearing_scalar
+        .checked_mul(signal_scale)
+        .ok_or("CYCLOTOMIC_DENOM_OVERFLOW")?;
+    let mut sum_mod = [0i128; 256];
+    let m128 = modulus as i128;
+
+    for &id in subset {
+        let sh = noisy_shares
+            .get(&id)
+            .ok_or_else(|| format!("MISSING_CYCLOTOMIC_SHARE_FOR_SLOT_{id}"))?;
+        let lam = &lambdas[&id];
+        for i in 0..256 {
+            if lam[i] == 0 {
+                continue;
+            }
+            let li = lam[i] as i128;
+            for j in 0..256 {
+                let prod = li * (sh[j].rem_euclid(modulus) as i128);
+                if i + j < 256 {
+                    sum_mod[i + j] = (sum_mod[i + j] + prod).rem_euclid(m128);
+                } else {
+                    sum_mod[i + j - 256] = (sum_mod[i + j - 256] - prod).rem_euclid(m128);
+                }
+            }
+        }
+    }
+
+    let half_m = m128 / 2;
+    let d128 = denom as i128;
+    let mut recovered = [0i64; 256];
+    for k in 0..256 {
+        let centered = if sum_mod[k] > half_m {
+            sum_mod[k] - m128
+        } else {
+            sum_mod[k]
+        };
+        let rounded = if centered >= 0 {
+            (centered + d128 / 2) / d128
+        } else {
+            -(((-centered) + d128 / 2) / d128)
+        };
+        recovered[k] = rounded as i64;
+    }
+    Ok(recovered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +773,55 @@ mod tests {
             assert_eq!(summed, full, "node {me}");
         }
         assert!(books[&1].derive_single_pair_slot_mask::<1>(1, 99, &set, b"d", 0, 0).is_none());
+    }
+
+    #[test]
+    fn cyclotomic_roots_of_unity_short_lagrange_recovers_noisy_shares_without_wraparound() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xC1C1_0512);
+        let q_mp12: i64 = (1 << 30) - (1 << 18) + 1;
+        let signal_scale: i64 = 1 << 16; // 65,536
+        let secret_bits: [i64; 256] = core::array::from_fn(|i| ((i * 7 + 3) % 3) as i64 - 1);
+        let scaled_secret: [i64; 256] =
+            core::array::from_fn(|i| (secret_bits[i] * signal_scale).rem_euclid(q_mp12));
+
+        let all_slots: Vec<NodeId> = (1..=9).collect();
+        let exact_shares =
+            share_poly_cyclotomic_roots(&scaled_secret, 3, &all_slots, q_mp12, &mut rng).unwrap();
+
+        // Inject realistic Ring-LWE decryption error `e_i \in [-64, 64]` onto every party's share:
+        let mut noisy_shares = BTreeMap::new();
+        for (&id, sh) in &exact_shares {
+            let noisy: [i64; 256] = core::array::from_fn(|k| {
+                let err = rng.random_range(-64i64..=64i64);
+                (sh[k] + err).rem_euclid(q_mp12)
+            });
+            noisy_shares.insert(id, noisy);
+        }
+
+        // Verify algebraic clearing identity `\sum_{i \in S} \tilde{\lambda}_{i, S}(X) == 2^{t - 1}`
+        // AND exact zero-error recovery across arbitrary dynamic 3-subsets:
+        for subset in [[1u32, 4, 9], [2, 5, 7], [3, 6, 8]] {
+            let (clearing, lambdas) = cyclotomic_cleared_lagrange_polys(&subset).unwrap();
+            assert_eq!(clearing, 4);
+            let mut sum_poly = [0i64; 256];
+            for lam in lambdas.values() {
+                let l1: i64 = lam.iter().map(|v| v.abs()).sum();
+                assert!(l1 <= 256, "short Lagrange L1 norm must stay <= 16^2 = 256, got {l1}");
+                for k in 0..256 {
+                    sum_poly[k] += lam[k];
+                }
+            }
+            assert_eq!(sum_poly[0], clearing);
+            assert!(sum_poly[1..].iter().all(|&c| c == 0));
+
+            let rec = reconstruct_noisy_cyclotomic_shares(
+                &noisy_shares,
+                &subset,
+                q_mp12,
+                signal_scale,
+            )
+            .unwrap();
+            assert_eq!(rec, secret_bits, "subset {subset:?} failed noisy reconstruction");
+        }
     }
 }

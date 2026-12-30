@@ -34,12 +34,22 @@ pub mod binding;
 pub mod dabit_esc;
 pub mod gf256;
 pub mod gf2_128_hw;
+pub mod moulin_scalar;
 pub mod offline;
 pub mod online;
 pub mod protocol_core;
 pub mod tkd_trapdoor_dkg;
 pub mod wire;
 
+pub use moulin_scalar::{
+    admitted_cells, assemble_moulin_fips204_signature, build_moulin_compact_bundle_from_entropy,
+    compute_and_verify_key_gram_prime, lift_fp_to_fq_round, mix_hadamard_paley_11264,
+    pick_best_offset_challenge, MoulinCompactBundlePublicV1, MoulinCompactOnlineStateMachine,
+    MoulinOffsetTable, MoulinPickedChallenge, MoulinReplicaBundleShareV1, MoulinReplicaSlotShareV1,
+    MoulinSignOutcome, MOULIN_BUNDLE_VERSION, MOULIN_CAP_0, MOULIN_CAP_1, MOULIN_CAP_C,
+    MOULIN_COMPACT_BUNDLE_SLOTS, MOULIN_G1, MOULIN_G2, MOULIN_LAMBDA1, MOULIN_LAMBDA2, MOULIN_P,
+    MOULIN_SIGMA_X_SQ, MOULIN_W_HI, MOULIN_W_LO,
+};
 pub use offline::{
     compute_node_bundle_commit_root, presig_manifest_v3_signing_digest,
     run_aead_presig_bundle_ceremony, run_aead_presig_bundle_ceremony_with_identities,

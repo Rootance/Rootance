@@ -80,18 +80,18 @@ KOALABEAR_EF_SIZE = KOALABEAR_P ** KOALABEAR_EXT_DEG  # ~2^154.9434
 MMCS_DIGEST_ELEMS = 9  # 9 * 30.99 = 278.90 bits -> 139.45-bit collision resistance
 HIDING_RANDOM_CODEWORDS = 5
 
-FRI_ZK_LOG_BLOWUP = 4
-FRI_ZK_QUERIES = 30
+FRI_ZK_LOG_BLOWUP = 5
+FRI_ZK_QUERIES = 47
 FRI_ZK_POW_BITS = 16
 FRI_ZK_BATCH_POW_BITS = 8
 
-FRI_JOHNSON_LOG_BLOWUP = 4
-FRI_JOHNSON_QUERIES = 58
+FRI_JOHNSON_LOG_BLOWUP = 5
+FRI_JOHNSON_QUERIES = 47
 FRI_JOHNSON_POW_BITS = 16
 FRI_JOHNSON_BATCH_POW_BITS = 8
 
-FRI_PUB_LOG_BLOWUP = 4
-FRI_PUB_QUERIES = 58
+FRI_PUB_LOG_BLOWUP = 5
+FRI_PUB_QUERIES = 47
 FRI_PUB_POW_BITS = 16
 FRI_PUB_BATCH_POW_BITS = 8
 
@@ -495,18 +495,12 @@ def verify_stark_and_protocol_soundness() -> bool:
     and explicitly separates fixed-statement STARK soundness from commitment collision bounds (`Z01`, `Z02`)."""
     print("\n=== 3. Plonky3 KoalaBear Deg-5 + LogUp STARK & Commitment Security Audit ===")
     # Cross-check key STARK parameters directly against crates/rta-zk/src/* (`Z01`).
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "ZK_STARK_PROOF_VERSION") == 1
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "MMCS_DIGEST_ELEMS") == MMCS_DIGEST_ELEMS
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_LOG_BLOWUP") == FRI_ZK_LOG_BLOWUP
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_NUM_QUERIES") == FRI_ZK_QUERIES
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_QUERY_POW_BITS") == FRI_ZK_POW_BITS
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_LOG_BLOWUP") == FRI_JOHNSON_LOG_BLOWUP
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_NUM_QUERIES") == FRI_JOHNSON_QUERIES
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_QUERY_POW_BITS") == FRI_JOHNSON_POW_BITS
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "JOHNSON_FRI_BATCH_POW_BITS") == FRI_JOHNSON_BATCH_POW_BITS
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_LOG_BLOWUP") == FRI_PUB_LOG_BLOWUP
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_NUM_QUERIES") == FRI_PUB_QUERIES
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_QUERY_POW_BITS") == FRI_PUB_POW_BITS
-    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "PUBLIC_FRI_BATCH_POW_BITS") == FRI_PUB_BATCH_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_BATCH_POW_BITS") == FRI_ZK_BATCH_POW_BITS
     assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "FINALITY_TRACE_WIDTH") == 223
     assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "WOTS_SLOT_TREE_DEPTH") == 11
     assert_rust_const_absent("crates/rta-zk/src/stark_config.rs", "AIR_ID_TKD_CIPHERTEXT_LEGACY")
@@ -549,12 +543,12 @@ def verify_stark_and_protocol_soundness() -> bool:
         ("Perm24 MMCS 9-limb digest collision resistance", mmcs_collision_bits, 128.0),
         ("Perm16 8-limb target 2nd-preimage / eTCR (WOTS+)", p2_16_etcr_preimage_bits, 240.0),
         ("Perm16 8-limb free-collision birthday bound (Note)", p2_16_free_collision_bits, 123.9),
-        ("Slashing/Reshare/Dispute-TKD FRI [Johnson] (B=16,Q=58,PoW=16)", slashing_johnson_bits, 128.0),
-        ("Slashing/Reshare/Dispute-TKD FRI [Conj]    (B=16,Q=58,PoW=16)", slashing_conj_bits, 128.0),
-        ("Worker Internal FRI [Conjectured]            (B=16,Q=30,PoW=16)", zk_fri_bits, 128.0),
-        ("Worker Internal FRI [Johnson Note]           (B=16,Q=30,PoW=16)", zk_johnson_bits, 76.0),
-        ("Public Landmark FRI [Proven Johnson]         (B=16,Q=58,PoW=16)", pub_johnson_bits, 128.0),
-        ("Public Landmark FRI [Conjectured]            (B=16,Q=58,PoW=16)", pub_fri_bits, 128.0),
+        ("Slashing/Reshare/Dispute-TKD FRI [Johnson] (B=32,Q=47,PoW=16)", slashing_johnson_bits, 128.0),
+        ("Slashing/Reshare/Dispute-TKD FRI [Conj]    (B=32,Q=47,PoW=16)", slashing_conj_bits, 128.0),
+        ("Worker Internal FRI [Proven Johnson]         (B=32,Q=47,PoW=16)", zk_johnson_bits, 128.0),
+        ("Worker Internal FRI [Conjectured]            (B=32,Q=47,PoW=16)", zk_fri_bits, 128.0),
+        ("Public Landmark FRI [Proven Johnson]         (B=32,Q=47,PoW=16)", pub_johnson_bits, 128.0),
+        ("Public Landmark FRI [Conjectured]            (B=32,Q=47,PoW=16)", pub_fri_bits, 128.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
         ("ReshareDealAir/AccAir 52-bit SZ (3x Z_{Q_C})", sz_tkd_reshare, 128.0),
@@ -754,18 +748,18 @@ def verify_protocol_21() -> bool:
         # profile: "johnson" (slashing/resharing/TKD dispute: >= 128b Proven Johnson Bound), "zk" (internal worker), "pub" (finality checkpoint, conjectured)
         ("ZkSignDisputeProofV4 (2xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 2, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignDisputeAir (1xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("ReshareDeal/AccAir (Q=58)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (48 * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("TkdExtractShareAir (Q=58)", 4096, 112 + 225 + (1 + tkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "johnson", 1, (tkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
-        ("SignAndShareAir (B=2, Q=58)", 8192, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("SignAndShareAir (B=4, Q=58)", 16384, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("SignAndShareAir (B=8, Q=58)", 32768, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("SignAndShareAir (B=16, Q=58)", 65536, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("NonceBindAir", 4096, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 75.5),
-        ("DkgBindAir (ML-DSA-65)", 2048, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 75.5),
+        ("ReshareDeal/AccAir (Q=47)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (48 * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("TkdExtractShareAir (Q=47)", 4096, 112 + 225 + (1 + tkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "johnson", 1, (tkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
+        ("SignAndShareAir (B=2, Q=47)", 8192, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignAndShareAir (B=4, Q=47)", 16384, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignAndShareAir (B=8, Q=47)", 32768, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("SignAndShareAir (B=16, Q=47)", 65536, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("NonceBindAir (Q=47)", 4096, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 280.0 / (Q_MLDSA**6 - 1), 128.0),
+        ("DkgBindAir (ML-DSA-65, Q=47)", 2048, mldsa_columns, 4, (8, 4), "zk", 1, (mldsa_frac_cols * 3 + 1), 33, 263.0 / (Q_MLDSA**6 - 1), 128.0),
         # `p3-uni-stark` with `HidingFriPcs` (`is_zk = 1`) and `max_constraint_degree = 3`
         # emits `1 << (log2_ceil(3 + 1 - 1) + 1) = 8` quotient chunks (verified in Rust unit tests).
-        ("PairSeedDeriveAir", 128, 220, 3, (8,), "zk", 1, 0, 0, 0.0, 75.5),
-        ("BeaconShortnessAir (Q=58)", 4096, 613, 3, (8,), "johnson", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
+        ("PairSeedDeriveAir (Q=47)", 128, 220, 3, (8,), "zk", 1, 0, 0, 0.0, 128.0),
+        ("BeaconShortnessAir (Q=47)", 4096, 613, 3, (8,), "johnson", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
         ("FinalityAggregateAir (43/64)", 16384, 223, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 128.0),
     )
 
@@ -815,6 +809,122 @@ def verify_protocol_21() -> bool:
     return True
 
 
+def verify_rs_poly_multiplier_and_moulin_bounds() -> bool:
+    """Verifies Wave CN-4 Conjecture-Free Reed-Solomon Polynomial Multipliers (000012 Theorem 1G),
+    Moulin Compact 6-Slot Single-Scalar Gaussian Rejection (000001 Theorem R), and Cyclotomic
+    Roots-of-Unity Short Lagrange Noisy Reconstruction bounds using exact rational arithmetic."""
+    from fractions import Fraction
+
+    print("\n=== 5. Wave CN-4 Conjecture-Free RS Poly-Multipliers (Theorem 1G) & Moulin Audit ===")
+    rs_ver = parse_rust_usize_const("crates/rta-zk/src/rs_poly_multiplier.rs", "RS_POLY_PCS_VERSION")
+    log_k = parse_rust_usize_const("crates/rta-zk/src/rs_poly_multiplier.rs", "RS_PM_DEFAULT_LOG_K")
+    log_blowup = parse_rust_usize_const("crates/rta-zk/src/rs_poly_multiplier.rs", "RS_PM_DEFAULT_LOG_BLOWUP")
+    max_rows = parse_rust_usize_const("crates/rta-zk/src/rs_poly_multiplier.rs", "RS_PM_DEFAULT_MAX_ROWS")
+    r_deg = parse_rust_usize_const("crates/rta-zk/src/rs_poly_multiplier.rs", "RS_PM_DEFAULT_MULT_DEG")
+    num_queries = parse_rust_usize_const("crates/rta-zk/src/rs_poly_multiplier.rs", "RS_PM_DEFAULT_NUM_QUERIES")
+    pow_bits = parse_rust_usize_const("crates/rta-zk/src/rs_poly_multiplier.rs", "RS_PM_DEFAULT_QUERY_POW_BITS")
+
+    k = 1 << log_k
+    n = k << log_blowup
+    agreement_a = k + 3 * r_deg
+    assert rs_ver == 1 and agreement_a < n
+
+    # Exact rational Theorem 1G union bound:
+    #   epsilon_1 = (w / |K|)^{r + 1} * C(n, k + 2r + 1) / C(A - r - 1, k + r)
+    eps_1 = (Fraction(max_rows, KOALABEAR_EF_SIZE) ** (r_deg + 1)) * Fraction(
+        math.comb(n, k + 2 * r_deg + 1),
+        math.comb(agreement_a - r_deg - 1, k + r_deg),
+    )
+    eps_query = (Fraction(agreement_a - 1, n) ** num_queries) * Fraction(1, 1 << pow_bits)
+    eps_ood = Fraction(k + r_deg + max_rows, KOALABEAR_EF_SIZE - n)
+    eps_mmcs_bits = 0.5 * MMCS_DIGEST_ELEMS * math.log2(KOALABEAR_P)
+    eps_total_float = float(eps_1 + eps_query + eps_ood) + (2.0 ** -eps_mmcs_bits)
+    eps1_bits = -math.log2(float(eps_1))
+    query_bits = -math.log2(float(eps_query))
+    per_query_bits = -math.log2((agreement_a - 1) / n)
+    total_rs_pm_bits = -math.log2(eps_total_float)
+
+    print(
+        f"  RS Poly-Multiplier V{rs_ver} (k={k}, n={n}, w<={max_rows}, r={r_deg}, A={agreement_a}, Q={num_queries}):"
+    )
+    print(f"    Theorem 1G Rational Union Bound (eps_1): {eps1_bits:6.2f} bits (>= 128.0)")
+    print(f"    Per-Query Unconditional Gain:            {per_query_bits:6.3f} bits/query (vs 2.0b scalar Johnson B=16)")
+    print(f"    Query + {pow_bits}b PoW Soundness:               {query_bits:6.2f} bits (>= 128.0)")
+    print(f"    Composite Conjecture-Free Soundness:     {total_rs_pm_bits:6.2f} bits (>= 128.0)")
+
+    # Moulin single-scalar rejection constants cross-checked from crates/rta-mpc/src/moulin_scalar.rs:
+    moulin_p = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_P")
+    sigma_x_sq = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_SIGMA_X_SQ")
+    g1 = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_G1")
+    g2 = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_G2")
+    lam1 = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_LAMBDA1")
+    lam2 = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_LAMBDA2")
+    w_lo = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_W_LO")
+    w_hi = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_W_HI")
+    cap_0 = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_CAP_0")
+    cap_1 = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_CAP_1")
+    cap_c = parse_rust_int_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_CAP_C")
+    moulin_slots = parse_rust_usize_const("crates/rta-mpc/src/moulin_scalar.rs", "MOULIN_COMPACT_BUNDLE_SLOTS")
+
+    lift_ok = (
+        moulin_p == 240 * Q_MLDSA * 8192 + 1
+        and moulin_p % Q_MLDSA == 1
+        and 2 * g1 * Q_MLDSA * lam1 + 1 == moulin_p
+        and 2 * g2 * Q_MLDSA * lam2 + 1 == moulin_p
+    )
+    j_step = 1 << 31
+    omega_range = 3 * (1 << 42)
+    u_scale = 6.0 * sigma_x_sq
+    theta_max = (w_lo - 4 * j_step) / u_scale
+    theta_cap = (omega_range - w_hi) / u_scale
+    b_bound = min(theta_max / 9.0, theta_cap / 16.8)
+    vartheta = 1.0 - (1.0 / moulin_p)
+    shift_lhs = 4.0 * (g1 ** 2) * (49.0 * cap_0 + 2.0 * math.sqrt(cap_c * cap_1))
+    shift_rhs = (vartheta ** 2) * (b_bound ** 2) * sigma_x_sq
+    no_wrap_ok = (
+        63.5 * (cap_0 ** 2) < moulin_p
+        and moulin_p > ((1 << 20) + 2560) * Q_MLDSA
+        and (w_lo - u_scale * theta_cap + moulin_p) > (omega_range + 4 * j_step)
+    )
+    bundle_hit_prob = 1.0 - ((1.0 - 0.577) ** moulin_slots)
+
+    # Cyclotomic roots-of-unity short Lagrange noisy reconstruction check:
+    cyc_stride = parse_rust_usize_const("crates/rta-core/src/shamir.rs", "CYCLOTOMIC_SHORT_LAGRANGE_STRIDE")
+    cyc_max_parties = parse_rust_usize_const("crates/rta-core/src/shamir.rs", "CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES")
+    # For t = 3 at stride 16, each pairwise factor has <= 16 unit coeffs -> ||\tilde{\lambda}_i||_1 <= 256,
+    # worst-case summed error for |e_i| <= 64 across 3 parties is 3 * 256 * 64 = 49,152 < (4 * 65,536) / 2 = 131,072!
+    cyc_worst_noise_t3 = 3 * ((512 // (2 * cyc_stride)) ** 2) * 64
+    cyc_half_bucket_t3 = (4 * 65536) // 2
+    cyc_ok = cyc_stride == 16 and cyc_max_parties == 32 and cyc_worst_noise_t3 < cyc_half_bucket_t3
+
+    print(
+        f"  Moulin Single-Scalar (P={moulin_p:,}, slots={moulin_slots}, B={b_bound:.6f} <= 0.06273):"
+    )
+    print(
+        f"    Cauchy-Schwarz Shift Bound: {shift_lhs:,.1f} <= {shift_rhs:,.1f} | "
+        f"{moulin_slots}-slot hit rate={bundle_hit_prob * 100:.2f}% (>= 98.5%)"
+    )
+    print(
+        f"  Cyclotomic Short Lagrange (stride={cyc_stride}, max_parties={cyc_max_parties}): "
+        f"t=3 worst |noise|={cyc_worst_noise_t3:,} < half_bucket={cyc_half_bucket_t3:,}"
+    )
+
+    ok = (
+        eps1_bits >= 128.0
+        and query_bits >= 128.0
+        and total_rs_pm_bits >= 128.0
+        and lift_ok
+        and b_bound <= 0.06273
+        and shift_lhs <= shift_rhs
+        and no_wrap_ok
+        and moulin_slots == 6
+        and bundle_hit_prob >= 0.985
+        and cyc_ok
+    )
+    print(f"  Status:                                    {'PASS' if ok else 'FAIL'}")
+    return ok
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Reproducible RTA Post-Quantum Lattice & Plonky3 STARK Security Estimator"
@@ -858,6 +968,7 @@ def main() -> int:
     all_ok &= verify_beacon_ephemeral_pke_bounds()
     all_ok &= verify_stark_and_protocol_soundness()
     all_ok &= verify_protocol_21()
+    all_ok &= verify_rs_poly_multiplier_and_moulin_bounds()
 
     if args.upstream_estimator:
         all_ok &= run_upstream_estimator(args.upstream_estimator)

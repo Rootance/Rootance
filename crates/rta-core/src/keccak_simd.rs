@@ -1,4 +1,4 @@
-//! Multi-State SIMD Keccak-f[1600] Permutation & Lane-Sharing Schedule Engine (`RTA-CN-UPGRADE` §4.1).
+//! Multi-State SIMD `Keccak-f[1600]` Permutation & Lane-Sharing Schedule Engine (`RTA-CN-UPGRADE` §4.1).
 //!
 //! Adapts `crypto-notes/notes/000003-fast-mlkem-mldsa` multi-state Keccak kernels and lane-sharing
 //! schedules to pure Rust:
@@ -26,7 +26,7 @@ pub const SHAKE256_RATE: usize = 136;
 const SHAKE_DOMAIN_SEP: u8 = 0x1F;
 const SHA3_DOMAIN_SEP: u8 = 0x06;
 
-/// Keccak-f[1600] 24 round constants.
+/// `Keccak-f[1600]` 24 round constants.
 pub const KECCAK_RC: [u64; 24] = [
     0x0000_0000_0000_0001,
     0x0000_0000_0000_8082,
@@ -721,7 +721,7 @@ fn has_aarch64_sha3() -> bool {
     }
 }
 
-/// Dispatches 3 independent Keccak-f[1600] states using the fastest available hardware kernel.
+/// Dispatches 3 independent `Keccak-f[1600]` states using the fastest available hardware kernel.
 pub fn keccak_f1600_x3(states: &mut [[u64; 25]; 3]) {
     #[cfg(target_arch = "aarch64")]
     {
@@ -754,7 +754,7 @@ pub fn keccak_f1600_x3(states: &mut [[u64; 25]; 3]) {
     }
 }
 
-/// Dispatches 4 independent Keccak-f[1600] states using the fastest available hardware kernel.
+/// Dispatches 4 independent `Keccak-f[1600]` states using the fastest available hardware kernel.
 pub fn keccak_f1600_x4(states: &mut [[u64; 25]; 4]) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {

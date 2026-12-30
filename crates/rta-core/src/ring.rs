@@ -1305,40 +1305,12 @@ pub fn expand_invertible_k_ntt(rho: &[u8; 32], domain: &[u8]) -> [[NttPoly; K]; 
 /// FIPS 204 Algorithm 29 (`SampleInBall(c_tilde)` with weight `TAU = 49`), explicitly bounded to
 /// at most `max_xof_bytes` of `SHAKE256` stream output so verification and refinement models share
 /// a strict deterministic halting bound (`MAX_SAMPLE_IN_BALL_XOF_BYTES = 256`).
+#[inline]
 pub fn try_sample_in_ball_bounded(
     c_tilde: &[u8; CTILDE_BYTES],
     max_xof_bytes: usize,
 ) -> Option<Poly> {
-    if max_xof_bytes < 8 {
-        return None;
-    }
-    let mut c = [0i32; 256];
-    let mut hasher = Shake256::default();
-    hasher.update(c_tilde);
-    let mut xof = hasher.finalize_xof();
-    let mut signs = [0u8; 8];
-    xof.read(&mut signs);
-    let mut bytes_read = 8usize;
-
-    for i in (256 - TAU)..256 {
-        let mut j = [0u8; 1];
-        loop {
-            if bytes_read >= max_xof_bytes {
-                return None;
-            }
-            xof.read(&mut j);
-            bytes_read += 1;
-            if (j[0] as usize) <= i {
-                break;
-            }
-        }
-        let j_idx = j[0] as usize;
-        c[i] = c[j_idx];
-        let bit_idx = i + TAU - 256;
-        let sign_bit = (signs[bit_idx / 8] >> (bit_idx & 7)) & 1;
-        c[j_idx] = mod_q(1 - 2 * (sign_bit as i64));
-    }
-    Some(Poly(c))
+    try_sample_in_ball_generic(c_tilde, TAU, max_xof_bytes)
 }
 
 /// Generic bounded `SampleInBall` supporting both `ML-DSA-65` (`TAU = 49`, `48 B`) and
