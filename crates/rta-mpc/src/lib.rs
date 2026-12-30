@@ -36,6 +36,7 @@ pub mod gf256;
 pub mod gf2_128_hw;
 pub mod offline;
 pub mod online;
+pub mod protocol_core;
 pub mod tkd_trapdoor_dkg;
 pub mod wire;
 

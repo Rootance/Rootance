@@ -783,6 +783,102 @@ pub fn tkd_ibe_decrypt(
     decrypt_cached(&mpk.mpk_digest, sk_id, ciphertext)
 }
 
+/// Adversarial rule-drop audit entry point (`RULE_TKD_FO_REENCRYPT_CHECK` disabled via
+/// compile-time `ENFORCE_FO = false`), proving that omitting the Fujisaki-Okamoto deterministic
+/// KEM re-encryption check exposes a boundary-perturbation reaction key-recovery oracle.
+///
+/// **NEVER** call outside `crates/rta-testkit/tests/dropped_rules_audit.rs`.
+#[doc(hidden)]
+pub fn __audit_tkd_ibe_decrypt_rule_dropped_no_fo(
+    mpk: &TkdIbeMasterPublicKeyV3,
+    sk_id: &TkdDerivedIdentityKeyV3,
+    ciphertext: &TkdIbeCiphertextV3,
+) -> Result<Vec<u8>, String> {
+    if mpk.version != 3
+        || mpk.b_packed.len() != TKD_MPK_B_PACKED_BYTES
+        || !ct_eq_bytes(&*mpk.mpk_digest, &sk_id.mpk_digest)
+    {
+        return Err("TKD_MPK_DIGEST_MISMATCH".into());
+    }
+    let id_str = core::str::from_utf8(&sk_id.sub_identity)
+        .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
+    ciphertext.validate_structure(&sk_id.canister_scope, id_str)?;
+    decrypt_cached_owned_const::<false>(
+        &mpk.mpk_digest,
+        sk_id,
+        &ciphertext.canister_scope,
+        &ciphertext.identity,
+        &ciphertext.kem_packed,
+        ciphertext.encrypted_payload.to_vec(),
+        &ciphertext.aead_tag,
+    )
+}
+
+/// Low-level helper returning `(27-bit compressed poly bytes, 8-bit cv)` helpers for tests/audits.
+#[doc(hidden)]
+pub fn __audit_repack_tweaked_first_coeff(
+    kem_packed: &[u8],
+    poly_idx: usize,
+    coeff0_delta: i32,
+) -> Result<Vec<u8>, String> {
+    if kem_packed.len() != TKD_CT_KEM_PACKED_BYTES || poly_idx >= TKD_SK_POLYS_MP12 {
+        return Err("INVALID_TKD_IBE_KEM_LEN".into());
+    }
+    let mut out = kem_packed.to_vec();
+    let off = poly_idx * TKD_CT_C_POLY_BYTES;
+    let mut poly = [0u32; MP12_N];
+    unpack_one_poly_decompressed_27(&out[off..off + TKD_CT_C_POLY_BYTES], &mut poly);
+    poly[0] = signed_to_mp12(poly[0] as i64 + coeff0_delta as i64);
+    pack_one_poly_compressed_27(&poly, &mut out[off..off + TKD_CT_C_POLY_BYTES]);
+    Ok(out)
+}
+
+/// Low-level helper deriving `(r_coins, k_aead, nonce)` and IBE AAD for FO IND-CCA2 audit tests.
+#[doc(hidden)]
+pub fn __audit_derive_fo_aead_and_aad(
+    mpk_digest: &[u8; 32],
+    canister_scope: &str,
+    identity: &str,
+    seed_m: &[u8; 32],
+) -> ([u8; 32], [u8; 32], [u8; 12], Vec<u8>) {
+    let (r_coins, k_aead, nonce) = derive_fo_g_coins(mpk_digest, canister_scope, identity, seed_m);
+    let aad = build_ibe_aad(mpk_digest, canister_scope, identity);
+    (r_coins, k_aead, nonce, aad)
+}
+
+/// Low-level helper building a deterministic FO-IBE ciphertext from an explicit `seed_m` (for KAT
+/// and `RULE_TKD_FO_REENCRYPT_CHECK` boundary-perturbation tests).
+#[doc(hidden)]
+pub fn __audit_encrypt_with_explicit_seed(
+    mpk: &TkdIbeMasterPublicKeyV3,
+    canister_scope: &str,
+    identity: &str,
+    plaintext: &[u8],
+    seed_m: &[u8; 32],
+) -> Result<TkdIbeCiphertextV3, String> {
+    let cached = get_cached_mpk_ntt(mpk)?;
+    let u_cached = get_cached_identity_syndrome_ntt(&mpk.mpk_digest, canister_scope, identity);
+    let (r_coins, k_aead, nonce_bytes) =
+        derive_fo_g_coins(&mpk.mpk_digest, canister_scope, identity, seed_m);
+    let kem_packed =
+        pack_deterministic_kem_streaming(&cached, &u_cached.u_mont_centered, seed_m, &r_coins);
+    let aad = build_ibe_aad(&mpk.mpk_digest, canister_scope, identity);
+    let mut buf = plaintext.to_vec();
+    let cipher = ChaCha20Poly1305::new((&k_aead).into());
+    let tag = cipher
+        .encrypt_inout_detached((&nonce_bytes).into(), &aad, buf.as_mut_slice().into())
+        .map_err(|_| "TKD_AEAD_ENCRYPT_FAILED".to_string())?;
+    Ok(TkdIbeCiphertextV3 {
+        version: TKD_IBE_CT_VERSION,
+        canister_scope: canister_scope.to_string(),
+        identity: identity.to_string(),
+        kem_packed: ByteBuf::from(kem_packed),
+        encrypted_payload: ByteBuf::from(buf),
+        aead_tag: ByteArray::new(tag.into()),
+        beacon_master_key_id: None,
+    })
+}
+
 fn decrypt_cached(
     binding: &[u8; 32],
     sk_id: &TkdDerivedIdentityKeyV3,
@@ -814,20 +910,46 @@ pub(super) fn decrypt_cached_owned(
     canister_scope: &str,
     identity: &str,
     kem_packed: &[u8],
+    buf: Vec<u8>,
+    aead_tag: &[u8; 16],
+) -> Result<Vec<u8>, String> {
+    decrypt_cached_owned_const::<true>(
+        binding,
+        sk_id,
+        canister_scope,
+        identity,
+        kem_packed,
+        buf,
+        aead_tag,
+    )
+}
+
+fn decrypt_cached_owned_const<const ENFORCE_FO: bool>(
+    binding: &[u8; 32],
+    sk_id: &TkdDerivedIdentityKeyV3,
+    canister_scope: &str,
+    identity: &str,
+    kem_packed: &[u8],
     mut buf: Vec<u8>,
     aead_tag: &[u8; 16],
 ) -> Result<Vec<u8>, String> {
+    let binding_arr = *binding;
+    let tag_arr = *aead_tag;
+    let scope_owned = canister_scope.to_string();
+    let id_owned = identity.to_string();
+    let kem_owned = kem_packed.to_vec();
+    rta_ct::run_and_wipe_stack::<65536, _>(move || {
     let id_str = core::str::from_utf8(&sk_id.sub_identity)
         .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
-    if canister_scope != sk_id.canister_scope || identity != id_str {
+    if scope_owned != sk_id.canister_scope || id_owned != id_str {
         buf.zeroize();
         return Err("TKD_IBE_CT_IDENTITY_MISMATCH".into());
     }
-    if kem_packed.len() != TKD_CT_KEM_PACKED_BYTES {
+    if kem_owned.len() != TKD_CT_KEM_PACKED_BYTES {
         buf.zeroize();
         return Err(format!(
             "INVALID_TKD_IBE_KEM_LEN: expected {TKD_CT_KEM_PACKED_BYTES}, got {}",
-            kem_packed.len()
+            kem_owned.len()
         ));
     }
 
@@ -842,7 +964,7 @@ pub(super) fn decrypt_cached_owned(
         for j in 0..7 {
             let off = (base + j) * TKD_CT_C_POLY_BYTES;
             unpack_one_poly_decompressed_27(
-                &kem_packed[off..off + TKD_CT_C_POLY_BYTES],
+                &kem_owned[off..off + TKD_CT_C_POLY_BYTES],
                 &mut c_ntt_buf,
             );
             ntt256_in_place(&mut c_ntt_buf);
@@ -857,7 +979,7 @@ pub(super) fn decrypt_cached_owned(
     inv_ntt256_in_place(&mut inner);
 
     // Decode 256-bit `seed_m` from `cv - inner` around `0` vs `Q/2`:
-    let cv_raw = &kem_packed[TKD_SK_POLYS_MP12 * TKD_CT_C_POLY_BYTES..];
+    let cv_raw = &kem_owned[TKD_SK_POLYS_MP12 * TKD_CT_C_POLY_BYTES..];
     let mut seed_m = [0u8; 32];
     let q_quarter = (Q_MP12 / 4) as i32;
     for bit_idx in 0..MP12_N {
@@ -871,14 +993,18 @@ pub(super) fn decrypt_cached_owned(
     inner.zeroize();
     // Constant-time streaming FO re-encryption check (`2 KB` L1 working set!):
     let (mut r_coins, mut k_honest, n_honest) =
-        derive_fo_g_coins(binding, &sk_id.canister_scope, id_str, &seed_m);
-    let diff_acc = verify_deterministic_kem_streaming(
-        cached,
-        &sk_id.u_id_mont_centered,
-        &seed_m,
-        &r_coins,
-        kem_packed,
-    );
+        derive_fo_g_coins(&binding_arr, &sk_id.canister_scope, id_str, &seed_m);
+    let diff_acc = if ENFORCE_FO {
+        verify_deterministic_kem_streaming(
+            cached,
+            &sk_id.u_id_mont_centered,
+            &seed_m,
+            &r_coins,
+            &kem_owned,
+        )
+    } else {
+        0
+    };
     let (mut k_rej, n_rej) = derive_fo_reject_key_nonce(&sk_id.fo_reject_seed, &seed_m);
     rta_ct::secret_slice(&seed_m);
     rta_ct::secret_slice(&r_coins);
@@ -895,13 +1021,13 @@ pub(super) fn decrypt_cached_owned(
         n_use[i] = (n_honest[i] & ok_mask) | (n_rej[i] & !ok_mask);
     }
 
-    let aad = build_ibe_aad(binding, canister_scope, identity);
+    let aad = build_ibe_aad(&binding_arr, &scope_owned, &id_owned);
     let cipher = ChaCha20Poly1305::new((&k_use).into());
     let res = cipher.decrypt_inout_detached(
         (&n_use).into(),
         &aad,
         buf.as_mut_slice().into(),
-        aead_tag.into(),
+        (&tag_arr).into(),
     );
 
     seed_m.zeroize();
@@ -918,6 +1044,7 @@ pub(super) fn decrypt_cached_owned(
     }
     rta_ct::open_slice(&buf);
     Ok(buf)
+    })
 }
 
 impl ValidatedTkdMpk {

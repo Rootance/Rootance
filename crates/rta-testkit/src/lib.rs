@@ -6,6 +6,7 @@
 //! `rta-cli`) so production binaries compile with zero simulation or dealer feature flags.
 
 pub mod dkg;
+pub mod meter;
 pub mod profile_p2;
 pub mod qmdb_landmark;
 pub mod shamir_mpc;

@@ -25,6 +25,10 @@ use rta_core::beacon_pke::{
     BEACON_PKE_MAX_BATCH_ROUNDS, BEACON_PKE_VEC_PACKED_BYTES,
 };
 use rta_core::shamir::NodeId;
+pub use rta_mpc::protocol_core::{
+    compute_frozen_beacon_seed_set_root, BeaconWorkerStateMachine, ProtocolAction, ProtocolOutput,
+    ProtocolPhase, SansIoParty, StepEffects, StepInput, WalBarrierKind, WalFsyncReceipt,
+};
 use rand::RngExt as _;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};

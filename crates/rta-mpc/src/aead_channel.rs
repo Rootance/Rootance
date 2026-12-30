@@ -111,6 +111,28 @@ impl MpcPeerPrivateIdentity {
         });
     }
 
+    /// Sans-I/O deterministic `ML-DSA-65` signing using an explicitly injected 32-byte hedged
+    /// randomness seed (zero implicit OS RNG access).
+    pub fn sign_context_with_seed(
+        &self,
+        seed: &[u8; 32],
+        ctx: &[u8],
+        msg: &[u8],
+    ) -> Result<[u8; SIG_BYTES], String> {
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
+        rta_ct::wiped!(65536, {
+            rta_ct::secret_slice(&*self.auth_sk);
+            rta_ct::secret_slice(seed);
+            let sk = ml_dsa_65::PrivateKey::try_from_bytes(*self.auth_sk)
+                .map_err(|e| format!("INVALID_AUTH_SK: {e}"))?;
+            let sig = sk
+                .try_sign_with_seed(seed, msg, ctx)
+                .map_err(|e| format!("MLDSA65_SIGN_FAILED: {e}"))?;
+            rta_ct::open_slice(&sig);
+            Ok(sig)
+        });
+    }
+
     pub fn decaps_kem(&self, kem_ct: &[u8; MLKEM768_CT_BYTES]) -> Result<Zeroizing<[u8; 32]>, String> {
         let _hw = rta_ct::hw::HardwareCtGuard::enter();
         rta_ct::wiped!(65536, {
@@ -177,6 +199,7 @@ impl MpcAeadHandshakeMsg {
 }
 
 /// Pending local KEM shared secret awaiting the peer's reciprocal 1-RTT handshake message.
+#[derive(Clone)]
 pub struct PendingHandshakeHalf {
     chain_id: String,
     exec_epoch: u64,
@@ -285,6 +308,56 @@ pub fn initiate_handshake_half(
         &ct_bytes,
     );
     let sig = local.sign_context(HANDSHAKE_SIG_CTX, &digest)?;
+    let msg = MpcAeadHandshakeMsg {
+        exec_epoch,
+        session_id: ByteArray::new(session_id),
+        sender: local.node_id,
+        receiver: peer.node_id,
+        kem_ciphertext: ByteArray::new(ct_bytes),
+        signature: ByteBuf::from(sig.to_vec()),
+    };
+    let pending = PendingHandshakeHalf {
+        chain_id: chain_id.to_string(),
+        exec_epoch,
+        session_id,
+        local_id: local.node_id,
+        peer_id: peer.node_id,
+        ss_local_to_peer: ss_bytes,
+        ct_local_to_peer_hash: ct_hash,
+    };
+    Ok((msg, pending))
+}
+
+/// Sans-I/O 1-RTT mutual handshake initiator consuming explicit `(kem_seed_m, sig_seed)` bytes
+/// instead of calling an ambient OS RNG (`RTA-CN-UPGRADE` §3.1).
+pub fn initiate_handshake_half_seeded(
+    chain_id: &str,
+    exec_epoch: u64,
+    session_id: [u8; 32],
+    local: &MpcPeerPrivateIdentity,
+    peer: &MpcPeerPublicIdentity,
+    kem_seed_m: &[u8; 32],
+    sig_seed: &[u8; 32],
+) -> Result<(MpcAeadHandshakeMsg, PendingHandshakeHalf), String> {
+    if local.node_id == peer.node_id || session_id == [0u8; 32] {
+        return Err("INVALID_HANDSHAKE_ENDPOINTS_OR_SESSION".into());
+    }
+    let peer_ek = ml_kem_768::EncapsKey::try_from_bytes(*peer.kem_ek)
+        .map_err(|e| format!("INVALID_PEER_KEM_EK: {e}"))?;
+    let (ssk, ct) = peer_ek.encaps_from_seed(kem_seed_m);
+    let ct_bytes = ct.into_bytes();
+    let ss_bytes = Zeroizing::new(ssk.into_bytes());
+    let ct_hash: [u8; 32] = Sha3_256::digest(ct_bytes).into();
+
+    let digest = MpcAeadHandshakeMsg::signing_transcript(
+        chain_id,
+        exec_epoch,
+        &session_id,
+        local.node_id,
+        peer.node_id,
+        &ct_bytes,
+    );
+    let sig = local.sign_context_with_seed(sig_seed, HANDSHAKE_SIG_CTX, &digest)?;
     let msg = MpcAeadHandshakeMsg {
         exec_epoch,
         session_id: ByteArray::new(session_id),
@@ -713,6 +786,24 @@ impl EchoTranscriptHasher {
         })
     }
 
+    /// Sans-I/O deterministic echo transcript permit signature using explicit `sig_seed`.
+    pub fn sign_open_winner_permit_seeded(
+        &self,
+        winning_slot: u8,
+        local: &MpcPeerPrivateIdentity,
+        sig_seed: &[u8; 32],
+    ) -> Result<EchoPermitVote, String> {
+        let msg = Self::permit_message(&self.session_id, winning_slot, &self.state_digest);
+        let sig = local.sign_context_with_seed(sig_seed, ECHO_PERMIT_SIG_CTX, &msg)?;
+        Ok(EchoPermitVote {
+            session_id: ByteArray::new(self.session_id),
+            winning_slot,
+            transcript_digest: ByteArray::new(self.state_digest),
+            signer: local.node_id,
+            signature: ByteBuf::from(sig.to_vec()),
+        })
+    }
+
     /// Verifies that EVERY participant in the active signing set agrees on `(session_id, winning_slot,
     /// transcript_digest)` and provided a valid `ML-DSA-65` signature BEFORE `OpenWinner` may proceed.
     pub fn verify_echo_quorum_before_open(
@@ -817,6 +908,25 @@ impl SignedDisputeBroadcastFrame {
         let digest: [u8; 32] = Sha3_256::digest(payload).into();
         let msg = Self::signing_bytes(&session_id, round, local.node_id, &digest);
         let sig = local.sign_context(MPC_DISPUTE_FRAME_CTX, &msg)?;
+        Ok(Self {
+            session_id: ByteArray::new(session_id),
+            round,
+            sender: local.node_id,
+            payload_sha3: ByteArray::new(digest),
+            signature: ByteBuf::from(sig.to_vec()),
+        })
+    }
+
+    pub fn sign_seeded(
+        session_id: [u8; 32],
+        round: u64,
+        payload: &[u8],
+        local: &MpcPeerPrivateIdentity,
+        sig_seed: &[u8; 32],
+    ) -> Result<Self, String> {
+        let digest: [u8; 32] = Sha3_256::digest(payload).into();
+        let msg = Self::signing_bytes(&session_id, round, local.node_id, &digest);
+        let sig = local.sign_context_with_seed(sig_seed, MPC_DISPUTE_FRAME_CTX, &msg)?;
         Ok(Self {
             session_id: ByteArray::new(session_id),
             round,

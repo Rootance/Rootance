@@ -4210,6 +4210,7 @@ name = "rta-testkit"
 version = "0.5.0"
 dependencies = [
  "cbor2",
+ "chacha20poly1305",
  "fips204",
  "rand 0.10.5",
  "rand_chacha 0.10.0",
@@ -4220,6 +4221,7 @@ dependencies = [
  "rta-zk",
  "serde",
  "serde_bytes",
+ "serde_json",
  "sha2",
  "sha3 0.12.0",
  "zeroize",
