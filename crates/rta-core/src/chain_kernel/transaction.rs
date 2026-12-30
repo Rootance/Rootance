@@ -1564,7 +1564,7 @@ impl cose2::Signer for PasskeyMlDsaDeterministicSigner<'_> {
 }
 
 struct PasskeyMlDsaVerifier<'a> {
-    pk: &'a ml_dsa_65::PublicKey,
+    pk: &'a crate::fast_mldsa::PreparedMlDsa65PublicKey,
 }
 
 impl cose2::Verifier for PasskeyMlDsaVerifier<'_> {
@@ -1847,12 +1847,7 @@ pub(super) fn verify_registration_item_at(
     let verified_msg = match cred.alg {
         CosePasskeyAlg::HybridBiometricPq => return Err("missing WebAuthn RP".into()),
         CosePasskeyAlg::MlDsa65PostQuantum => {
-            let pk_arr: [u8; PK_BYTES] = cred
-                .public_key_bytes
-                .as_ref()
-                .try_into()
-                .map_err(|_| "bad ML-DSA-65 Passkey PK length (expected 1952 B)")?;
-            let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| "bad PK")?;
+            let pk = cached_ml_dsa_65_pk(&cred.public_key_bytes)?;
             let verifier = PasskeyMlDsaVerifier { pk: &pk };
             Sign1Message::verify_and_decode(&verifier, pop_sig, Some(&aad))
                 .map_err(|e| format!("INVALID_ACCOUNT_POP: COSE_Sign1 (-49 ML-DSA-65) failed: {}", e))?
@@ -2014,13 +2009,20 @@ fn tx_signature_digest(tx: &SignedPasskeyTx) -> [u8; 32] {
 const MLDSA_PK_CACHE_SHARDS: usize = 256;
 const MLDSA_PK_CACHE_PER_SHARD: usize = 16;
 
-type MlDsaPkShard =
-    std::sync::RwLock<Vec<(u64, Box<[u8; PK_BYTES]>, Arc<ml_dsa_65::PublicKey>)>>;
+type MlDsaPkShard = std::sync::RwLock<
+    Vec<(
+        u64,
+        Box<[u8; PK_BYTES]>,
+        Arc<crate::fast_mldsa::PreparedMlDsa65PublicKey>,
+    )>,
+>;
 
-/// 256-shard (`4,096`-slot) bounded cache of parsed FIPS 204 `ML-DSA-65` public keys
-/// (`tr = SHAKE256(pk)` + expanded NTT matrices), using an inline 64-bit tag to skip
-/// non-matching entries without dereferencing `Box<[u8; 1952]>` (`Task 3.1`).
-pub(crate) fn cached_ml_dsa_65_pk(raw: &[u8]) -> Result<Arc<ml_dsa_65::PublicKey>, &'static str> {
+/// 256-shard (`4,096`-slot) bounded cache of pre-expanded [`PreparedMlDsa65PublicKey`] instances
+/// (`tr = SHAKE256(pk)` + SIMD-expanded `Â` + `NTT(t_1 · 2^13)`), using an inline 64-bit tag to
+/// skip non-matching entries without dereferencing `Box<[u8; 1952]>` (`RTA-CN-UPGRADE` §4.2.4).
+pub(crate) fn cached_ml_dsa_65_pk(
+    raw: &[u8],
+) -> Result<Arc<crate::fast_mldsa::PreparedMlDsa65PublicKey>, &'static str> {
     static CACHE: std::sync::OnceLock<Box<[MlDsaPkShard]>> = std::sync::OnceLock::new();
     let pk_arr: &[u8; PK_BYTES] = raw
         .try_into()
@@ -2042,7 +2044,10 @@ pub(crate) fn cached_ml_dsa_65_pk(raw: &[u8]) -> Result<Arc<ml_dsa_65::PublicKey
             }
         }
     }
-    let parsed = Arc::new(ml_dsa_65::PublicKey::try_from_bytes(*pk_arr).map_err(|_| "bad PK")?);
+    let parsed = Arc::new(
+        crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(*pk_arr)
+            .map_err(|_| "bad PK")?,
+    );
     if let Ok(mut guard) = shard.write() {
         if !guard.iter().any(|(t, k, _)| *t == tag && k.as_slice() == pk_arr) {
             if guard.len() >= MLDSA_PK_CACHE_PER_SHARD {

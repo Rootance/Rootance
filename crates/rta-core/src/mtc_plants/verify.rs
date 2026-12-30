@@ -19,13 +19,10 @@ use super::{
     MTC_MAX_TREE_SIZE, MTC_MIN_SERIAL,
 };
 use crate::csr::DerReader;
+use crate::fast_mldsa::{PreparedMlDsa44PublicKey, PreparedMlDsa65PublicKey};
 use crate::ring::ct_eq_bytes;
 use cbor2::Cbor;
 use core::cmp::Ordering;
-use fips204::{
-    ml_dsa_44, ml_dsa_65,
-    traits::{SerDes, Verifier},
-};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -201,12 +198,12 @@ impl TrustedCosignerKey {
     }
 }
 
-// Keep the parsed key inseparable from the immutable identity and key ID.
+// Keep the pre-expanded `Â`-cached key inseparable from the immutable identity and key ID.
 // Caller-owned TrustedCosignerKey fields may change between configurations.
 #[derive(Clone)]
 enum ParsedPublicKey {
-    Small(Arc<ml_dsa_44::PublicKey>),
-    Large(Arc<ml_dsa_65::PublicKey>),
+    Small(Arc<PreparedMlDsa44PublicKey>),
+    Large(Arc<PreparedMlDsa65PublicKey>),
 }
 
 #[derive(Clone)]
@@ -237,13 +234,13 @@ impl PreparedCosigner {
         let pk = key.public_key_bytes.as_slice();
         let parsed = match key.sig_alg {
             MtcCosignerSigAlg::MlDsa44 => ParsedPublicKey::Small(Arc::new(
-                ml_dsa_44::PublicKey::try_from_bytes(
+                PreparedMlDsa44PublicKey::try_from_bytes(
                     pk.try_into().map_err(|_| "INVALID_ML_DSA_44_PK_LEN")?,
                 )
                 .map_err(|_| "MALFORMED_ML_DSA_44_PK")?,
             )),
             MtcCosignerSigAlg::MlDsa65 => ParsedPublicKey::Large(Arc::new(
-                ml_dsa_65::PublicKey::try_from_bytes(
+                PreparedMlDsa65PublicKey::try_from_bytes(
                     pk.try_into().map_err(|_| "INVALID_ML_DSA_65_PK_LEN")?,
                 )
                 .map_err(|_| "MALFORMED_ML_DSA_65_PK")?,

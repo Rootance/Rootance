@@ -33,7 +33,6 @@ use crate::state_delta::{
 use crate::system_ops::SystemOp;
 use crate::wire_codec::{self, WireFormat};
 use cbor2::Cbor;
-use fips204::traits::Verifier as FipsVerifier;
 use serde_bytes::{ByteArray, ByteBuf};
 use serde_json::Value;
 use sha2::Sha256;

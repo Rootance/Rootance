@@ -242,6 +242,52 @@ fn sample_uniform_poly_xof(xof: &mut impl XofReader) -> PolyMp12 {
     PolyMp12(coeffs)
 }
 
+fn sample_uniform_mp12_batch3(seeds: [&[u8]; 3]) -> [PolyMp12; 3] {
+    use crate::keccak_simd::{Shake256x3, SHAKE256_RATE};
+    let mut xof = Shake256x3::absorb_short(seeds);
+    // 11 blocks * 136 B = 1,496 B = 374 u32 candidates per lane; at `Q_MP12 / 2^30 = 99.976%`
+    // acceptance, 374 draws cover 256 coefficients with `> 1 - 10^{-100}` probability!
+    let mut bufs = [[0u8; 11 * SHAKE256_RATE]; 3];
+    let (b0, rest) = bufs.split_at_mut(1);
+    let (b1, b2) = rest.split_at_mut(1);
+    xof.squeeze_lockstep([&mut b0[0], &mut b1[0], &mut b2[0]]);
+
+    let mut polys = [PolyMp12::ZERO; 3];
+    let mut counts = [0usize; 3];
+    for lane in 0..3 {
+        for chunk in bufs[lane].chunks_exact(4) {
+            if counts[lane] == MP12_N {
+                break;
+            }
+            let cand = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x3FFF_FFFF;
+            if cand < Q_MP12 {
+                polys[lane].0[counts[lane]] = cand;
+                counts[lane] += 1;
+            }
+        }
+    }
+    let mut extra = [[0u8; SHAKE256_RATE]; 3];
+    while counts.iter().any(|&c| c < MP12_N) {
+        let (e0, rest) = extra.split_at_mut(1);
+        let (e1, e2) = rest.split_at_mut(1);
+        xof.squeeze_lockstep([&mut e0[0], &mut e1[0], &mut e2[0]]);
+        for lane in 0..3 {
+            for chunk in extra[lane].chunks_exact(4) {
+                if counts[lane] == MP12_N {
+                    break;
+                }
+                let cand =
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x3FFF_FFFF;
+                if cand < Q_MP12 {
+                    polys[lane].0[counts[lane]] = cand;
+                    counts[lane] += 1;
+                }
+            }
+        }
+    }
+    polys
+}
+
 fn is_12x12_invertible_mod_mp12(mut m: [[u32; 12]; 12]) -> bool {
     for col in 0..12 {
         let Some(piv) = (col..12).find(|&r| m[r][col] != 0) else {
@@ -306,37 +352,58 @@ pub fn expand_mp12_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> 
 }
 
 fn build_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
-    let mut h0 = Shake256::default();
-    h0.update(b"RTA-TKD-MP12-A0-V3|");
-    h0.update(rho_a);
-    let mut xof0 = h0.finalize_xof();
-
+    // 72-stream `A_0` (`6 x 12 = 24 x 3` zero-waste 3-way SIMD batches!):
     let mut a0 = box_array([[0u32; 256]; TKD_M0_MP12]);
     let mut a0_ntt = box_array([NttPolyMp12::ZERO; TKD_M0_MP12]);
-    for r in 0..TKD_K_MP12 {
-        for c in 0..TKD_M0_MP12 {
-            let p = sample_uniform_poly_xof(&mut xof0);
-            a0[r][c] = p.0;
-            a0_ntt[r][c] = p.ntt();
+    const A0_TAG: &[u8; 25] = b"RTA-TKD-MP12-A0-SIMD-V1|\0";
+    for tri in 0..(TKD_K_MP12 * TKD_M0_MP12 / 3) {
+        let mut seeds = [[0u8; 59]; 3];
+        for lane in 0..3 {
+            let idx = 3 * tri + lane;
+            let r = idx / TKD_M0_MP12;
+            let c = idx % TKD_M0_MP12;
+            seeds[lane][..25].copy_from_slice(A0_TAG);
+            seeds[lane][25..57].copy_from_slice(rho_a);
+            seeds[lane][57] = r as u8;
+            seeds[lane][58] = c as u8;
+        }
+        let polys = sample_uniform_mp12_batch3([&seeds[0], &seeds[1], &seeds[2]]);
+        for lane in 0..3 {
+            let idx = 3 * tri + lane;
+            let r = idx / TKD_M0_MP12;
+            let c = idx % TKD_M0_MP12;
+            a0[r][c] = polys[lane].0;
+            a0_ntt[r][c] = polys[lane].ntt();
         }
     }
 
-    // Deterministically find the first `counter` where `[A_0; A_bind]` is invertible in all 256 NTT slots.
+    // Deterministically find the first `counter` where `[A_0; A_bind]` is invertible in all 256 NTT slots
+    // (`72 = 24 x 3` zero-waste 3-way SIMD batches per candidate counter).
     let mut a_bind = box_array([[0u32; 256]; TKD_M0_MP12]);
     let mut counter = 0u32;
+    const ABIND_TAG: &[u8; 28] = b"RTA-TKD-MP12-ABIND-SIMD-V1|\0";
     loop {
-        let mut hb = Shake256::default();
-        hb.update(b"RTA-TKD-MP12-ABIND-V3|");
-        hb.update(rho_a);
-        hb.update(&counter.to_le_bytes());
-        let mut xofb = hb.finalize_xof();
         let mut ab_ntt: Box<[[NttPolyMp12; TKD_M0_MP12]; TKD_BIND_ROWS_MP12]> =
             box_array([NttPolyMp12::ZERO; TKD_M0_MP12]);
-        for r in 0..TKD_BIND_ROWS_MP12 {
-            for c in 0..TKD_M0_MP12 {
-                let p = sample_uniform_poly_xof(&mut xofb);
-                a_bind[r][c] = p.0;
-                ab_ntt[r][c] = p.ntt();
+        for tri in 0..(TKD_BIND_ROWS_MP12 * TKD_M0_MP12 / 3) {
+            let mut seeds = [[0u8; 66]; 3];
+            for lane in 0..3 {
+                let idx = 3 * tri + lane;
+                let r = idx / TKD_M0_MP12;
+                let c = idx % TKD_M0_MP12;
+                seeds[lane][..28].copy_from_slice(ABIND_TAG);
+                seeds[lane][28..60].copy_from_slice(rho_a);
+                seeds[lane][60..64].copy_from_slice(&counter.to_le_bytes());
+                seeds[lane][64] = r as u8;
+                seeds[lane][65] = c as u8;
+            }
+            let polys = sample_uniform_mp12_batch3([&seeds[0], &seeds[1], &seeds[2]]);
+            for lane in 0..3 {
+                let idx = 3 * tri + lane;
+                let r = idx / TKD_M0_MP12;
+                let c = idx % TKD_M0_MP12;
+                a_bind[r][c] = polys[lane].0;
+                ab_ntt[r][c] = polys[lane].ntt();
             }
         }
         let all_inv = (0..MP12_N).all(|slot| {
@@ -355,14 +422,26 @@ fn build_public_matrices(rho_a: &[u8; 32]) -> Arc<Mp12PublicMatrices> {
         counter = counter.wrapping_add(1);
     }
 
-    let mut hp = Shake256::default();
-    hp.update(b"RTA-TKD-MP12-APAD-V3|");
-    hp.update(rho_a);
-    let mut xofp = hp.finalize_xof();
+    // 240-stream `A_pad` (`8 x 30 = 80 x 3` zero-waste 3-way SIMD batches!):
     let mut a_pad = box_array([[0u32; 256]; TKD_M1_MP12]);
-    for r in 0..TKD_K_TPK {
-        for c in 0..TKD_M1_MP12 {
-            a_pad[r][c] = sample_uniform_poly_xof(&mut xofp).0;
+    const APAD_TAG: &[u8; 27] = b"RTA-TKD-MP12-APAD-SIMD-V1|\0";
+    for tri in 0..(TKD_K_TPK * TKD_M1_MP12 / 3) {
+        let mut seeds = [[0u8; 61]; 3];
+        for lane in 0..3 {
+            let idx = 3 * tri + lane;
+            let r = idx / TKD_M1_MP12;
+            let c = idx % TKD_M1_MP12;
+            seeds[lane][..27].copy_from_slice(APAD_TAG);
+            seeds[lane][27..59].copy_from_slice(rho_a);
+            seeds[lane][59] = r as u8;
+            seeds[lane][60] = c as u8;
+        }
+        let polys = sample_uniform_mp12_batch3([&seeds[0], &seeds[1], &seeds[2]]);
+        for lane in 0..3 {
+            let idx = 3 * tri + lane;
+            let r = idx / TKD_M1_MP12;
+            let c = idx % TKD_M1_MP12;
+            a_pad[r][c] = polys[lane].0;
         }
     }
 
@@ -408,14 +487,25 @@ fn expand_a0_only(rho_a: &[u8; 32]) -> Arc<CachedA0> {
         )
     });
     Arc::clone(cell.get_or_init(|| {
-        let mut h0 = Shake256::default();
-        h0.update(b"RTA-TKD-MP12-A0-V3|");
-        h0.update(rho_a);
-        let mut xof0 = h0.finalize_xof();
+        const A0_TAG: &[u8; 25] = b"RTA-TKD-MP12-A0-SIMD-V1|\0";
         let mut a0_t_mont_centered = box_array([[0i32; MP12_N]; TKD_K_MP12]);
-        for row in 0..TKD_K_MP12 {
-            for col in 0..TKD_M0_MP12 {
-                let p_ntt = sample_uniform_poly_xof(&mut xof0).ntt();
+        for tri in 0..(TKD_K_MP12 * TKD_M0_MP12 / 3) {
+            let mut seeds = [[0u8; 59]; 3];
+            for lane in 0..3 {
+                let idx = 3 * tri + lane;
+                let row = idx / TKD_M0_MP12;
+                let col = idx % TKD_M0_MP12;
+                seeds[lane][..25].copy_from_slice(A0_TAG);
+                seeds[lane][25..57].copy_from_slice(rho_a);
+                seeds[lane][57] = row as u8;
+                seeds[lane][58] = col as u8;
+            }
+            let polys = sample_uniform_mp12_batch3([&seeds[0], &seeds[1], &seeds[2]]);
+            for lane in 0..3 {
+                let idx = 3 * tri + lane;
+                let row = idx / TKD_M0_MP12;
+                let col = idx % TKD_M0_MP12;
+                let p_ntt = polys[lane].ntt();
                 a0_t_mont_centered[col][row] =
                     core::array::from_fn(|s| center_mp12(to_mont_mp12(p_ntt.0[s])));
             }
@@ -2036,8 +2126,10 @@ mod tests {
         let mut p27 = [0u8; TKD_CT_C_POLY_BYTES];
         pack_one_poly_compressed_27(&poly.0, &mut p27);
         assert_eq!(diff_one_poly_compressed_27_against_packed(&poly.0, &p27), 0);
+        assert_eq!(inv_ntt256_fused_diff_27(&mut poly.ntt().0, &p27), 0);
         p27[13] ^= 0x40;
         assert_ne!(diff_one_poly_compressed_27_against_packed(&poly.0, &p27), 0);
+        assert_ne!(inv_ntt256_fused_diff_27(&mut poly.ntt().0, &p27), 0);
         p27[13] ^= 0x40;
         let mut u27 = [0u32; MP12_N];
         unpack_one_poly_decompressed_27(&p27, &mut u27);

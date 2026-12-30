@@ -31,7 +31,7 @@ use crate::x509::{
 };
 use cbor2::Cbor;
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use fips204::traits::{KeyGen, SerDes, Signer};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};

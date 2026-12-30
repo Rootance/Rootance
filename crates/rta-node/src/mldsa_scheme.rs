@@ -54,13 +54,12 @@ use commonware_utils::{
     ordered::{Quorum, Set},
     Array, N3f1, Participant, Span, Widen,
 };
-use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer as FipsSigner, Verifier as FipsVerifier};
 use rta_core::{
     committee::{
         derive_simplex_namespace, rta_mldsa65_namespaced_payload, rta_simplex_vote_payload,
         SigningFraudEvidence, RTA_COMMONWARE_MLDSA65_CTX,
     },
+    fast_mldsa::{PreparedMlDsa65PrivateKey, PreparedMlDsa65PublicKey, MLDSA65_SK_BYTES},
     light_client::compute_simplex_validator_set_digest,
     ring::{sig_within_sample_in_ball_limit, PK_BYTES, SIG_BYTES},
 };
@@ -146,8 +145,7 @@ std::thread_local! {
 pub struct MlDsa65PrivateKey {
     seed: Arc<Zeroizing<[u8; MLDSA65_SEED_LEN]>>,
     pk: MlDsa65PublicKey,
-    sk_bytes: Arc<Zeroizing<[u8; ml_dsa_65::SK_LEN]>>,
-    sk_expanded: Arc<ml_dsa_65::PrivateKey>,
+    sk_expanded: Arc<PreparedMlDsa65PrivateKey>,
     signed_memo: Arc<Mutex<VecDeque<([u8; 32], MlDsa65Signature)>>>,
     local_faulted: Arc<AtomicBool>,
 }
@@ -155,16 +153,14 @@ pub struct MlDsa65PrivateKey {
 impl MlDsa65PrivateKey {
     /// Deterministically expands a 32-byte FIPS 204 `xi` seed into an `ML-DSA-65` keypair once.
     pub fn from_seed_bytes(seed: [u8; MLDSA65_SEED_LEN]) -> Self {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
-        let pk_raw = pk.clone().into_bytes();
-        let sk_raw = Zeroizing::new(sk.clone().into_bytes());
+        let (pk, sk) = PreparedMlDsa65PrivateKey::keygen_from_seed(&seed);
+        let pk_raw = *pk.as_bytes();
         Self {
             seed: Arc::new(Zeroizing::new(seed)),
             pk: MlDsa65PublicKey {
                 raw: Arc::new(pk_raw),
                 expanded: Arc::new(pk),
             },
-            sk_bytes: Arc::new(sk_raw),
             sk_expanded: Arc::new(sk),
             signed_memo: Arc::new(Mutex::new(VecDeque::with_capacity(REMEMBERED_SIGNATURES))),
             local_faulted: Arc::new(AtomicBool::new(false)),
@@ -177,8 +173,8 @@ impl MlDsa65PrivateKey {
     }
 
     /// Returns the raw FIPS 204 `ML-DSA-65` secret key bytes (`4,032 B`).
-    pub fn raw_sk_bytes(&self) -> &[u8; ml_dsa_65::SK_LEN] {
-        &self.sk_bytes
+    pub fn raw_sk_bytes(&self) -> &[u8; MLDSA65_SK_BYTES] {
+        self.sk_expanded.as_bytes()
     }
 
     /// Returns the raw FIPS 204 `ML-DSA-65` public key bytes (`1,952 B`).
@@ -193,7 +189,7 @@ impl MlDsa65PrivateKey {
 
     #[inline(never)]
     fn sign_twice_and_verify(&self, payload: &[u8]) -> Option<[u8; SIG_BYTES]> {
-        rta_ct::secret_slice(&**self.sk_bytes);
+        rta_ct::secret_slice(self.sk_expanded.as_bytes());
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut sig_a = self
             .sk_expanded
@@ -355,7 +351,7 @@ impl CwPrivateKey for MlDsa65PrivateKey {}
 #[derive(Clone)]
 pub struct MlDsa65PublicKey {
     raw: Arc<[u8; PK_BYTES]>,
-    expanded: Arc<ml_dsa_65::PublicKey>,
+    expanded: Arc<PreparedMlDsa65PublicKey>,
 }
 
 impl PartialEq for MlDsa65PublicKey {
@@ -381,7 +377,7 @@ impl Ord for MlDsa65PublicKey {
 impl MlDsa65PublicKey {
     /// Parses, validates, and pre-expands a `1,952`-byte FIPS 204 `ML-DSA-65` public key once.
     pub fn from_bytes(raw: [u8; PK_BYTES]) -> Result<Self, CodecError> {
-        let expanded = ml_dsa_65::PublicKey::try_from_bytes(raw)
+        let expanded = PreparedMlDsa65PublicKey::try_from_bytes(raw)
             .map_err(|_| CodecError::Invalid("MlDsa65PublicKey", "malformed FIPS 204 public key"))?;
         Ok(Self {
             raw: Arc::new(raw),
@@ -452,7 +448,7 @@ impl Read for MlDsa65PublicKey {
         }
         let mut raw = Box::new([0u8; PK_BYTES]);
         buf.copy_to_slice(raw.as_mut_slice());
-        let expanded = ml_dsa_65::PublicKey::try_from_bytes(*raw)
+        let expanded = PreparedMlDsa65PublicKey::try_from_bytes(*raw)
             .map_err(|_| CodecError::Invalid("MlDsa65PublicKey", "malformed FIPS 204 public key"))?;
         Ok(Self {
             raw: Arc::from(raw),

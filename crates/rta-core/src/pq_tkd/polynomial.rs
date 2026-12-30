@@ -534,84 +534,7 @@ pub fn ntt256_in_place(a: &mut [u32; MP12_N]) {
 /// Harvey + Shoup `[0, 2Q)` lazy 256-point inverse NTT (all 8 stages 4-wide SIMD vectorized).
 #[inline]
 pub fn inv_ntt256_in_place(a: &mut [u32; MP12_N]) {
-    // Stage `len = 1` (inputs in `[0, Q)` -> outputs in `[0, 2Q)`):
-    for (b, c) in a.chunks_exact_mut(8).enumerate() {
-        let kb = 128 + 4 * b;
-        let u: [u32; 4] = core::array::from_fn(|l| c[2 * l]);
-        let v: [u32; 4] = core::array::from_fn(|l| c[2 * l + 1]);
-        for l in 0..4 {
-            c[2 * l] = u[l] + v[l];
-            let diff = u[l] + Q_MP12 - v[l];
-            c[2 * l + 1] = shoup_mul_2q(
-                diff,
-                NTT256_TABLES.inv_zetas[kb + l],
-                NTT256_TABLES.inv_zetas_shoup[kb + l],
-            );
-        }
-    }
-    // Stage `len = 2` (inputs in `[0, 2Q)` -> outputs in `[0, 2Q)`):
-    for (b, c) in a.chunks_exact_mut(8).enumerate() {
-        let iw0 = NTT256_TABLES.inv_zetas[64 + 2 * b];
-        let iws0 = NTT256_TABLES.inv_zetas_shoup[64 + 2 * b];
-        let iw1 = NTT256_TABLES.inv_zetas[64 + 2 * b + 1];
-        let iws1 = NTT256_TABLES.inv_zetas_shoup[64 + 2 * b + 1];
-        let u = [c[0], c[1], c[4], c[5]];
-        let v = [c[2], c[3], c[6], c[7]];
-        let iw = [iw0, iw0, iw1, iw1];
-        let iws = [iws0, iws0, iws1, iws1];
-        let s: [u32; 4] = core::array::from_fn(|l| shrink_2q(u[l] + v[l]));
-        let d: [u32; 4] =
-            core::array::from_fn(|l| shoup_mul_2q(u[l] + TWO_Q_MP12 - v[l], iw[l], iws[l]));
-        c[0] = s[0];
-        c[1] = s[1];
-        c[2] = d[0];
-        c[3] = d[1];
-        c[4] = s[2];
-        c[5] = s[3];
-        c[6] = d[2];
-        c[7] = d[3];
-    }
-    // Stages `len = 4..=128` (AVX2 8-wide for `len >= 8` on `x86_64`, 4-wide elsewhere; `VK-07`):
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    unsafe {
-        use core::arch::x86_64::*;
-        // Stage `len = 4`:
-        let mut k = 32usize;
-        for block in a.chunks_exact_mut(8) {
-            let iw = NTT256_TABLES.inv_zetas[k];
-            let iws = NTT256_TABLES.inv_zetas_shoup[k];
-            k += 1;
-            let (lo, hi) = block.split_at_mut(4);
-            for (u_ref, v_ref) in lo.iter_mut().zip(hi.iter_mut()) {
-                let u = *u_ref;
-                let v = *v_ref;
-                *u_ref = shrink_2q(u + v);
-                *v_ref = shoup_mul_2q(u + TWO_Q_MP12 - v, iw, iws);
-            }
-        }
-        let vq = _mm256_set1_epi32(Q_MP12 as i32);
-        let v2q = _mm256_set1_epi32(TWO_Q_MP12 as i32);
-        let mut len = 8usize;
-        while len <= 128 {
-            let mut k_stage = 128 / len;
-            for block in a.chunks_exact_mut(2 * len) {
-                let viw = _mm256_set1_epi32(NTT256_TABLES.inv_zetas[k_stage] as i32);
-                let viws = _mm256_set1_epi32(NTT256_TABLES.inv_zetas_shoup[k_stage] as i32);
-                k_stage += 1;
-                let (lo, hi) = block.split_at_mut(len);
-                for off in (0..len).step_by(8) {
-                    let u = _mm256_loadu_si256(lo.as_ptr().add(off) as *const __m256i);
-                    let v = _mm256_loadu_si256(hi.as_ptr().add(off) as *const __m256i);
-                    let sum = avx2_shrink_2q_8(_mm256_add_epi32(u, v), v2q);
-                    let diff = _mm256_sub_epi32(_mm256_add_epi32(u, v2q), v);
-                    let prod = avx2_shoup_mul_2q_8(diff, viw, viws, vq);
-                    _mm256_storeu_si256(lo.as_mut_ptr().add(off) as *mut __m256i, sum);
-                    _mm256_storeu_si256(hi.as_mut_ptr().add(off) as *mut __m256i, prod);
-                }
-            }
-            len <<= 1;
-        }
-    }
+    inv_ntt256_unscaled_2q(a);
     #[cfg(target_arch = "aarch64")]
     unsafe {
         use core::arch::aarch64::*;
@@ -628,28 +551,6 @@ pub fn inv_ntt256_in_place(a: &mut [u32; MP12_N]) {
             vmlsq_u32(vmulq_u32(v, w), q, vq)
         }
         let vq = vdupq_n_u32(Q_MP12);
-        let v2q = vdupq_n_u32(TWO_Q_MP12);
-        let mut len = 4usize;
-        while len <= 128 {
-            let mut k = 128 / len;
-            for block in a.chunks_exact_mut(2 * len) {
-                let viw = vdupq_n_u32(NTT256_TABLES.inv_zetas[k]);
-                let viws = vdupq_n_u32(NTT256_TABLES.inv_zetas_shoup[k]);
-                k += 1;
-                let (lo, hi) = block.split_at_mut(len);
-                for off in (0..len).step_by(4) {
-                    let u = vld1q_u32(lo.as_ptr().add(off));
-                    let v = vld1q_u32(hi.as_ptr().add(off));
-                    let s = vaddq_u32(u, v);
-                    let sum = vminq_u32(s, vsubq_u32(s, v2q));
-                    let diff = vsubq_u32(vaddq_u32(u, v2q), v);
-                    let prod = neon_shoup_mul_2q_4(diff, viw, viws, vq);
-                    vst1q_u32(lo.as_mut_ptr().add(off), sum);
-                    vst1q_u32(hi.as_mut_ptr().add(off), prod);
-                }
-            }
-            len <<= 1;
-        }
         let vf = vdupq_n_u32(NTT256_TABLES.inv_256);
         let vfs = vdupq_n_u32(NTT256_TABLES.inv_256_shoup);
         for off in (0..MP12_N).step_by(4) {
@@ -657,30 +558,6 @@ pub fn inv_ntt256_in_place(a: &mut [u32; MP12_N]) {
             let p = neon_shoup_mul_2q_4(x, vf, vfs, vq);
             let canon = vminq_u32(p, vsubq_u32(p, vq));
             vst1q_u32(a.as_mut_ptr().add(off), canon);
-        }
-        return;
-    }
-    #[cfg(not(any(
-        target_arch = "aarch64",
-        all(target_arch = "x86_64", target_feature = "avx2")
-    )))]
-    {
-        let mut len = 4usize;
-        while len <= 128 {
-            let mut k = 128 / len;
-            for block in a.chunks_exact_mut(2 * len) {
-                let iw = NTT256_TABLES.inv_zetas[k];
-                let iws = NTT256_TABLES.inv_zetas_shoup[k];
-                k += 1;
-                let (lo, hi) = block.split_at_mut(len);
-                for (u_ref, v_ref) in lo.iter_mut().zip(hi.iter_mut()) {
-                    let u = *u_ref;
-                    let v = *v_ref;
-                    *u_ref = shrink_2q(u + v);
-                    *v_ref = shoup_mul_2q(u + TWO_Q_MP12 - v, iw, iws);
-                }
-            }
-            len <<= 1;
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -911,19 +788,37 @@ pub(super) fn decompress_8(y: u8) -> u32 {
     if d < v { d } else { v }
 }
 
-/// Exact ceil reciprocal `ceil(2^88 / Q_MP12)` — provably exact for `floor(N / Q_MP12)` across all
-/// `0 <= N <= ((Q_MP12 - 1) << 28) + (Q_MP12 / 2)` (`N * (Q_MP12 - 1) < 2^88`), providing branchless
-/// constant-time modulus-switching compression (`compress_27`, `compress_28`, `compress_23`).
-const RECIP_Q_U128: u128 = ((1u128 << 88) + (Q_MP12 as u128 - 1)) / (Q_MP12 as u128);
-const _: () = assert!(
-    ((((Q_MP12 as u128 - 1) << 28) + (Q_MP12 as u128 / 2)) * (Q_MP12 as u128 - 1))
-        < (1u128 << 88)
-);
+/// Exact 32-bit `u32` modular `Compress_d` identity (`000003` `arithmetic.md` §Bounds + Solinas
+/// `Q_MP12 = 2^30 - 2^18 + 1`, `RTA-CN-UPGRADE` §4.2.3):
+///
+/// For any `x in [0, Q_MP12)` and `d in {23, 27, 28}` (`2^36 ≡ 0 mod 2^d`), write Euclidean division
+/// `2^d * x + (Q_MP12 - 1)/2 = c * Q_MP12 + z` with `z = (2^d * x + (Q_MP12 - 1)/2) mod Q_MP12`.
+/// Reducing modulo `2^d` gives `c * (1 - 2^18) ≡ (Q_MP12 - 1)/2 - z (mod 2^d)`, and since
+/// `(1 - 2^18) * (1 + 2^18) = 1 - 2^36 ≡ 1 (mod 2^d)`, `Q_MP12^{-1} mod 2^d == 1 + (1 << 18)`!
+/// Eliminates all 128-bit software multiplications and fuses `2^27 * 256^{-1} mod Q_MP12` directly
+/// into the inverse NTT final pass.
+const Q_MP12_INV_MOD_2_28: u32 = 1 + (1 << 18);
+const F_INV256_SCALE_27_MOD_Q: u32 =
+    (((1u128 << 27) * (inv_mp12(256) as u128)) % (Q_MP12 as u128)) as u32;
+const F_INV256_SCALE_27_SHOUP: u32 = shoup_quot(F_INV256_SCALE_27_MOD_Q);
+const SCALE_27_MOD_Q: u32 = ((1u64 << 27) % (Q_MP12 as u64)) as u32;
+const SCALE_27_SHOUP: u32 = shoup_quot(SCALE_27_MOD_Q);
+const SCALE_28_MOD_Q: u32 = ((1u64 << 28) % (Q_MP12 as u64)) as u32;
+const SCALE_28_SHOUP: u32 = shoup_quot(SCALE_28_MOD_Q);
+const SCALE_23_MOD_Q: u32 = (1u32 << 23) % Q_MP12;
+const SCALE_23_SHOUP: u32 = shoup_quot(SCALE_23_MOD_Q);
+
+#[inline(always)]
+const fn compress_from_z_mod_q<const MASK: u32>(y_scaled_2q: u32) -> u32 {
+    let y = shrink_q(y_scaled_2q);
+    let z = add_mp12_fast(y, Q_MP12 / 2);
+    let diff = (Q_MP12 / 2).wrapping_sub(z);
+    diff.wrapping_mul(Q_MP12_INV_MOD_2_28) & MASK
+}
 
 #[inline(always)]
 pub(super) const fn compress_27(x: u32) -> u32 {
-    let n = ((x as u128) << 27) + ((Q_MP12 / 2) as u128);
-    (((n * RECIP_Q_U128) >> 88) as u32) & 0x07FF_FFFF
+    compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(x, SCALE_27_MOD_Q, SCALE_27_SHOUP))
 }
 
 #[inline(always)]
@@ -933,8 +828,7 @@ pub(super) const fn decompress_27(y: u32) -> u32 {
 
 #[inline(always)]
 pub(super) const fn compress_28(x: u32) -> u32 {
-    let n = ((x as u128) << 28) + ((Q_MP12 / 2) as u128);
-    (((n * RECIP_Q_U128) >> 88) as u32) & 0x0FFF_FFFF
+    compress_from_z_mod_q::<0x0FFF_FFFF>(shoup_mul_2q(x, SCALE_28_MOD_Q, SCALE_28_SHOUP))
 }
 
 #[inline(always)]
@@ -944,13 +838,277 @@ pub(super) const fn decompress_28(y: u32) -> u32 {
 
 #[inline(always)]
 pub(super) const fn compress_23(x: u32) -> u32 {
-    let n = ((x as u128) << 23) + ((Q_MP12 / 2) as u128);
-    (((n * RECIP_Q_U128) >> 88) as u32) & 0x007F_FFFF
+    compress_from_z_mod_q::<0x007F_FFFF>(shoup_mul_2q(x, SCALE_23_MOD_Q, SCALE_23_SHOUP))
 }
 
 #[inline(always)]
 pub(super) const fn decompress_23(y: u32) -> u32 {
     ((((y & 0x007F_FFFF) as u64) * (Q_MP12 as u64) + (1u64 << 22)) >> 23) as u32
+}
+
+/// Runs the 8 SIMD inverse-NTT butterfly layers **without** the `256^{-1}` pass, returning
+/// unscaled values in `[0, 2 * Q_MP12)` ready for fused `2^27 * 256^{-1} mod Q_MP12` compression!
+#[inline]
+fn inv_ntt256_unscaled_2q(a: &mut [u32; MP12_N]) {
+    for (b, c) in a.chunks_exact_mut(8).enumerate() {
+        let kb = 128 + 4 * b;
+        let u: [u32; 4] = core::array::from_fn(|l| c[2 * l]);
+        let v: [u32; 4] = core::array::from_fn(|l| c[2 * l + 1]);
+        for l in 0..4 {
+            c[2 * l] = u[l] + v[l];
+            let diff = u[l] + Q_MP12 - v[l];
+            c[2 * l + 1] = shoup_mul_2q(
+                diff,
+                NTT256_TABLES.inv_zetas[kb + l],
+                NTT256_TABLES.inv_zetas_shoup[kb + l],
+            );
+        }
+    }
+    for (b, c) in a.chunks_exact_mut(8).enumerate() {
+        let iw0 = NTT256_TABLES.inv_zetas[64 + 2 * b];
+        let iws0 = NTT256_TABLES.inv_zetas_shoup[64 + 2 * b];
+        let iw1 = NTT256_TABLES.inv_zetas[64 + 2 * b + 1];
+        let iws1 = NTT256_TABLES.inv_zetas_shoup[64 + 2 * b + 1];
+        let u = [c[0], c[1], c[4], c[5]];
+        let v = [c[2], c[3], c[6], c[7]];
+        let iw = [iw0, iw0, iw1, iw1];
+        let iws = [iws0, iws0, iws1, iws1];
+        let s: [u32; 4] = core::array::from_fn(|l| shrink_2q(u[l] + v[l]));
+        let d: [u32; 4] =
+            core::array::from_fn(|l| shoup_mul_2q(u[l] + TWO_Q_MP12 - v[l], iw[l], iws[l]));
+        c[0] = s[0];
+        c[1] = s[1];
+        c[2] = d[0];
+        c[3] = d[1];
+        c[4] = s[2];
+        c[5] = s[3];
+        c[6] = d[2];
+        c[7] = d[3];
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut k = 32usize;
+        for block in a.chunks_exact_mut(8) {
+            let iw = NTT256_TABLES.inv_zetas[k];
+            let iws = NTT256_TABLES.inv_zetas_shoup[k];
+            k += 1;
+            let (lo, hi) = block.split_at_mut(4);
+            for (u_ref, v_ref) in lo.iter_mut().zip(hi.iter_mut()) {
+                let u = *u_ref;
+                let v = *v_ref;
+                *u_ref = shrink_2q(u + v);
+                *v_ref = shoup_mul_2q(u + TWO_Q_MP12 - v, iw, iws);
+            }
+        }
+        let vq = _mm256_set1_epi32(Q_MP12 as i32);
+        let v2q = _mm256_set1_epi32(TWO_Q_MP12 as i32);
+        let mut len = 8usize;
+        while len <= 128 {
+            let mut k_stage = 128 / len;
+            for block in a.chunks_exact_mut(2 * len) {
+                let viw = _mm256_set1_epi32(NTT256_TABLES.inv_zetas[k_stage] as i32);
+                let viws = _mm256_set1_epi32(NTT256_TABLES.inv_zetas_shoup[k_stage] as i32);
+                k_stage += 1;
+                let (lo, hi) = block.split_at_mut(len);
+                for off in (0..len).step_by(8) {
+                    let u = _mm256_loadu_si256(lo.as_ptr().add(off) as *const __m256i);
+                    let v = _mm256_loadu_si256(hi.as_ptr().add(off) as *const __m256i);
+                    let sum = avx2_shrink_2q_8(_mm256_add_epi32(u, v), v2q);
+                    let diff = _mm256_sub_epi32(_mm256_add_epi32(u, v2q), v);
+                    let prod = avx2_shoup_mul_2q_8(diff, viw, viws, vq);
+                    _mm256_storeu_si256(lo.as_mut_ptr().add(off) as *mut __m256i, sum);
+                    _mm256_storeu_si256(hi.as_mut_ptr().add(off) as *mut __m256i, prod);
+                }
+            }
+            len <<= 1;
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::*;
+        #[inline(always)]
+        unsafe fn neon_shoup_mul_2q_4(
+            v: uint32x4_t,
+            w: uint32x4_t,
+            ws: uint32x4_t,
+            vq: uint32x4_t,
+        ) -> uint32x4_t {
+            let lo = vmull_u32(vget_low_u32(v), vget_low_u32(ws));
+            let hi = vmull_high_u32(v, ws);
+            let q = vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi));
+            vmlsq_u32(vmulq_u32(v, w), q, vq)
+        }
+        let vq = vdupq_n_u32(Q_MP12);
+        let v2q = vdupq_n_u32(TWO_Q_MP12);
+        let mut len = 4usize;
+        while len <= 128 {
+            let mut k = 128 / len;
+            for block in a.chunks_exact_mut(2 * len) {
+                let viw = vdupq_n_u32(NTT256_TABLES.inv_zetas[k]);
+                let viws = vdupq_n_u32(NTT256_TABLES.inv_zetas_shoup[k]);
+                k += 1;
+                let (lo, hi) = block.split_at_mut(len);
+                for off in (0..len).step_by(4) {
+                    let u = vld1q_u32(lo.as_ptr().add(off));
+                    let v = vld1q_u32(hi.as_ptr().add(off));
+                    let s = vaddq_u32(u, v);
+                    let sum = vminq_u32(s, vsubq_u32(s, v2q));
+                    let diff = vsubq_u32(vaddq_u32(u, v2q), v);
+                    let prod = neon_shoup_mul_2q_4(diff, viw, viws, vq);
+                    vst1q_u32(lo.as_mut_ptr().add(off), sum);
+                    vst1q_u32(hi.as_mut_ptr().add(off), prod);
+                }
+            }
+            len <<= 1;
+        }
+        return;
+    }
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "avx2")
+    )))]
+    {
+        let mut len = 4usize;
+        while len <= 128 {
+            let mut k = 128 / len;
+            for block in a.chunks_exact_mut(2 * len) {
+                let iw = NTT256_TABLES.inv_zetas[k];
+                let iws = NTT256_TABLES.inv_zetas_shoup[k];
+                k += 1;
+                let (lo, hi) = block.split_at_mut(len);
+                for (u_ref, v_ref) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let u = *u_ref;
+                    let v = *v_ref;
+                    *u_ref = shrink_2q(u + v);
+                    *v_ref = shoup_mul_2q(u + TWO_Q_MP12 - v, iw, iws);
+                }
+            }
+            len <<= 1;
+        }
+    }
+}
+
+/// Fuses `inv_ntt256` + `Compress_27` into a single pass (`F_INV256_SCALE_27_MOD_Q = 2^27 * 256^{-1} mod Q_MP12`
+/// + `u32` Solinas reciprocal `1 + 2^18`) and packs directly into `864` bytes.
+#[inline]
+pub(super) fn inv_ntt256_fused_pack_27(a: &mut [u32; MP12_N], dst_864: &mut [u8]) {
+    inv_ntt256_unscaled_2q(a);
+    for (oct, dst27) in a.chunks_exact(8).zip(dst_864.chunks_exact_mut(27)) {
+        let y0 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[0],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y1 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[1],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y2 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[2],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y3 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[3],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y4 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[4],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y5 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[5],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y6 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[6],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y7 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[7],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+
+        let w0 = y0 | (y1 << 27) | (y2 << 54);
+        let w1 = (y2 >> 10) | (y3 << 17) | (y4 << 44);
+        let w2 = (y4 >> 20) | (y5 << 7) | (y6 << 34) | (y7 << 61);
+        let t3 = (y7 >> 3) as u32;
+
+        dst27[0..8].copy_from_slice(&w0.to_le_bytes());
+        dst27[8..16].copy_from_slice(&w1.to_le_bytes());
+        dst27[16..24].copy_from_slice(&w2.to_le_bytes());
+        dst27[24..27].copy_from_slice(&t3.to_le_bytes()[..3]);
+    }
+}
+
+/// Fuses `inv_ntt256` + `Compress_27` + constant-time `864 B` FO re-encryption bit comparison.
+#[inline]
+pub(super) fn inv_ntt256_fused_diff_27(a: &mut [u32; MP12_N], src_864: &[u8]) -> u64 {
+    inv_ntt256_unscaled_2q(a);
+    let mut diff = 0u64;
+    for (oct, src27) in a.chunks_exact(8).zip(src_864.chunks_exact(27)) {
+        let raw_w0 = u64::from_le_bytes(src27[0..8].try_into().unwrap());
+        let raw_w1 = u64::from_le_bytes(src27[8..16].try_into().unwrap());
+        let raw_w2 = u64::from_le_bytes(src27[16..24].try_into().unwrap());
+        let raw_t3 = (src27[24] as u64) | ((src27[25] as u64) << 8) | ((src27[26] as u64) << 16);
+
+        let y0 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[0],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y1 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[1],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y2 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[2],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y3 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[3],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y4 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[4],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y5 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[5],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y6 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[6],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+        let y7 = compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(
+            oct[7],
+            F_INV256_SCALE_27_MOD_Q,
+            F_INV256_SCALE_27_SHOUP,
+        )) as u64;
+
+        let exp_w0 = y0 | (y1 << 27) | (y2 << 54);
+        let exp_w1 = (y2 >> 10) | (y3 << 17) | (y4 << 44);
+        let exp_w2 = (y4 >> 20) | (y5 << 7) | (y6 << 34) | (y7 << 61);
+        let exp_t3 = y7 >> 3;
+
+        diff |= (raw_w0 ^ exp_w0) | (raw_w1 ^ exp_w1) | (raw_w2 ^ exp_w2) | (raw_t3 ^ exp_t3);
+    }
+    diff
 }
 
 /// Packs one canonical `256`-coefficient `R_Q` polynomial via 27-bit modulus-switching into `864` bytes
@@ -1000,7 +1158,7 @@ pub(super) fn unpack_one_poly_decompressed_27(src_864: &[u8], dst: &mut [u32; MP
 }
 
 /// Constant-time bit-exact comparison of compressed `coeffs` against `src_864` (checks all 216 bits per block).
-#[inline(always)]
+#[cfg(test)]
 pub(super) fn diff_one_poly_compressed_27_against_packed(
     coeffs: &[u32; MP12_N],
     src_864: &[u8],

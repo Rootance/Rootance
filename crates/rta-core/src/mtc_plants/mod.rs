@@ -32,7 +32,7 @@ use cbor2::Cbor;
 use core::cmp::Ordering;
 use fips204::{
     ml_dsa_44, ml_dsa_65,
-    traits::{SerDes, Signer, Verifier},
+    traits::{SerDes, Signer},
 };
 use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest, Sha256};
@@ -1695,7 +1695,7 @@ pub fn verify_cosigned_subtree_signature(
             let sig_arr: [u8; SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_65_SIG_LEN".to_string())?;
-            let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(pk_arr)
                 .map_err(|_| "MALFORMED_ML_DSA_65_PK".to_string())?;
             if pk.verify(&msg, &sig_arr, b"") {
                 Ok(())
@@ -1710,7 +1710,7 @@ pub fn verify_cosigned_subtree_signature(
             let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_44_SIG_LEN".to_string())?;
-            let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::PreparedMlDsa44PublicKey::try_from_bytes(pk_arr)
                 .map_err(|_| "MALFORMED_ML_DSA_44_PK".to_string())?;
             if pk.verify(&msg, &sig_arr, b"") {
                 Ok(())
@@ -2526,7 +2526,7 @@ fn verify_raw_cosigner_sig(
             let sig_arr: [u8; SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_65_SIG_LEN".to_string())?;
-            let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(pk_arr)
                 .map_err(|_| "MALFORMED_ML_DSA_65_PK".to_string())?;
             if pk.verify(msg, &sig_arr, b"") {
                 Ok(())
@@ -2541,7 +2541,7 @@ fn verify_raw_cosigner_sig(
             let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_44_SIG_LEN".to_string())?;
-            let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::PreparedMlDsa44PublicKey::try_from_bytes(pk_arr)
                 .map_err(|_| "MALFORMED_ML_DSA_44_PK".to_string())?;
             if pk.verify(msg, &sig_arr, b"") {
                 Ok(())
