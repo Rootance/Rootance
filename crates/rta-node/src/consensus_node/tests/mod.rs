@@ -91,6 +91,7 @@ async fn spawn_sim_validator_on(
     vote_channel: u64,
 ) -> (Arc<Mutex<ConsensusState>>, ArchiveSender) {
     let quota = Quota::per_second(NZU32!(500));
+    let scheme = scheme.with_epoch_start(start);
     let pk = scheme
         .signing_key()
         .expect("validator signing key")

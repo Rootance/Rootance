@@ -814,6 +814,7 @@ fn announced_relay_rejects_forged_raw_cert_and_fill_without_blocking_honest_peer
             start_announced_certificate_relay(
                 &mut relay_ctx,
                 &schemes[0],
+                Sequential,
                 0,
                 v0_votes,
                 v0_certs,

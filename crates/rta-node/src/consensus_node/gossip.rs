@@ -619,6 +619,7 @@ fn verify_certificate_parts(
     decoded_subject: &DecodedSubject,
     signers: &Signers,
     signatures: &[[u8; SIG_BYTES]],
+    strategy: &impl Strategy,
 ) -> bool {
     use commonware_cryptography::certificate::Verifier as _;
     let ml_cert = MlDsa65Certificate {
@@ -633,7 +634,7 @@ fn verify_certificate_parts(
         DecodedSubject::Nullify(round) => SimplexSubject::Nullify { round: *round },
         DecodedSubject::Finalize(proposal) => SimplexSubject::Finalize { proposal },
     };
-    scheme.verify_certificate(rng, subject, &ml_cert, &Sequential)
+    scheme.verify_certificate(rng, subject, &ml_cert, strategy)
 }
 
 fn encode_assembled_certificate(
@@ -907,9 +908,10 @@ enum LocalReconstruct {
     InvalidListDigest,
 }
 
-struct RelayCore {
+struct RelayCore<ST> {
     epoch: u64,
     scheme: MlDsa65SimplexScheme,
+    strategy: ST,
     participants: Set<MlDsa65PublicKey>,
     own_idx: Option<usize>,
     quorum: usize,
@@ -936,9 +938,10 @@ struct RelayCore {
     turn_cursor: usize,
 }
 
-impl RelayCore {
+impl<ST: Strategy> RelayCore<ST> {
     fn new(
         scheme: &MlDsa65SimplexScheme,
+        strategy: ST,
         epoch: u64,
         rng: ChaCha20Rng,
         blocked: Arc<Mutex<BTreeSet<MlDsa65PublicKey>>>,
@@ -971,6 +974,7 @@ impl RelayCore {
         Self {
             epoch,
             scheme: scheme.clone(),
+            strategy,
             participants,
             own_idx,
             quorum,
@@ -1162,6 +1166,7 @@ impl RelayCore {
             &offer.decoded_subject,
             &offer.signers,
             &sigs,
+            &self.strategy,
         ) {
             return LocalReconstruct::InvalidListDigest;
         }
@@ -1281,12 +1286,83 @@ impl RelayCore {
     }
 }
 
+/// Attempts 0-pull local reconstruction for `offer`:
+/// - `Valid`: stores the verified certificate in `kept`, updates `heard_cooldown_until` when
+///   `mark_announcer_heard` is set, broadcasts `Announce`, delivers the certificate to Simplex, and
+///   returns `true`.
+/// - `InvalidListDigest`: blocks every peer that announced the invalid `list_digest` and returns `true`.
+/// - `Pending`: parks `(key, offer)` back into `core.wanted` and returns `false`.
+#[allow(clippy::too_many_arguments)]
+async fn finish_or_park_local_offer<ST, B, SC>(
+    core: &mut RelayCore<ST>,
+    now: SystemTime,
+    key: (SlotKey, [u8; 32]),
+    offer: WantedOffer,
+    mark_announcer_heard: bool,
+    actor_blocker: &mut RelayBlocker<B>,
+    certs_net_tx: &mut SC,
+    certs_out: &mut mpsc::Sender<P2pMessage<MlDsa65PublicKey>>,
+) -> bool
+where
+    ST: Strategy,
+    B: Blocker<Name = MlDsa65PublicKey>,
+    SC: P2pSender<Name = MlDsa65PublicKey>,
+{
+    match core.try_reconstruct_from_local_votes(&offer) {
+        LocalReconstruct::Valid(sigs, raw_cert) => {
+            let announcer_pk = offer.first_announcer.clone();
+            let announcer_idx = core.peer_index_by_pk.get(&announcer_pk).copied();
+            let parsed_cert = ParsedCertificate {
+                slot: offer.slot,
+                decoded_subject: offer.decoded_subject,
+                signers: offer.signers,
+                subject_bytes: offer.subject_bytes,
+                signers_bytes: offer.signers_bytes,
+                signer_indices: offer.signer_indices,
+                signatures: sigs,
+                list_digest: offer.list_digest,
+            };
+            let announce_frame = RelayControlFrame::Announce {
+                subject_bytes: parsed_cert.subject_bytes.clone(),
+                signers_bytes: parsed_cert.signers_bytes.clone(),
+                list_digest: parsed_cert.list_digest,
+            };
+            core.store_held_cert(now, parsed_cert, raw_cert.clone(), announcer_idx);
+            if mark_announcer_heard {
+                if let Some(idx) = announcer_idx {
+                    core.peers[idx].heard_cooldown_until = Some(now + LIVENESS_HEARD_COOLDOWN);
+                }
+            }
+            let _ = certs_net_tx.send(
+                Recipients::All,
+                IoBuf::from(announce_frame.encode_frame()),
+                true,
+            );
+            let _ = certs_out.send((announcer_pk, raw_cert)).await;
+            true
+        }
+        LocalReconstruct::InvalidListDigest => {
+            for idx in offer.announcers {
+                if let Some(peer) = core.peers.get(idx) {
+                    let _ = actor_blocker.block(peer.pk.clone());
+                }
+            }
+            true
+        }
+        LocalReconstruct::Pending => {
+            core.wanted.insert(key, offer);
+            false
+        }
+    }
+}
+
 /// Spawns the pull-based [`AnnouncedCertificateRelay`] actor between `simplex::Engine` and the
 /// underlying `CH_CONSENSUS_VOTES` / `CH_CONSENSUS_CERTS` P2P channels.
 #[allow(clippy::type_complexity)]
-pub(super) fn start_announced_certificate_relay<E, B, SV, RV, SC, RC>(
+pub(super) fn start_announced_certificate_relay<E, ST, B, SV, RV, SC, RC>(
     context: &mut E,
     scheme: &MlDsa65SimplexScheme,
+    strategy: ST,
     epoch: u64,
     votes: (SV, RV),
     certs: (SC, RC),
@@ -1298,6 +1374,7 @@ pub(super) fn start_announced_certificate_relay<E, B, SV, RV, SC, RC>(
 )
 where
     E: Clock + CryptoRng + Spawner,
+    ST: Strategy,
     B: Blocker<Name = MlDsa65PublicKey>,
     SV: P2pSender<Name = MlDsa65PublicKey>,
     RV: P2pReceiver<Name = MlDsa65PublicKey>,
@@ -1334,7 +1411,7 @@ where
         .collect();
 
     let rng = ChaCha20Rng::from_rng(context);
-    let mut core = RelayCore::new(scheme, epoch, rng, blocked_set);
+    let mut core = RelayCore::new(scheme, strategy, epoch, rng, blocked_set);
 
     context.child("cert_relay").spawn(move |ctx| async move {
         let mut votes_out = votes_to_engine_tx;
@@ -1442,50 +1519,17 @@ where
                                     let Some(offer) = core.wanted.remove(&key) else {
                                         continue;
                                     };
-                                    match core.try_reconstruct_from_local_votes(&offer) {
-                                        LocalReconstruct::Valid(sigs, raw_cert) => {
-                                            let announcer_pk = offer.first_announcer.clone();
-                                            let announcer_idx =
-                                                core.peer_index_by_pk.get(&announcer_pk).copied();
-                                            let parsed_cert = ParsedCertificate {
-                                                slot: offer.slot,
-                                                decoded_subject: offer.decoded_subject,
-                                                signers: offer.signers,
-                                                subject_bytes: offer.subject_bytes,
-                                                signers_bytes: offer.signers_bytes,
-                                                signer_indices: offer.signer_indices,
-                                                signatures: sigs,
-                                                list_digest: offer.list_digest,
-                                            };
-                                            let announce_frame = RelayControlFrame::Announce {
-                                                subject_bytes: parsed_cert.subject_bytes.clone(),
-                                                signers_bytes: parsed_cert.signers_bytes.clone(),
-                                                list_digest: parsed_cert.list_digest,
-                                            };
-                                            core.store_held_cert(
-                                                now,
-                                                parsed_cert,
-                                                raw_cert.clone(),
-                                                announcer_idx,
-                                            );
-                                            let _ = certs_net_tx.send(
-                                                Recipients::All,
-                                                IoBuf::from(announce_frame.encode_frame()),
-                                                true,
-                                            );
-                                            let _ = certs_out.send((announcer_pk, raw_cert)).await;
-                                        }
-                                        LocalReconstruct::InvalidListDigest => {
-                                            for idx in offer.announcers {
-                                                if let Some(peer) = core.peers.get(idx) {
-                                                    let _ = actor_blocker.block(peer.pk.clone());
-                                                }
-                                            }
-                                        }
-                                        LocalReconstruct::Pending => {
-                                            core.wanted.insert(key, offer);
-                                        }
-                                    }
+                                    let _ = finish_or_park_local_offer(
+                                        &mut core,
+                                        now,
+                                        key,
+                                        offer,
+                                        false,
+                                        &mut actor_blocker,
+                                        &mut certs_net_tx,
+                                        &mut certs_out,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1523,6 +1567,7 @@ where
                                         &parsed.decoded_subject,
                                         &parsed.signers,
                                         &parsed.signatures,
+                                        &core.strategy,
                                     )
                                 {
                                     core.store_held_cert(
@@ -1623,45 +1668,17 @@ where
                                     widen_width: 1,
                                     next_action_at: now + ASK_GRACE_DURATION,
                                 };
-                                match core.try_reconstruct_from_local_votes(&offer) {
-                                    LocalReconstruct::Valid(sigs, raw_cert) => {
-                                        let parsed_cert = ParsedCertificate {
-                                            slot: offer.slot,
-                                            decoded_subject: offer.decoded_subject,
-                                            signers: offer.signers,
-                                            subject_bytes: offer.subject_bytes,
-                                            signers_bytes: offer.signers_bytes,
-                                            signer_indices: offer.signer_indices,
-                                            signatures: sigs,
-                                            list_digest: offer.list_digest,
-                                        };
-                                        let announce_frame = RelayControlFrame::Announce {
-                                            subject_bytes: parsed_cert.subject_bytes.clone(),
-                                            signers_bytes: parsed_cert.signers_bytes.clone(),
-                                            list_digest: parsed_cert.list_digest,
-                                        };
-                                        core.store_held_cert(
-                                            now,
-                                            parsed_cert,
-                                            raw_cert.clone(),
-                                            Some(sender_idx),
-                                        );
-                                        core.peers[sender_idx].heard_cooldown_until =
-                                            Some(now + LIVENESS_HEARD_COOLDOWN);
-                                        let _ = certs_net_tx.send(
-                                            Recipients::All,
-                                            IoBuf::from(announce_frame.encode_frame()),
-                                            true,
-                                        );
-                                        let _ = certs_out.send((sender, raw_cert)).await;
-                                    }
-                                    LocalReconstruct::InvalidListDigest => {
-                                        let _ = actor_blocker.block(sender);
-                                    }
-                                    LocalReconstruct::Pending => {
-                                        core.wanted.insert(key, offer);
-                                    }
-                                }
+                                let _ = finish_or_park_local_offer(
+                                    &mut core,
+                                    now,
+                                    key,
+                                    offer,
+                                    true,
+                                    &mut actor_blocker,
+                                    &mut certs_net_tx,
+                                    &mut certs_out,
+                                )
+                                .await;
                             }
                             RelayControlFrame::Ask {
                                 list_digest,
@@ -1789,6 +1806,7 @@ where
                                     &offer.decoded_subject,
                                     &offer.signers,
                                     &sigs,
+                                    &core.strategy,
                                 ) {
                                     // `list_digest` itself commits to invalid signatures: drop this
                                     // forged offer without covering the slot and block the supplier.
@@ -1886,45 +1904,19 @@ where
                     continue;
                 }
                 if let Some(offer) = core.wanted.remove(&key) {
-                    match core.try_reconstruct_from_local_votes(&offer) {
-                        LocalReconstruct::Valid(sigs, raw_cert) => {
-                            let announcer_pk = offer.first_announcer.clone();
-                            let announcer_idx = core.peer_index_by_pk.get(&announcer_pk).copied();
-                            let parsed_cert = ParsedCertificate {
-                                slot: offer.slot,
-                                decoded_subject: offer.decoded_subject,
-                                signers: offer.signers,
-                                subject_bytes: offer.subject_bytes,
-                                signers_bytes: offer.signers_bytes,
-                                signer_indices: offer.signer_indices,
-                                signatures: sigs,
-                                list_digest: offer.list_digest,
-                            };
-                            let announce_frame = RelayControlFrame::Announce {
-                                subject_bytes: parsed_cert.subject_bytes.clone(),
-                                signers_bytes: parsed_cert.signers_bytes.clone(),
-                                list_digest: parsed_cert.list_digest,
-                            };
-                            core.store_held_cert(now, parsed_cert, raw_cert.clone(), announcer_idx);
-                            let _ = certs_net_tx.send(
-                                Recipients::All,
-                                IoBuf::from(announce_frame.encode_frame()),
-                                true,
-                            );
-                            let _ = certs_out.send((announcer_pk, raw_cert)).await;
-                            continue;
-                        }
-                        LocalReconstruct::InvalidListDigest => {
-                            for idx in offer.announcers {
-                                if let Some(peer) = core.peers.get(idx) {
-                                    let _ = actor_blocker.block(peer.pk.clone());
-                                }
-                            }
-                            continue;
-                        }
-                        LocalReconstruct::Pending => {
-                            core.wanted.insert(key, offer);
-                        }
+                    if finish_or_park_local_offer(
+                        &mut core,
+                        now,
+                        key,
+                        offer,
+                        false,
+                        &mut actor_blocker,
+                        &mut certs_net_tx,
+                        &mut certs_out,
+                    )
+                    .await
+                    {
+                        continue;
                     }
                 }
 

@@ -258,7 +258,7 @@ impl IdentityEphemeralHedge {
     ) -> HedgedContext<C> {
         let rng = self.derive_rng(&mut context, namespace, role_tag, peer_context);
         HedgedContext {
-            inner: context,
+            inner: Arc::new(context),
             rng,
         }
     }
@@ -267,8 +267,16 @@ impl IdentityEphemeralHedge {
 /// Runtime context adapter forwarding [`Clock`] to `C` and serving [`CryptoRng`] from a
 /// static-signature hedged [`ChaCha20Rng`].
 pub struct HedgedContext<C> {
-    inner: C,
+    inner: Arc<C>,
     rng: ChaCha20Rng,
+}
+
+impl<C> HedgedContext<C> {
+    /// Returns a shared handle to the underlying [`Clock`] so listener callbacks can sample the
+    /// exact arrival time of the first handshake frame.
+    pub fn clock_handle(&self) -> Arc<C> {
+        Arc::clone(&self.inner)
+    }
 }
 
 impl<C: Clock> Clock for HedgedContext<C> {
@@ -688,19 +696,19 @@ impl Upgrader for PqHybridUpgrader {
         B: FnOnce(Self::Name) -> F + Send,
         F: Future<Output = Admission<Self::Suite>> + Send,
     {
-        let now = context.current();
         let own_pk = self.inner.name();
         let limiter = self.rate_limiter;
         let suite = self.suite;
         let hedged_ctx = self
             .hedge
             .wrap_context(context, namespace, 0xA2, own_pk.as_ref());
+        let clock = hedged_ctx.clock_handle();
         let wrapped_bouncer = move |peer: Self::Name| async move {
             if peer == own_pk {
                 return Admission::new(Vec::new());
             }
             let admitted = bouncer(peer.clone()).await;
-            if admitted.pairs.is_empty() || !limiter.allow(now, &peer) {
+            if admitted.pairs.is_empty() || !limiter.allow(clock.current(), &peer) {
                 Admission::new(Vec::new())
             } else {
                 Admission::new(vec![(suite.clone(), Some(suite))])
@@ -1598,6 +1606,87 @@ mod tests {
             let (from_res, msg_res) = r1_res.recv().await.unwrap();
             assert_eq!(from_res, pk0);
             assert_eq!(msg_res.as_ref(), b"reshare-payload");
+
+            let _ = done_tx.send(());
+            sender_task.await.unwrap();
+            context.stop(0, None).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn commonware_p2p_lookup_multiplexes_channels_over_clockless_pq_iso_upgrader() {
+        let runner = deterministic::Runner::seeded(0x7054_C0DE);
+        runner.start(|context| async move {
+            let sk0 = MlDsa65PrivateKey::from_seed_bytes([0x61; 32]);
+            let sk1 = MlDsa65PrivateKey::from_seed_bytes([0x62; 32]);
+            let pk0 = sk0.public_key();
+            let pk1 = sk1.public_key();
+            let addr0 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 31101);
+            let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 31102);
+
+            let cfg0 = LookupConfig::local(
+                clockless_pq_iso_upgrader(sk0),
+                b"RTA-P2P-VALIDATOR-V21",
+                addr0,
+                NZUsize!(2),
+                1024 * 1024,
+                NZUsize!(128),
+            );
+            let cfg1 = LookupConfig::local(
+                clockless_pq_iso_upgrader(sk1),
+                b"RTA-P2P-VALIDATOR-V21",
+                addr1,
+                NZUsize!(2),
+                1024 * 1024,
+                NZUsize!(128),
+            );
+            let (mut net0, mut oracle0) = LookupNetwork::new(context.child("iso_net0"), cfg0);
+            let (mut net1, mut oracle1) = LookupNetwork::new(context.child("iso_net1"), cfg1);
+
+            let peers: Map<MlDsa65PublicKey, Address> =
+                [(pk0.clone(), addr0.into()), (pk1.clone(), addr1.into())]
+                    .try_into()
+                    .unwrap();
+            oracle0.track(0, peers.clone());
+            oracle1.track(0, peers);
+
+            let quota = Quota::per_second(NZU32!(100));
+            let (mut s0_con, _r0_con) = net0.register(CH_CONSENSUS_VOTES, quota);
+            let (_s1_con, mut r1_con) = net1.register(CH_CONSENSUS_VOTES, quota);
+            let (mut s0_certs, _r0_certs) = net0.register(CH_CONSENSUS_CERTS, quota);
+            let (_s1_certs, mut r1_certs) = net1.register(CH_CONSENSUS_CERTS, quota);
+
+            net0.start();
+            net1.start();
+
+            let (done_tx, mut done_rx) = futures::channel::oneshot::channel::<()>();
+            let pk1_cl = pk1.clone();
+            let sender_task = context.child("iso_sender").spawn(move |ctx| async move {
+                loop {
+                    if done_rx.try_recv().ok().flatten().is_some() {
+                        break;
+                    }
+                    let _ = s0_con.send(
+                        Recipients::One(pk1_cl.clone()),
+                        IoBuf::from(b"iso-vote-msg"),
+                        true,
+                    );
+                    let _ = s0_certs.send(
+                        Recipients::One(pk1_cl.clone()),
+                        IoBuf::from(b"iso-cert-announce"),
+                        false,
+                    );
+                    ctx.sleep(Duration::from_millis(100)).await;
+                }
+            });
+
+            let (from_con, msg_con) = r1_con.recv().await.unwrap();
+            assert_eq!(from_con, pk0);
+            assert_eq!(msg_con.as_ref(), b"iso-vote-msg");
+
+            let (from_certs, msg_certs) = r1_certs.recv().await.unwrap();
+            assert_eq!(from_certs, pk0);
+            assert_eq!(msg_certs.as_ref(), b"iso-cert-announce");
 
             let _ = done_tx.send(());
             sender_task.await.unwrap();

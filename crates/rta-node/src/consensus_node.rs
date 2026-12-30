@@ -2238,6 +2238,7 @@ where
     let (votes, certs, blocker) = gossip::start_announced_certificate_relay(
         &mut context,
         &scheme,
+        strategy.clone(),
         timing.epoch,
         votes,
         certs,

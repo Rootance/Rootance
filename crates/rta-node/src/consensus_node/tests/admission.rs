@@ -137,14 +137,23 @@ fn made_up_blocks_do_not_crowd_out_real_ones() {
         for i in 0..1_200u64 {
             let junk = match i % 2 {
                 0 => made_up(&block, 1, 32, i),
-                _ => made_up(&own, 2 + 4 * (i / 2 % 64), 32, i),
+                _ => made_up(&own, 1 + ((i / 2) % 64), 32, i),
             };
             peers.announce(attacker, victim, junk).await;
             context.sleep(Duration::from_millis(3)).await;
         }
         context.sleep(Duration::from_millis(100)).await;
-        // The attacker leads views 2 and 6 of the eight that may be announced ahead.
-        assert_eq!(automaton.state.lock().unwrap().received_raw.len(), 4);
+        // Across the two 4-view bijection windows `1..=8` ahead of `current_view = 0`, the
+        // attacker leads exactly 2 views regardless of the shuffled permutation seed.
+        let attacker_pk = &peers.pks[attacker];
+        let attacker_views_in_window = (1..=crate::consensus_node::admission::MAX_ANNOUNCED_VIEWS_AHEAD)
+            .filter(|&v| peers.state(victim).leader_of(0, v).as_ref() == Some(attacker_pk))
+            .count();
+        assert_eq!(attacker_views_in_window, 2);
+        assert_eq!(
+            automaton.state.lock().unwrap().received_raw.len(),
+            attacker_views_in_window * crate::consensus_node::admission::MAX_ANNOUNCED_BLOCKS_PER_VIEW
+        );
         assert!(peers.requests(attacker).is_empty(), "made-up parents are not looked for");
 
         peers.announce(leader, victim, block).await;
@@ -152,8 +161,9 @@ fn made_up_blocks_do_not_crowd_out_real_ones() {
         let mut state = automaton.state.lock().unwrap();
         assert!(state.verified_blocks.contains_key(&digest));
 
-        // Leaving those views frees what the attacker still held.
-        state.enter_view(0, 8);
+        // Advancing past `MAX_ANNOUNCED_VIEWS_AHEAD + 1` (`oldest = view - 1 >= 9`) frees every
+        // unverified block in `1..=8` regardless of which slots in `1..=8` the attacker led.
+        state.enter_view(0, crate::consensus_node::admission::MAX_ANNOUNCED_VIEWS_AHEAD + 2);
         assert_eq!(state.received_raw.keys().collect::<Vec<_>>(), [&digest]);
     });
 }

@@ -216,6 +216,9 @@ def check_rootance_integration() -> list[InvariantCheck]:
     consensus_rs = (REPO_ROOT / "crates" / "rta-node" / "src" / "consensus_node.rs").read_text(
         encoding="utf-8"
     )
+    validator_bin_rs = (
+        REPO_ROOT / "crates" / "rta-node" / "src" / "bin" / "rta-validator.rs"
+    ).read_text(encoding="utf-8")
 
     checks.append(
         InvariantCheck(
@@ -247,6 +250,18 @@ def check_rootance_integration() -> list[InvariantCheck]:
                 and "BeaconShuffledElectorConfig::from_scheme(" in consensus_rs
             ),
             detail="Simplex engine wired to AnnouncedCertificateRelay and BeaconShuffledElector",
+        )
+    )
+    checks.append(
+        InvariantCheck(
+            name="rta.validator_clockless_iso_p2p_epoch_seed_and_landmark_rollback_guard",
+            passed=(
+                "clockless_pq_iso_upgrader(" in validator_bin_rs
+                and "pq_hybrid_upgrader(" not in validator_bin_rs
+                and ".with_epoch_start(&epoch_start)" in validator_bin_rs
+                and "spawn_qmdb_committer_with_rollback_guard(" in validator_bin_rs
+            ),
+            detail="rta-validator runs clockless ISO P2P, EpochStart elector seed, and landmark rollback checkpoints",
         )
     )
     return checks

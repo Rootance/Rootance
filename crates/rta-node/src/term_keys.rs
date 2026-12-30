@@ -1600,6 +1600,46 @@ mod tests {
         .expect("corrupted keystore slots must fail closed");
         assert!(err_corrupt_keys.contains("VALIDATOR_KEYSTORE_CORRUPTED"));
 
+        // Attack 5: Runtime landmark-interval checkpoints detect restoring an earlier post-boot
+        // chain snapshot after a long-running validator crash (without an intervening restart).
+        let rt_base = base.join("runtime-landmark-checkpoints");
+        let rt_keys = rt_base.join("keys");
+        let rt_chain = rt_base.join("chain");
+        let snap_chain = rt_base.join("chain-post-boot-snapshot");
+        let mut live_store = TermVoteKeyStore::open_or_init_checked(
+            &rt_keys,
+            &rt_chain,
+            chain_id,
+            genesis,
+            *sk.raw_pk_bytes(),
+            *sk.seed_bytes(),
+        )
+        .unwrap();
+        live_store.record_voting_checkpoint().unwrap(); // boot checkpoint (seq = 2)
+        fs::create_dir_all(&snap_chain).unwrap();
+        fs::copy(
+            rt_chain.join(CHAIN_SEQ_FILENAME),
+            snap_chain.join(CHAIN_SEQ_FILENAME),
+        )
+        .unwrap();
+        // Simulate 3 committed L1 landmark boundaries during long-running operation (`seq = 5`).
+        for _ in 0..3 {
+            live_store.record_voting_checkpoint().unwrap();
+        }
+        drop(live_store);
+        // Operator restores the earlier post-boot `chain` snapshot (`seq = 2` vs keystore `seq = 5`).
+        let err_post_boot_snap = TermVoteKeyStore::open_or_init_checked(
+            &rt_keys,
+            &snap_chain,
+            chain_id,
+            genesis,
+            *sk.raw_pk_bytes(),
+            *sk.seed_bytes(),
+        )
+        .err()
+        .expect("earlier post-boot chain snapshot must be caught after runtime landmark checkpoints");
+        assert!(err_post_boot_snap.contains("VALIDATOR_ROLLBACK_DETECTED"));
+
         let _ = fs::remove_dir_all(&base);
     }
 

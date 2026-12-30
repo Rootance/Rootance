@@ -610,10 +610,6 @@ fn compute_set_digest(participants: &Set<MlDsa65PublicKey>) -> [u8; 32] {
 
 /// Derives the deterministic default 32-byte leader-election schedule seed from
 /// `(chain_id, validator_set_digest, turn_digest)`.
-///
-/// Operators or epoch transitions can override this seed via
-/// [`MlDsa65SimplexScheme::with_leader_beacon_seed`] using the finalized `StrongBeacon` output of
-/// the handover boundary.
 pub fn derive_default_leader_beacon_seed(
     chain_id: &str,
     validator_set_digest: &[u8; 32],
@@ -631,6 +627,35 @@ pub fn derive_default_leader_beacon_seed(
         }
         None => h.update([0u8]),
     }
+    h.finalize().into()
+}
+
+/// Derives the deterministic leader-election schedule seed for a signed Simplex [`rta_core::genesis::EpochStart`].
+///
+/// - At genesis (`epoch == 0 && height == 0`), returns [`derive_default_leader_beacon_seed`]
+///   unchanged.
+/// - For later epochs (`epoch > 0`), mixes `(epoch, height, digest)` from the quorum-signed
+///   `EpochStart` anchor (`PublicGenesis` CBOR key 11), where `digest` is the finalized boundary
+///   block's `simplex_digest` (which commits to `block_entropy == fast_beacon`, incorporating
+///   `latest_strong_beacon` and the proposer's RANDAO reveal). Because `EpochStart` is immutable in
+///   the signed genesis document, lagging catch-up validators and mid-epoch restarted validators
+///   derive the exact same schedule seed without reading mutable tip state.
+pub fn derive_epoch_leader_beacon_seed(
+    chain_id: &str,
+    validator_set_digest: &[u8; 32],
+    turn_digest: Option<&[u8; 32]>,
+    epoch_start: &rta_core::genesis::EpochStart,
+) -> [u8; 32] {
+    let base = derive_default_leader_beacon_seed(chain_id, validator_set_digest, turn_digest);
+    if epoch_start.epoch == 0 && epoch_start.height == 0 {
+        return base;
+    }
+    let mut h = Sha3_256::new();
+    h.update(b"RTA-SIMPLEX-ELECTOR-EPOCH-START-V1|");
+    h.update(base);
+    h.update(epoch_start.epoch.to_be_bytes());
+    h.update(epoch_start.height.to_be_bytes());
+    h.update(epoch_start.digest.as_slice());
     h.finalize().into()
 }
 
@@ -803,6 +828,18 @@ impl MlDsa65SimplexScheme {
     pub fn with_leader_beacon_seed(mut self, seed: [u8; 32]) -> Self {
         self.leader_beacon_seed = seed;
         self
+    }
+
+    /// Binds the quorum-signed [`rta_core::genesis::EpochStart`] boundary anchor into this
+    /// scheme's `BeaconShuffledElector` schedule seed (`epoch == 0 && height == 0` is a no-op).
+    pub fn with_epoch_start(self, epoch_start: &rta_core::genesis::EpochStart) -> Self {
+        let seed = derive_epoch_leader_beacon_seed(
+            &self.chain_id,
+            &self.validator_set_digest,
+            self.turn_digest.as_ref(),
+            epoch_start,
+        );
+        self.with_leader_beacon_seed(seed)
     }
 
     /// Mutably updates the 32-byte leader-election seed before starting consensus for a term.
@@ -1482,5 +1519,32 @@ mod tests {
         assert!(scheme_voter
             .sign::<Sha256Digest>(SimplexSubject::Nullify { round })
             .is_none());
+
+        // 6. `with_epoch_start` preserves epoch 0's default seed and binds signed boundary digests
+        //    deterministically for later epochs.
+        let base_seed = scheme_voter.leader_beacon_seed();
+        let ep0 = rta_core::genesis::EpochStart {
+            epoch: 0,
+            height: 0,
+            digest: ByteArray::new([0x11; 32]),
+        };
+        assert_eq!(
+            scheme_voter.clone().with_epoch_start(&ep0).leader_beacon_seed(),
+            base_seed
+        );
+        let ep1_a = rta_core::genesis::EpochStart {
+            epoch: 1,
+            height: 30,
+            digest: ByteArray::new([0xAA; 32]),
+        };
+        let ep1_b = rta_core::genesis::EpochStart {
+            epoch: 1,
+            height: 30,
+            digest: ByteArray::new([0xBB; 32]),
+        };
+        let seed_1a = scheme_voter.clone().with_epoch_start(&ep1_a).leader_beacon_seed();
+        let seed_1b = scheme_voter.with_epoch_start(&ep1_b).leader_beacon_seed();
+        assert_ne!(seed_1a, base_seed);
+        assert_ne!(seed_1a, seed_1b);
     }
 }

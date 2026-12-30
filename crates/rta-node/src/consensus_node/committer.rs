@@ -630,7 +630,24 @@ where
     E: StorageContext + Spawner + Supervisor,
     S: Strategy,
 {
-    spawn_qmdb_committer_with_mtc_publisher(context, store, state, rx, None)
+    spawn_qmdb_committer_full(context, store, state, rx, None, None)
+}
+
+/// Spawns the durable four-pillar [`StorageEngine`] task coupled to a [`crate::term_keys::TermVoteKeyStore`]
+/// so the dual-store snapshot-rollback counter advances automatically on every committed L1
+/// landmark boundary during long-running validator operation.
+pub fn spawn_qmdb_committer_with_rollback_guard<E, S>(
+    context: E,
+    store: StorageEngine<E, S>,
+    state: Arc<Mutex<ConsensusState>>,
+    rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
+    vote_keystore: crate::term_keys::TermVoteKeyStore,
+) -> Handle<()>
+where
+    E: StorageContext + Spawner + Supervisor,
+    S: Strategy,
+{
+    spawn_qmdb_committer_full(context, store, state, rx, None, Some(vote_keystore))
 }
 
 /// Spawns the durable four-pillar [`StorageEngine`] task with an optional automatic MTC
@@ -641,17 +658,35 @@ where
 /// The validator must stop with it. After a restart it continues from what is on disk.
 pub fn spawn_qmdb_committer_with_mtc_publisher<E, S>(
     context: E,
+    store: StorageEngine<E, S>,
+    state: Arc<Mutex<ConsensusState>>,
+    rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
+    mtc_publisher: Option<MtcCommitCheckpointFn>,
+) -> Handle<()>
+where
+    E: StorageContext + Spawner + Supervisor,
+    S: Strategy,
+{
+    spawn_qmdb_committer_full(context, store, state, rx, mtc_publisher, None)
+}
+
+fn spawn_qmdb_committer_full<E, S>(
+    context: E,
     mut store: StorageEngine<E, S>,
     state: Arc<Mutex<ConsensusState>>,
     mut rx: futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
     mut mtc_publisher: Option<MtcCommitCheckpointFn>,
+    mut vote_keystore: Option<crate::term_keys::TermVoteKeyStore>,
 ) -> Handle<()>
 where
     E: StorageContext + Spawner + Supervisor,
     S: Strategy,
 {
     context.spawn(move |_| async move {
-        if let Err(e) = run_committer(&mut store, &state, &mut rx, &mut mtc_publisher).await {
+        if let Err(e) =
+            run_committer(&mut store, &state, &mut rx, &mut mtc_publisher, &mut vote_keystore)
+                .await
+        {
             eprintln!("FATAL: storage failed, nothing more is committed: {e}");
         }
     })
@@ -685,6 +720,7 @@ async fn run_committer<E, S>(
     state: &Arc<Mutex<ConsensusState>>,
     rx: &mut futures::channel::mpsc::UnboundedReceiver<ArchiveRequest>,
     mtc_publisher: &mut Option<MtcCommitCheckpointFn>,
+    vote_keystore: &mut Option<crate::term_keys::TermVoteKeyStore>,
 ) -> Result<(), String>
 where
     E: StorageContext + Spawner + Supervisor,
@@ -900,6 +936,11 @@ where
                     ) {
                         pending_landmark_boundaries
                             .push_back(entry.simplex_block.effective_simplex_header());
+                        if let Some(ks) = vote_keystore.as_mut() {
+                            ks.record_voting_checkpoint().map_err(|e| {
+                                format!("vote keystore rollback checkpoint #{}: {e}", entry.height)
+                            })?;
+                        }
                     }
                     if certified && entry.certified_digest == entry.digest
                         && !pending_landmark_boundaries.is_empty()

@@ -4,8 +4,9 @@
 //! Security & process isolation boundary:
 //! - Holds ONLY this validator's L1 FIPS 204 `ML-DSA-65` consensus key (zero L2 CA signing shares,
 //!   zero signing nonce pools, zero `devnet_keys.cbor`).
-//! - Speaks Commonware `authenticated::lookup` P2P over [`pq_hybrid_upgrader`] (`X25519 +
-//!   FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication + `ChaCha20-Poly1305`).
+//! - Speaks Commonware `authenticated::lookup` P2P over [`clockless_pq_iso_upgrader`] (`X25519 +
+//!   FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` clockless 3-message ISO mutual authentication +
+//!   CUPS v1 `ChaCha20-Poly1305`).
 //! - Persists canonical ledger state (`StateDb` `current::ordered::variable::partitioned::p256`),
 //!   dual-indexed compressed `BlockArchive`, and `BackwardFold` `BlockMmb` + `CtMmb` via the
 //!   four-pillar [`StorageEngine`] parameterized over [`commonware_parallel::Rayon`].
@@ -38,12 +39,13 @@ use rta_core::{
 use rta_node::{
     consensus_node::{
         first_to_stop, spawn_backfill_actor, spawn_landmark_wots_actor, spawn_micro_batch_actor,
-        spawn_qmdb_committer, start_simplex_engine_with_strategy, LandmarkWotsNodeConfig,
-        ConsensusState, GenesisTemplate, SimplexAutomaton, SimplexTimingConfig,
+        spawn_qmdb_committer_with_rollback_guard, start_simplex_engine_with_strategy,
+        ConsensusState, GenesisTemplate, LandmarkWotsNodeConfig, SimplexAutomaton,
+        SimplexTimingConfig,
     },
     mldsa_scheme::{MlDsa65PrivateKey, MlDsa65PublicKey, MlDsa65SimplexScheme},
     pq_transport::{
-        pq_hybrid_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
+        clockless_pq_iso_upgrader, CH_BACKFILL, CH_CONSENSUS_CERTS, CH_CONSENSUS_RESOLVER,
         CH_CONSENSUS_VOTES, CH_DACME, CH_LANDMARK_WOTS, CH_MEMPOOL_BATCH, CH_MPC_OFFLINE,
         CH_RESHARE, CH_SIGNING, CH_TKD,
     },
@@ -845,22 +847,27 @@ fn main() {
         std::process::exit(1);
     }
     // Verify coupled vote-keystore vs. chain-directory monotonic sequence numbers so an
-    // undeclared VM/disk snapshot restore or wiped data_dir halts before double-voting.
-    if let Err(error) = rta_node::term_keys::verify_validator_startup_rollback(
+    // undeclared VM/disk snapshot restore or wiped data_dir halts before double-voting, and hand
+    // the opened store to the committer task to advance checkpoints on L1 landmark boundaries.
+    let vote_keystore = match rta_node::term_keys::verify_validator_startup_rollback(
         &data_dir,
         &template.chain_id,
         genesis_digest_bytes,
         &sk,
     ) {
-        eprintln!("error: {error}");
-        std::process::exit(1);
-    }
+        Ok(store) => store,
+        Err(error) => {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+    };
     let scheme = MlDsa65SimplexScheme::signer(
         &template.chain_id,
         participants.clone(),
         sk.clone(),
     )
-    .expect("local validator key must be in participant set");
+    .expect("local validator key must be in participant set")
+    .with_epoch_start(&epoch_start);
 
     let state = Arc::new(Mutex::new(ConsensusState::new(
         template.clone(),
@@ -929,6 +936,7 @@ fn main() {
         archive_rx,
         landmark_cfg,
         scheme,
+        vote_keystore,
     };
     #[cfg(target_os = "linux")]
     if use_iouring_runtime {
@@ -971,6 +979,7 @@ struct ValidatorRuntimeArgs {
     archive_rx: futures::channel::mpsc::UnboundedReceiver<rta_node::consensus_node::ArchiveRequest>,
     landmark_cfg: Option<LandmarkWotsNodeConfig>,
     scheme: MlDsa65SimplexScheme,
+    vote_keystore: rta_node::term_keys::TermVoteKeyStore,
 }
 
 async fn run_offline_storage_scrub<E>(
@@ -1048,10 +1057,11 @@ where
         archive_rx,
         landmark_cfg,
         scheme,
+        vote_keystore,
     } = args;
     {
         let p2p_cfg = LookupConfig::local(
-            pq_hybrid_upgrader(sk),
+            clockless_pq_iso_upgrader(sk),
             b"RTA-P2P-VALIDATOR-V21",
             p2p_bind,
             NZUsize!(participants_len.max(4)),
@@ -1181,11 +1191,12 @@ where
         }
         let pending_blocks = store.take_pending_blocks();
 
-        let committer = spawn_qmdb_committer(
+        let committer = spawn_qmdb_committer_with_rollback_guard(
             context.child("committer"),
             store,
             Arc::clone(&state),
             archive_rx,
+            vote_keystore,
         );
         let signed = {
             let st = state.lock().unwrap();
