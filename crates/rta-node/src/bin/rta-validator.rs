@@ -84,7 +84,8 @@ OPTIONS:
   --index-scale <billion|standard> StateDb partition table scale: billion (P=3, 16.7M partitions) or standard (P=2, 65k partitions, saves 400 MiB RAM)
   --enable-collection-index        Enable in-RAM SecondaryCollectionIndex for GET /rpc/app-list/* (disabled by default on pure consensus validators)
   --stateless-validator            Enable lightweight stateless-oriented validator profile (forces standard P=2 minimal index + 64 MiB page/app caches)
-  --verify-stateless-bundle        Verify a canonical CBOR StatelessVerificationEnvelope on stdin via CompactDb StatelessWitnessValidator and exit
+  --verify-stateless-bundle        Check witnesses and replay a CBOR envelope on stdin against a previously authenticated header.
+                                   For signed networks supply --genesis, --chain-id and --peers (all validators).
   --scrub-storage                  Run offline cryptographic integrity scrub across StateDb, ExternalValueStore, ColdCanonicalArchive, L1HeaderTiledLog & MtcTiledLogStore and exit
   --runtime <tokio|iouring>        Commonware async/storage runtime backend (default: tokio; iouring requires Linux)
   --target-gas-per-window <GAS>    Initial 1-hour window Gas target (--dev without --genesis only)
@@ -184,6 +185,20 @@ fn parse_peers(spec: &str) -> Result<Vec<(MlDsa65PublicKey, SocketAddr)>, String
     Ok(out)
 }
 
+fn load_signed_template(
+    path: &std::path::Path,
+    chain_id: &str,
+    validators: BTreeMap<MlDsa65PublicKey, AccountId>,
+    dev: bool,
+) -> Result<GenesisTemplate, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if dev {
+        rta_node::genesis::PublicGenesis::load_local_testnet(&bytes, chain_id, validators)
+    } else {
+        rta_node::genesis::PublicGenesis::load(&bytes, chain_id, validators)
+    }
+}
+
 fn stop_for_upgrade(id: u64) {
     eprintln!("Finalized protocol upgrade {id} requires a new validator binary. Verify its digest before restarting.");
     std::process::exit(75)
@@ -191,63 +206,6 @@ fn stop_for_upgrade(id: u64) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--verify-stateless-bundle"] {
-        use commonware_runtime::deterministic;
-        use std::io::Read;
-        let result = (|| -> Result<String, String> {
-            let mut bytes = Vec::new();
-            std::io::stdin()
-                .lock()
-                .take(40 * 1024 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())?;
-            if bytes.len() > 40 * 1024 * 1024 {
-                return Err("oversized stateless verification bundle".into());
-            }
-            let env: rta_node::stateless_witness::StatelessVerificationEnvelope =
-                cbor2::from_slice(&bytes)
-                    .map_err(|e| format!("decode StatelessVerificationEnvelope: {e}"))?;
-            deterministic::Runner::default().start(|ctx| async move {
-                let tmpl = GenesisTemplate::deterministic(
-                    &env.checkpoint_snapshot.chain_id,
-                    0x51AB_0050,
-                    env.checkpoint_snapshot.genesis_unix_ms,
-                    BTreeMap::new(),
-                );
-                let boot = tmpl.instantiate_chain(&env.checkpoint_snapshot)?;
-                let mut validator =
-                    rta_node::stateless_witness::StatelessWitnessValidator::open_simulation(
-                        ctx.child("cli_stateless"),
-                        "cli-stateless",
-                        boot,
-                        *env.initial_state_root,
-                    )
-                    .await?;
-                let (_, rec) = validator
-                    .verify_and_apply_canonical_with_detached_bundle(
-                        &env.canonical_block,
-                        &env.detached_witnesses,
-                    )
-                    .await?;
-                Ok(serde_json::json!({
-                    "verified": true,
-                    "height": rec.height,
-                    "parentStateRootHex": hex::encode(*rec.parent_state_root),
-                    "postStateRootHex": hex::encode(*rec.post_state_root),
-                    "headerHashHex": hex::encode(*rec.header_hash),
-                })
-                .to_string())
-            })
-        })();
-        match result {
-            Ok(v) => println!("{v}"),
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1)
-            }
-        }
-        return;
-    }
     if args == ["--verify-threshold-status"] {
         use std::io::Read;
         let result = (|| -> Result<_, String> {
@@ -285,6 +243,7 @@ fn main() {
     let mut index_scale = StateIndexScale::TenBillionP16m;
     let mut enable_collection_index = false;
     let mut stateless_validator = false;
+    let mut verify_stateless = false;
     let mut scrub_storage = false;
     let mut use_iouring_runtime = cfg!(all(target_os = "linux", feature = "iouring"));
     let mut target_gas_per_window: Option<u64> = None;
@@ -344,6 +303,10 @@ fn main() {
             }
             "--enable-collection-index" => {
                 enable_collection_index = true;
+                idx += 1;
+            }
+            "--verify-stateless-bundle" => {
+                verify_stateless = true;
                 idx += 1;
             }
             "--scrub-storage" => {
@@ -525,6 +488,87 @@ fn main() {
         }
     }
 
+    if verify_stateless {
+        if scrub_storage || print_pubkey {
+            eprintln!("error: select only one offline validator command");
+            std::process::exit(2);
+        }
+        use commonware_runtime::deterministic;
+        use std::io::Read;
+        let result = (|| -> Result<String, String> {
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(40 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() > 40 * 1024 * 1024 {
+                return Err("oversized stateless verification bundle".into());
+            }
+            let env: rta_node::stateless_witness::StatelessVerificationEnvelope =
+                cbor2::from_slice(&bytes)
+                    .map_err(|e| format!("decode StatelessVerificationEnvelope: {e}"))?;
+            let tmpl = if let Some(path) = genesis_file {
+                let mut validators = BTreeMap::new();
+                for (key, addr) in parse_peers(&peers_spec)? {
+                    let account =
+                        derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, key.as_array(), 0);
+                    if (dev && !addr.ip().is_loopback())
+                        || validators.insert(key, account).is_some()
+                    {
+                        return Err("duplicate validator or invalid dev address".into());
+                    }
+                }
+                load_signed_template(&path, &chain_id, validators, dev)?
+            } else {
+                if env.checkpoint_snapshot.threshold_accounting.signed_genesis
+                    || !peers_spec.is_empty()
+                {
+                    return Err("signed replay requires --genesis, --chain-id and --peers".into());
+                }
+                GenesisTemplate::deterministic(
+                    &env.checkpoint_snapshot.chain_id,
+                    0x51AB_0050,
+                    env.checkpoint_snapshot.genesis_unix_ms,
+                    BTreeMap::new(),
+                )
+            };
+            deterministic::Runner::default().start(|ctx| async move {
+                let boot = tmpl.instantiate_chain(&env.checkpoint_snapshot)?;
+                let mut validator =
+                    rta_node::stateless_witness::StatelessWitnessValidator::open_simulation(
+                        ctx.child("cli_stateless"),
+                        "cli-stateless",
+                        boot,
+                        *env.initial_state_root,
+                    )
+                    .await?;
+                let (_, rec) = validator
+                    .verify_and_apply_canonical_with_detached_bundle(
+                        &env.canonical_block,
+                        &env.detached_witnesses,
+                    )
+                    .await?;
+                Ok(serde_json::json!({
+                    "verified": true,
+                    "finalityVerified": false,
+                    "height": rec.height,
+                    "parentStateRootHex": hex::encode(*rec.parent_state_root),
+                    "postStateRootHex": hex::encode(*rec.post_state_root),
+                    "headerHashHex": hex::encode(*rec.header_hash),
+                })
+                .to_string())
+            })
+        })();
+        match result {
+            Ok(v) => println!("{v}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if stateless_validator {
         // After parsing, so that the order of the flags does not matter.
         index_scale = StateIndexScale::StandardP64k;
@@ -760,21 +804,10 @@ fn main() {
         template.set_genesis_state_from_chain(&mut genesis_chain);
         (template, genesis_chain)
     } else if let Some(path) = genesis_file {
-        let template = std::fs::read(path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-                if dev {
-                    rta_node::genesis::PublicGenesis::load_local_testnet(
-                        &bytes, &chain_id, val_accts,
-                    )
-                } else {
-                    rta_node::genesis::PublicGenesis::load(&bytes, &chain_id, val_accts)
-                }
-            })
-            .unwrap_or_else(|e| {
-                eprintln!("invalid validator genesis: {e}");
-                std::process::exit(2)
-            });
+        let template = load_signed_template(&path, &chain_id, val_accts, dev).unwrap_or_else(|e| {
+            eprintln!("invalid validator genesis: {e}");
+            std::process::exit(2)
+        });
         let chain = template
             .instantiate_chain(&template.genesis_snapshot)
             .expect("validated genesis");

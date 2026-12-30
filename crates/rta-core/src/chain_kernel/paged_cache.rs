@@ -176,8 +176,10 @@ pub struct PagedChainCache {
     pub active_sealed_proposals: BTreeMap<Hash256, AppValue>,
     /// Archive keys (`TL|`/`TL2|...`) referenced by `active_sealed_proposals` so `RevealIndex` observes them.
     pub active_sealed_timelock_keys: BTreeSet<Hash256>,
-    /// Active unlocked `PublicTimelockKey` entries matching `active_sealed_timelock_keys` (`<= 4,096`).
-    pub active_sealed_timelocks: BTreeMap<Hash256, crate::state_delta::BeaconNamespaceEntry>,
+    /// Share packed timelock keys with speculative undo snapshots. Only proposals
+    /// still reserving reveal capacity need a resident copy.
+    pub active_sealed_timelocks:
+        rpds::RedBlackTreeMapSync<Hash256, crate::state_delta::BeaconNamespaceEntry>,
     pub strict_audit: bool,
     pub panic_on_miss: bool,
 }
@@ -191,15 +193,17 @@ pub struct PagedCacheUndo {
         Hash256,
         Option<Option<crate::state_delta::BeaconNamespaceEntry>>,
     )>,
-    prev_active_sealed_timelocks: BTreeMap<Hash256, crate::state_delta::BeaconNamespaceEntry>,
+    prev_active_sealed_timelocks:
+        rpds::RedBlackTreeMapSync<Hash256, crate::state_delta::BeaconNamespaceEntry>,
     prev_total_paged_accounts: usize,
     prev_total_app_rows: usize,
     prev_total_stake_rows: usize,
     prev_total_paged_beacon_entries: usize,
 }
 
-/// The archived pulse key that a sealed proposal row commits to, or `None` for any other row.
-fn sealed_archive_key(row: &AppValue) -> Option<Hash256> {
+/// Only voting and reveal can read the archived pulse. Closed proposals still
+/// contain the seal for audit, but no longer reserve capacity or need its key.
+pub fn sealed_archive_key(row: &AppValue) -> Option<Hash256> {
     let AppValue::Record(r) = row else {
         return None;
     };
@@ -207,6 +211,9 @@ fn sealed_archive_key(row: &AppValue) -> Option<Hash256> {
         return None;
     }
     let proposal = GovernanceProposal::decode(&r.record).ok()?;
+    if !proposal.reserves_capacity() {
+        return None;
+    }
     Some(proposal.sealed.as_ref()?.request.archive_key())
 }
 
@@ -234,7 +241,7 @@ impl PagedChainCache {
             total_paged_beacon_entries: 0,
             active_sealed_proposals: BTreeMap::new(),
             active_sealed_timelock_keys: BTreeSet::new(),
-            active_sealed_timelocks: BTreeMap::new(),
+            active_sealed_timelocks: rpds::RedBlackTreeMapSync::new_sync(),
             strict_audit,
             panic_on_miss,
         }
@@ -277,7 +284,7 @@ impl PagedChainCache {
         self.active_sealed_timelock_keys.insert(k);
         if !self.active_sealed_timelocks.contains_key(&k) {
             if let Some(Some(entry)) = self.beacon_cache.peek(&k) {
-                self.active_sealed_timelocks.insert(k, entry.clone());
+                self.active_sealed_timelocks.insert_mut(k, entry.clone());
             }
         }
     }
@@ -289,12 +296,13 @@ impl PagedChainCache {
             .values()
             .filter_map(sealed_archive_key)
             .collect();
-        self.active_sealed_timelock_keys.clear();
+        let previous = std::mem::take(&mut self.active_sealed_timelock_keys);
         for k in keys {
             self.track_sealed_timelock_key(k);
         }
-        self.active_sealed_timelocks
-            .retain(|k, _| self.active_sealed_timelock_keys.contains(k));
+        for key in previous.difference(&self.active_sealed_timelock_keys) {
+            self.active_sealed_timelocks.remove_mut(key);
+        }
     }
 
     pub fn seed_beacon_row(
@@ -304,7 +312,7 @@ impl PagedChainCache {
     ) {
         self.total_paged_beacon_entries += 1;
         if self.active_sealed_timelock_keys.contains(&key) {
-            self.active_sealed_timelocks.insert(key, entry.clone());
+            self.active_sealed_timelocks.insert_mut(key, entry.clone());
         }
         let wlen = beacon_entry_wire_bytes(&entry);
         self.beacon_cache.put(key, wlen, Some(entry));
@@ -379,13 +387,13 @@ impl PagedChainCache {
             match opt {
                 Some(entry) => {
                     if self.active_sealed_timelock_keys.contains(&k) {
-                        self.active_sealed_timelocks.insert(k, entry.clone());
+                        self.active_sealed_timelocks.insert_mut(k, entry.clone());
                     }
                     let wlen = beacon_entry_wire_bytes(entry);
                     self.beacon_cache.put(k, wlen, Some(entry.clone()));
                 }
                 None => {
-                    self.active_sealed_timelocks.remove(&k);
+                    self.active_sealed_timelocks.remove_mut(&k);
                     self.beacon_cache.put(k, 0, None);
                 }
             }

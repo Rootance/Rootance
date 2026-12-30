@@ -28,6 +28,18 @@ fn reset_mtc_only_tile_entries(tile_dir: &std::path::Path) -> Result<(), String>
 }
 
 impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
+    /// A variable journal stores data in a separate `_data` partition. Its absence
+    /// from the fixed journal's path must never be interpreted as a fresh database.
+    pub(super) async fn check_state_layout(context: &E, prefix: &str) -> Result<(), String> {
+        match context.scan(&format!("{prefix}-state-log_data")).await {
+            Ok(names) if !names.is_empty() => Err(
+                "UNSUPPORTED_STATE_LAYOUT: variable StateDb detected, use a fresh directory for fixed leaves".into(),
+            ),
+            Ok(_) | Err(commonware_runtime::Error::PartitionMissing(_)) => Ok(()),
+            Err(e) => Err(format!("check StateDb journal layout: {e}")),
+        }
+    }
+
     /// Opens all four storage pillars and executes `RFC-002 §5.2–§5.3` Window A / B / C crash
     /// alignment against `StateDb`'s authoritative WAL commit metadata (in-memory MTC tiles).
     pub async fn open(
@@ -48,6 +60,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         profile: StorageProfile,
         mtc_tile_dir: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
+        Self::check_state_layout(&context, partition_prefix).await?;
         let (
             page_cache,
             resident_height,
@@ -332,13 +345,21 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .map(rta_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::read_disk_publications)
             .unwrap_or_default();
 
+        // A new replica has the generation layout but no tiles yet. Use the same
+        // journal replay as an in-memory replica, targeting a fresh disk store.
+        let rebuild_tiles = mtc_tile_dir.as_ref().is_some_and(|dir| {
+            !dir.join("store_index.cbor").exists()
+                && persisted_mtc_aux
+                    .as_ref()
+                    .is_some_and(|aux| aux.portable_store_bytes.starts_with(b"MTDA"))
+        });
         let (
             mut mtc_store,
             replay_from_ord,
             expected_recovered_ct_leaves,
             expected_recovered_ct_root,
-            deferred_inmem_anchor,
-        ) = if let Some(ref tile_dir) = mtc_tile_dir {
+            replay_anchor,
+        ) = if let Some(tile_dir) = mtc_tile_dir.as_ref().filter(|_| !rebuild_tiles) {
             // Production disk-backed bounded-LRU height-8 tile store (`R2-MT-02`, `M08`):
             if let Some(ref aux) = persisted_mtc_aux {
                 let inner = if let Some(disk_inner) =
@@ -418,11 +439,14 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 _ => (aux.post_ct_mmb_leaves, *aux.post_ct_mmb_root),
             };
             if aux.portable_store_bytes.starts_with(b"MTDA") {
-                // Compact `b"MTDA"` anchor without tile dir (Simulation): stream `mtc_journal`
-                // without buffering in RAM, skipping retired generations, and apply metadata at
-                // `aux.journal_ordinals` (`M08`).
+                // Stream the journal, skipping retired generations, and apply metadata at
+                // the exact ordinal covered by the anchor.
+                let store = match &mtc_tile_dir {
+                    Some(dir) => MtcTiledLogStore::open_or_init(dir, RTA_DEFAULT_PEN)?,
+                    None => MtcTiledLogStore::new_in_memory(RTA_DEFAULT_PEN),
+                };
                 (
-                    MtcTiledLogStore::new_in_memory(RTA_DEFAULT_PEN),
+                    store,
                     0,
                     exp_leaves,
                     Some(exp_root),
@@ -458,9 +482,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             )
         };
 
-        // Parse layout from `deferred_inmem_anchor` (if present) so streaming replay skips retired
+        // Parse layout from `replay_anchor` (if present) so streaming replay skips retired
         // generations and aligns rotations cleanly without O(N) buffering (`M08`).
-        let inmem_anchor_layout = match deferred_inmem_anchor {
+        let replay_layout = match replay_anchor {
             Some((anchor_ord, ref anchor_bytes)) => {
                 let layout = rta_core::mtc_plants::tiled_log::MtcDualTrackTiledStore::inspect_disk_anchor_layout(
                     anchor_bytes,
@@ -471,7 +495,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             None => None,
         };
         let is_retired_log = |track: MtcCaTrack, log_no: u16| -> bool {
-            let Some((_, _, (_, _, ref ret_a, ref ret_b))) = inmem_anchor_layout else {
+            let Some((_, _, (_, _, ref ret_a, ref ret_b))) = replay_layout else {
                 return false;
             };
             let ranges = match track {
@@ -485,7 +509,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         };
 
         let apply_anchor_boundary = |store: &mut MtcTiledLogStore| -> Result<(), String> {
-            let Some((_, anchor_bytes, (cur_a, cur_b, ref ret_a, ref ret_b))) = inmem_anchor_layout
+            let Some((_, anchor_bytes, (cur_a, cur_b, ref ret_a, ref ret_b))) = replay_layout
             else {
                 return Ok(());
             };
@@ -512,9 +536,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         };
 
         let mut anchor_applied = false;
-        if inmem_anchor_layout.is_none() {
+        if replay_layout.is_none() {
             mtc_store.inner_mut().apply_lifecycle_ops(&transitions)?;
-        } else if let Some((0, _, _)) = inmem_anchor_layout {
+        } else if let Some((0, _, _)) = replay_layout {
             apply_anchor_boundary(&mut mtc_store)?;
             anchor_applied = true;
         }
@@ -583,7 +607,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     }
                     expected_ord += 1;
                     if !anchor_applied
-                        && inmem_anchor_layout.as_ref().is_some_and(|(ao, _, _)| expected_ord == *ao)
+                        && replay_layout
+                            .as_ref()
+                            .is_some_and(|(ao, _, _)| expected_ord == *ao)
                     {
                         flush_batch(&mut mtc_store, &mut batch_key, &mut batch_entries)?;
                         apply_anchor_boundary(&mut mtc_store)?;
@@ -598,7 +624,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 ));
             }
         }
-        if !anchor_applied && inmem_anchor_layout.is_some() {
+        if !anchor_applied && replay_layout.is_some() {
             apply_anchor_boundary(&mut mtc_store)?;
         }
         if !disk_mtc_pubs.is_empty() {
@@ -1114,19 +1140,20 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         Ok(Some(anchor))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn update_paged_core_index(
         idx: &mut PersistedPagedCoreIndex,
         height: u64,
         state_root_arr: [u8; 32],
         delta: &StateDelta,
+        kv_writes: &[([u8; 32], Option<Vec<u8>>)],
         app_rows_delta: i64,
         stake_rows_delta: i64,
         paged_beacon_delta: i64,
-    ) -> Result<PagedIndexDeltaEntry, String> {
+    ) -> PagedIndexDeltaEntry {
         use rta_core::chain_kernel::paged_cache::{
-            is_resident_core_beacon_entry, RESIDENT_STRONG_BEACON_ROUNDS,
+            is_resident_core_beacon_entry, sealed_archive_key, RESIDENT_STRONG_BEACON_ROUNDS,
         };
-        use rta_core::records::{AppValue, GovernanceProposal, ModuleRole};
         use rta_core::stake::StakeKey;
         let app_keys_in_delta: std::collections::BTreeSet<[u8; 32]> =
             delta.app_rows.keys().copied().collect();
@@ -1147,15 +1174,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             paged_beacon_delta,
             ..Default::default()
         };
-        for (k, opt_v) in delta.to_kv_writes()? {
-            if app_keys_in_delta.contains(&k)
-                || stake_keys_in_delta.contains(&k)
-                || acct_keys_in_delta.contains(&k)
-                || beacon_keys_in_delta.contains(&k)
+        for (k, opt_v) in kv_writes {
+            if app_keys_in_delta.contains(k)
+                || stake_keys_in_delta.contains(k)
+                || acct_keys_in_delta.contains(k)
+                || beacon_keys_in_delta.contains(k)
             {
                 continue;
             }
-            let kb = ByteArray::new(k);
+            let kb = ByteArray::new(*k);
             if opt_v.is_some() {
                 if idx.core_keys.insert(kb) {
                     entry.core_upserts.push(kb);
@@ -1218,10 +1245,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             let kb = ByteArray::new(k);
             match opt {
                 Some(val) => {
-                    let is_sealed = matches!(val, AppValue::Record(r)
-                        if r.record.module_role == Some(ModuleRole::Proposals)
-                            && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()));
-                    if is_sealed {
+                    if sealed_archive_key(val).is_some() {
                         if idx.active_sealed_proposal_keys.insert(kb) {
                             entry.sealed_upserts.push(kb);
                         }
@@ -1268,7 +1292,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         });
         idx.height = height;
         idx.state_root = ByteArray::new(state_root_arr);
-        Ok(entry)
+        entry
     }
 
     fn apply_paged_index_delta(idx: &mut PersistedPagedCoreIndex, d: PagedIndexDeltaEntry) {
@@ -1335,75 +1359,65 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         idx: &PersistedPagedCoreIndex,
         sync_journal: bool,
     ) -> Result<u64, String> {
-        let mut frames_raw: Vec<Vec<u8>> = Vec::new();
-        if idx.core_keys.len() <= PAGED_INDEX_SNAPSHOT_CHUNK_KEYS {
-            let single = PagedIndexJournalFrame::Snapshot {
-                snapshot: idx.clone(),
-            };
-            let bytes = cbor2::to_canonical_vec(&single)
-                .map_err(|e| format!("encode PagedIndex Snapshot: {e}"))?;
-            if bytes.len() <= MAX_MTC_AUX_BYTES / 2 {
-                frames_raw.push(bytes);
-            }
-        }
-        if frames_raw.is_empty() {
-            let keys_vec: Vec<ByteArray<32>> = idx.core_keys.iter().copied().collect();
-            let chunks: Vec<&[ByteArray<32>]> =
-                keys_vec.chunks(PAGED_INDEX_SNAPSHOT_CHUNK_KEYS).collect();
-            let chunk_count = u32::try_from(chunks.len())
-                .map_err(|_| "PagedIndex core_keys chunk count overflow".to_string())?;
-            let mut header = idx.clone();
-            header.core_keys.clear();
-            let begin = PagedIndexJournalFrame::SnapshotBegin {
-                header,
-                chunk_count,
-            };
-            frames_raw.push(
-                cbor2::to_canonical_vec(&begin)
-                    .map_err(|e| format!("encode PagedIndex SnapshotBegin: {e}"))?,
-            );
-            for (ci, chunk) in chunks.iter().enumerate() {
-                let cf = PagedIndexJournalFrame::SnapshotCoreChunk {
-                    height: idx.height,
-                    chunk_idx: ci as u32,
-                    keys: chunk.to_vec(),
-                };
-                frames_raw.push(
-                    cbor2::to_canonical_vec(&cf)
-                        .map_err(|e| format!("encode PagedIndex SnapshotCoreChunk: {e}"))?,
-                );
-            }
-            let commit = PagedIndexJournalFrame::SnapshotCommit {
-                height: idx.height,
-                state_root: idx.state_root,
-                total_core_keys: idx.core_keys.len() as u64,
-            };
-            frames_raw.push(
-                cbor2::to_canonical_vec(&commit)
-                    .map_err(|e| format!("encode PagedIndex SnapshotCommit: {e}"))?,
-            );
-        }
-        for fb in &frames_raw {
-            if fb.len() > MAX_MTC_AUX_BYTES {
-                return Err(format!(
-                    "PagedIndex snapshot frame ({} B) exceeds MAX_MTC_AUX_BYTES ({MAX_MTC_AUX_BYTES} B)",
-                    fb.len()
-                ));
-            }
-        }
+        use super::journal::append_index_frame;
+        use PagedIndexJournalFrame::{Snapshot, SnapshotBegin, SnapshotCommit, SnapshotCoreChunk};
+
+        let count = idx.core_keys.len();
+        let chunk_count = u32::try_from(count.div_ceil(PAGED_INDEX_SNAPSHOT_CHUNK_KEYS))
+            .map_err(|_| "PagedIndex core_keys chunk count overflow".to_string())?;
         let mut journal = self.take_paged_index_journal()?;
-        let mut first_pos: Option<u64> = None;
-        for fb in &frames_raw {
-            let (next_j, pos) = journal.append(fb).await.map_err(|e| {
-                self.poisoned = true;
-                format!("PagedIndex journal snapshot append failed: {e}")
-            })?;
-            journal = next_j;
-            if first_pos.is_none() {
-                first_pos = Some(pos);
+        let snap_start_pos = journal.bounds().end;
+        self.poisoned = true;
+        if chunk_count <= 1 {
+            journal = append_index_frame(
+                journal,
+                Snapshot {
+                    snapshot: idx.clone(),
+                },
+            )
+            .await?;
+        } else {
+            // Copy only the bounded sets into the header. Stream core keys in sort order.
+            let header = PersistedPagedCoreIndex {
+                core_keys: BTreeSet::new(),
+                checkpoint_keys: idx.checkpoint_keys.clone(),
+                active_sealed_proposal_keys: idx.active_sealed_proposal_keys.clone(),
+                ..*idx
+            };
+            journal = append_index_frame(
+                journal,
+                SnapshotBegin {
+                    header,
+                    chunk_count,
+                },
+            )
+            .await?;
+            let mut iter = idx.core_keys.iter().copied();
+            for chunk_idx in 0..chunk_count {
+                let keys = iter
+                    .by_ref()
+                    .take(PAGED_INDEX_SNAPSHOT_CHUNK_KEYS)
+                    .collect();
+                journal = append_index_frame(
+                    journal,
+                    SnapshotCoreChunk {
+                        height: idx.height,
+                        chunk_idx,
+                        keys,
+                    },
+                )
+                .await?;
             }
+            journal = append_index_frame(
+                journal,
+                SnapshotCommit {
+                    height: idx.height,
+                    state_root: idx.state_root,
+                    total_core_keys: count as u64,
+                },
+            )
+            .await?;
         }
-        let snap_start_pos = first_pos.expect("at least one snapshot frame");
         if sync_journal {
             journal = journal.sync().await.map_err(|e| {
                 self.poisoned = true;
@@ -1415,6 +1429,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             format!("PagedIndex journal prune failed: {e}")
         })?;
         self.paged_index_journal = Some(journal);
+        self.poisoned = false;
         Ok(snap_start_pos)
     }
 
@@ -1431,8 +1446,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         strict_audit: bool,
         panic_on_miss: bool,
     ) -> Result<(Option<CommitAnchor>, bool), String> {
-        use rta_core::chain_kernel::paged_cache::PagedChainCache;
-        use rta_core::records::{AppValue, GovernanceProposal, ModuleRole};
+        use rta_core::chain_kernel::paged_cache::{sealed_archive_key, PagedChainCache};
         use rta_core::stake::{StakeKey, WindowId};
 
         let Some(anchor) = self.commit_anchor.clone() else {
@@ -1579,7 +1593,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                     let DecodedStateEntry::App(val) = decode_state_db_entry(kb, &raw)? else {
                         return Err("corrupt PersistedPagedCoreIndex: non-App entry under sealed key".into());
                     };
-                    pc.active_sealed_proposals.insert(**kb, val);
+                    if sealed_archive_key(&val).is_some() {
+                        pc.active_sealed_proposals.insert(**kb, val);
+                    } else {
+                        // Older snapshots included proposals after their reveal window closed.
+                        idx.active_sealed_proposal_keys.remove(kb);
+                    }
                 }
                 pc.rebuild_active_sealed_timelock_keys();
                 if !pc.active_sealed_timelock_keys.is_empty() {
@@ -1597,7 +1616,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             if let Ok(DecodedStateEntry::BeaconEntry(entry)) =
                                 decode_state_db_entry(&tl_k, &raw)
                             {
-                                pc.active_sealed_timelocks.insert(tl_k, entry);
+                                pc.active_sealed_timelocks.insert_mut(tl_k, entry);
                             }
                         }
                     }
@@ -1711,10 +1730,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         DecodedStateEntry::App(val) => {
                             let ak = val.key()?;
                             built_idx.total_app_rows += 1;
-                            if matches!(&val, AppValue::Record(r)
-                                if r.record.module_role == Some(ModuleRole::Proposals)
-                                    && GovernanceProposal::decode(&r.record).ok().is_some_and(|p| p.sealed.is_some()))
-                            {
+                            if sealed_archive_key(&val).is_some() {
                                 built_idx.active_sealed_proposal_keys.insert(ByteArray::new(ak));
                             }
                             pc.seed_app_row(ak, val);
@@ -1801,7 +1817,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             if let Ok(DecodedStateEntry::BeaconEntry(entry)) =
                                 decode_state_db_entry(&tl_k, &raw)
                             {
-                                pc.active_sealed_timelocks.insert(tl_k, entry);
+                                pc.active_sealed_timelocks.insert_mut(tl_k, entry);
                             }
                         }
                     }

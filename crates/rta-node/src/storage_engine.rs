@@ -1130,6 +1130,16 @@ pub struct StoredHotAuthRecord {
 const STORED_HOT_AUTH_CODEC_V1: u8 = 0x01;
 
 impl StoredHotAuthRecord {
+    fn validate_encoded_size(&self) -> Result<(), String> {
+        let len = cbor2::serialized_size(self).map_err(|e| format!("encode hot auth: {e}"))?;
+        if len > MAX_STORED_BLOCK_RECORD_BYTES as u64 {
+            return Err(format!(
+                "StoredHotAuthRecord exceeds MAX_STORED_BLOCK_RECORD_BYTES: {len}"
+            ));
+        }
+        Ok(())
+    }
+
     fn to_cbor(&self) -> Vec<u8> {
         cbor2::to_canonical_vec(self).expect("StoredHotAuthRecord canonical CBOR")
     }

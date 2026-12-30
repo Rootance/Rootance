@@ -829,7 +829,7 @@ impl Chain {
                 for k in beacon_to_evict {
                     if let Some(entry) = self.beacon_entries.remove(&k) {
                         if pc.active_sealed_timelock_keys.contains(&k) {
-                            pc.active_sealed_timelocks.insert(k, entry.clone());
+                            pc.active_sealed_timelocks.insert_mut(k, entry.clone());
                         }
                         let wlen = paged_cache::beacon_entry_wire_bytes(&entry);
                         pc.beacon_cache.put(k, wlen, Some(entry));

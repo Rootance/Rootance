@@ -894,6 +894,14 @@ impl<E: StorageContext + Spawner, S: Strategy> StatelessWitnessValidator<E, S> {
             .stateless_state_witness
             .as_ref()
             .ok_or_else(|| "STATELESS_BUNDLE_MISSING_STATE_WITNESS".to_string())?;
+        // Replay uses a witness-free body, so it cannot detect a detached bundle
+        // from a different block. The state witness is checked separately below.
+        if bundle.tx_witnesses.len() != canonical.canonical_txs.len()
+            || bundle.sysop_witnesses.len() != canonical.canonical_sys_ops.len()
+            || bundle.subtree_root() != *canonical.header.witness_subtree_root
+        {
+            return Err("STATELESS_BUNDLE_WITNESS_MISMATCH".into());
+        }
         let witness: StatelessBlockWitness = cbor2::from_slice(raw)
             .map_err(|e| format!("STATELESS_BUNDLE_INVALID_CBOR: {e}"))?;
         let external_commitments = ExternalBlockCommitments {

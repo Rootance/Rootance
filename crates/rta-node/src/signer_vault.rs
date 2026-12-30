@@ -1101,7 +1101,6 @@ pub struct IsolatedSignerVault<E: StorageContext> {
     scoped_runtime_wal_dead_ops: usize,
     dispute_meta: Option<Metadata<E, material::DeliveryKey, Vec<u8>>>,
     wal: Option<FixedJournal<E, WireNonceFrame>>,
-    wal_mac_enforced: bool,
     fenced_bundle_floor: Option<u64>,
     fenced_tkd_floor: Option<u64>,
     poisoned: bool,
@@ -1563,7 +1562,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
             ),
             wal: Some(wal),
-            wal_mac_enforced: true,
             fenced_bundle_floor,
             fenced_tkd_floor,
             poisoned: false,
@@ -1637,6 +1635,18 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
             )
         })?;
         let data = decrypt_vault_bytes(raw, passphrase, kdf_rounds)?;
+        // Older journals used 4096 payload bytes per page, not 4096 physical
+        // bytes. Opening one with the aligned configuration can repair away
+        // consumed slots before replay gets a chance to check any frames.
+        if vault_meta
+            .get(&WAL_MAC_ENFORCED_META_KEY)
+            .map(Vec::as_slice)
+            != Some(&[1])
+        {
+            return Err(
+                "VAULT_UNSUPPORTED_WAL_LAYOUT: missing or invalid authenticated WAL marker".into(),
+            );
+        }
         let tkd_slots =
             Some(material::partition(&context, partition_prefix, "tkd_slots").await?);
 
@@ -1664,9 +1674,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 return Err("missing or rolled-back signer WAL".into());
             }
         }
-        let wal_mac_enforced = vault_meta
-            .get(&WAL_MAC_ENFORCED_META_KEY)
-            .is_some_and(|v| v.as_slice() == [1u8]);
         let fenced_bundle_floor = vault_meta
             .get(&FENCED_BUNDLE_FLOOR_META_KEY)
             .map(|b| {
@@ -1707,7 +1714,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                 material::partition(&context, partition_prefix, "dispute_seeds").await?,
             ),
             wal: Some(wal),
-            wal_mac_enforced,
             fenced_bundle_floor,
             fenced_tkd_floor,
             poisoned: false,
@@ -1774,7 +1780,6 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         self.load_scoped_indices()?;
         let legacy_slots = self.legacy_slot_locations();
         let mac_key = self.wal_frame_mac_key();
-        let enforce_mac = self.wal_mac_enforced;
         let wal = self.take_wal()?;
         let bounds = wal.bounds();
         if bounds.start < bounds.end {
@@ -1797,7 +1802,7 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
                                 "WAL_FRAME_MAC_MISMATCH: tampered, foreign, or reordered frame at pos {pos}"
                             ));
                         }
-                    } else if enforce_mac {
+                    } else {
                         return Err(format!(
                             "WAL_FRAME_DOWNGRADE_REJECTED: unauthenticated WAL frame at pos {pos}"
                         ));

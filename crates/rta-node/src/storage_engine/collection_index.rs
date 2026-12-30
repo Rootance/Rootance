@@ -503,60 +503,54 @@ impl<E: StorageContext + Spawner> SecondaryCollectionIndex<E> {
     }
 
     pub async fn write_compacted_snapshot(&mut self, sync_now: bool) -> Result<u64, String> {
-        let all_entries: Vec<(ByteBuf, ByteArray<32>)> = self
-            .by_sort_key
-            .iter()
-            .map(|(sk, state_k)| (ByteBuf::from(sk.clone()), ByteArray::new(*state_k)))
-            .collect();
-        let chunks: Vec<&[(ByteBuf, ByteArray<32>)]> = all_entries
-            .chunks(COLLECTION_INDEX_SNAPSHOT_CHUNK_ENTRIES)
-            .collect();
-        let chunk_count = u32::try_from(chunks.len())
-            .map_err(|_| "CollectionIndex snapshot chunk count overflow".to_string())?;
-        let mut frames = Vec::with_capacity(chunks.len() + 2);
-        frames.push(
-            cbor2::to_canonical_vec(&CollectionIndexJournalFrame::SnapshotBegin {
-                height: self.height,
-                state_root: ByteArray::new(self.state_root),
-                chunk_count,
-            })
-            .map_err(|e| format!("encode CollectionIndex SnapshotBegin: {e}"))?,
-        );
-        for (idx, chunk) in chunks.iter().enumerate() {
-            frames.push(
-                cbor2::to_canonical_vec(&CollectionIndexJournalFrame::SnapshotChunk {
-                    height: self.height,
-                    chunk_idx: idx as u32,
-                    entries: chunk.to_vec(),
-                })
-                .map_err(|e| format!("encode CollectionIndex SnapshotChunk: {e}"))?,
-            );
-        }
-        frames.push(
-            cbor2::to_canonical_vec(&CollectionIndexJournalFrame::SnapshotCommit {
-                height: self.height,
-                state_root: ByteArray::new(self.state_root),
-                total_entries: all_entries.len() as u64,
-            })
-            .map_err(|e| format!("encode CollectionIndex SnapshotCommit: {e}"))?,
-        );
+        use super::journal::append_index_frame;
+        use CollectionIndexJournalFrame::{SnapshotBegin, SnapshotChunk, SnapshotCommit};
 
+        let height = self.height;
+        let state_root = ByteArray::new(self.state_root);
+        let count = self.by_sort_key.len();
+        let chunk_count = u32::try_from(count.div_ceil(COLLECTION_INDEX_SNAPSHOT_CHUNK_ENTRIES))
+            .map_err(|_| "CollectionIndex snapshot chunk count overflow".to_string())?;
         let mut journal = self
             .journal
             .take()
             .ok_or("SecondaryCollectionIndex poisoned: journal missing")?;
-        let mut first_pos = None;
-        for fb in &frames {
-            let (next_j, pos) = journal
-                .append(fb)
-                .await
-                .map_err(|e| format!("SecondaryCollectionIndex snapshot append failed: {e}"))?;
-            journal = next_j;
-            if first_pos.is_none() {
-                first_pos = Some(pos);
-            }
+        let start_pos = journal.bounds().end;
+        journal = append_index_frame(
+            journal,
+            SnapshotBegin {
+                height,
+                state_root,
+                chunk_count,
+            },
+        )
+        .await?;
+        let mut iter = self.by_sort_key.iter();
+        for chunk_idx in 0..chunk_count {
+            let entries = iter
+                .by_ref()
+                .take(COLLECTION_INDEX_SNAPSHOT_CHUNK_ENTRIES)
+                .map(|(sk, state_k)| (ByteBuf::from(sk.clone()), ByteArray::new(*state_k)))
+                .collect();
+            journal = append_index_frame(
+                journal,
+                SnapshotChunk {
+                    height,
+                    chunk_idx,
+                    entries,
+                },
+            )
+            .await?;
         }
-        let start_pos = first_pos.expect("at least SnapshotBegin + SnapshotCommit");
+        journal = append_index_frame(
+            journal,
+            SnapshotCommit {
+                height,
+                state_root,
+                total_entries: count as u64,
+            },
+        )
+        .await?;
         if sync_now {
             journal = journal
                 .sync()
@@ -666,6 +660,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             idx.query_page(ns_owner, collection_slug, slot, cursor_after, limit)?;
         let mut items = Vec::with_capacity(rows.len());
         for (record_key, state_key) in rows {
+            let expected = rta_core::records::app_record_state_key(
+                ns_owner,
+                collection_slug,
+                slot,
+                &record_key,
+            )?;
+            if expected != state_key {
+                return Err("SecondaryCollectionIndex desynchronized: record key mismatch".into());
+            }
             let (root, proof) = self.prove_state_key(&state_key).await?;
             if <[u8; 32]>::from(root) != *anchor.state_root {
                 return Err("StateDb::root() mutated during collection page proof assembly".into());

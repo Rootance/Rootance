@@ -19,7 +19,7 @@
 
 use super::{
     ArchiveMode, CommitAnchor, L1HeaderInclusionProof, StateExclusionProof, StorageEngine,
-    VerifiableStateProof, MAX_DECODED_PROOF_DIGESTS,
+    StoredBlockRecord, VerifiableStateProof, MAX_DECODED_PROOF_DIGESTS,
 };
 use bytes::Bytes;
 use cbor2::Cbor;
@@ -30,8 +30,10 @@ use commonware_runtime::{Spawner, Supervisor};
 use commonware_storage::Context as StorageContext;
 use rta_core::{
     account_id::AccountId,
-    block::{compute_tx_subtree_root, verify_canonical_sysops_root, SimplexHeader},
-    chain_kernel::SignedPasskeyTx,
+    block::{
+        compute_tx_subtree_root, verify_canonical_sysops_root, SimplexHeader,
+        SIMPLEX_HEADER_VERSION,
+    },
     light_client::encode_fixed_state_leaf_v1,
     mtc_plants::{evaluate_subtree_inclusion_proof, l1_header_leaf_hash},
     ring::ct_eq_bytes,
@@ -173,65 +175,94 @@ pub(super) fn verify_cold_simplex_block_body(
             "ARCHIVE_POR_NONCANONICAL_COLD_BLOCK_CBOR at #{expected_height}"
         ));
     }
-    let hdr = blk.effective_simplex_header();
-    if let Some(ref inner_hdr) = blk.header {
-        if blk.epoch != inner_hdr.epoch
-            || blk.view != inner_hdr.view
-            || blk.parent_view != inner_hdr.parent_view
-            || blk.parent_digest != inner_hdr.parent_digest
-            || blk.proposer_account != inner_hdr.proposer_account
-            || blk.height != inner_hdr.height
-            || blk.timestamp_unix_ms != inner_hdr.timestamp_unix_ms
-            || blk.block_entropy != inner_hdr.block_entropy
-            || blk.expected_block_state_root != inner_hdr.block_state_root
-            || blk.expected_header_hash != inner_hdr.header_hash
-            || blk.randao_reveal != inner_hdr.randao_reveal
-            || blk.next_randao_commit != inner_hdr.next_randao_commit
-            || blk.latest_strong_beacon != inner_hdr.latest_strong_beacon
-            || blk.latest_strong_beacon_round != inner_hdr.latest_strong_beacon_round
-            || blk.settled_strong_beacon != inner_hdr.settled_strong_beacon
-            || blk.chain_id != inner_hdr.chain_id
-            || !blk.txs.is_empty()
-            || !blk.system_ops.is_empty()
-        {
-            return Err(format!(
-                "ARCHIVE_POR_OUTER_SIMPLEX_BLOCK_ENVELOPE_MISMATCH at #{expected_height}"
-            ));
-        }
+    let hdr = blk
+        .header
+        .as_ref()
+        .ok_or("ARCHIVE_POR_MISSING_SIMPLEX_HEADER")?;
+    if hdr.version != SIMPLEX_HEADER_VERSION
+        || blk.epoch != hdr.epoch
+        || blk.view != hdr.view
+        || blk.parent_view != hdr.parent_view
+        || blk.parent_digest != hdr.parent_digest
+        || blk.proposer_account != hdr.proposer_account
+        || blk.height != hdr.height
+        || blk.timestamp_unix_ms != hdr.timestamp_unix_ms
+        || blk.block_entropy != hdr.block_entropy
+        || blk.expected_block_state_root != hdr.block_state_root
+        || blk.expected_header_hash != hdr.header_hash
+        || blk.randao_reveal != hdr.randao_reveal
+        || blk.next_randao_commit != hdr.next_randao_commit
+        || blk.latest_strong_beacon != hdr.latest_strong_beacon
+        || blk.latest_strong_beacon_round != hdr.latest_strong_beacon_round
+        || blk.settled_strong_beacon != hdr.settled_strong_beacon
+        || blk.chain_id != hdr.chain_id
+        || !blk.txs.is_empty()
+        || !blk.system_ops.is_empty()
+    {
+        return Err(format!(
+            "ARCHIVE_POR_OUTER_SIMPLEX_BLOCK_ENVELOPE_MISMATCH at #{expected_height}"
+        ));
     }
     if hdr.chain_id != expected_chain_id || hdr.height != expected_height {
         return Err(format!(
             "ARCHIVE_POR_BLOCK_HEADER_MISMATCH at #{expected_height}"
         ));
     }
-    let tx_ids: Vec<[u8; 32]> = if !blk.canonical_txs.is_empty() || blk.txs.is_empty() {
-        if blk.header.is_some() && blk.canonical_txs.len() != hdr.tx_count as usize {
-            return Err(format!(
-                "ARCHIVE_POR_TX_COUNT_MISMATCH at #{expected_height}"
-            ));
-        }
-        blk.canonical_txs.iter().map(|c| c.tx_id()).collect()
-    } else {
-        blk.txs.iter().map(SignedPasskeyTx::signing_digest).collect()
-    };
-    if compute_tx_subtree_root(&tx_ids) != *hdr.tx_subtree_root {
+    if blk.canonical_txs.len() != hdr.tx_count as usize {
+        return Err(format!(
+            "ARCHIVE_POR_TX_COUNT_MISMATCH at #{expected_height}"
+        ));
+    }
+    for tx in &blk.canonical_txs {
+        tx.payload.validate_canonical()?;
+    }
+    if compute_tx_subtree_root(&blk.tx_ids()) != *hdr.tx_subtree_root {
         return Err(format!(
             "ARCHIVE_POR_TX_SUBTREE_MISMATCH at #{expected_height}"
         ));
     }
-    if !blk.canonical_sys_ops.is_empty() || blk.system_ops.is_empty() {
-        if blk.header.is_some() && blk.canonical_sys_ops.len() != hdr.system_op_count as usize {
-            return Err(format!(
-                "ARCHIVE_POR_SYSOP_COUNT_MISMATCH at #{expected_height}"
-            ));
-        }
-        if !verify_canonical_sysops_root(&blk.canonical_sys_ops, &hdr.system_ops_subtree_root) {
-            return Err(format!(
-                "ARCHIVE_POR_SYSOP_SUBTREE_MISMATCH at #{expected_height}"
-            ));
-        }
+    if blk.canonical_sys_ops.len() != hdr.system_op_count as usize {
+        return Err(format!(
+            "ARCHIVE_POR_SYSOP_COUNT_MISMATCH at #{expected_height}"
+        ));
     }
-    Ok(hdr)
+    for op in &blk.canonical_sys_ops {
+        op.validate_canonical()?;
+    }
+    if !verify_canonical_sysops_root(&blk.canonical_sys_ops, &hdr.system_ops_subtree_root) {
+        return Err(format!(
+            "ARCHIVE_POR_SYSOP_SUBTREE_MISMATCH at #{expected_height}"
+        ));
+    }
+    Ok(hdr.clone())
+}
+
+impl StoredBlockRecord {
+    /// The cold archive serves summary fields independently of the block body. Match
+    /// its coordinates and commitments to the header before trusting those fields.
+    pub(super) fn check_cold_summary(&self, header: &SimplexHeader) -> Result<(), String> {
+        let s = &self.summary;
+        if self.block_mmb_leaf_index.checked_add(1) != Some(header.height)
+            || !self.simplex_finality_cert.is_empty()
+            || *self.simplex_digest != header.simplex_digest()
+            || s.chain_id != header.chain_id
+            || s.height != header.height
+            || s.timestamp_unix_ms != header.timestamp_unix_ms
+            || s.tx_count != header.tx_count as usize
+            || s.header_hash_hex != hex::encode(*header.header_hash)
+            || s.state_root_hex != hex::encode(*header.state_root)
+            || s.block_mmb_root_hex != hex::encode(*header.parent_header_log_root)
+            || s.block_state_root_hex != hex::encode(*header.block_state_root)
+            || s.ct_mmb_root_hex != hex::encode(*header.ct_mmb_root)
+            || s.system_ops_root_hex != hex::encode(*header.system_ops_subtree_root)
+        {
+            return Err(format!(
+                "COLD_ARCHIVE_SUMMARY_MISMATCH at #{}",
+                header.height
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ArchiveRetrievabilityProof {
@@ -258,9 +289,10 @@ impl ArchiveRetrievabilityProof {
         {
             return Err("ARCHIVE_POR_HEADER_LOG_ROOT_MISMATCH".into());
         }
-        if self.anchor.height < challenge.target_height
-            || expected_header_log_leaves < challenge.target_height
-        {
+        if self.anchor.height != expected_header_log_leaves {
+            return Err("ARCHIVE_POR_ANCHOR_HEIGHT_MISMATCH".into());
+        }
+        if expected_header_log_leaves < challenge.target_height {
             return Err("ARCHIVE_POR_COMMITTED_HEIGHT_BELOW_TARGET".into());
         }
         if self.block_samples.len() != expected_heights.len()

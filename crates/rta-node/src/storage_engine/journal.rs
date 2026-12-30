@@ -1,5 +1,25 @@
 use super::*;
 
+/// Keep only the current index chunk and its encoding in memory. Both indexes share
+/// the journal's read limit and can discard an incomplete snapshot during replay.
+pub(super) async fn append_index_frame<E: StorageContext>(
+    journal: VariableJournal<E, Vec<u8>>,
+    frame: impl serde::Serialize,
+) -> Result<VariableJournal<E, Vec<u8>>, String> {
+    let raw = cbor2::to_canonical_vec(&frame).map_err(|e| format!("encode index snapshot: {e}"))?;
+    if raw.len() > MAX_MTC_AUX_BYTES {
+        return Err(format!(
+            "index snapshot frame exceeds MAX_MTC_AUX_BYTES: {}",
+            raw.len()
+        ));
+    }
+    let (journal, _) = journal
+        .append(&raw)
+        .await
+        .map_err(|e| format!("index snapshot append failed: {e}"))?;
+    Ok(journal)
+}
+
 impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> {
     pub(super) fn take_header_journal(&mut self) -> Result<FixedJournal<E, FixedBytes<32>>, String> {
         self.check_not_poisoned()?;

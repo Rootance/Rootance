@@ -99,7 +99,7 @@ const TAG_SYSCALL: u8 = 0x0C;
 const TAG_RECEIPT: u8 = 0x0D;
 const TAG_THRESHOLD_HISTORY: u8 = 0x0F;
 const TAG_SYSOP: u8 = 0x0E;
-const TAG_BEACON_BUF: u8 = 0x10;
+pub const TAG_BEACON_BUF: u8 = 0x10;
 const TAG_BEACON: u8 = 0x11;
 const TAG_TKD_BUDGET: u8 = 0x12;
 const TAG_TKD_MASTER: u8 = 0x13;
@@ -109,19 +109,20 @@ pub const TAG_APP_RECORD: u8 = 0x16;
 pub const TAG_DACME_ROSTER: u8 = 0x19;
 
 /// Returns `true` when `tag7` (`leaf[0] & 0x7F`) belongs to a namespace whose records are
-/// strictly write-once and never overwritten or deleted (`TAG_SLASH` and `TAG_THRESHOLD_HISTORY`).
+/// strictly write-once and never overwritten or deleted. Threshold evidence is different
+/// from the permanent slash marker. It can be updated and expires after the challenge window.
 #[inline]
 pub const fn is_pure_immutable_state_tag(tag7: u8) -> bool {
-    matches!(tag7, TAG_SLASH | TAG_THRESHOLD_HISTORY)
+    tag7 == TAG_SLASH
 }
 
 /// Returns `true` for encoded `StateDb` values (`raw[0] == TAG_*`) whose lifecycle is permanent
-/// write-once archive data (`TAG_SLASH`, `TAG_THRESHOLD_HISTORY`, and `NS_BEACON`'s
+/// write-once archive data (`TAG_SLASH` and `NS_BEACON`'s
 /// `StrongBeacon`, `PublicTimelockKey`, and `TimestampAnchor`), and `false` for mutable or
 /// expirable state rows (`GLOBAL`, `ACCT`, `APPC`, `APPR`, `CERT`, `BBUF`, `TPK`, etc.).
 pub fn is_write_once_archive_state_value(raw: &[u8]) -> bool {
     match raw.first().copied() {
-        Some(TAG_SLASH | TAG_THRESHOLD_HISTORY) => true,
+        Some(tag) if is_pure_immutable_state_tag(tag) => true,
         Some(TAG_BEACON) => matches!(
             cbor2::from_slice::<BeaconNamespaceEntry>(&raw[1..]),
             Ok(

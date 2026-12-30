@@ -5,11 +5,11 @@
 //! (`129 B/op` `fixed::Journal` + `64 B` `FixedStateLeafV1`):
 //! - Values `<= 63 B` (`RVOTE`, `DACME`, `FRAUD`, compact `DELEG`/`STKCP`) live 100% inline inside
 //!   the `64 B` `FixedStateLeafV1` leaf with **zero** `ExternalValueStore` reads or writes.
-//! - Permanent write-once archive payloads `>= 64 B` (`TAG_SLASH`, `TAG_THRESHOLD_HISTORY`, and
+//! - Permanent write-once archive payloads `>= 64 B` (`TAG_SLASH` and
 //!   `NS_BEACON`'s `PublicTimelockKey` / `TimestampAnchor` / `StrongBeacon`) live in the permanent
 //!   `immutable_freezer` (`0 B` in-RAM hash table, `zstd`-compressed sections, never rewritten).
 //! - Mutable/expirable payloads `>= 64 B` (`GLOBAL` mutating every block, `ACCT` mutating every tx,
-//!   `APPC`, `APPR`, `CERT`, `TPK`, etc.) live in a **two-slot alternating mutable `Freezer` tier**
+//!   threshold evidence, `APPC`, `APPR`, `CERT`, `TPK`, etc.) live in a **two-slot alternating mutable `Freezer` tier**
 //!   (`s0` / `s1`, also `0 B` in-RAM hash table!). Once `active_mut` crosses its insertion threshold,
 //!   it rotates to `sealed_mut` (`O(1)`). Every later block then sweeps a bounded number of
 //!   `StateDb` leaves (`PRODUCTION_SWEEP_LEAVES_PER_BLOCK`) and copies live survivors forward into

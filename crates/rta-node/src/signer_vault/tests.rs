@@ -1152,6 +1152,40 @@ fn l2_registration_heartbeat_verifies_only_for_its_account_and_round() {
 }
 
 #[test]
+fn vault_checks_wal_layout_before_journal_recovery() {
+    deterministic::Runner::default().start(|context| async move {
+        let data = SignerVaultData::generate_fresh(
+            1,
+            ThresholdKeySlot::Ica,
+            1,
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mut vault = IsolatedSignerVault::create_with_rounds(
+            context.child("create"),
+            "wal-layout",
+            data,
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+        vault.consume_bundle(4).await.unwrap();
+        let mut meta = vault.take_vault_meta().unwrap();
+        meta.remove(&WAL_MAC_ENFORCED_META_KEY);
+        drop(meta.sync().await.unwrap());
+        drop(vault);
+        let err =
+            IsolatedSignerVault::open_with_rounds(context.child("open"), "wal-layout", b"pass", 50)
+                .await
+                .err()
+                .expect("refuse unknown WAL page layout");
+        assert!(err.contains("VAULT_UNSUPPORTED_WAL_LAYOUT"), "{err}");
+    });
+}
+
+#[test]
 fn wal_frame_mac_rejects_forgery_or_downgrade_and_high_water_fences_snapshot_rollback() {
     let cfg = deterministic::Config::default().with_seed(0xF07A_u64);
     let executor = deterministic::Runner::new(cfg);
@@ -1419,7 +1453,7 @@ fn scoped_runtime_wal_supersedes_legacy_metadata_and_zero_floor_allows_id_zero()
             .unwrap();
         drop(vault);
 
-        let reopened = IsolatedSignerVault::open_with_rounds(
+        let mut reopened = IsolatedSignerVault::open_with_rounds(
             context.child("rt_reopen"),
             "signer-rt-wal",
             b"pass",
@@ -1436,5 +1470,23 @@ fn scoped_runtime_wal_supersedes_legacy_metadata_and_zero_floor_allows_id_zero()
             !reopened.scoped_runtime_records.contains_key(&k_del),
             "WAL DEL must not be resurrected by stale legacy scoped_runtime_meta on reopen"
         );
+        // A later compaction prunes the original delete. The stale legacy copy must
+        // not reappear on the first restart that replays only the compacted WAL.
+        let updates = vec![(k_upd.clone(), b"newer".to_vec()); 4096];
+        reopened
+            .apply_scoped_runtime_mutations(&updates, &[], false)
+            .await
+            .unwrap();
+        drop(reopened);
+        let compacted = IsolatedSignerVault::open_with_rounds(
+            context.child("rt_compacted"),
+            "signer-rt-wal",
+            b"pass",
+            50,
+        )
+        .await
+        .unwrap();
+        assert!(!compacted.scoped_runtime_records.contains_key(&k_del));
+        assert_eq!(compacted.scoped_runtime_records[&k_upd], b"newer");
     });
 }

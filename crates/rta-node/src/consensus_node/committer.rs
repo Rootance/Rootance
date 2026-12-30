@@ -818,7 +818,7 @@ where
                     let _ = store.discard_prepared_batch(prep_token);
                 }
                 ArchiveRequest::PrefetchRawStates(keys, reply) => {
-                    reply.send_lossy(store.get_raw_states_batch(&keys).await.ok());
+                    reply.send_lossy(store.get_authenticated_states_batch(&keys).await.ok());
                 }
                 ArchiveRequest::Commit(mut entry, delta) => {
                     let pre_commit_accounts = if store
@@ -844,7 +844,7 @@ where
                             }
                             if !lookup_keys.is_empty() {
                                 let raws = store
-                                    .get_raw_states_batch(&lookup_keys)
+                                    .get_authenticated_states_batch(&lookup_keys)
                                     .await
                                     .map_err(|e| {
                                         format!("pre-commit accounts batch #{}: {e}", entry.height)
@@ -1097,19 +1097,29 @@ where
                         continue;
                     };
                     if anchor_height == height {
-                        let keys: Vec<[u8; 32]> =
-                            ids.iter().map(rta_core::state_delta::acct_state_key).collect();
-                        let rows = store.get_raw_states_batch(&keys).await.and_then(|raws| {
-                            ids.into_iter()
-                                .zip(raws)
-                                .map(|(id, (_, opt))| {
-                                    let dec = opt
-                                        .map(|r| rta_core::state_delta::decode_acct_value(&id, &r))
-                                        .transpose()?;
-                                    Ok((id, dec))
-                                })
-                                .collect::<Result<Vec<_>, String>>()
-                        });
+                        let keys: Vec<[u8; 32]> = ids
+                            .iter()
+                            .map(rta_core::state_delta::acct_state_key)
+                            .collect();
+                        let rows =
+                            store
+                                .get_authenticated_states_batch(&keys)
+                                .await
+                                .and_then(|raws| {
+                                    ids.into_iter()
+                                        .zip(raws)
+                                        .map(|(id, (_, opt))| {
+                                            let dec = opt
+                                                .map(|r| {
+                                                    rta_core::state_delta::decode_acct_value(
+                                                        &id, &r,
+                                                    )
+                                                })
+                                                .transpose()?;
+                                            Ok((id, dec))
+                                        })
+                                        .collect::<Result<Vec<_>, String>>()
+                                });
                         reply.send_lossy(rows.ok());
                     } else if anchor_height > height
                         && recent_pre_commit_accounts
@@ -1141,15 +1151,22 @@ where
                         let ok = if miss_keys.is_empty() {
                             Ok(out.into_iter().map(|x| x.unwrap()).collect())
                         } else {
-                            store.get_raw_states_batch(&miss_keys).await.and_then(|raws| {
-                                for ((pos, id), (_, opt)) in miss_positions.into_iter().zip(raws) {
-                                    let dec = opt
-                                        .map(|r| rta_core::state_delta::decode_acct_value(&id, &r))
-                                        .transpose()?;
-                                    out[pos] = Some((id, dec));
-                                }
-                                Ok(out.into_iter().map(|x| x.unwrap()).collect())
-                            })
+                            store
+                                .get_authenticated_states_batch(&miss_keys)
+                                .await
+                                .and_then(|raws| {
+                                    for ((pos, id), (_, opt)) in
+                                        miss_positions.into_iter().zip(raws)
+                                    {
+                                        let dec = opt
+                                            .map(|r| {
+                                                rta_core::state_delta::decode_acct_value(&id, &r)
+                                            })
+                                            .transpose()?;
+                                        out[pos] = Some((id, dec));
+                                    }
+                                    Ok(out.into_iter().map(|x| x.unwrap()).collect())
+                                })
                         };
                         reply.send_lossy(ok.ok());
                     } else {

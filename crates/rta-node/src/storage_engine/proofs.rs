@@ -49,20 +49,48 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let expected_root = self.try_state_root()?;
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            let (root, proof) = self.prove_state_key(key).await?;
-            if root != expected_root {
-                return Err("StateDb root mutated during authenticated batch read".into());
-            }
-            match proof.verify(key, &expected_root)? {
-                Some(raw) => {
-                    let _ = decode_state_db_entry(key, raw)?;
-                    out.push((*key, Some(raw.to_vec())));
+        let db = self.try_db_ref()?;
+        let values = self.try_value_store_ref()?;
+        let root = db.root();
+        if self
+            .commit_anchor()
+            .is_some_and(|a| *a.state_root != <[u8; 32]>::from(root))
+        {
+            return Err("StateDb root diverged from CommitAnchor during prefetch".into());
+        }
+        // Verify native proofs before resolving external values. Keep the caller's order
+        // (including duplicate keys) without serializing a wire proof for every cache miss.
+        let read = |key| async move {
+            let k = FixedBytes::new(key);
+            match db.key_value_proof(&k).await {
+                Ok((proof, leaf)) => {
+                    if !proof.verify::<Sha256, FixedEncoding<FixedStateLeaf>>(
+                        k,
+                        leaf.clone(),
+                        &root,
+                    ) {
+                        return Err("StateDb prefetch inclusion proof mismatch".to_string());
+                    }
+                    let raw = values.resolve_leaf(&leaf).await?;
+                    decode_state_db_entry(&key, &raw)?;
+                    Ok((key, Some(raw)))
                 }
-                None => out.push((*key, None)),
+                Err(QmdbError::KeyNotFound) => {
+                    let proof = db
+                        .exclusion_proof(&k)
+                        .await
+                        .map_err(|e| format!("StateDb prefetch exclusion proof: {e}"))?;
+                    if !proof.verify::<Sha256>(&k, &root) {
+                        return Err("StateDb prefetch exclusion proof mismatch".to_string());
+                    }
+                    Ok((key, None))
+                }
+                Err(e) => Err(format!("StateDb prefetch inclusion proof: {e}")),
             }
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(32) {
+            out.extend(futures::future::try_join_all(chunk.iter().copied().map(read)).await?);
         }
         Ok(out)
     }
@@ -680,7 +708,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         &self,
         max_proof_spot_checks: usize,
     ) -> Result<StorageScrubReport, String> {
-        self.scrub_storage_integrity_with_options(max_proof_spot_checks, false)
+        self.scrub_storage_integrity_with_options(max_proof_spot_checks, true)
             .await
     }
 
@@ -729,12 +757,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             }
             verified_state_proofs += 1;
         }
-        let expected_chain_id = self
-            .head_meta
-            .as_ref()
-            .and_then(|m| m.get(&meta_genesis_key()))
-            .and_then(|raw| cbor2::from_slice::<GenesisStaticAnchor>(raw).ok())
-            .map(|g| g.chain_id);
+        let expected_chain_id = self.genesis_static_anchor()?.map(|g| g.chain_id);
         let mut verified_archive_blocks = 0u64;
         if let Some(ref anchor) = self.commit_anchor {
             if <[u8; 32]>::from(expected_root) != *anchor.state_root {
@@ -861,15 +884,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                             &chain_id,
                             h,
                         )?;
-                        if hdr.simplex_digest() != *rec.simplex_digest
-                            || *hdr.header_hash != hdr_hash_bytes
-                        {
-                            return Err(format!(
-                                "scrub ColdCanonicalArchive SimplexBlock body #{h} disagrees with StoredBlockRecord"
-                            ));
-                        }
+                        rec.check_cold_summary(&hdr)?;
+                        verified_archive_blocks += 1;
                     }
-                    verified_archive_blocks += 1;
                 }
             }
         }

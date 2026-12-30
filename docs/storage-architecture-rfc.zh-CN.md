@@ -45,7 +45,7 @@ flowchart TB
 
 | 支柱组件 | Commonware 具体类型 | 承载数据 | 核心读写与证明特征 |
 | :--- | :--- | :--- | :--- |
-| **`StateDb` + `ExternalValueStore`** | `qmdb::current::ordered::fixed::partitioned::Db<mmb::Family, E, FixedBytes<32>, FixedBytes<64>, Sha256, FourCap, P, 32, S>`（`P = 3` `TenBillionScaleStateDb` 或 `P = 2` `StandardP64k`，`16 KiB` 物理页对齐 + `ResidentHeight = 8`）+ 双层 `ExternalValueStore`（`Freezer<E, FixedBytes<32>, Vec<u8>>`：永久写一次归档层 + `s0`/`s1` 双槽交替滚动可变层） | 全部活跃账本状态（21 个 `RTA-STATE-V8` 命名空间：`<= 63 B` 直接内联于 `64 B` `FixedStateLeafV1`；`>= 64 B ..= 1 MiB` 以 `Sha256(raw_value)` 内容寻址存入 `ExternalValueStore`） | 定长 `129 B/op` 日志 + `32 B`（256-bit，嫁接高度 `h = 8`）活跃位图嫁接使 `ExclusionProof` 恒 `< 1.2 KiB`；值表在内存中占 `0 B` 哈希表；投机分叉对值库写入 `0 B`；冷读逐次执行常量时间 `SHA-256` 叶子防篡改校验，分代压缩在不改变 `StateDb::root()` 的前提下 100% 回收历史覆盖的 `GLOBAL`/`ACCT`/`APPR` 旧值磁盘空间，且每个区块只扫描有限数量的叶子。 |
+| **`StateDb` + `ExternalValueStore`** | `qmdb::current::ordered::fixed::partitioned::Db<mmb::Family, E, FixedBytes<32>, FixedBytes<64>, Sha256, FourCap, P, 32, S>`（`P = 3` `TenBillionScaleStateDb` 或 `P = 2` `StandardP64k`，`16 KiB` 物理页对齐 + `ResidentHeight = 8`）+ 双层 `ExternalValueStore`（`Freezer<E, FixedBytes<32>, Vec<u8>>`：永久写一次归档层 + `s0`/`s1` 双槽交替滚动可变层） | 全部活跃账本状态（21 个 `RTA-STATE-V8` 命名空间：`<= 63 B` 直接内联于 `64 B` `FixedStateLeafV1`；`>= 64 B ..= 1 MiB` 以 `Sha256(raw_value)` 内容寻址存入 `ExternalValueStore`） | 有序日志每次操作占 `129 B`，嫁接高度为 8 时活跃位图占 `32 B`。排除证明携带定长前驱叶，证明路径长度随树变化。投机分叉不写值库。冷读按叶中摘要验证正文，生产模式为已验证正文预留 `16 MiB` 缓存预算。分代压缩每块扫描有限数量的叶子，淘汰旧的可变代，保持 `StateDb::root()` 不变。 |
 | **`ColdCanonicalArchive` + `PrunableAuthArchive`** | `archive::prunable::Archive` / `archive::immutable::Archive`（`zstd` 级别 `3`）+ 永久追加式 `LandmarkAnchorStore`（`journal::contiguous::variable::Journal`；`HeadMeta` `META_PREFIX_LANDMARK = 4` 仅保存热窗口裁剪水位） | `ColdCanonicalArchive` 存放外科手术式后量子分离见证后的紧凑 `StoredCanonicalBlock`（体积缩减 `92–96%`）；`PrunableAuthArchive` 仅保留最近 24 小时热窗口（`AUTH_HOT_RETENTION_BLOCKS = 43,200`）内的 `MlDsa65Certificate` 与 `DetachedWitnessBundle`；永久 `L1LandmarkRecord`（58-query `Stark` 或 `QuorumCert`）锚定冷追块与 `< 1 KB` 0 签名地标证明 | 零 Compaction 写放大，按 `height` 与 `simplex_digest` 双索引并受 Window-A 可见性屏障保护；落后超 24 小时的节点通过 `BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block` 无死锁追平。 |
 | **`L1HeaderTiledLog`（`parent_header_log_root`）** | 高度-8（`8,192 B` 不可变瓦片）RFC 9162 `L1HeaderTiledLog` + `journal::contiguous::fixed::Journal<E, FixedBytes<32>>`（彻底取代原 `BlockMmb`） | 按高度递增的 32 字节终局区块头叶哈希 `mtc_leaf_hash(b"RTA-L1-HDR|" \|\| SimplexHeader.simplex_digest())`（`leaf_idx = H - 1`） | 单树大一统：跨代祖先终局证明（`< 1.1 KB` `SimplexAncestryProof`）、`< 1 KB` 0 签名地标证明、`/chain/tlog/tile/*` 静态瓦片与 `rta-cli` 离线校验（`< 2 µs`，严格零 `commonware-*` 依赖）共享同一套纯 SHA-256 RFC 9162 代码。 |
 | **`MtcTiledLogStore`（`ct_mmb_root`）** | 高度-8（`8,192 B` 不可变瓦片）`C2SP mtc-tlog` 双轨日志存储 + `journal::contiguous::variable::Journal<E, Vec<u8>>`（按 `leaf_ordinal` 定序） | 按块内执行顺序追加的 `AppendedMtcEntry`（`Track A log 1..=32768` 与 `Track B log 32769..=65535` 规范 `MTCLogEntry` 流） | 投机期 `3,104 B` `Copy` `MtcDualTrackFrontier` 实现单机网关与 Simplex 共识 `ct_mmb_root` 逐比特统一；原生提供 `AnchoredMtcInclusionProof`、`C2SP tlog-tiles` 静态瓦片服务与按代退休、后台删除目录。 |
@@ -71,6 +71,16 @@ flowchart TB
 - **零索引验证端（`StatelessWitnessValidator::verify_and_apply_canonical_with_detached_bundle` & `rta-validator --verify-stateless-bundle`）**：跨块持有 `0` 个 `PartitionedDb` 分区与 `0` 条常驻普通账户 / 应用行 / 质押行 / 冷信标归档行（`Chain::strip_to_stateless_core`），先针对本地锚定的 `head_state_root` 逐条密码学核验块前状态证明，再独立重算两轮必需键集以拒绝任何漏报或重复注入的恶意见证，随后调用无见证 `Chain::replay_canonical_block_with_prefetch` 复核全部共识与 E-RoT 守恒不变量，并将紧凑状态转移摘要 `StatelessTransitionRecord` 追加写入 Commonware 仅保留 `O(log H)` 峰值的 `qmdb::keyless::variable::CompactDb<mmb::Family, E, Vec<u8>, Sha256, S>`（自动推进 `inactivity_floor` 裁剪历史日志）。`rta-validator --stateless-validator` 同时为内存受限验证节点提供 `P = 2`（`64 MiB` 缓存）极简共识运行画像。
 
 调用方须先验证区块头的终局证明。见证用于核验父状态行，执行后的 QMDB 根取自已认证的区块头。重启时，检查点的高度和区块头哈希必须同时匹配日志。需要完整快照或单机状态证明时，从 StateDb 以非分页模式恢复。分页验证节点直接从 StateDb 提供证明。
+
+离线验证会核对分离的交易见证、系统操作见证数量及其共同的 `witness_subtree_root`。签名网络运行 `rta-validator --verify-stateless-bundle` 时，使用与节点一致的 `--genesis`、`--chain-id` 和包含全部验证人的 `--peers`。本地签名测试网另加 `--dev`。省略创世文件时只支持确定性开发网。输出中的 `verified` 表示见证检查与重放通过，`finalityVerified` 为 `false`。
+
+### 2.4 从地标同步与恢复
+
+`StorageEngine::bootstrap_from_landmark_state_sync` 在新目录中初始化副本。调用方须从本地可信创世配置提供 Simplex 创世摘要和 `GenesisStaticAnchor`，与 `check_genesis` 使用相同的输入。同步端逐条校验外置正文，按已验证的区块头日志核对冷区块及摘要中的根。全归档节点必须获取全部历史区块，裁剪节点从当前信标轮次最早的未结算种子所在块开始保留连续区块，没有未结算种子时仅需链尖。需要分离密文的种子还会同步对应区块的热见证，并核对见证根。缺少必要的区块或见证时同步失败。
+
+MTC 通过条目日志和代际信息重建磁盘瓦片，包括轮换后尚未写入条目的新一代。副本独立管理本地检查点和地标发布缓存。分页预取在填入缓存前验证包含或排除证明。分页核心索引和集合索引按块编码、写入快照。可更新或到期的门限证据写入可回收存储层，永久罚没标记单独保留。
+
+开发期存储布局变更后使用新数据目录。StateDb 和签名节点在恢复前拒绝不兼容的日志布局。压缩运行时日志时，先持久化所有有效记录，再清除失效的元数据，最后裁剪含删除记录的旧日志。
 
 ## 3. `StateDb` 21 命名空间规范、`p16m + FourCap` 索引与 `NS_ACCT` 分页
 
@@ -108,7 +118,7 @@ flowchart TB
 
 [协议治理](verifiable-records-reference.zh-CN.md#协议治理)预留六个连续的系统表。交割后，完整 dACME 名录存放在独立的 `DACME` 键下（空原像，值标签 `0x19`），账本快照字段 54 也保留一份。`GLOBAL` 只在可验证记录经济状态字段 11 的运行状态中承诺其摘要，恢复时据此核对名录。APPC 键 22 和正式记录、候选记录的键 14、12 固定存储单价。旧单价的零值省略。启用前重建不兼容的原型快照。 dACME 检查点可选键 5 记录区间内名录变更的生效高度与编号列表。解密授权提案键 20 保存原否决守卫。
 
-[密封投票](verifiable-records-reference.zh-CN.md#密封投票)在可验证记录经济状态键 12、13 记录启用计划和揭晓预算。APPR 保存预约与镜像票据，密封选票只允许一次序号为 2 的揭晓。恢复时核对托管余额、席位、归档坐标、承诺及计票。完整密文由镜像保管。 容量账本按键 5、6 分别保存最近和更早的 64 个半日结果，高位字为零时省略。
+[密封投票](verifiable-records-reference.zh-CN.md#密封投票)在可验证记录经济状态键 12、13 记录启用计划和揭晓预算。APPR 保存预约与镜像票据，密封选票只允许一次序号为 2 的揭晓。恢复时核对托管余额、席位、归档坐标、承诺及计票。完整密文由镜像保管。容量账本按键 5、6 分别保存最近和更早的 64 个半日结果，高位字为零时省略。分页缓存只在投票和揭晓阶段常驻相应的时间锁密钥。投机执行的回滚快照共享这张密钥表。
 
 在线验证者校验分离的种子见证，并保留密文至结算。重启时从热归档恢复未结算密文，逐项核对 QMDB 承诺。裁剪边界避开进行中的轮次。经认证的冷回放从最终化结算块头读取输出及有序罚没名单，并复核冻结种子根、密钥摘要、贡献者数量和账本根。公共 UTC 密钥永久保存在 `BEACON`。dACME 每 32 个高度在 `BEACON` 下独立保存一个抽样检查点，记录区间首个已最终化块的高度、两层信标和候选节点编号。所有见证池都保留覆盖 14,400 块有效期的检查点，最多 451 个。最后一个可用签发高度过期后，通过 `StateDelta` 删除整个区间的检查点。
 
@@ -125,13 +135,15 @@ flowchart TB
 
 ### 5.1 五步有序刷盘与权威提交点
 
-1. 在修改日志前核对 CT 根和同高度残留的冷热归档记录。提交任务直接从已验证区块移出见证，只编码一次冷区块。
+1. 在修改日志前检查状态值和冷热归档记录的编码长度，核对 CT 根和同高度残留的冷热归档记录。提交任务直接从已验证区块移出见证，只编码一次冷区块。
 2. 将 Simplex 摘要追加到全局区块头日志，将 MTC 条目顺序写入 `mtc_journal`。节点托管模式依靠该日志恢复尾部，在封口、轮换和发布检查点时保存双轨快照。独立网关继续同步自己的 `append.wal`。
-3. 写入冷区块与热鉴权记录。并发同步区块头日志、发生变化的 MTC 日志和归档。所有同步成功后才能继续。
+3. 写入冷区块、热鉴权记录及外置状态正文。并发同步区块头日志、发生变化的 MTC 日志、归档和外置正文存储。所有同步成功后才能继续。
 4. 提交包含 `WalCommitMeta` 的 `StateDb` 批次。这是区块的权威持久化点。
 5. 每 16 块、提交队列空闲或正常关闭时同步 `HeadMeta`。按 `prune_interval_blocks` 裁剪并执行 `db.sync()`。封口、检查点和维护仍可产生额外的同步写入。
 
 每封口 256 个区块头，节点原子替换 `l1_headers/frontier.cbor` 和高层未满瓦片的 `frontier.tails`。启动时先用高层尾部重算峰值，再核对 `HeadMeta` 对应高度的根，最后按 QMDB 的提交叶数补齐日志。提示文件丢失、超前或损坏时从头重放。若完整重放也无法匹配已提交根，节点会拒绝启动。
+
+离线巡检会检查保留的区块体及其摘要、已封口的瓦片和镜像水位覆盖的瓦片文件。所有活跃状态行都会解码，状态证明采用抽查。
 
 ### 5.2 冷启动崩溃对齐矩阵
 

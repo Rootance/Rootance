@@ -587,41 +587,37 @@ impl<E: StorageContext> IsolatedSignerVault<E> {
         // Compact once dead records outnumber live ones (and reach 512): replay stays `O(live)`
         // and each rewrite of the live set is paid for by the history it drops.
         if self.scoped_runtime_wal_dead_ops >= self.scoped_runtime_records.len().max(512) {
-            let mut first_compact_pos: Option<u64> = None;
-            if self.scoped_runtime_records.is_empty() {
-                let bounds_end = wal.bounds().end;
+            let snapshot_start = wal.bounds().end;
+            for (k, v) in &self.scoped_runtime_records {
+                let mut frame = Vec::with_capacity(1 + 49 + v.len());
+                frame.push(1u8);
+                frame.extend_from_slice(k.as_ref());
+                frame.extend_from_slice(v);
                 wal = wal
-                    .prune(bounds_end)
+                    .append(&frame)
                     .await
-                    .map_err(|e| format!("prune empty TKD scoped runtime WAL failed: {e}"))?
+                    .map_err(|e| format!("compact TKD scoped runtime WAL append failed: {e}"))?
                     .0;
-            } else {
-                for (k, v) in &self.scoped_runtime_records {
-                    let mut frame = Vec::with_capacity(1 + 49 + v.len());
-                    frame.push(1u8);
-                    frame.extend_from_slice(k.as_ref());
-                    frame.extend_from_slice(v);
-                    let (next_w, pos) = wal
-                        .append(&frame)
-                        .await
-                        .map_err(|e| format!("compact TKD scoped runtime WAL append failed: {e}"))?;
-                    wal = next_w;
-                    if first_compact_pos.is_none() {
-                        first_compact_pos = Some(pos);
-                    }
-                }
+            }
+            if !self.scoped_runtime_records.is_empty() {
                 wal = wal
                     .sync()
                     .await
                     .map_err(|e| format!("compact TKD scoped runtime WAL sync failed: {e}"))?;
-                if let Some(p) = first_compact_pos {
-                    wal = wal
-                        .prune(p)
-                        .await
-                        .map_err(|e| format!("compact TKD scoped runtime WAL prune failed: {e}"))?
-                        .0;
+            }
+            // All live rows, including legacy-only ones, are durable in the WAL now.
+            // Clear the old base before pruning its tombstones, even for an empty snapshot.
+            if let Some(meta) = &mut self.scoped_runtime_meta {
+                if meta.keys().next().is_some() {
+                    meta.clear();
+                    slots::sync(&mut self.scoped_runtime_meta).await?;
                 }
             }
+            wal = wal
+                .prune(snapshot_start)
+                .await
+                .map_err(|e| format!("compact TKD scoped runtime WAL prune failed: {e}"))?
+                .0;
             self.scoped_runtime_wal_dead_ops = 0;
         }
         self.scoped_runtime_wal = Some(wal);

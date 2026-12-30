@@ -128,14 +128,23 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         Ok(arr)
     }
 
-    /// Verifies all present Commonware `Storage` header tile blobs against `self.header_log`,
-    /// using `Storage::scan` so missing tiles do not create empty 0-byte files and any 0-byte
-    /// truncated blob is rejected instead of silently skipped (`F-05`).
+    /// Verify every present tile and require the complete prefix through the mirror watermark.
+    /// A crash can leave newer tiles pending. Scanning avoids creating empty files on a miss.
     pub async fn verify_mirrored_header_tile_blobs(&self) -> Result<u64, String> {
+        let watermark = self
+            .try_head_meta_ref()?
+            .get(&meta_tile_mirror_key())
+            .map(|raw| <[u8; 8]>::try_from(raw.as_slice()).map(u64::from_be_bytes))
+            .transpose()
+            .map_err(|_| "CORRUPT_HEADER_TILE_MIRROR_WATERMARK")?
+            .unwrap_or(0);
+        let mut required = (0..=5)
+            .map(|level| watermark >> (8 * (level + 1)))
+            .sum::<u64>();
         let part = self.header_tile_blob_partition();
         let names = match self.storage_ctx.scan(&part).await {
             Ok(list) => list,
-            Err(commonware_runtime::Error::PartitionMissing(_)) => return Ok(0),
+            Err(commonware_runtime::Error::PartitionMissing(_)) => Vec::new(),
             Err(e) => return Err(format!("scan header tile blobs partition {part}: {e}")),
         };
         let mut verified = 0u64;
@@ -149,7 +158,15 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             let lvl = name[0];
             let idx = u64::from_be_bytes(name[1..9].try_into().unwrap());
             let _ = self.read_verified_header_tile_blob(lvl, idx).await?;
+            if idx < watermark >> (8 * (usize::from(lvl) + 1)) {
+                required -= 1;
+            }
             verified += 1;
+        }
+        if required != 0 {
+            return Err(format!(
+                "MISSING_HEADER_TILE_BLOBS: {required} below watermark {watermark}"
+            ));
         }
         Ok(verified)
     }

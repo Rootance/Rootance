@@ -9,6 +9,31 @@ use rta_core::{
 };
 
 #[test]
+fn fixed_state_open_preserves_legacy_variable_journal() {
+    deterministic::Runner::default().start(|context| async move {
+        let (blob, _) = context.open("old-state-log_data", &[0; 8]).await.unwrap();
+        blob.write_at(
+            0,
+            vec![1, 2, 3],
+            commonware_runtime::WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        blob.sync().await.unwrap();
+        drop(blob);
+        let err = StorageEngine::open_simulation(context.child("old"), "old")
+            .await
+            .err()
+            .expect("variable journal cannot be opened as fixed");
+        assert!(err.contains("UNSUPPORTED_STATE_LAYOUT"), "{err}");
+        assert_eq!(
+            context.open("old-state-log_data", &[0; 8]).await.unwrap().1,
+            3
+        );
+    });
+}
+
+#[test]
 fn phase1_f02_f03_size_guards_and_cold_auth_cache_cross_block_retention() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
@@ -203,6 +228,22 @@ fn phase1_f02_f03_size_guards_and_cold_auth_cache_cross_block_retention() {
         chain
             .commit_finalized_state_delta(&delta1, blk1.header_hash(), blk1.to_summary("b1"))
             .unwrap();
+        // The direct commit API must also reject oversize input before mutating journals.
+        let commit = |block| FinalizedBlockArchive {
+            ledger_block: block, simplex_digest: [0x55; 32], simplex_block: b"test",
+            certificate: b"qc", certified_digest: [0x55; 32],
+        };
+        let err = store.commit_block(commit(&blk1), &bad_delta).await.unwrap_err();
+        assert!(err.contains("RTA_STATE_VALUE_TOO_LARGE"), "{err}");
+        let hot = StoredHotAuthRecord {
+            simplex_finality_cert: vec![0; MAX_STORED_BLOCK_RECORD_BYTES].into(),
+            detached_witnesses: None,
+            certified_digest: None,
+        };
+        assert!(hot.validate_encoded_size().is_err());
+        assert!(!store.is_poisoned());
+        assert_eq!(store.header_tiled_log().tree_size(), 0);
+        store.commit_block(commit(&blk1), &delta1).await.unwrap();
         let snap1 = snap0.updated_with_delta(&delta1);
         assert_eq!(
             snap1.get_account_arc(&acct_b).as_deref(),
@@ -386,8 +427,26 @@ fn phase1_f01_f05_f06_cold_beacon_paging_chunked_index_and_tile_tamper_detection
         assert!(auth_batch[0].1.is_some());
         assert!(auth_batch[1].1.is_some());
         assert!(auth_batch[2].1.is_none());
+        let saved = store.commit_anchor.clone();
+        store.commit_anchor.as_mut().unwrap().state_root = ByteArray::new([0xFF; 32]);
+        assert!(store
+            .get_authenticated_states_batch(&auth_keys)
+            .await
+            .is_err());
+        store.commit_anchor = saved;
 
-        let scrub = store.scrub_storage_integrity(8).await.unwrap();
+        // This tile fixture uses b"blk" as an opaque body. Only the explicit
+        // simulation mode may skip an undecodable cold block.
+        let err = store.scrub_storage_integrity(8).await.unwrap_err();
+        assert!(
+            err.contains("ARCHIVE_POR_INVALID_COLD_SIMPLEX_BLOCK"),
+            "{err}"
+        );
+        let scrub = store
+            .scrub_storage_integrity_with_options(8, false)
+            .await
+            .unwrap();
+        assert_eq!(scrub.verified_archive_blocks, 0);
         assert_eq!(scrub.verified_header_tiles, 1);
         assert_eq!(scrub.verified_blob_tiles, 1);
         assert!(scrub.verified_state_proofs >= 1);
@@ -443,6 +502,9 @@ fn phase1_f01_f05_f06_cold_beacon_paging_chunked_index_and_tile_tamper_detection
                 zero_err.contains("CORRUPT_HEADER_TILE_BLOB_LENGTH"),
                 "0-byte truncated blob must fail verification: {zero_err}"
             );
+            context.remove(part, Some(&name)).await.unwrap();
+            let missing = store.verify_mirrored_header_tile_blobs().await.unwrap_err();
+            assert!(missing.contains("MISSING_HEADER_TILE_BLOBS"), "{missing}");
             // Restore clean bytes so subsequent reopen succeeds:
             let (blob, _) = context
                 .child("run1")
@@ -468,7 +530,10 @@ fn phase1_f01_f05_f06_cold_beacon_paging_chunked_index_and_tile_tamper_detection
             let mut bad_tile = orig_tile.clone();
             bad_tile[4096] ^= 0x80;
             std::fs::write(&tile_path, &bad_tile).unwrap();
-            let scrub_err = store.scrub_storage_integrity(2).await.unwrap_err();
+            let scrub_err = store
+                .scrub_storage_integrity_with_options(2, false)
+                .await
+                .unwrap_err();
             assert!(
                 scrub_err.contains("CORRUPT_L1_HDR_SEALED_TILE_HASH_MISMATCH"),
                 "unexpected disk tile tamper error: {scrub_err}"
@@ -1138,7 +1203,7 @@ fn phase2_fixed_leaf_qmdb_external_freezer_exclusion_compactness_and_tamper_dete
                 .as_deref(),
             Some(expected_big_raw.as_slice())
         );
-        reopened.scrub_storage_integrity(8).await.unwrap();
+        reopened.scrub_storage_integrity_with_options(8, false).await.unwrap();
 
         // Anti-tampering check: inject a forged valid blob under `big_sha` in `Freezer`, flush hot
         // cache, and verify BOTH `get_raw_state` AND `scrub_storage_integrity` reject with
@@ -1156,7 +1221,7 @@ fn phase2_fixed_leaf_qmdb_external_freezer_exclusion_compactness_and_tamper_dete
             tamper_err.contains("CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH"),
             "unexpected Freezer tamper error: {tamper_err}"
         );
-        let scrub_tamper_err = reopened.scrub_storage_integrity(4).await.unwrap_err();
+        let scrub_tamper_err = reopened.scrub_storage_integrity_with_options(4, false).await.unwrap_err();
         assert!(
             scrub_tamper_err.contains("CORRUPT_EXTERNAL_STATE_VALUE_LEAF_MISMATCH"),
             "unexpected scrub tamper error: {scrub_tamper_err}"
@@ -1622,6 +1687,9 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
         ) -> Result<Vec<Vec<u8>>, String> {
             self.inner.fetch_mtc_journal_frames(range).await
         }
+        async fn fetch_cold_block(&self, height: u64) -> Result<StoredBlockRecord, String> {
+            self.inner.fetch_cold_block(height).await
+        }
         async fn fetch_mtc_aux_bytes(&self) -> Result<Option<Vec<u8>>, String> {
             Ok(Some(self.forged_aux.clone()))
         }
@@ -1663,10 +1731,13 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
                 credential: cred,
                 derivation_nonce: 0,
                 pq_lock: true,
-                add_bond_urta: 0,
+                add_bond_urta: 100 * MICRO_RTA,
                 add_liquid_urta: 1_000_000 * MICRO_RTA,
             })
             .unwrap();
+        src_chain.set_beacon_l1_validators([user]);
+        src_chain.beacon_window_blocks = 30;
+        src_chain.beacon_window_slots = 30;
         src_chain.clear_genesis_system_ops();
         let mut snap = src_chain.export_ledger_snapshot();
         snap.set_target_gas_per_window(100_000).unwrap();
@@ -1678,6 +1749,7 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             .await
             .unwrap();
         let gen_digest = [0x44; 32];
+        let genesis_anchor = src_chain.export_genesis_static_anchor();
         src_store
             .seed_genesis_if_empty(&src_chain, gen_digest)
             .await
@@ -1686,6 +1758,15 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
         let ns_owner = NamespaceOwner::Account {
             owner_account: user,
         };
+        let scope = rta_core::pq_tkd::TkdIdentityScope::BeaconRound { round: 1 }
+            .canonical_scope_for_chain(&src_chain.chain_id);
+        let ciphertext = rta_core::pq_tkd::pq_tkd_encrypt(
+            &src_chain.tkd_mpk,
+            &scope,
+            "seed",
+            &[7; 32],
+            &mut ChaCha20Rng::seed_from_u64(19),
+        );
         let txs1 = vec![
             sign_passkey_tx_for_chain(
                 &src_chain.chain_id,
@@ -1770,6 +1851,18 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
                 Some(&usk),
                 None,
             ),
+            sign_passkey_tx_for_chain(
+                &src_chain.chain_id,
+                user,
+                "p3b-u",
+                4,
+                SystemPrimitivePayload::SubmitBeaconSeed {
+                    beacon_round: 1,
+                    ciphertext,
+                },
+                Some(&usk),
+                None,
+            ),
         ];
 
         let mut parent_digest = gen_digest;
@@ -1782,6 +1875,17 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             if h == 3 {
                 prev_peaks = parent_hdr_frontier.active_peaks();
             }
+            // No MTC entries are appended in the new generation. Its existence
+            // can only be recovered from the layout, not from entry frames.
+            let ops = if h == 2 {
+                vec![SystemOp::RotateMtcLog {
+                    track: MtcCaTrack::TrackAPublicWebPki,
+                    expected_new_log_number: 2,
+                    height: h,
+                }]
+            } else {
+                Vec::new()
+            };
             let prep = src_chain
                 .prepare_simplex_block_speculative(
                     proposer,
@@ -1789,7 +1893,7 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
                     ts,
                     h,
                     [h as u8; 32],
-                    vec![],
+                    ops,
                     cur_txs,
                     false,
                 )
@@ -1804,6 +1908,7 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             src_chain
                 .commit_finalized_state_delta(&delta, blk.header_hash(), blk.to_summary("sync"))
                 .unwrap();
+            let (_, _, witnesses) = blk.split_canonical_body();
             let hdr = SimplexHeader {
                 version: SIMPLEX_HEADER_VERSION,
                 chain_id: src_chain.chain_id.clone(),
@@ -1823,7 +1928,7 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
                 tx_subtree_root: ByteArray::new(blk.tx_merkle_root),
                 system_ops_subtree_root: ByteArray::new(blk.system_ops_root),
                 receipts_subtree_root: ByteArray::new(blk.receipts_root),
-                witness_subtree_root: ByteArray::new([0u8; 32]),
+                witness_subtree_root: ByteArray::new(witnesses.subtree_root()),
                 tx_count: blk.tx_count as u32,
                 system_op_count: blk.system_ops.len() as u32,
                 block_entropy: ByteArray::new([h as u8; 32]),
@@ -1859,7 +1964,7 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
                 header: Some(hdr.clone()),
                 canonical_sys_ops: canonical.canonical_sys_ops,
                 canonical_txs: canonical.canonical_txs,
-                detached_witnesses: None,
+                detached_witnesses: Some(witnesses),
             };
             let encoded_cold = cbor2::to_canonical_vec(&cold_simplex).unwrap();
             src_store
@@ -1922,6 +2027,42 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
         let peer = std::sync::Arc::new(src_store);
         let _: SharedEngineQmdbSource<_, _> = peer.qmdb_source();
 
+        for (i, expected) in [
+            "STATE_SYNC_GENESIS_MISMATCH",
+            "STATE_SYNC_GENESIS_MISMATCH",
+            "STATE_SYNC_TIP_BLOCK_RECORD_HEADER_MISMATCH",
+            "STATE_SYNC_TIP_BLOCK_RECORD_HEADER_MISMATCH",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bad = manifest.clone();
+            match i {
+                0 => bad.genesis_static_anchor.ica_common_name.push('x'),
+                1 => bad.genesis_simplex_digest[0] ^= 1,
+                2 => bad.tip_cold_block_record.summary.block_mmb_root_hex.clear(),
+                _ => bad.tip_cold_block_record.block_mmb_leaf_index += 1,
+            }
+            let err = StorageEngine::bootstrap_from_landmark_state_sync(
+                context.child("bad_manifest"),
+                "bad-manifest",
+                Sequential,
+                StorageProfile::simulation_default(),
+                None,
+                &landmark,
+                Some(&validator_pks),
+                None,
+                &gen_digest,
+                &genesis_anchor,
+                &bad,
+                &peer,
+            )
+            .await
+            .err()
+            .expect("inconsistent manifest must fail before sync");
+            assert!(err.contains(expected), "{err}");
+        }
+
         // 1. Tampered `ops_root` in `sync_target` MUST be rejected BEFORE `qmdb::sync::sync`!
         let mut bad_ops_manifest = manifest.clone();
         bad_ops_manifest.sync_target.root = Sha256Digest::from([0xDE; 32]);
@@ -1934,6 +2075,8 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             &landmark,
             Some(&validator_pks),
             None,
+            &gen_digest,
+            &genesis_anchor,
             &bad_ops_manifest,
             &peer,
         )
@@ -1958,6 +2101,8 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             &landmark,
             Some(&validator_pks),
             None,
+            &gen_digest,
+            &genesis_anchor,
             &manifest,
             &bad_val_peer,
         )
@@ -1983,6 +2128,8 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             &landmark,
             Some(&validator_pks),
             None,
+            &gen_digest,
+            &genesis_anchor,
             &bad_tip_manifest,
             &peer,
         )
@@ -2017,6 +2164,8 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             &landmark,
             Some(&validator_pks),
             None,
+            &gen_digest,
+            &genesis_anchor,
             &manifest,
             &forged_aux_peer,
         )
@@ -2030,6 +2179,55 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             "unexpected mtc aux error: {aux_err}"
         );
 
+        // Full archive targets must have every cold body covered by the landmark.
+        let dir = std::env::temp_dir().join(format!("rta-sync-mtc-{}", std::process::id()));
+        let profile = StorageProfile::Simulation {
+            archive_mode: ArchiveMode::FullImmutable,
+            prune_interval_blocks: 2,
+        };
+        let (archive, _) = StorageEngine::bootstrap_from_landmark_state_sync(
+            context.child("dst_archive"),
+            "dst-archive",
+            Sequential,
+            profile,
+            Some(dir.clone()),
+            &landmark,
+            Some(&validator_pks),
+            None,
+            &gen_digest,
+            &genesis_anchor,
+            &manifest,
+            &peer,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            archive
+                .mtc_tiled_store()
+                .current_log_number(MtcCaTrack::TrackAPublicWebPki),
+            2
+        );
+        drop(archive);
+        let reopened = StorageEngine::open_with_mtc_dir(
+            context.child("reopen_archive"),
+            "dst-archive",
+            Sequential,
+            profile,
+            Some(dir.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened
+                .scrub_storage_integrity(8)
+                .await
+                .unwrap()
+                .verified_archive_blocks,
+            3
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+
         // 3. Honest Landmark state sync succeeds, reconstructs StateDb + Freezer + CollectionIndex,
         //    restores paged Chain state at #3, AND commits Block #4 cleanly!
         let (mut dst_store, summary) = StorageEngine::bootstrap_from_landmark_state_sync(
@@ -2041,6 +2239,8 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             &landmark,
             Some(&validator_pks),
             None,
+            &gen_digest,
+            &genesis_anchor,
             &manifest,
             &peer,
         )
@@ -2069,6 +2269,11 @@ fn phase3b_landmark_anchored_qmdb_state_sync_and_tampered_value_or_ops_root_reje
             .unwrap();
         assert!(!used_fast);
         assert_eq!(dst_chain.height, 3);
+        assert!(dst_chain.beacon_buffer[&(1, user)].ciphertext.is_some());
+        assert_eq!(
+            dst_chain.beacon_buffer[&(1, user)],
+            src_chain.beacon_buffer[&(1, user)]
+        );
 
         // Advance Block #4 directly on top of the Landmark-synced `dst_store`!
         let prep4 = src_chain
@@ -2225,6 +2430,17 @@ fn phase4a_detached_witness_bundle_carries_prunable_stateless_witness_into_compa
             .await
             .unwrap();
         assert_eq!(detached_bundle.subtree_root(), wit_root_before);
+        let mut bad = detached_bundle.clone();
+        bad.tx_witnesses[0].signature[0] ^= 1;
+        assert!(stateless
+            .verify_and_apply_canonical_with_detached_bundle(&canonical1, &bad)
+            .await
+            .is_err());
+        bad.tx_witnesses.clear();
+        assert!(stateless
+            .verify_and_apply_canonical_with_detached_bundle(&canonical1, &bad)
+            .await
+            .is_err());
 
         let (verified_blk, rec) = stateless
             .verify_and_apply_canonical_with_detached_bundle(&canonical1, &detached_bundle)
@@ -2552,6 +2768,18 @@ fn phase4b_beacon_seeded_archive_retrievability_audit_catches_pruned_blocks_and_
                 expected_hdr_leaves,
             )
             .unwrap();
+
+        let mut wrong_height = por_proof.clone();
+        wrong_height.anchor.height += 1;
+        assert!(wrong_height
+            .verify(
+                &challenge,
+                &expected_state_root,
+                &expected_hdr_root,
+                expected_hdr_leaves,
+            )
+            .unwrap_err()
+            .contains("ARCHIVE_POR_ANCHOR_HEIGHT_MISMATCH"));
 
         // 1. Tampering any cold block body (`canonical_txs` / header / outer envelope) MUST fail verification!
         let mut bad_blk_proof = por_proof.clone();
@@ -2982,9 +3210,35 @@ fn phase2_f10_generational_external_value_store_reclaims_dead_blobs_while_preser
         store.flush_head().await.unwrap();
 
         let pre_root = store.state_root();
-        // Before compaction, dead historical blobs (`gen_global_sha`, `gen_acct_sha`, `v1_rec_sha`)
-        // still occupy space on disk in `active_mut`:
-        for dead_sha in [gen_global_sha, gen_acct_sha, v1_rec_sha] {
+        // A threshold evidence row is removed at expiry. Stage its external bytes without
+        // a live StateDb reference, exactly as they are after the deletion has committed.
+        use rta_core::threshold_history::{EvidenceRecord, Record};
+        let history = Record::new(
+            1,
+            EvidenceRecord::Slash {
+                event: [0x52; 32].into(),
+            },
+        )
+        .unwrap();
+        let key = rta_core::state_delta::history_state_key(&history.id);
+        let mut expired = delta2.clone();
+        expired.threshold_history.insert(history.id, Some(history));
+        let row = expired
+            .to_kv_writes()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .unwrap();
+        let leaf = rta_core::light_client::encode_fixed_state_leaf_v1(row.1.as_ref().unwrap());
+        let history_sha = extract_sha(&FixedBytes::new(leaf));
+        store
+            .try_value_store_mut()
+            .unwrap()
+            .persist_external_writes_and_sync(&[row])
+            .await
+            .unwrap();
+        let dead = [gen_global_sha, gen_acct_sha, v1_rec_sha, history_sha];
+        for dead_sha in dead {
             assert!(
                 store
                     .try_value_store_ref()
@@ -3008,7 +3262,7 @@ fn phase2_f10_generational_external_value_store_reclaims_dead_blobs_while_preser
         assert!(report.compactions_completed >= 1);
 
         // Dead mutable blobs MUST now be physically reclaimed (`None`) from disk!
-        for dead_sha in [gen_global_sha, gen_acct_sha, v1_rec_sha] {
+        for dead_sha in dead {
             assert!(
                 store
                     .try_value_store_ref()
@@ -3030,7 +3284,10 @@ fn phase2_f10_generational_external_value_store_reclaims_dead_blobs_while_preser
             .await
             .unwrap()
             .is_some());
-        let scrub1 = store.scrub_storage_integrity(64).await.unwrap();
+        let scrub1 = store
+            .scrub_storage_integrity_with_options(64, false)
+            .await
+            .unwrap();
         assert!(scrub1.active_state_entries > 0);
         drop(store);
 
@@ -3047,7 +3304,10 @@ fn phase2_f10_generational_external_value_store_reclaims_dead_blobs_while_preser
         let stats = reopened.external_value_compaction_stats().unwrap();
         assert_eq!(stats.compactions_completed, report.compactions_completed);
         assert_eq!(stats.reclaimed_blobs_total, report.reclaimed_blobs_total);
-        let scrub2 = reopened.scrub_storage_integrity(64).await.unwrap();
+        let scrub2 = reopened
+            .scrub_storage_integrity_with_options(64, false)
+            .await
+            .unwrap();
         assert_eq!(scrub2.active_state_entries, scrub1.active_state_entries);
     });
 }
@@ -3149,14 +3409,20 @@ fn phase2_f10_sealed_generation_sweep_spans_blocks_and_survives_a_restart() {
                 .unwrap();
             parent = sd;
             // Reads every value from disk, whichever generation holds it.
-            store.scrub_storage_integrity(4).await.unwrap();
+            store
+                .scrub_storage_integrity_with_options(4, false)
+                .await
+                .unwrap();
             if h == 2 {
                 assert!(store.external_value_compaction_stats().unwrap().has_sealed_generation);
                 drop(store);
                 store = StorageEngine::open_simulation(context.child("run1"), "val-sweep")
                     .await
                     .unwrap();
-                store.scrub_storage_integrity(4).await.unwrap();
+                store
+                    .scrub_storage_integrity_with_options(4, false)
+                    .await
+                    .unwrap();
             }
             if h > 2 {
                 blocks_after_restart += 1;
@@ -3659,10 +3925,7 @@ fn phase1_f05_f06_scrub_covers_cold_archive_draining_mtc_generations_multi_crash
 
             // Full strict scrub verifies retained cold archive blocks AND draining generation #1's
             // hash tile + entry bundle (`verified_mtc_tiles == 2`):
-            let report = store
-                .scrub_storage_integrity_with_options(16, true)
-                .await
-                .unwrap();
+            let report = store.scrub_storage_integrity(16).await.unwrap();
             assert!(report.verified_archive_blocks > 0);
             assert_eq!(report.verified_header_tiles, 2);
             assert_eq!(report.verified_blob_tiles, 2);

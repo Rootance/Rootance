@@ -1789,8 +1789,12 @@ fn records_g3_paged_replica_matches_full_state_through_reveal_and_close() {
 
     service(&mut c, open);
     let close = tx(&c, &u[3], &t, execute(&p), &[]);
-    paged_twin(&mut c, open + DAY_MS, vec![close]);
+    let closed = paged_twin(&mut c, open + DAY_MS, vec![close]);
     assert_eq!(pending(&c, &t, 1).status, GOV_TIMELOCK);
+    let pc = closed.paged_cache_ref().unwrap();
+    assert!(pc.active_sealed_proposals.is_empty());
+    assert!(!pc.active_sealed_timelock_keys.contains(&r.archive_key()));
+    assert!(!pc.active_sealed_timelocks.contains_key(&r.archive_key()));
 }
 
 /// Row totals feed the stateless witness, so they must not depend on what the cache holds.

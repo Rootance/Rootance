@@ -316,6 +316,9 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             certified_digest: ByteArray::new(certified_digest),
         };
         rec.validate_encoded_size()?;
+        hot_auth_rec.validate_encoded_size()?;
+        // Check every value before staging even the first header or MTC entry.
+        let kv_writes = delta.to_kv_writes()?;
 
         let archive_already_present = match self
             .try_archive_ref()?
@@ -427,6 +430,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 simplex_digest,
                 blk,
                 delta,
+                &kv_writes,
                 cached,
                 rec,
                 hot_auth_rec,
@@ -446,6 +450,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         simplex_digest: [u8; 32],
         blk: &FinalizedPublicBlock,
         delta: &StateDelta,
+        kv_writes: &[([u8; 32], Option<Vec<u8>>)],
         cached: Option<RegisteredSpeculativeBatch<S>>,
         rec: StoredBlockRecord,
         hot_auth_rec: StoredHotAuthRecord,
@@ -516,7 +521,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         //         `(MlDsa65Certificate, DetachedWitnessBundle)` to `PrunableAuthArchive`, and
         //         content-addressed external values (`>= 64 B`) to `ExternalValueStore` & sync.
         // =====================================================================
-        let kv_writes = delta.to_kv_writes()?;
         if !archive_already_present {
             let arch = self.take_archive()?;
             let arch = match arch
@@ -580,7 +584,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             },
             async {
                 val_store
-                    .persist_external_writes_and_sync(&kv_writes)
+                    .persist_external_writes_and_sync(kv_writes)
                     .await?;
                 Ok(val_store)
             },
@@ -609,7 +613,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 let mut batch = self.try_db_ref()?.new_batch();
                 let fixed_writes =
                     value_store::ExternalValueStore::<E>::encode_kv_writes_to_fixed_leaves(
-                        &kv_writes,
+                        kv_writes,
                     );
                 if !fixed_writes.is_empty() {
                     let prefetch_keys: Vec<FixedBytes<32>> =
@@ -814,21 +818,16 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             cbor2::to_canonical_vec(&anchor).map_err(|e| format!("encode CommitAnchor: {e}"))?;
         let mut compacted_paged_pos: Option<u64> = None;
         if let Some(mut idx) = self.paged_core_index.take() {
-            let delta_entry = match Self::update_paged_core_index(
+            let delta_entry = Self::update_paged_core_index(
                 &mut idx,
                 height,
                 state_root_arr,
                 delta,
+                kv_writes,
                 paged_app_rows_delta,
                 paged_stake_rows_delta,
                 paged_beacon_delta,
-            ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        self.paged_core_index = Some(idx);
-                        return Err(e);
-                    }
-                };
+            );
             if do_periodic_maintenance {
                 let snap_pos = self
                     .append_and_compact_paged_index_snapshot(&idx, true)

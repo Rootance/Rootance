@@ -1,8 +1,8 @@
 //! Landmark-Anchored `qmdb::current::sync` + Content-Addressed External Value Sync (`Phase 3B`).
 //!
-//! Enables a fresh or lagging validator/gateway/archive node to bootstrap directly to an L1
+//! Enables a fresh validator/gateway/archive store to bootstrap directly to an L1
 //! Landmark-certified state snapshot `(height = H, state_root)` without executing historical
-//! transactions `1..=H`, while preserving a 100% end-to-end post-quantum chain of custody:
+//! transactions `1..=H`. The caller supplies the trusted genesis digest and static anchor.
 //! 1. Verifies `L1LandmarkRecord` offline (`Stark` 58-query `FinalityAggregateAir` against a
 //!    pinned `32 B` `wots_validator_set_root`, or `QuorumCert` against pinned `ML-DSA-65` PKs);
 //! 2. Verifies `target_header` (`1 <= H <= landmark.tree_size`) in `< 5 µs` against
@@ -23,9 +23,9 @@
 //!    + `L1LandmarkRecord`, and opens a live `StorageEngine` ready to validate `H + 1`.
 
 use super::{
-    read_mtc_aux, value_store::ExternalValueStore, write_mtc_aux, ArchiveMode, BlockArchiveBackend,
-    CommitAnchor, FixedStateLeaf, PersistedEngineMtcAux, SimPartitionedStateDb, StateDb,
-    StateDbConfig, StoredBlockRecord, StorageEngine, StorageProfile, TenBillionScaleStateDb,
+    value_store::ExternalValueStore, write_mtc_aux, ArchiveMode, BlockArchiveBackend, CommitAnchor,
+    FixedStateLeaf, PersistedEngineMtcAux, SimPartitionedStateDb, StateDb, StateDbConfig,
+    StorageEngine, StorageProfile, StoredBlockRecord, StoredHotAuthRecord, TenBillionScaleStateDb,
     WalCommitMeta, MAX_MTC_AUX_BYTES, RTA_STATE_MAX_VALUE_BYTES,
 };
 use bytes::Bytes;
@@ -40,6 +40,7 @@ use commonware_storage::{
     archive::{
         immutable::{Archive as ImmutableArchive, Config as ImmutableArchiveConfig},
         prunable::{Archive as PrunableArchive, Config as PrunableArchiveConfig},
+        Archive as _, Identifier as ArchiveIdentifier,
     },
     journal::{
         authenticated::{Config as AuthenticatedJournalConfig, ResidentHeight},
@@ -66,18 +67,21 @@ use commonware_utils::{
 };
 use futures::{pin_mut, StreamExt};
 use rta_core::{
-    block::{L1LandmarkRecord, SimplexHeader},
+    block::{
+        CanonicalSysOpEntry, CanonicalTxPayload, DetachedWitnessBundle, L1LandmarkRecord,
+        SimplexHeader,
+    },
     light_client::{
         decode_fixed_state_leaf_v1, verify_l1_landmark_record, DecodedFixedStateLeaf,
         FIXED_STATE_LEAF_BYTES,
     },
     mtc_plants::tiled_log::L1HeaderTiledLog,
     ring::PK_BYTES,
-    state_delta::GenesisStaticAnchor,
+    state_delta::{decode_state_db_entry, DecodedStateEntry, GenesisStaticAnchor, TAG_BEACON_BUF},
 };
 use serde_bytes::ByteArray;
 use std::{
-    collections::BTreeMap,
+    collections::BTreeSet,
     future::Future,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
@@ -142,6 +146,21 @@ pub trait StateSyncPeer: Send + Sync {
     fn fetch_mtc_aux_bytes(
         &self,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, String>> + Send;
+
+    /// Full archives need all bodies. Prunable replicas need the outstanding beacon round.
+    fn fetch_cold_block(
+        &self,
+        height: u64,
+    ) -> impl Future<Output = Result<StoredBlockRecord, String>> + Send {
+        async move { Err(format!("STATE_SYNC_MISSING_ARCHIVE_BLOCK: #{height}")) }
+    }
+
+    fn fetch_beacon_witnesses(
+        &self,
+        height: u64,
+    ) -> impl Future<Output = Result<DetachedWitnessBundle, String>> + Send {
+        async move { Err(format!("STATE_SYNC_MISSING_BEACON_WITNESSES: #{height}")) }
+    }
 }
 
 /// Lock-free `QmdbSyncSource` wrapper around `Arc<StorageEngine<E, S>>`.
@@ -184,6 +203,21 @@ impl<E: StorageContext + Spawner + Supervisor + 'static, S: Strategy> StateSyncP
 
     fn qmdb_source(&self) -> Self::QmdbSource {
         SharedEngineQmdbSource(Arc::clone(self))
+    }
+
+    async fn fetch_cold_block(&self, height: u64) -> Result<StoredBlockRecord, String> {
+        self.get_cold_block_record(height)
+            .await?
+            .ok_or_else(|| format!("STATE_SYNC_MISSING_ARCHIVE_BLOCK: #{height}"))
+    }
+
+    async fn fetch_beacon_witnesses(&self, height: u64) -> Result<DetachedWitnessBundle, String> {
+        self.try_auth_archive_ref()?
+            .get(ArchiveIdentifier::Index(height))
+            .await
+            .map_err(|e| format!("read beacon witnesses at #{height}: {e}"))?
+            .and_then(|r| r.detached_witnesses)
+            .ok_or_else(|| format!("STATE_SYNC_MISSING_BEACON_WITNESSES: #{height}"))
     }
 
     async fn fetch_external_value(
@@ -260,13 +294,25 @@ impl<E: StorageContext + Spawner + Supervisor + 'static, S: Strategy> StateSyncP
     }
 
     async fn fetch_mtc_aux_bytes(&self) -> Result<Option<Vec<u8>>, String> {
-        let meta = self.try_head_meta_ref()?;
-        match read_mtc_aux(meta)? {
-            Some(aux) => cbor2::to_canonical_vec(&aux)
-                .map(Some)
-                .map_err(|e| format!("encode PersistedEngineMtcAux: {e}")),
-            None => Ok(None),
-        }
+        self.check_not_poisoned()?;
+        let anchor = self.commit_anchor().ok_or("missing source CommitAnchor")?;
+        // Local disk anchors refer to publication files on the source. Transfer the
+        // committed generation layout without importing the peer's publication cache.
+        let layout = self
+            .mtc_store
+            .inner()
+            .to_frontier_only_clone()
+            .to_disk_anchor_bytes()?;
+        let aux = PersistedEngineMtcAux {
+            committed_height: anchor.height,
+            journal_ordinals: self.mtc_journal_ordinals,
+            post_ct_mmb_leaves: anchor.ct_mmb_leaves,
+            post_ct_mmb_root: anchor.ct_mmb_root,
+            portable_store_bytes: layout.into(),
+        };
+        cbor2::to_canonical_vec(&aux)
+            .map(Some)
+            .map_err(|e| format!("encode PersistedEngineMtcAux: {e}"))
     }
 }
 
@@ -379,7 +425,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
     /// Bootstraps a fresh `StorageEngine` directly at `manifest.target_header.height` using
     /// Landmark-authenticated `qmdb::sync::sync` + `SHA-256`-verified external `Freezer` value
-    /// sync (`Phase 3B`).
+    /// sync (`Phase 3B`). Use the same independently trusted local genesis inputs as
+    /// [`Self::check_genesis`]. Neither field in the peer manifest is covered by the landmark.
     #[allow(clippy::too_many_arguments)]
     pub async fn bootstrap_from_landmark_state_sync<P: StateSyncPeer>(
         context: E,
@@ -390,6 +437,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         landmark: &L1LandmarkRecord,
         validator_pks: Option<&[[u8; PK_BYTES]]>,
         pinned_wots_validator_root: Option<&[u8; 32]>,
+        genesis_digest: &[u8; 32],
+        genesis_anchor: &GenesisStaticAnchor,
         manifest: &LandmarkStateSyncManifest,
         peer: &P,
     ) -> Result<(Self, LandmarkStateSyncSummary), String> {
@@ -403,16 +452,18 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         if manifest.target_header.chain_id != manifest.genesis_static_anchor.chain_id {
             return Err("STATE_SYNC_GENESIS_CHAIN_ID_MISMATCH".into());
         }
+        if &manifest.genesis_simplex_digest != genesis_digest
+            || &manifest.genesis_static_anchor != genesis_anchor
+        {
+            return Err("STATE_SYNC_GENESIS_MISMATCH".into());
+        }
         let target_height = manifest.target_header.height;
         let target_simplex_digest = manifest.target_header.simplex_digest();
-        if manifest.tip_cold_block_record.summary.height != target_height
-            || *manifest.tip_cold_block_record.simplex_digest != target_simplex_digest
-            || manifest.tip_cold_block_record.summary.header_hash_hex
-                != hex::encode(*manifest.target_header.header_hash)
-        {
-            return Err("STATE_SYNC_TIP_BLOCK_RECORD_HEADER_MISMATCH".into());
-        }
         manifest.tip_cold_block_record.validate_encoded_size()?;
+        manifest
+            .tip_cold_block_record
+            .check_cold_summary(&manifest.target_header)
+            .map_err(|e| format!("STATE_SYNC_TIP_BLOCK_RECORD_HEADER_MISMATCH: {e}"))?;
         let tip_blk_hdr = super::retrievability::verify_cold_simplex_block_body(
             &manifest.tip_cold_block_record.simplex_block,
             &manifest.target_header.chain_id,
@@ -434,6 +485,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             return Err("STATE_SYNC_OPS_ROOT_WITNESS_MISMATCH".into());
         }
 
+        Self::check_state_layout(&context, partition_prefix).await?;
         let sync_ctx = context.child("state_sync_bootstrap");
         let (
             page_cache,
@@ -526,32 +578,12 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             return Err("STATE_SYNC_WAL_COMMIT_META_HEADER_MISMATCH".into());
         }
 
-        // 5. Collect all active external (`>= 64 B`) `FixedStateLeafV1` leaves from `synced_db`,
-        //    fetch unique blobs from `peer`, verify each blob in constant time against its `64 B`
-        //    `StateDb` leaf (`SHA-256` + length + tag + prefix18), and checkpoint `Freezer`!
-        let mut needed_external: BTreeMap<[u8; 32], [u8; FIXED_STATE_LEAF_BYTES]> = BTreeMap::new();
-        {
-            let stream = synced_db.stream_range(..);
-            pin_mut!(stream);
-            while let Some(item) = stream.next().await {
-                let (_, leaf_fb) =
-                    item.map_err(|e| format!("STATE_SYNC_STREAM_ACTIVE_LEAVES_FAILED: {e}"))?;
-                let leaf_arr: [u8; FIXED_STATE_LEAF_BYTES] = leaf_fb
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| "StateDb FixedStateLeaf length != 64".to_string())?;
-                if let DecodedFixedStateLeaf::External { value_sha256, .. } =
-                    decode_fixed_state_leaf_v1(&leaf_arr)?
-                {
-                    needed_external.entry(value_sha256).or_insert(leaf_arr);
-                }
-            }
-        }
+        // 5. Fetch values as we scan the authenticated leaves. Freezer deduplicates on
+        // insert, so there is no second, state-sized in-memory index of external values.
         let synced_db = synced_db
             .sync()
             .await
             .map_err(|e| format!("STATE_SYNC_DB_SYNC_FAILED: {e}"))?;
-        drop(synced_db);
 
         let mut value_store = ExternalValueStore::open(
             sync_ctx.child("value_store"),
@@ -563,23 +595,58 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         )
         .await?;
         let mut external_values_synced = 0usize;
-        for (sha, expected_leaf) in &needed_external {
-            let blob = peer
-                .fetch_external_value(sha)
-                .await?
-                .ok_or_else(|| {
-                    format!(
-                        "STATE_SYNC_PEER_MISSING_EXTERNAL_VALUE: sha256={}",
-                        hex::encode(sha)
-                    )
-                })?;
-            if value_store
-                .put_verified_external_blob_nosync(expected_leaf, blob)
-                .await?
-            {
-                external_values_synced += 1;
+        let mut beacon_heights = BTreeSet::new();
+        {
+            let stream = synced_db.stream_range(..);
+            pin_mut!(stream);
+            while let Some(item) = stream.next().await {
+                let (key, leaf_fb) =
+                    item.map_err(|e| format!("STATE_SYNC_STREAM_ACTIVE_LEAVES_FAILED: {e}"))?;
+                let leaf: &[u8; FIXED_STATE_LEAF_BYTES] = leaf_fb
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| "StateDb FixedStateLeaf length != 64".to_string())?;
+                let seed_bytes = match decode_fixed_state_leaf_v1(leaf)? {
+                    DecodedFixedStateLeaf::Inline(raw) if raw.first() == Some(&TAG_BEACON_BUF) => {
+                        raw.to_vec()
+                    }
+                    DecodedFixedStateLeaf::Inline(_) => continue,
+                    DecodedFixedStateLeaf::External {
+                        tag7, value_sha256, ..
+                    } => {
+                        let blob =
+                            peer.fetch_external_value(&value_sha256)
+                                .await?
+                                .ok_or_else(|| {
+                                    format!(
+                                        "STATE_SYNC_PEER_MISSING_EXTERNAL_VALUE: sha256={}",
+                                        hex::encode(value_sha256)
+                                    )
+                                })?;
+                        let seed = (tag7 == TAG_BEACON_BUF).then(|| blob.clone());
+                        if value_store
+                            .put_verified_external_blob_nosync(leaf, blob)
+                            .await?
+                        {
+                            external_values_synced += 1;
+                        }
+                        let Some(raw) = seed else { continue };
+                        raw
+                    }
+                };
+                let key = key.as_ref().try_into().map_err(|_| "invalid StateDb key")?;
+                let DecodedStateEntry::BeaconSeedCommitment(seed) =
+                    decode_state_db_entry(key, &seed_bytes)?
+                else {
+                    return Err("invalid beacon commitment".into());
+                };
+                if !(1..=target_height).contains(&seed.committed_height) {
+                    return Err("STATE_SYNC_INVALID_BEACON_HEIGHT".into());
+                }
+                beacon_heights.insert(seed.committed_height);
             }
         }
+        drop(synced_db);
         value_store.sync().await?;
         drop(value_store);
 
@@ -638,7 +705,6 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             .sync()
             .await
             .map_err(|e| format!("STATE_SYNC_HEADER_JOURNAL_SYNC_FAILED: {e}"))?;
-        drop(header_journal);
         drop(verify_header_log);
 
         // 7. Sync `mtc_tlog_journal` (`0..target_journal_ordinals`), verified on reopen against
@@ -679,6 +745,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                         f.len()
                     ));
                 }
+                let (ordinal, ..) = super::decode_mtc_journal_frame(&f)?;
+                if ordinal != fetched_mtc {
+                    return Err("STATE_SYNC_MTC_JOURNAL_ORDINAL_MISMATCH".into());
+                }
                 let (next_mj, _) = mtc_journal
                     .append(&f)
                     .await
@@ -695,7 +765,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
 
         // 8. Persist `tip_cold_block_record` in `BlockArchive` and write `GenesisStaticAnchor` +
         //    `CommitAnchor` + optional `PersistedEngineMtcAux` into `HeadMeta` + `landmark_journal`:
-        let archive = match profile.archive_mode() {
+        let mut archive = match profile.archive_mode() {
             ArchiveMode::ValidatorPrunable { .. } => {
                 let arch = PrunableArchive::init(
                     sync_ctx.child("block_archive"),
@@ -756,6 +826,36 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
                 BlockArchiveBackend::Immutable(arch)
             }
         };
+        // A tip-only archive would open successfully but immediately fail the first
+        // historical retrieval or scrub. Compare each body with the verified journal.
+        let first_body = match profile.archive_mode() {
+            ArchiveMode::FullImmutable => 1,
+            ArchiveMode::ValidatorPrunable { .. } => {
+                beacon_heights.first().copied().unwrap_or(target_height)
+            }
+        };
+        for h in first_body..target_height {
+            let rec = peer.fetch_cold_block(h).await?;
+            rec.validate_encoded_size()?;
+            let digest = header_journal
+                .read(h - 1)
+                .await
+                .map_err(|e| format!("STATE_SYNC_HEADER_READ_FAILED at #{h}: {e}"))?;
+            if digest.as_ref() != rec.simplex_digest.as_slice() {
+                return Err(format!("STATE_SYNC_ARCHIVE_DIGEST_MISMATCH at #{h}"));
+            }
+            let header = super::retrievability::verify_cold_simplex_block_body(
+                &rec.simplex_block,
+                &genesis_anchor.chain_id,
+                h,
+            )?;
+            rec.check_cold_summary(&header)?;
+            archive = archive
+                .put(h, digest, &rec)
+                .await
+                .map_err(|e| format!("STATE_SYNC_ARCHIVE_PUT_FAILED at #{h}: {e}"))?;
+        }
+        drop(header_journal);
         let archive = archive
             .put(
                 target_height,
@@ -779,13 +879,10 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         )
         .await
         .map_err(|e| format!("STATE_SYNC_HEAD_META_INIT_FAILED: {e}"))?;
-        let static_bytes = cbor2::to_canonical_vec(&manifest.genesis_static_anchor)
+        let static_bytes = cbor2::to_canonical_vec(genesis_anchor)
             .map_err(|e| format!("encode GenesisStaticAnchor: {e}"))?;
         head_meta.put(super::meta_genesis_key(), static_bytes);
-        head_meta.put(
-            super::meta_genesis_digest_key(),
-            manifest.genesis_simplex_digest.to_vec(),
-        );
+        head_meta.put(super::meta_genesis_digest_key(), genesis_digest.to_vec());
         if let Some(aux_raw) = peer.fetch_mtc_aux_bytes().await? {
             if aux_raw.len() > MAX_MTC_AUX_BYTES {
                 return Err(format!(
@@ -805,14 +902,8 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             {
                 return Err("STATE_SYNC_MTC_AUX_ROOT_MISMATCH".into());
             }
-            // Never seed a disk-only `MTDA` anchor onto a fresh `mtc_tile_dir` (which has no
-            // pre-existing tile files yet; let `open_with_mtc_dir` rebuild tiles from `mtc_journal`
-            // and verify against `wm.ct_mmb_root`).
-            let usable_for_target =
-                !(mtc_tile_dir.is_some() && aux.portable_store_bytes.starts_with(b"MTDA"));
-            if usable_for_target {
-                write_mtc_aux(&mut head_meta, aux_raw)?;
-            }
+            // Empty rotations and retired generations have no journal entries of their own.
+            write_mtc_aux(&mut head_meta, aux_raw)?;
         }
         let commit_anchor = CommitAnchor {
             height: target_height,
@@ -864,7 +955,7 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
         // 9. Open the fully aligned 4-pillar `StorageEngine` (which also builds and checkpoints
         //    `SecondaryCollectionIndex` and cross-checks `MtcTiledLogStore.ct_mmb_root` ==
         //    `target_header.ct_mmb_root`!).
-        let engine = Self::open_with_mtc_dir(
+        let mut engine = Self::open_with_mtc_dir(
             context.child("state_sync_live"),
             partition_prefix,
             strategy,
@@ -881,6 +972,52 @@ impl<E: StorageContext + Spawner + Supervisor, S: Strategy> StorageEngine<E, S> 
             || *opened_anchor.block_mmb_root != post_header_log_root
         {
             return Err("STATE_SYNC_OPENED_ENGINE_ANCHOR_MISMATCH".into());
+        }
+        // StateDb commits only seed digests. Ephemeral seeds are in the cold body,
+        // while legacy seeds need the detached witnesses for live settlement.
+        for h in beacon_heights {
+            let rec = engine
+                .get_cold_block_record(h)
+                .await?
+                .ok_or("missing beacon commitment block")?;
+            let block: crate::consensus_node::SimplexBlock =
+                cbor2::from_slice(&rec.simplex_block).map_err(|e| e.to_string())?;
+            if !block
+                .canonical_sys_ops
+                .iter()
+                .any(|op| matches!(op, CanonicalSysOpEntry::SubmitBeaconSeed { .. }))
+                && !block
+                    .canonical_txs
+                    .iter()
+                    .any(|tx| matches!(tx.payload, CanonicalTxPayload::SubmitBeaconSeed { .. }))
+            {
+                continue;
+            }
+            let witnesses = peer.fetch_beacon_witnesses(h).await?;
+            let header = block.header.ok_or("missing beacon block header")?;
+            if witnesses.stateless_state_witness.is_some()
+                || witnesses.tx_witnesses.len() != block.canonical_txs.len()
+                || witnesses.sysop_witnesses.len() != block.canonical_sys_ops.len()
+                || witnesses.subtree_root() != *header.witness_subtree_root
+            {
+                return Err(format!("STATE_SYNC_INVALID_BEACON_WITNESSES at #{h}"));
+            }
+            let hot = StoredHotAuthRecord {
+                simplex_finality_cert: Default::default(),
+                detached_witnesses: Some(witnesses),
+                certified_digest: None,
+            };
+            hot.validate_encoded_size()?;
+            let auth = engine
+                .take_auth_archive()?
+                .put(h, FixedBytes::new(*rec.simplex_digest), &hot)
+                .await
+                .map_err(|e| format!("write beacon witnesses at #{h}: {e}"))?;
+            engine.auth_archive = Some(
+                auth.sync()
+                    .await
+                    .map_err(|e| format!("sync beacon witnesses: {e}"))?,
+            );
         }
 
         Ok((
