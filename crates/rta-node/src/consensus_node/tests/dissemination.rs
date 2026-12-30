@@ -785,6 +785,179 @@ fn announced_relay_frames_shrink_broadcasts_and_reject_forged_fills() {
 }
 
 #[test]
+fn announced_relay_rejects_forged_raw_cert_and_fill_without_blocking_honest_peers() {
+    use crate::consensus_node::gossip::{
+        compute_cert_list_digest, start_announced_certificate_relay, RelayControlFrame,
+    };
+    use crate::mldsa_scheme::MlDsa65Signature;
+    use commonware_codec::{types::lazy::Lazy, Encode};
+    use commonware_consensus::simplex::types::{
+        Certificate as SimplexCertificate, Finalization, Proposal,
+    };
+    use commonware_p2p::{Receiver as _, Sender as _};
+
+    deterministic::Runner::seeded(0x51AB_9950).start(|context| async move {
+        let (template, schemes) = four_validator_setup(0x38);
+        let oracle = sim_network(&context, &schemes).await;
+        let quota = Quota::per_second(NZU32!(500));
+        let pks: Vec<MlDsa65PublicKey> = schemes
+            .iter()
+            .map(|s| s.signing_key().unwrap().public_key())
+            .collect();
+
+        // Validator 0 runs the relay; validator 1 is Byzantine; validator 2 is honest.
+        let v0_ctrl = oracle.control(pks[0].clone());
+        let v0_votes = v0_ctrl.register(CH_CONSENSUS_VOTES, quota).await.unwrap();
+        let v0_certs = v0_ctrl.register(CH_CONSENSUS_CERTS, quota).await.unwrap();
+        let mut relay_ctx = context.child("v0_relay");
+        let (_v0_vote_pair, (_v0_cert_tx, mut v0_cert_rx), _v0_blocker) =
+            start_announced_certificate_relay(
+                &mut relay_ctx,
+                &schemes[0],
+                0,
+                v0_votes,
+                v0_certs,
+                v0_ctrl,
+            );
+
+        let v1_ctrl = oracle.control(pks[1].clone());
+        let (mut byz_cert_tx, mut byz_cert_rx) =
+            v1_ctrl.register(CH_CONSENSUS_CERTS, quota).await.unwrap();
+        let v2_ctrl = oracle.control(pks[2].clone());
+        let (mut honest_cert_tx, mut honest_cert_rx) =
+            v2_ctrl.register(CH_CONSENSUS_CERTS, quota).await.unwrap();
+
+        // Build a real Finalization certificate for view 1 AND a structurally valid forged copy.
+        let mut proposer = ConsensusState::new(template.clone(), schemes[0].clone());
+        let leader = proposer.leader_of(0, 1).unwrap();
+        let ctx1 = SimplexContext {
+            round: Round::new(Epoch::new(0), View::new(1)),
+            leader,
+            parent: (View::new(0), template.genesis_digest()),
+        };
+        let (digest, block) = proposer.build_proposal(&ctx1).unwrap();
+        let real_cert = finalization_certificate(&schemes, &block, digest);
+        let proposal = Proposal::new(ctx1.round, View::new(0), digest);
+        let real_simplex = SimplexCertificate::<MlDsa65SimplexScheme, Sha256Digest>::Finalization(
+            Finalization {
+                proposal: proposal.clone(),
+                certificate: real_cert.clone(),
+            },
+        );
+        let real_wire: IoBuf = real_simplex.encode().into();
+
+        // Forged certificate with 3 random invalid signatures for the same (epoch=0, view=1, Finalize).
+        let fake_sigs = vec![[0xABu8; rta_core::ring::SIG_BYTES]; real_cert.signatures.len()];
+        let forged_cert = MlDsa65Certificate {
+            signers: real_cert.signers.clone(),
+            signatures: fake_sigs
+                .iter()
+                .map(|s| Lazy::from(MlDsa65Signature::from_bytes(*s)))
+                .collect(),
+        };
+        let forged_wire: IoBuf =
+            SimplexCertificate::<MlDsa65SimplexScheme, Sha256Digest>::Finalization(Finalization {
+                proposal: proposal.clone(),
+                certificate: forged_cert,
+            })
+            .encode()
+            .into();
+
+        // 1. Byzantine peer sends a forged direct raw Finalization certificate first.
+        let _ = byz_cert_tx.send(Recipients::One(pks[0].clone()), forged_wire.clone(), true);
+        let (raw_from, raw_delivered) = v0_cert_rx.recv().await.unwrap();
+        assert_eq!(raw_from, pks[1]);
+        assert_eq!(raw_delivered, forged_wire);
+
+        // 2. Byzantine peer ALSO sends a forged Announce whose list_digest commits to `fake_sigs`,
+        //    then answers v0's Ask with a matching Fill carrying those invalid signatures.
+        let mut subject_bytes = vec![2u8];
+        subject_bytes.extend_from_slice(proposal.encode().as_ref());
+        let signers_bytes = real_cert.signers.encode().to_vec();
+        let fake_list_digest =
+            compute_cert_list_digest(&subject_bytes, &signers_bytes, &fake_sigs);
+        let fake_announce = RelayControlFrame::Announce {
+            subject_bytes: subject_bytes.clone(),
+            signers_bytes: signers_bytes.clone(),
+            list_digest: fake_list_digest,
+        };
+        let _ = byz_cert_tx.send(
+            Recipients::One(pks[0].clone()),
+            IoBuf::from(fake_announce.encode_frame()),
+            true,
+        );
+        // Wait for v0's Ask (25 ms grace + 15 ms link) and reply with a matching invalid Fill.
+        context.sleep(Duration::from_millis(80)).await;
+        if let Some(Ok((_, ask_bytes))) = futures::FutureExt::now_or_never(byz_cert_rx.recv()) {
+            assert!(matches!(
+                RelayControlFrame::decode_frame(ask_bytes.as_ref(), 4),
+                Ok(RelayControlFrame::Ask { list_digest, .. }) if list_digest == fake_list_digest
+            ));
+            let fill = RelayControlFrame::Fill {
+                list_digest: fake_list_digest,
+                entries: fake_sigs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (i as u16, Box::new(*s)))
+                    .collect(),
+            };
+            let _ = byz_cert_tx.send(
+                Recipients::One(pks[0].clone()),
+                IoBuf::from(fill.encode_frame()),
+                false,
+            );
+        }
+        context.sleep(Duration::from_millis(50)).await;
+        // Forged Fill must NOT be delivered to Simplex nor cover the slot!
+        assert!(futures::FutureExt::now_or_never(v0_cert_rx.recv()).is_none());
+
+        // 3. Honest peer 2 now announces the REAL Finalization certificate for view 1.
+        //    v0 must NOT treat the slot as covered (or deliver forged bytes blamed on peer 2);
+        //    it must pull from honest peer 2 and deliver the valid certificate cleanly!
+        let real_sigs: Vec<[u8; rta_core::ring::SIG_BYTES]> = real_cert
+            .signatures
+            .iter()
+            .map(|l| *l.get().unwrap().as_array())
+            .collect();
+        let real_list_digest =
+            compute_cert_list_digest(&subject_bytes, &signers_bytes, &real_sigs);
+        let real_announce = RelayControlFrame::Announce {
+            subject_bytes,
+            signers_bytes,
+            list_digest: real_list_digest,
+        };
+        let _ = honest_cert_tx.send(
+            Recipients::One(pks[0].clone()),
+            IoBuf::from(real_announce.encode_frame()),
+            true,
+        );
+        // Wait for v0's Ask on honest peer 2 and answer with the real signatures.
+        let (ask_from, ask_wire) = honest_cert_rx.recv().await.unwrap();
+        assert_eq!(ask_from, pks[0]);
+        assert!(matches!(
+            RelayControlFrame::decode_frame(ask_wire.as_ref(), 4),
+            Ok(RelayControlFrame::Ask { list_digest, .. }) if list_digest == real_list_digest
+        ));
+        let real_fill = RelayControlFrame::Fill {
+            list_digest: real_list_digest,
+            entries: real_sigs
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (i as u16, Box::new(*s)))
+                .collect(),
+        };
+        let _ = honest_cert_tx.send(
+            Recipients::One(pks[0].clone()),
+            IoBuf::from(real_fill.encode_frame()),
+            false,
+        );
+        let (delivered_from, delivered_cert) = v0_cert_rx.recv().await.unwrap();
+        assert_eq!(delivered_from, pks[2]);
+        assert_eq!(delivered_cert, real_wire);
+    });
+}
+
+#[test]
 fn beacon_shuffled_elector_visits_every_validator_per_window_and_repermutes_across_windows() {
     let (_, schemes) = validator_setup(0x30, 13);
     let participants = schemes[0].participants();

@@ -788,14 +788,22 @@ impl TermVoteKeyStore {
         let left = Self::left_path(&key_dir);
         let right = Self::right_path(&key_dir);
 
+        let mut any_slot_file_exists = false;
         let mut loaded_slots = Vec::new();
         for path in [&left, &right] {
             if path.exists() {
+                any_slot_file_exists = true;
                 let raw = Zeroizing::new(fs::read(path).map_err(|e| e.to_string())?);
                 if let Ok(slot) = decode_sealed_keystore_slot(&raw) {
                     loaded_slots.push(slot);
                 }
             }
+        }
+        if any_slot_file_exists && loaded_slots.is_empty() {
+            return Err(
+                "VALIDATOR_KEYSTORE_CORRUPTED: existing vote keystore slots failed integrity check"
+                    .into(),
+            );
         }
         let chain_seq_opt = read_chain_seq_file(&chain_dir)?;
         if let Some((_, recorded_genesis)) = chain_seq_opt {
@@ -1018,43 +1026,92 @@ impl TermVoteKeyStore {
             return Err("NEXT_PARTICIPANTS_DIGEST_MISMATCH".into());
         }
 
-        let next_seed = match self.pending_next_vote_seed.take() {
-            Some(seed) => seed,
-            None => self.active_vote_seed.clone(),
+        let pending_match = self.pending_next_vote_seed.as_ref().and_then(|seed| {
+            let sk = MlDsa65PrivateKey::from_seed_bytes(**seed);
+            let pk = sk.public_key();
+            next_participants
+                .iter()
+                .any(|p| p == &pk)
+                .then_some((seed.clone(), sk))
+        });
+        let (next_seed, next_signer_sk) = if let Some((seed, sk)) = pending_match {
+            (seed, Some(sk))
+        } else {
+            let cur_sk = MlDsa65PrivateKey::from_seed_bytes(*self.active_vote_seed);
+            let cur_pk = cur_sk.public_key();
+            if next_participants.iter().any(|p| p == &cur_pk) {
+                (self.active_vote_seed.clone(), Some(cur_sk))
+            } else {
+                // Rotated out of committee: zeroize retired seed before overwriting both slots.
+                (Zeroizing::new([0u8; MLDSA65_SEED_LEN]), None)
+            }
         };
-        let next_sk = MlDsa65PrivateKey::from_seed_bytes(*next_seed);
         let next_turn = *cert.next_turn_digest;
-        let next_scheme = MlDsa65SimplexScheme::signer_for_term(
-            &self.chain_id,
-            Some(next_turn),
-            next_participants.clone(),
-            next_sk,
-        )
-        .unwrap_or_else(|| {
-            MlDsa65SimplexScheme::verifier_for_term(
+        let next_scheme = match next_signer_sk {
+            Some(sk) => MlDsa65SimplexScheme::signer_for_term(
+                &self.chain_id,
+                Some(next_turn),
+                next_participants.clone(),
+                sk,
+            )
+            .expect("verified membership in next_participants"),
+            None => MlDsa65SimplexScheme::verifier_for_term(
                 &self.chain_id,
                 Some(next_turn),
                 next_participants,
-            )
-        });
+            ),
+        };
 
-        // 1. Erase retired vote key in RAM across all actors holding `active_scheme`.
-        active_scheme.erase_vote_key();
-
-        // 2. Advance coupled dual-store sequence & overwrite BOTH ping-pong slots on disk so the
-        //    retired term's seed cannot be recovered from the inactive slot!
+        // 1. Advance coupled dual-store sequence & overwrite BOTH ping-pong slots on disk first so
+        //    the retired seed is wiped cleanly and disk errors do not leave RAM half-mutated.
         let next_chain_seq = self
             .last_chain_seq
             .checked_add(1)
             .ok_or("chain_seq overflow")?;
+        let next_write_seq = self
+            .write_seq
+            .checked_add(1)
+            .ok_or("keystore write_seq overflow")?;
+        let next_payload = PersistedVoteKeyPayload {
+            write_seq: next_write_seq,
+            last_chain_seq: next_chain_seq,
+            chain_id: self.chain_id.clone(),
+            genesis_digest: ByteArray::new(self.genesis_digest),
+            identity_pk: ByteArray::new(self.identity_pk),
+            term_index: self.term_index.saturating_add(1),
+            active_turn_digest: Some(ByteArray::new(next_turn)),
+            active_vote_seed: ByteArray::new(*next_seed),
+            pending_next_vote_seed: None,
+            voted_in_active_term: false,
+            attested_turn_height: Some(cert.turn_height),
+        };
+        let slot_bytes = encode_sealed_keystore_slot(&next_payload)?;
+        fs::create_dir_all(&self.key_dir).map_err(|e| e.to_string())?;
         write_chain_seq_file(&self.chain_dir, next_chain_seq, &self.genesis_digest)?;
+        let primary = if next_write_seq % 2 == 1 {
+            Self::left_path(&self.key_dir)
+        } else {
+            Self::right_path(&self.key_dir)
+        };
+        let secondary = if next_write_seq % 2 == 1 {
+            Self::right_path(&self.key_dir)
+        } else {
+            Self::left_path(&self.key_dir)
+        };
+        write_restricted_file(&primary, &slot_bytes)?;
+        write_restricted_file(&secondary, &slot_bytes)?;
+
+        // 2. Erase retired vote key in RAM across all actors holding `active_scheme` and commit
+        //    in-memory keystore state.
+        active_scheme.erase_vote_key();
+        self.write_seq = next_write_seq;
         self.last_chain_seq = next_chain_seq;
         self.active_vote_seed = next_seed;
+        self.pending_next_vote_seed = None;
         self.term_index = self.term_index.saturating_add(1);
         self.active_turn_digest = Some(next_turn);
         self.voted_in_active_term = false;
         self.attested_turn_height = Some(cert.turn_height);
-        self.persist(true)?;
 
         Ok(next_scheme)
     }
@@ -1354,6 +1411,92 @@ mod tests {
         let new_term_vote = Finalize::sign(&next_scheme, rival_prop).unwrap();
         assert!(!new_term_vote.verify(&mut rng, &schemes[0], &Sequential));
 
+        // 4. Carried-key case: if a validator prepared a pending seed that was NOT included in the
+        //    finalized `next_participants` (so its current key was carried), handover must keep the
+        //    carried signing key live and discard the uncommitted pending seed.
+        let carried_plan = TermTransitionPlan::resolve(
+            chain_id,
+            &participants,
+            None,
+            50,
+            &canonical_turn_block,
+            &posts[..5], // validator 5 & 6 carried (2 <= f=2)
+        )
+        .unwrap();
+        let mut carried_atts = Vec::new();
+        for i in [0usize, 1, 2, 3, 5] {
+            let mut l = LocalFinalityLedger::new();
+            l.record_finalized_block(50, canonical_turn_block).unwrap();
+            carried_atts.push(
+                l.sign_post_finality_turn_attestation(
+                    &schemes[i],
+                    50,
+                    canonical_turn_block,
+                    &carried_plan,
+                )
+                .unwrap(),
+            );
+        }
+        let carried_cert =
+            TurnHandoverCertificate::assemble(chain_id, &participants, None, &carried_atts)
+                .unwrap();
+        let carried_dir = tmp_dir.join("carried");
+        let mut carried_store = TermVoteKeyStore::open_or_init_checked(
+            carried_dir.join("keys"),
+            carried_dir.join("chain"),
+            chain_id,
+            [0x11; 32],
+            *sks[5].raw_pk_bytes(),
+            *sks[5].seed_bytes(),
+        )
+        .unwrap();
+        carried_store.pending_next_vote_seed = Some(Zeroizing::new(*next_sks[5].seed_bytes()));
+        let carried_scheme = carried_store
+            .atomic_erase_and_enter_next_term(
+                &carried_cert,
+                &participants,
+                carried_plan.next_participants.clone(),
+                &schemes[5],
+            )
+            .expect("carried key handover");
+        assert!(carried_scheme.is_vote_key_live());
+        assert_eq!(carried_store.active_vote_key().raw_pk_bytes(), sks[5].raw_pk_bytes());
+        assert!(carried_store.pending_next_vote_seed.is_none());
+
+        // 5. Rotated-out case: a validator absent from `next_participants` with no pending seed
+        //    must have its retired seed zeroized across both ping-pong disk slots!
+        let out_dir = tmp_dir.join("rotated-out");
+        let mut out_store = TermVoteKeyStore::open_or_init_checked(
+            out_dir.join("keys"),
+            out_dir.join("chain"),
+            chain_id,
+            [0x11; 32],
+            *sks[6].raw_pk_bytes(),
+            *sks[6].seed_bytes(),
+        )
+        .unwrap();
+        let out_scheme = out_store
+            .atomic_erase_and_enter_next_term(
+                &cert,
+                &participants,
+                plan.next_participants.clone(),
+                &schemes[6],
+            )
+            .expect("rotated-out handover");
+        assert!(!out_scheme.is_vote_key_live());
+        for slot_path in [
+            out_dir.join("keys/term_vote_keys.left"),
+            out_dir.join("keys/term_vote_keys.right"),
+        ] {
+            let disk_bytes = fs::read(&slot_path).unwrap();
+            assert!(
+                !disk_bytes
+                    .windows(32)
+                    .any(|w| w == sks[6].seed_bytes().as_slice()),
+                "rotated-out validator's retired seed must be zeroized in both ping-pong slots"
+            );
+        }
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -1439,6 +1582,23 @@ mod tests {
         .err()
         .expect("wiped keystore behind advanced chain must be rejected");
         assert!(err_wiped_keys.contains("VALIDATOR_ROLLBACK_DETECTED"));
+
+        // Attack 4: Both keystore slot files exist on disk yet are corrupted -> fail closed even at seq = 1!
+        write_chain_seq_file(&chain_dir, 1, &genesis).unwrap();
+        fs::create_dir_all(&key_dir).unwrap();
+        fs::write(key_dir.join("term_vote_keys.left"), b"corrupt-left").unwrap();
+        fs::write(key_dir.join("term_vote_keys.right"), b"corrupt-right").unwrap();
+        let err_corrupt_keys = TermVoteKeyStore::open_or_init_checked(
+            &key_dir,
+            &chain_dir,
+            chain_id,
+            genesis,
+            *sk.raw_pk_bytes(),
+            *sk.seed_bytes(),
+        )
+        .err()
+        .expect("corrupted keystore slots must fail closed");
+        assert!(err_corrupt_keys.contains("VALIDATOR_KEYSTORE_CORRUPTED"));
 
         let _ = fs::remove_dir_all(&base);
     }

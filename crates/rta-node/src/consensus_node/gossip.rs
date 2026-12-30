@@ -533,6 +533,8 @@ fn parse_signers_bytes(
 
 struct ParsedCertificate {
     slot: SlotKey,
+    decoded_subject: DecodedSubject,
+    signers: Signers,
     subject_bytes: Vec<u8>,
     signers_bytes: Vec<u8>,
     signer_indices: Vec<usize>,
@@ -548,34 +550,46 @@ fn parse_certificate(raw: &[u8], participants_len: usize, quorum: usize) -> Opti
     if reader.remaining() != 0 {
         return None;
     }
-    let (slot, subject_bytes, inner) = match cert {
-        SimplexCertificate::Notarization(n) => (
-            SlotKey {
-                epoch: n.epoch().get(),
-                view: n.view().get(),
-                kind: CertKind::Notarize,
-            },
-            encode_tagged_subject(0, &n.proposal),
-            n.certificate,
-        ),
-        SimplexCertificate::Nullification(n) => (
-            SlotKey {
-                epoch: n.epoch().get(),
-                view: n.view().get(),
-                kind: CertKind::Nullify,
-            },
-            encode_tagged_subject(1, &n.round),
-            n.certificate,
-        ),
-        SimplexCertificate::Finalization(f) => (
-            SlotKey {
-                epoch: f.epoch().get(),
-                view: f.view().get(),
-                kind: CertKind::Finalize,
-            },
-            encode_tagged_subject(2, &f.proposal),
-            f.certificate,
-        ),
+    let (slot, decoded_subject, subject_bytes, inner) = match cert {
+        SimplexCertificate::Notarization(n) => {
+            let subject_bytes = encode_tagged_subject(0, &n.proposal);
+            (
+                SlotKey {
+                    epoch: n.epoch().get(),
+                    view: n.view().get(),
+                    kind: CertKind::Notarize,
+                },
+                DecodedSubject::Notarize(n.proposal),
+                subject_bytes,
+                n.certificate,
+            )
+        }
+        SimplexCertificate::Nullification(n) => {
+            let subject_bytes = encode_tagged_subject(1, &n.round);
+            (
+                SlotKey {
+                    epoch: n.epoch().get(),
+                    view: n.view().get(),
+                    kind: CertKind::Nullify,
+                },
+                DecodedSubject::Nullify(n.round),
+                subject_bytes,
+                n.certificate,
+            )
+        }
+        SimplexCertificate::Finalization(f) => {
+            let subject_bytes = encode_tagged_subject(2, &f.proposal);
+            (
+                SlotKey {
+                    epoch: f.epoch().get(),
+                    view: f.view().get(),
+                    kind: CertKind::Finalize,
+                },
+                DecodedSubject::Finalize(f.proposal),
+                subject_bytes,
+                f.certificate,
+            )
+        }
     };
     if inner.signers.len() != participants_len || inner.signers.count() < quorum {
         return None;
@@ -589,12 +603,37 @@ fn parse_certificate(raw: &[u8], participants_len: usize, quorum: usize) -> Opti
     let list_digest = compute_cert_list_digest(&subject_bytes, &signers_bytes, &signatures);
     Some(ParsedCertificate {
         slot,
+        decoded_subject,
+        signers: inner.signers,
         subject_bytes,
         signers_bytes,
         signer_indices,
         signatures,
         list_digest,
     })
+}
+
+fn verify_certificate_parts(
+    scheme: &MlDsa65SimplexScheme,
+    rng: &mut ChaCha20Rng,
+    decoded_subject: &DecodedSubject,
+    signers: &Signers,
+    signatures: &[[u8; SIG_BYTES]],
+) -> bool {
+    use commonware_cryptography::certificate::Verifier as _;
+    let ml_cert = MlDsa65Certificate {
+        signers: signers.clone(),
+        signatures: signatures
+            .iter()
+            .map(|s| Lazy::from(MlDsa65Signature::from_bytes(*s)))
+            .collect(),
+    };
+    let subject = match decoded_subject {
+        DecodedSubject::Notarize(proposal) => SimplexSubject::Notarize { proposal },
+        DecodedSubject::Nullify(round) => SimplexSubject::Nullify { round: *round },
+        DecodedSubject::Finalize(proposal) => SimplexSubject::Finalize { proposal },
+    };
+    scheme.verify_certificate(rng, subject, &ml_cert, &Sequential)
 }
 
 fn encode_assembled_certificate(
@@ -849,6 +888,7 @@ struct DeferredAsk {
     due_at: SystemTime,
     list_digest: [u8; 32],
     salt: [u8; 16],
+    signer_count: u16,
     have_bitmap: Vec<u8>,
     have_tags: Vec<[u8; 8]>,
 }
@@ -861,8 +901,15 @@ struct PeerRelayState {
     deferred_asks: VecDeque<DeferredAsk>,
 }
 
+enum LocalReconstruct {
+    Pending,
+    Valid(Vec<[u8; SIG_BYTES]>, IoBuf),
+    InvalidListDigest,
+}
+
 struct RelayCore {
     epoch: u64,
+    scheme: MlDsa65SimplexScheme,
     participants: Set<MlDsa65PublicKey>,
     own_idx: Option<usize>,
     quorum: usize,
@@ -923,6 +970,7 @@ impl RelayCore {
         }
         Self {
             epoch,
+            scheme: scheme.clone(),
             participants,
             own_idx,
             quorum,
@@ -1096,18 +1144,29 @@ impl RelayCore {
         }
     }
 
-    fn try_reconstruct_from_local_votes(&self, offer: &WantedOffer) -> Option<(Vec<[u8; SIG_BYTES]>, IoBuf)> {
+    fn try_reconstruct_from_local_votes(&mut self, offer: &WantedOffer) -> LocalReconstruct {
         let mut sigs = Vec::with_capacity(offer.signer_indices.len());
         for &voter_idx in &offer.signer_indices {
-            let sig = self.lookup_cached_sig(voter_idx, &offer.subject_bytes)?;
+            let Some(sig) = self.lookup_cached_sig(voter_idx, &offer.subject_bytes) else {
+                return LocalReconstruct::Pending;
+            };
             sigs.push(*sig);
         }
         let actual = compute_cert_list_digest(&offer.subject_bytes, &offer.signers_bytes, &sigs);
         if actual != offer.list_digest {
-            return None;
+            return LocalReconstruct::Pending;
+        }
+        if !verify_certificate_parts(
+            &self.scheme,
+            &mut self.rng,
+            &offer.decoded_subject,
+            &offer.signers,
+            &sigs,
+        ) {
+            return LocalReconstruct::InvalidListDigest;
         }
         let raw = encode_assembled_certificate(&offer.decoded_subject, offer.signers.clone(), &sigs);
-        Some((sigs, raw))
+        LocalReconstruct::Valid(sigs, raw)
     }
 
     fn build_ask_for_key(&mut self, key: &(SlotKey, [u8; 32])) -> (RelayControlFrame, InFlightAsk) {
@@ -1157,7 +1216,9 @@ impl RelayCore {
             };
         };
         let signer_count = self.kept[held_pos].signer_indices.len();
-        if ask.have_bitmap.len() != signer_count.div_ceil(8) {
+        if ask.signer_count as usize != signer_count
+            || ask.have_bitmap.len() != signer_count.div_ceil(8)
+        {
             return RelayControlFrame::Refuse {
                 list_digest: ask.list_digest,
             };
@@ -1341,54 +1402,233 @@ where
                 }
                 net_vote = net_vote_fut => {
                     let Ok((sender, raw_vote)) = net_vote else { break; };
-                    if core.is_blocked(&sender) {
-                        continue;
-                    }
-                    if let Some(parsed) = parse_vote(raw_vote.as_ref(), core.participants.len()) {
-                        // Only cache or buffer votes when `sender` matches the vote's `signer` index.
-                        if parsed.slot.epoch == core.epoch
-                            && core.participants.get(parsed.signer_idx) == Some(&sender)
-                        {
-                            core.cache_vote_sig(
-                                parsed.signer_idx,
-                                parsed.subject_bytes,
-                                parsed.sig,
-                            );
-                            if parsed.slot.view > core.own_view.saturating_add(1)
-                                && parsed.slot.view
-                                    <= core
-                                        .own_view
-                                        .saturating_add(1 + EARLY_VOTE_VIEWS_AHEAD)
+                    'handle_vote: {
+                        if core.is_blocked(&sender) {
+                            break 'handle_vote;
+                        }
+                        if let Some(parsed) = parse_vote(raw_vote.as_ref(), core.participants.len()) {
+                            // Only cache or buffer votes when `sender` matches the vote's `signer` index.
+                            if parsed.slot.epoch == core.epoch
+                                && core.participants.get(parsed.signer_idx) == Some(&sender)
                             {
-                                core.early_votes
-                                    .entry(parsed.slot.view)
-                                    .or_default()
-                                    .insert(
-                                        (parsed.signer_idx, parsed.slot.kind),
-                                        (sender.clone(), raw_vote.clone()),
-                                    );
+                                core.cache_vote_sig(
+                                    parsed.signer_idx,
+                                    parsed.subject_bytes,
+                                    parsed.sig,
+                                );
+                                if parsed.slot.view > core.own_view.saturating_add(1)
+                                    && parsed.slot.view
+                                        <= core
+                                            .own_view
+                                            .saturating_add(1 + EARLY_VOTE_VIEWS_AHEAD)
+                                {
+                                    core.early_votes
+                                        .entry(parsed.slot.view)
+                                        .or_default()
+                                        .insert(
+                                            (parsed.signer_idx, parsed.slot.kind),
+                                            (sender.clone(), raw_vote.clone()),
+                                        );
+                                }
+                                // Check if this newly arrived vote completes any wanted certificate!
+                                let now = ctx.current();
+                                let slot_keys: Vec<(SlotKey, [u8; 32])> = core
+                                    .wanted
+                                    .keys()
+                                    .filter(|(s, _)| *s == parsed.slot)
+                                    .copied()
+                                    .collect();
+                                for key in slot_keys {
+                                    let Some(offer) = core.wanted.remove(&key) else {
+                                        continue;
+                                    };
+                                    match core.try_reconstruct_from_local_votes(&offer) {
+                                        LocalReconstruct::Valid(sigs, raw_cert) => {
+                                            let announcer_pk = offer.first_announcer.clone();
+                                            let announcer_idx =
+                                                core.peer_index_by_pk.get(&announcer_pk).copied();
+                                            let parsed_cert = ParsedCertificate {
+                                                slot: offer.slot,
+                                                decoded_subject: offer.decoded_subject,
+                                                signers: offer.signers,
+                                                subject_bytes: offer.subject_bytes,
+                                                signers_bytes: offer.signers_bytes,
+                                                signer_indices: offer.signer_indices,
+                                                signatures: sigs,
+                                                list_digest: offer.list_digest,
+                                            };
+                                            let announce_frame = RelayControlFrame::Announce {
+                                                subject_bytes: parsed_cert.subject_bytes.clone(),
+                                                signers_bytes: parsed_cert.signers_bytes.clone(),
+                                                list_digest: parsed_cert.list_digest,
+                                            };
+                                            core.store_held_cert(
+                                                now,
+                                                parsed_cert,
+                                                raw_cert.clone(),
+                                                announcer_idx,
+                                            );
+                                            let _ = certs_net_tx.send(
+                                                Recipients::All,
+                                                IoBuf::from(announce_frame.encode_frame()),
+                                                true,
+                                            );
+                                            let _ = certs_out.send((announcer_pk, raw_cert)).await;
+                                        }
+                                        LocalReconstruct::InvalidListDigest => {
+                                            for idx in offer.announcers {
+                                                if let Some(peer) = core.peers.get(idx) {
+                                                    let _ = actor_blocker.block(peer.pk.clone());
+                                                }
+                                            }
+                                        }
+                                        LocalReconstruct::Pending => {
+                                            core.wanted.insert(key, offer);
+                                        }
+                                    }
+                                }
                             }
-                            // Check if this newly arrived vote completes any wanted certificate!
+                        }
+                        let _ = votes_out.send((sender, raw_vote)).await;
+                    }
+                }
+                net_cert = net_cert_fut => {
+                    let Ok((sender, raw_msg)) = net_cert else { break; };
+                    'handle_cert: {
+                        if core.is_blocked(&sender) {
+                            break 'handle_cert;
+                        }
+                        let Some(&sender_idx) = core.peer_index_by_pk.get(&sender) else {
+                            // Unknown peer on validator consensus channel.
+                            let _ = actor_blocker.block(sender);
+                            break 'handle_cert;
+                        };
+                        let bytes = raw_msg.as_ref();
+                        let Some(&first_tag) = bytes.first() else {
+                            let _ = actor_blocker.block(sender);
+                            break 'handle_cert;
+                        };
+                        if first_tag < TAG_CERT_ANNOUNCE {
+                            // Direct raw SimplexCertificate (tags 0, 1, 2): verify before caching
+                            // so a forged certificate can never poison `covered_slots`, `kept`,
+                            // or `voter_cache` (invalid certs still reach batcher to block sender).
                             let now = ctx.current();
-                            let completed_keys: Vec<(SlotKey, [u8; 32])> = core
-                                .wanted
-                                .iter()
-                                .filter(|((s, _), _)| *s == parsed.slot)
-                                .filter_map(|(k, offer)| {
-                                    core.try_reconstruct_from_local_votes(offer)
-                                        .map(|_| *k)
-                                })
-                                .collect();
-                            for key in completed_keys {
-                                if let Some(offer) = core.wanted.remove(&key) {
-                                    if let Some((sigs, raw_cert)) =
-                                        core.try_reconstruct_from_local_votes(&offer)
-                                    {
-                                        let announcer_pk = offer.first_announcer.clone();
-                                        let announcer_idx =
-                                            core.peer_index_by_pk.get(&announcer_pk).copied();
+                            if let Some(parsed) =
+                                parse_certificate(bytes, core.participants.len(), core.quorum)
+                            {
+                                if parsed.slot.epoch == core.epoch
+                                    && verify_certificate_parts(
+                                        &core.scheme,
+                                        &mut core.rng,
+                                        &parsed.decoded_subject,
+                                        &parsed.signers,
+                                        &parsed.signatures,
+                                    )
+                                {
+                                    core.store_held_cert(
+                                        now,
+                                        parsed,
+                                        raw_msg.clone(),
+                                        Some(sender_idx),
+                                    );
+                                }
+                            }
+                            let _ = certs_out.send((sender, raw_msg)).await;
+                            break 'handle_cert;
+                        }
+
+                        let Ok(frame) =
+                            RelayControlFrame::decode_frame(bytes, core.participants.len())
+                        else {
+                            let _ = actor_blocker.block(sender);
+                            break 'handle_cert;
+                        };
+                        let now = ctx.current();
+                        match frame {
+                            RelayControlFrame::Announce {
+                                subject_bytes,
+                                signers_bytes,
+                                list_digest,
+                            } => {
+                                let (Some(parsed_subj), Some((signers, signer_indices))) = (
+                                    parse_subject_bytes(&subject_bytes),
+                                    parse_signers_bytes(
+                                        &signers_bytes,
+                                        core.participants.len(),
+                                        core.quorum,
+                                    ),
+                                ) else {
+                                    let _ = actor_blocker.block(sender);
+                                    break 'handle_cert;
+                                };
+                                if parsed_subj.slot.epoch != core.epoch {
+                                    break 'handle_cert;
+                                }
+                                let mut matched_raw = None;
+                                if let Some(held) =
+                                    core.kept.iter_mut().find(|c| c.list_digest == list_digest)
+                                {
+                                    held.announcers.insert(sender_idx);
+                                    matched_raw = Some(held.raw_bytes.clone());
+                                }
+                                if core.slot_is_covered(parsed_subj.slot) {
+                                    // Preserve `SkipPolicy::Enabled` liveness tracking for active
+                                    // announcers using an already-verified held certificate.
+                                    let due = core.peers[sender_idx]
+                                        .heard_cooldown_until
+                                        .is_none_or(|until| now >= until);
+                                    if due {
+                                        let ping_cert = matched_raw
+                                            .or_else(|| core.kept.back().map(|c| c.raw_bytes.clone()));
+                                        if let Some(raw_bytes) = ping_cert {
+                                            core.peers[sender_idx].heard_cooldown_until =
+                                                Some(now + LIVENESS_HEARD_COOLDOWN);
+                                            let _ = certs_out.send((sender, raw_bytes)).await;
+                                        }
+                                    }
+                                    break 'handle_cert;
+                                }
+                                let key = (parsed_subj.slot, list_digest);
+                                if let Some(existing) = core.wanted.get_mut(&key) {
+                                    if !existing.announcers.contains(&sender_idx) {
+                                        existing.announcers.push(sender_idx);
+                                    }
+                                    break 'handle_cert;
+                                }
+                                let same_slot_count = core
+                                    .wanted
+                                    .keys()
+                                    .filter(|(s, _)| *s == parsed_subj.slot)
+                                    .count();
+                                if same_slot_count >= MAX_OFFERS_PER_SLOT {
+                                    break 'handle_cert;
+                                }
+                                while core.wanted.len() >= MAX_WANTED_SLOTS {
+                                    let oldest_key = *core.wanted.keys().next().expect("non-empty");
+                                    core.wanted.remove(&oldest_key);
+                                }
+                                let offer = WantedOffer {
+                                    slot: parsed_subj.slot,
+                                    decoded_subject: parsed_subj.decoded,
+                                    subject_bytes,
+                                    signers,
+                                    signers_bytes,
+                                    signer_indices,
+                                    list_digest,
+                                    first_seen: now,
+                                    first_announcer: sender.clone(),
+                                    announcers: vec![sender_idx],
+                                    refused_by: BTreeSet::new(),
+                                    in_flight: BTreeMap::new(),
+                                    widen_width: 1,
+                                    next_action_at: now + ASK_GRACE_DURATION,
+                                };
+                                match core.try_reconstruct_from_local_votes(&offer) {
+                                    LocalReconstruct::Valid(sigs, raw_cert) => {
                                         let parsed_cert = ParsedCertificate {
                                             slot: offer.slot,
+                                            decoded_subject: offer.decoded_subject,
+                                            signers: offer.signers,
                                             subject_bytes: offer.subject_bytes,
                                             signers_bytes: offer.signers_bytes,
                                             signer_indices: offer.signer_indices,
@@ -1404,154 +1644,176 @@ where
                                             now,
                                             parsed_cert,
                                             raw_cert.clone(),
-                                            announcer_idx,
+                                            Some(sender_idx),
                                         );
+                                        core.peers[sender_idx].heard_cooldown_until =
+                                            Some(now + LIVENESS_HEARD_COOLDOWN);
                                         let _ = certs_net_tx.send(
                                             Recipients::All,
                                             IoBuf::from(announce_frame.encode_frame()),
                                             true,
                                         );
-                                        let _ = certs_out.send((announcer_pk, raw_cert)).await;
+                                        let _ = certs_out.send((sender, raw_cert)).await;
+                                    }
+                                    LocalReconstruct::InvalidListDigest => {
+                                        let _ = actor_blocker.block(sender);
+                                    }
+                                    LocalReconstruct::Pending => {
+                                        core.wanted.insert(key, offer);
                                     }
                                 }
                             }
-                        }
-                    }
-                    let _ = votes_out.send((sender, raw_vote)).await;
-                }
-                net_cert = net_cert_fut => {
-                    let Ok((sender, raw_msg)) = net_cert else { break; };
-                    if core.is_blocked(&sender) {
-                        continue;
-                    }
-                    let Some(&sender_idx) = core.peer_index_by_pk.get(&sender) else {
-                        // Unknown peer on validator consensus channel.
-                        let _ = actor_blocker.block(sender);
-                        continue;
-                    };
-                    let bytes = raw_msg.as_ref();
-                    let Some(&first_tag) = bytes.first() else {
-                        let _ = actor_blocker.block(sender);
-                        continue;
-                    };
-                    if first_tag < TAG_CERT_ANNOUNCE {
-                        // Direct raw SimplexCertificate (tags 0, 1, 2).
-                        let now = ctx.current();
-                        if let Some(parsed) =
-                            parse_certificate(bytes, core.participants.len(), core.quorum)
-                        {
-                            if parsed.slot.epoch == core.epoch {
-                                core.store_held_cert(
-                                    now,
-                                    parsed,
-                                    raw_msg.clone(),
-                                    Some(sender_idx),
-                                );
-                            }
-                        }
-                        let _ = certs_out.send((sender, raw_msg)).await;
-                        continue;
-                    }
-
-                    let Ok(frame) =
-                        RelayControlFrame::decode_frame(bytes, core.participants.len())
-                    else {
-                        let _ = actor_blocker.block(sender);
-                        continue;
-                    };
-                    let now = ctx.current();
-                    match frame {
-                        RelayControlFrame::Announce {
-                            subject_bytes,
-                            signers_bytes,
-                            list_digest,
-                        } => {
-                            let (Some(parsed_subj), Some((signers, signer_indices))) = (
-                                parse_subject_bytes(&subject_bytes),
-                                parse_signers_bytes(
-                                    &signers_bytes,
-                                    core.participants.len(),
-                                    core.quorum,
-                                ),
-                            ) else {
-                                let _ = actor_blocker.block(sender);
-                                continue;
-                            };
-                            if parsed_subj.slot.epoch != core.epoch {
-                                continue;
-                            }
-                            if let Some(held) =
-                                core.kept.iter_mut().find(|c| c.list_digest == list_digest)
-                            {
-                                held.announcers.insert(sender_idx);
-                            }
-                            if core.slot_is_covered(parsed_subj.slot) {
-                                // Preserve `SkipPolicy::Enabled` liveness tracking for active
-                                // announcers even when 0 signature bytes are pulled from them.
-                                let due = core.peers[sender_idx]
-                                    .heard_cooldown_until
-                                    .is_none_or(|until| now >= until);
-                                if due {
-                                    if let Some(newest) = core.kept.back() {
-                                        core.peers[sender_idx].heard_cooldown_until =
-                                            Some(now + LIVENESS_HEARD_COOLDOWN);
-                                        let _ = certs_out
-                                            .send((sender, newest.raw_bytes.clone()))
-                                            .await;
-                                    }
-                                }
-                                continue;
-                            }
-                            let key = (parsed_subj.slot, list_digest);
-                            if let Some(existing) = core.wanted.get_mut(&key) {
-                                if !existing.announcers.contains(&sender_idx) {
-                                    existing.announcers.push(sender_idx);
-                                }
-                                continue;
-                            }
-                            let same_slot_count = core
-                                .wanted
-                                .keys()
-                                .filter(|(s, _)| *s == parsed_subj.slot)
-                                .count();
-                            if same_slot_count >= MAX_OFFERS_PER_SLOT {
-                                continue;
-                            }
-                            while core.wanted.len() >= MAX_WANTED_SLOTS {
-                                let oldest_key = *core.wanted.keys().next().expect("non-empty");
-                                core.wanted.remove(&oldest_key);
-                            }
-                            let offer = WantedOffer {
-                                slot: parsed_subj.slot,
-                                decoded_subject: parsed_subj.decoded,
-                                subject_bytes,
-                                signers,
-                                signers_bytes,
-                                signer_indices,
+                            RelayControlFrame::Ask {
                                 list_digest,
-                                first_seen: now,
-                                first_announcer: sender.clone(),
-                                announcers: vec![sender_idx],
-                                refused_by: BTreeSet::new(),
-                                in_flight: BTreeMap::new(),
-                                widen_width: 1,
-                                next_action_at: now + ASK_GRACE_DURATION,
-                            };
-                            if let Some((sigs, raw_cert)) =
-                                core.try_reconstruct_from_local_votes(&offer)
-                            {
+                                salt,
+                                signer_count,
+                                have_bitmap,
+                                have_tags,
+                            } => {
+                                let Some(held) =
+                                    core.kept.iter().find(|c| c.list_digest == list_digest)
+                                else {
+                                    let reply = RelayControlFrame::Refuse { list_digest };
+                                    let _ = certs_net_tx.send(
+                                        Recipients::One(sender),
+                                        IoBuf::from(reply.encode_frame()),
+                                        false,
+                                    );
+                                    break 'handle_cert;
+                                };
+                                let other_holders = held
+                                    .announcers
+                                    .iter()
+                                    .filter(|&&idx| idx != sender_idx && Some(idx) != core.own_idx)
+                                    .count();
+                                let due_at = if other_holders == 0 {
+                                    now
+                                } else {
+                                    held.first_announced + ANSWER_HOLD_DURATION
+                                };
+                                let deferred = DeferredAsk {
+                                    due_at,
+                                    list_digest,
+                                    salt,
+                                    signer_count,
+                                    have_bitmap,
+                                    have_tags,
+                                };
+                                if now >= due_at {
+                                    let reply = core.evaluate_deferred_ask(now, sender_idx, deferred);
+                                    let _ = certs_net_tx.send(
+                                        Recipients::One(sender),
+                                        IoBuf::from(reply.encode_frame()),
+                                        false,
+                                    );
+                                } else {
+                                    let q = &mut core.peers[sender_idx].deferred_asks;
+                                    if q.len() >= MAX_DEFERRED_ASKS_PER_PEER {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(deferred);
+                                }
+                            }
+                            RelayControlFrame::Fill {
+                                list_digest,
+                                entries,
+                            } => {
+                                let matching_key = core
+                                    .wanted
+                                    .keys()
+                                    .find(|(_, d)| *d == list_digest)
+                                    .copied();
+                                let Some(key) = matching_key else {
+                                    break 'handle_cert;
+                                };
+                                let Some(ask_state) = core
+                                    .wanted
+                                    .get_mut(&key)
+                                    .and_then(|o| o.in_flight.remove(&sender_idx))
+                                else {
+                                    break 'handle_cert;
+                                };
+                                let offer = core.wanted.get(&key).expect("checked");
+                                let signer_count = offer.signer_indices.len();
+                                if entries.iter().any(|(pos, _)| (*pos as usize) >= signer_count) {
+                                    let _ = actor_blocker.block(sender);
+                                    break 'handle_cert;
+                                }
+                                let mut by_pos: BTreeMap<usize, [u8; SIG_BYTES]> = BTreeMap::new();
+                                for (&pos, sig) in &ask_state.claimed {
+                                    by_pos.insert(pos, **sig);
+                                }
+                                for (pos, sig) in entries {
+                                    by_pos.insert(pos as usize, *sig);
+                                }
+                                // Fill any remaining positions that arrived via votes while Ask was in flight.
+                                for (pos, &voter_idx) in offer.signer_indices.iter().enumerate() {
+                                    if !by_pos.contains_key(&pos) {
+                                        if let Some(sig) =
+                                            core.lookup_cached_sig(voter_idx, &offer.subject_bytes)
+                                        {
+                                            by_pos.insert(pos, *sig);
+                                        }
+                                    }
+                                }
+                                if by_pos.len() != signer_count {
+                                    // Incomplete fill: block dishonest responder and fail over immediately.
+                                    let _ = actor_blocker.block(sender);
+                                    if let Some(o) = core.wanted.get_mut(&key) {
+                                        o.announcers.retain(|&idx| idx != sender_idx);
+                                        o.next_action_at = now;
+                                    }
+                                    break 'handle_cert;
+                                }
+                                let sigs: Vec<[u8; SIG_BYTES]> =
+                                    (0..signer_count).map(|pos| by_pos[&pos]).collect();
+                                let actual = compute_cert_list_digest(
+                                    &offer.subject_bytes,
+                                    &offer.signers_bytes,
+                                    &sigs,
+                                );
+                                if actual != list_digest {
+                                    // `sender` sent a Fill whose parts do not hash to the requested
+                                    // `list_digest` despite matching salted tags for all omitted parts!
+                                    let _ = actor_blocker.block(sender);
+                                    if let Some(o) = core.wanted.get_mut(&key) {
+                                        o.announcers.retain(|&idx| idx != sender_idx);
+                                        o.next_action_at = now;
+                                    }
+                                    break 'handle_cert;
+                                }
+                                let offer = core.wanted.remove(&key).expect("checked");
+                                if !verify_certificate_parts(
+                                    &core.scheme,
+                                    &mut core.rng,
+                                    &offer.decoded_subject,
+                                    &offer.signers,
+                                    &sigs,
+                                ) {
+                                    // `list_digest` itself commits to invalid signatures: drop this
+                                    // forged offer without covering the slot and block the supplier.
+                                    let _ = actor_blocker.block(sender);
+                                    break 'handle_cert;
+                                }
+                                let raw_cert = encode_assembled_certificate(
+                                    &offer.decoded_subject,
+                                    offer.signers.clone(),
+                                    &sigs,
+                                );
                                 let parsed_cert = ParsedCertificate {
                                     slot: offer.slot,
+                                    decoded_subject: offer.decoded_subject,
+                                    signers: offer.signers,
                                     subject_bytes: offer.subject_bytes,
                                     signers_bytes: offer.signers_bytes,
                                     signer_indices: offer.signer_indices,
                                     signatures: sigs,
-                                    list_digest: offer.list_digest,
+                                    list_digest,
                                 };
                                 let announce_frame = RelayControlFrame::Announce {
                                     subject_bytes: parsed_cert.subject_bytes.clone(),
                                     signers_bytes: parsed_cert.signers_bytes.clone(),
-                                    list_digest: parsed_cert.list_digest,
+                                    list_digest,
                                 };
                                 core.store_held_cert(
                                     now,
@@ -1567,176 +1829,19 @@ where
                                     true,
                                 );
                                 let _ = certs_out.send((sender, raw_cert)).await;
-                            } else {
-                                core.wanted.insert(key, offer);
                             }
-                        }
-                        RelayControlFrame::Ask {
-                            list_digest,
-                            salt,
-                            signer_count: _,
-                            have_bitmap,
-                            have_tags,
-                        } => {
-                            let Some(held) =
-                                core.kept.iter().find(|c| c.list_digest == list_digest)
-                            else {
-                                let reply = RelayControlFrame::Refuse { list_digest };
-                                let _ = certs_net_tx.send(
-                                    Recipients::One(sender),
-                                    IoBuf::from(reply.encode_frame()),
-                                    false,
-                                );
-                                continue;
-                            };
-                            let other_holders = held
-                                .announcers
-                                .iter()
-                                .filter(|&&idx| idx != sender_idx && Some(idx) != core.own_idx)
-                                .count();
-                            let due_at = if other_holders == 0 {
-                                now
-                            } else {
-                                held.first_announced + ANSWER_HOLD_DURATION
-                            };
-                            let deferred = DeferredAsk {
-                                due_at,
-                                list_digest,
-                                salt,
-                                have_bitmap,
-                                have_tags,
-                            };
-                            if now >= due_at {
-                                let reply = core.evaluate_deferred_ask(now, sender_idx, deferred);
-                                let _ = certs_net_tx.send(
-                                    Recipients::One(sender),
-                                    IoBuf::from(reply.encode_frame()),
-                                    false,
-                                );
-                            } else {
-                                let q = &mut core.peers[sender_idx].deferred_asks;
-                                if q.len() >= MAX_DEFERRED_ASKS_PER_PEER {
-                                    q.pop_front();
-                                }
-                                q.push_back(deferred);
-                            }
-                        }
-                        RelayControlFrame::Fill {
-                            list_digest,
-                            entries,
-                        } => {
-                            let matching_key = core
-                                .wanted
-                                .keys()
-                                .find(|(_, d)| *d == list_digest)
-                                .copied();
-                            let Some(key) = matching_key else {
-                                continue;
-                            };
-                            let Some(ask_state) = core
-                                .wanted
-                                .get_mut(&key)
-                                .and_then(|o| o.in_flight.remove(&sender_idx))
-                            else {
-                                continue;
-                            };
-                            let offer = core.wanted.get(&key).expect("checked");
-                            let signer_count = offer.signer_indices.len();
-                            if entries.iter().any(|(pos, _)| (*pos as usize) >= signer_count) {
-                                let _ = actor_blocker.block(sender);
-                                continue;
-                            }
-                            let mut by_pos: BTreeMap<usize, [u8; SIG_BYTES]> = BTreeMap::new();
-                            for (&pos, sig) in &ask_state.claimed {
-                                by_pos.insert(pos, **sig);
-                            }
-                            for (pos, sig) in entries {
-                                by_pos.insert(pos as usize, *sig);
-                            }
-                            // Fill any remaining positions that arrived via votes while Ask was in flight.
-                            for (pos, &voter_idx) in offer.signer_indices.iter().enumerate() {
-                                if !by_pos.contains_key(&pos) {
-                                    if let Some(sig) =
-                                        core.lookup_cached_sig(voter_idx, &offer.subject_bytes)
-                                    {
-                                        by_pos.insert(pos, *sig);
-                                    }
-                                }
-                            }
-                            if by_pos.len() != signer_count {
-                                // Incomplete fill: block dishonest responder and fail over immediately.
-                                let _ = actor_blocker.block(sender);
-                                if let Some(o) = core.wanted.get_mut(&key) {
-                                    o.announcers.retain(|&idx| idx != sender_idx);
-                                    o.next_action_at = now;
-                                }
-                                continue;
-                            }
-                            let sigs: Vec<[u8; SIG_BYTES]> =
-                                (0..signer_count).map(|pos| by_pos[&pos]).collect();
-                            let actual = compute_cert_list_digest(
-                                &offer.subject_bytes,
-                                &offer.signers_bytes,
-                                &sigs,
-                            );
-                            if actual != list_digest {
-                                // `sender` sent a Fill whose parts do not hash to the requested
-                                // `list_digest` despite matching salted tags for all omitted parts!
-                                let _ = actor_blocker.block(sender);
-                                if let Some(o) = core.wanted.get_mut(&key) {
-                                    o.announcers.retain(|&idx| idx != sender_idx);
-                                    o.next_action_at = now;
-                                }
-                                continue;
-                            }
-                            let offer = core.wanted.remove(&key).expect("checked");
-                            let raw_cert = encode_assembled_certificate(
-                                &offer.decoded_subject,
-                                offer.signers,
-                                &sigs,
-                            );
-                            let parsed_cert = ParsedCertificate {
-                                slot: offer.slot,
-                                subject_bytes: offer.subject_bytes,
-                                signers_bytes: offer.signers_bytes,
-                                signer_indices: offer.signer_indices,
-                                signatures: sigs,
-                                list_digest,
-                            };
-                            let announce_frame = RelayControlFrame::Announce {
-                                subject_bytes: parsed_cert.subject_bytes.clone(),
-                                signers_bytes: parsed_cert.signers_bytes.clone(),
-                                list_digest,
-                            };
-                            core.store_held_cert(
-                                now,
-                                parsed_cert,
-                                raw_cert.clone(),
-                                Some(sender_idx),
-                            );
-                            core.peers[sender_idx].heard_cooldown_until =
-                                Some(now + LIVENESS_HEARD_COOLDOWN);
-                            let _ = certs_net_tx.send(
-                                Recipients::All,
-                                IoBuf::from(announce_frame.encode_frame()),
-                                true,
-                            );
-                            // Attribute delivery to `sender` (who supplied the digest-verified bytes)
-                            // so if a certificate contains an invalid signature, Simplex blames the
-                            // peer that actually furnished the bytes rather than an uninvolved peer.
-                            let _ = certs_out.send((sender, raw_cert)).await;
-                        }
-                        RelayControlFrame::Refuse { list_digest } => {
-                            let matching_key = core
-                                .wanted
-                                .keys()
-                                .find(|(_, d)| *d == list_digest)
-                                .copied();
-                            if let Some(key) = matching_key {
-                                if let Some(offer) = core.wanted.get_mut(&key) {
-                                    if offer.in_flight.remove(&sender_idx).is_some() {
-                                        offer.refused_by.insert(sender_idx);
-                                        offer.next_action_at = now;
+                            RelayControlFrame::Refuse { list_digest } => {
+                                let matching_key = core
+                                    .wanted
+                                    .keys()
+                                    .find(|(_, d)| *d == list_digest)
+                                    .copied();
+                                if let Some(key) = matching_key {
+                                    if let Some(offer) = core.wanted.get_mut(&key) {
+                                        if offer.in_flight.remove(&sender_idx).is_some() {
+                                            offer.refused_by.insert(sender_idx);
+                                            offer.next_action_at = now;
+                                        }
                                     }
                                 }
                             }
@@ -1750,22 +1855,23 @@ where
             // due outbound Asks / widening retries for wanted certificates.
             let now = ctx.current();
             for peer_idx in 0..core.peers.len() {
-                while core.peers[peer_idx]
-                    .deferred_asks
-                    .front()
-                    .is_some_and(|d| now >= d.due_at)
-                {
-                    let ask = core.peers[peer_idx]
-                        .deferred_asks
-                        .pop_front()
-                        .expect("checked");
-                    let target_pk = core.peers[peer_idx].pk.clone();
-                    let reply = core.evaluate_deferred_ask(now, peer_idx, ask);
-                    let _ = certs_net_tx.send(
-                        Recipients::One(target_pk),
-                        IoBuf::from(reply.encode_frame()),
-                        false,
-                    );
+                let mut i = 0;
+                while i < core.peers[peer_idx].deferred_asks.len() {
+                    if now >= core.peers[peer_idx].deferred_asks[i].due_at {
+                        let ask = core.peers[peer_idx]
+                            .deferred_asks
+                            .remove(i)
+                            .expect("checked");
+                        let target_pk = core.peers[peer_idx].pk.clone();
+                        let reply = core.evaluate_deferred_ask(now, peer_idx, ask);
+                        let _ = certs_net_tx.send(
+                            Recipients::One(target_pk),
+                            IoBuf::from(reply.encode_frame()),
+                            false,
+                        );
+                    } else {
+                        i += 1;
+                    }
                 }
             }
 
@@ -1779,35 +1885,47 @@ where
                     core.wanted.remove(&key);
                     continue;
                 }
-                let local_hit = core
-                    .wanted
-                    .get(&key)
-                    .and_then(|o| core.try_reconstruct_from_local_votes(o));
-                if let Some((sigs, raw_cert)) = local_hit {
-                    let offer = core.wanted.remove(&key).expect("checked");
-                    let announcer_pk = offer.first_announcer.clone();
-                    let announcer_idx = core.peer_index_by_pk.get(&announcer_pk).copied();
-                    let parsed_cert = ParsedCertificate {
-                        slot: offer.slot,
-                        subject_bytes: offer.subject_bytes,
-                        signers_bytes: offer.signers_bytes,
-                        signer_indices: offer.signer_indices,
-                        signatures: sigs,
-                        list_digest: offer.list_digest,
-                    };
-                    let announce_frame = RelayControlFrame::Announce {
-                        subject_bytes: parsed_cert.subject_bytes.clone(),
-                        signers_bytes: parsed_cert.signers_bytes.clone(),
-                        list_digest: parsed_cert.list_digest,
-                    };
-                    core.store_held_cert(now, parsed_cert, raw_cert.clone(), announcer_idx);
-                    let _ = certs_net_tx.send(
-                        Recipients::All,
-                        IoBuf::from(announce_frame.encode_frame()),
-                        true,
-                    );
-                    let _ = certs_out.send((announcer_pk, raw_cert)).await;
-                    continue;
+                if let Some(offer) = core.wanted.remove(&key) {
+                    match core.try_reconstruct_from_local_votes(&offer) {
+                        LocalReconstruct::Valid(sigs, raw_cert) => {
+                            let announcer_pk = offer.first_announcer.clone();
+                            let announcer_idx = core.peer_index_by_pk.get(&announcer_pk).copied();
+                            let parsed_cert = ParsedCertificate {
+                                slot: offer.slot,
+                                decoded_subject: offer.decoded_subject,
+                                signers: offer.signers,
+                                subject_bytes: offer.subject_bytes,
+                                signers_bytes: offer.signers_bytes,
+                                signer_indices: offer.signer_indices,
+                                signatures: sigs,
+                                list_digest: offer.list_digest,
+                            };
+                            let announce_frame = RelayControlFrame::Announce {
+                                subject_bytes: parsed_cert.subject_bytes.clone(),
+                                signers_bytes: parsed_cert.signers_bytes.clone(),
+                                list_digest: parsed_cert.list_digest,
+                            };
+                            core.store_held_cert(now, parsed_cert, raw_cert.clone(), announcer_idx);
+                            let _ = certs_net_tx.send(
+                                Recipients::All,
+                                IoBuf::from(announce_frame.encode_frame()),
+                                true,
+                            );
+                            let _ = certs_out.send((announcer_pk, raw_cert)).await;
+                            continue;
+                        }
+                        LocalReconstruct::InvalidListDigest => {
+                            for idx in offer.announcers {
+                                if let Some(peer) = core.peers.get(idx) {
+                                    let _ = actor_blocker.block(peer.pk.clone());
+                                }
+                            }
+                            continue;
+                        }
+                        LocalReconstruct::Pending => {
+                            core.wanted.insert(key, offer);
+                        }
+                    }
                 }
 
                 // Expire timed-out in-flight asks and widen width (`1 -> 2 -> 4`) up to 2 certs' budget.

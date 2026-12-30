@@ -696,11 +696,11 @@ impl Upgrader for PqHybridUpgrader {
             .hedge
             .wrap_context(context, namespace, 0xA2, own_pk.as_ref());
         let wrapped_bouncer = move |peer: Self::Name| async move {
-            if peer == own_pk || !limiter.allow(now, &peer) {
+            if peer == own_pk {
                 return Admission::new(Vec::new());
             }
-            let admitted = bouncer(peer).await;
-            if admitted.pairs.is_empty() {
+            let admitted = bouncer(peer.clone()).await;
+            if admitted.pairs.is_empty() || !limiter.allow(now, &peer) {
                 Admission::new(Vec::new())
             } else {
                 Admission::new(vec![(suite.clone(), Some(suite))])
@@ -945,27 +945,34 @@ impl Handshake for ClocklessPqIsoHandshake {
                 "invalid HelloSyn header or length",
             ));
         }
-        let mut r1 = Copying(&msg1_raw.as_ref()[ISO_PROTOCOL_MAGIC.len()..]);
+        let body = &msg1_raw.as_ref()[ISO_PROTOCOL_MAGIC.len()..];
+        let target_offset = MlDsa65PublicKey::SIZE;
+        let target_digest = PeerIdentityDigest::read(&mut Copying(
+            &body[target_offset..target_offset + PeerIdentityDigest::SIZE],
+        ))
+        .map_err(|_| ClocklessHandshakeError::MalformedMessage("invalid target digest"))?;
+        if target_digest != self.own_digest {
+            return Err(ClocklessHandshakeError::WrongTargetIdentity);
+        }
+        let mut r1 = Copying(body);
         let dialer_pk = MlDsa65PublicKey::read(&mut r1)
             .map_err(|_| ClocklessHandshakeError::MalformedMessage("invalid dialer ML-DSA-65 pk"))?;
-        let target_digest = PeerIdentityDigest::read(&mut r1)
+        let _ = PeerIdentityDigest::read(&mut r1)
             .map_err(|_| ClocklessHandshakeError::MalformedMessage("invalid target digest"))?;
         if dialer_pk == self.own_pk {
             return Err(ClocklessHandshakeError::SelfConnection);
         }
-        if target_digest != self.own_digest {
-            return Err(ClocklessHandshakeError::WrongTargetIdentity);
-        }
 
-        // Pre-crypto gate: enforce rate limiter AND bouncer BEFORE parsing/encapsulating ML-KEM-768
-        // or computing an ML-DSA-65 signature!
-        let now = context.current();
-        if !self.rate_limiter.allow(now, &dialer_pk) {
-            return Err(ClocklessHandshakeError::RateLimited);
-        }
+        // Pre-crypto gate: check read-only bouncer FIRST so unauthorized peers cannot exhaust
+        // global rate-limit capacity, then enforce rate limiting BEFORE parsing/encapsulating
+        // ML-KEM-768 or computing an ML-DSA-65 signature!
         let mut admission = bouncer(dialer_pk.clone()).await;
         if admission.pairs.is_empty() {
             return Err(ClocklessHandshakeError::RejectedByBouncer);
+        }
+        let now = context.current();
+        if !self.rate_limiter.allow(now, &dialer_pk) {
+            return Err(ClocklessHandshakeError::RateLimited);
         }
         let (((), attached), _own_suite) = admission.pairs.swap_remove(0);
 
@@ -1383,7 +1390,7 @@ mod tests {
             let limiter = HandshakeRateLimiter::new(HandshakeRateLimitConfig {
                 window: Duration::from_secs(60),
                 max_per_peer_per_window: 1,
-                max_global_per_window: 4,
+                max_global_per_window: 1,
             });
             let d_up = clockless_pq_iso_upgrader(dialer_sk.clone());
             let l_up = ClocklessPqIsoUpgrader::with_rate_limiter(listener_sk.clone(), limiter);
@@ -1405,6 +1412,43 @@ mod tests {
                 )
                 .await;
             assert!(matches!(self_err, Err(ClocklessHandshakeError::SelfConnection)));
+
+            // 1b. Unauthorized stranger rejected by `bouncer` must NOT consume global rate-limit budget!
+            let stranger_sk = MlDsa65PrivateKey::from_seed_bytes([0x49; 32]);
+            let stranger_up = clockless_pq_iso_upgrader(stranger_sk);
+            let allowed_dialer = dialer_pk.clone();
+            let (u_sink, ul_stream) = commonware_runtime::mocks::Channel::init();
+            let (ul_sink, u_stream) = commonware_runtime::mocks::Channel::init();
+            let (_u_res, ul_res) = join!(
+                stranger_up.dial(
+                    context.child("stranger_dialer"),
+                    b"RTA-P2P-ISO-V1",
+                    1024 * 1024,
+                    listener_pk.clone(),
+                    (),
+                    None,
+                    u_stream,
+                    u_sink,
+                ),
+                l_up.clone().listen(
+                    SkewedClock {
+                        inner: context.child("skewed_listener_stranger"),
+                        offset: Duration::from_secs(24 * 3600),
+                    },
+                    b"RTA-P2P-ISO-V1",
+                    1024 * 1024,
+                    move |pk| async move {
+                        if pk == allowed_dialer {
+                            Admission::from(vec![()])
+                        } else {
+                            Admission::new(Vec::new())
+                        }
+                    },
+                    ul_stream,
+                    ul_sink,
+                ),
+            );
+            assert!(matches!(ul_res, Err(ClocklessHandshakeError::RejectedByBouncer)));
 
             // 2. 24-hour wall-clock skew between dialer and listener succeeds cleanly (unlike 5s SAKE)!
             let skewed_listener_ctx_1 = SkewedClock {
