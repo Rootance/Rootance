@@ -143,44 +143,36 @@ impl Default for NttPoly {
     }
 }
 
-/// Exact division-free Barrett step reducing any `a` in `[-32 * Q, 32 * Q]` into `(-Q, Q)`
-/// (`|r| <= 4,456,416 < Q = 8,380,417`).
+/// Exact division-free Barrett step reducing any `i32` into `(-Q, Q)` (`|r| <= 6,291,200` over the
+/// full range, `<= 4,456,416` for `|a| <= 32 * Q`). `t = floor((a + 2^22) / 2^23)` is computed on
+/// `a >> 1` so it cannot overflow near `i32::MAX`.
 #[inline(always)]
 pub const fn barrett_reduce32(a: i32) -> i32 {
-    let t = (a.wrapping_add(1 << 22)) >> 23;
+    let t = ((a >> 1) + (1 << 21)) >> 22;
     a.wrapping_sub(t.wrapping_mul(Q))
 }
 
-/// Exact division-free canonical reduction into `[0, Q - 1]` for any `a` in `[-32 * Q, 32 * Q]`.
+/// Exact branchless, division-free canonical reduction into `[0, Q - 1]` for any `i32`.
 #[inline(always)]
 pub const fn canon_32q(a: i32) -> i32 {
     let r = barrett_reduce32(a);
     r.wrapping_add((r >> 31) & Q)
 }
 
-/// Exact branchless reduction into `[0, Q - 1]` for arbitrary `i64` inputs (uses constant-time
-/// 2-stage Barrett reduction when `|a| <= (32 * Q)` and exact Solinas/Barrett reduction otherwise,
-/// with zero hardware `%` division on the `i32`-bounded hot path).
+/// Exact branchless reduction into `[0, Q - 1]` for arbitrary `i64` inputs. Secret coefficients
+/// reach this function, so it must never pick a path by magnitude or sign; `% Q` has a constant
+/// divisor and compiles to a multiply. Use [`canon_32q`] when the input already fits `i32`.
 #[inline]
 pub const fn mod_q(a: i64) -> i32 {
-    const BOUND_32Q: i64 = 32 * (Q as i64);
-    if a >= -BOUND_32Q && a <= BOUND_32Q {
-        canon_32q(a as i32)
-    } else {
-        let r = a % (Q as i64);
-        let mask = r >> 63;
-        (r + (mask & (Q as i64))) as i32
-    }
+    let r = a % (Q as i64);
+    let mask = r >> 63;
+    (r + (mask & (Q as i64))) as i32
 }
 
 /// Branchless centered reduction into `[-(Q - 1)/2, (Q - 1)/2]`.
 #[inline]
 pub const fn center_mod(a: i32) -> i32 {
-    let r = if a >= 0 && a < Q {
-        a
-    } else {
-        mod_q(a as i64)
-    };
+    let r = canon_32q(a);
     let diff = (Q / 2) - r; // < 0 iff r > Q / 2
     let mask = diff >> 31; // -1 iff r > Q / 2 else 0
     r - (mask & Q)
@@ -195,7 +187,7 @@ pub const fn mont_reduce(a: i64) -> i32 {
 /// Division-free conversion `a -> a * 2^32 mod Q` in `[0, Q - 1]`.
 #[inline(always)]
 pub const fn to_mont_scalar(a: i32) -> i32 {
-    let r = if a >= 0 && a < Q { a } else { mod_q(a as i64) };
+    let r = canon_32q(a);
     let m = mont_reduce((r as i64) * (MONT_R2_MOD_Q as i64));
     m.wrapping_add((m >> 31) & Q)
 }
@@ -347,7 +339,7 @@ impl Poly {
     pub fn add(&self, other: &Self) -> Self {
         let mut out = [0i32; 256];
         for i in 0..256 {
-            out[i] = mod_q(self.0[i] as i64 + other.0[i] as i64);
+            out[i] = canon_32q(barrett_reduce32(self.0[i]) + barrett_reduce32(other.0[i]));
         }
         Self(out)
     }
@@ -356,7 +348,7 @@ impl Poly {
     pub fn sub(&self, other: &Self) -> Self {
         let mut out = [0i32; 256];
         for i in 0..256 {
-            out[i] = mod_q(self.0[i] as i64 - other.0[i] as i64);
+            out[i] = canon_32q(barrett_reduce32(self.0[i]) - barrett_reduce32(other.0[i]));
         }
         Self(out)
     }
@@ -1427,7 +1419,7 @@ pub fn power2round_vec_generic<const ROWS: usize>(
 /// Returns (r1 in 0..16, centered r0 in [-GAMMA2, GAMMA2]).
 #[inline]
 pub fn decompose(r: i32) -> (i32, i32) {
-    let rp = if (0..Q).contains(&r) { r } else { mod_q(r as i64) };
+    let rp = canon_32q(r);
     let mut r1 = rp.wrapping_add(127) >> 7;
     r1 = r1.wrapping_mul(1025).wrapping_add(1 << 21) >> 22;
     r1 &= 15;
@@ -1762,6 +1754,17 @@ mod tests {
             let c = center_mod(r);
             assert!(c.abs() <= (Q - 1) / 2);
             assert_eq!((c as i64 - a).rem_euclid(q), 0);
+        }
+        for a in [i32::MIN, -32 * Q, -Q - 1, -Q, -1, 0, Q / 2, Q / 2 + 1, Q, 32 * Q, i32::MAX] {
+            let canonical = (a as i64).rem_euclid(q) as i32;
+            assert_eq!(canon_32q(a), canonical, "canon_32q({a})");
+            assert_eq!(mod_q(center_mod(a) as i64), canonical, "center_mod({a})");
+            assert_eq!(decompose(a), decompose(canonical), "decompose({a})");
+            for b in [i32::MIN, -1, 0, Q - 1, i32::MAX] {
+                let (pa, pb) = (Poly([a; 256]), Poly([b; 256]));
+                assert_eq!(pa.add(&pb).0[0] as i64, (a as i64 + b as i64).rem_euclid(q));
+                assert_eq!(pa.sub(&pb).0[0] as i64, (a as i64 - b as i64).rem_euclid(q));
+            }
         }
         for a in [0, 1, 2, 12_345, Q - 1] {
             assert_eq!(mod_q(mont_reduce(to_mont_scalar(a) as i64) as i64), a);

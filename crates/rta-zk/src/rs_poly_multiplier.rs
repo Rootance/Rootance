@@ -656,7 +656,12 @@ pub fn prove_rs_poly_multiplier_opening(
 
 /// Verifies a serialized [`RsPolyMultiplierProofV1`] against `commitment`, `statement_digest`,
 /// `ood_point`, and `claimed_ood_evals` with **zero conjectures** (`000012` Theorem 1G).
+///
+/// `expected_config` is the verifier's own security policy (normally
+/// [`RsPolyMultiplierConfig::audited_default`]). `commitment.config` is chosen by the prover, so it
+/// must match exactly.
 pub fn verify_rs_poly_multiplier_opening(
+    expected_config: RsPolyMultiplierConfig,
     commitment: &RsPolyMultiplierCommitmentV1,
     statement_digest: &[u8; 32],
     ood_point: Challenge,
@@ -670,6 +675,9 @@ pub fn verify_rs_poly_multiplier_opening(
         ));
     }
     let config = commitment.config;
+    if config != expected_config {
+        return Err("RS_PM_CONFIG_MISMATCH".into());
+    }
     let w = commitment.num_rows as usize;
     config.validate(w)?;
     if claimed_ood_evals.len() != w {
@@ -890,7 +898,7 @@ mod tests {
 
         let proof_bytes =
             prove_rs_poly_multiplier_opening(&pdata, &stmt, chi, &evals).unwrap();
-        verify_rs_poly_multiplier_opening(&com, &stmt, chi, &evals, &proof_bytes).unwrap();
+        verify_rs_poly_multiplier_opening(cfg, &com, &stmt, chi, &evals, &proof_bytes).unwrap();
 
         // Compare serialized proof size against a 58-query scalar Johnson opening (`r = 1`, `num_queries = 58`, `log_blowup = 4`):
         let johnson58_cfg = RsPolyMultiplierConfig {
@@ -906,7 +914,15 @@ mod tests {
         let evals58 = evaluate_committed_rows(&pdata58, chi58);
         let proof58_bytes =
             prove_rs_poly_multiplier_opening(&pdata58, &stmt, chi58, &evals58).unwrap();
-        verify_rs_poly_multiplier_opening(&com58, &stmt, chi58, &evals58, &proof58_bytes).unwrap();
+        verify_rs_poly_multiplier_opening(
+            johnson58_cfg,
+            &com58,
+            &stmt,
+            chi58,
+            &evals58,
+            &proof58_bytes,
+        )
+        .unwrap();
 
         eprintln!(
             "RsPolyMultiplier V1 (64x256, Q=28 Theorem 1G): {} B vs 58-query Johnson: {} B",
@@ -925,7 +941,7 @@ mod tests {
         let mut bad_evals = evals.clone();
         bad_evals[17] += Challenge::ONE;
         assert!(
-            verify_rs_poly_multiplier_opening(&com, &stmt, chi, &bad_evals, &proof_bytes).is_err()
+            verify_rs_poly_multiplier_opening(cfg, &com, &stmt, chi, &bad_evals, &proof_bytes).is_err()
         );
 
         // 2. Tampered response polynomial coefficient must fail:
@@ -934,7 +950,7 @@ mod tests {
             (decoded.response_poly_coeffs[5][0] + 1) % Val::ORDER_U32;
         let tampered_resp = cbor2::to_canonical_vec(&decoded).unwrap();
         assert!(
-            verify_rs_poly_multiplier_opening(&com, &stmt, chi, &evals, &tampered_resp).is_err()
+            verify_rs_poly_multiplier_opening(cfg, &com, &stmt, chi, &evals, &tampered_resp).is_err()
         );
 
         // 3. Tampered column evaluation must fail both multiplier check and Merkle root:
@@ -943,10 +959,33 @@ mod tests {
             (decoded2.opened_columns[0].row_evals[0] + 1) % Val::ORDER_U32;
         let tampered_col = cbor2::to_canonical_vec(&decoded2).unwrap();
         assert!(
-            verify_rs_poly_multiplier_opening(&com, &stmt, chi, &evals, &tampered_col).is_err()
+            verify_rs_poly_multiplier_opening(cfg, &com, &stmt, chi, &evals, &tampered_col).is_err()
         );
 
-        // 4. Out-of-degree polynomial (`len > k`) must be rejected at commitment time:
+        // 4. A valid proof under a prover-chosen weak config must not pass the verifier's policy:
+        let weak_cfg = RsPolyMultiplierConfig {
+            num_queries: 1,
+            query_pow_bits: 0,
+            ..cfg
+        };
+        let (weak_com, weak_data) = commit_rs_table(weak_cfg, &polys).unwrap();
+        let weak_chi = derive_ood_evaluation_point(&weak_com, &stmt);
+        let weak_evals = evaluate_committed_rows(&weak_data, weak_chi);
+        let weak_proof =
+            prove_rs_poly_multiplier_opening(&weak_data, &stmt, weak_chi, &weak_evals).unwrap();
+        assert_eq!(
+            verify_rs_poly_multiplier_opening(
+                cfg,
+                &weak_com,
+                &stmt,
+                weak_chi,
+                &weak_evals,
+                &weak_proof,
+            ),
+            Err("RS_PM_CONFIG_MISMATCH".into())
+        );
+
+        // 5. Out-of-degree polynomial (`len > k`) must be rejected at commitment time:
         let bad_poly = vec![vec![Val::ONE; k + 1]];
         assert!(commit_rs_table(cfg, &bad_poly).is_err());
     }

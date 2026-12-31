@@ -47,6 +47,10 @@ pub const MLDSA44_PK_BYTES: usize = 1_312;
 pub const MLDSA44_SK_BYTES: usize = 2_560;
 pub const MLDSA44_SIG_BYTES: usize = 2_420;
 
+/// Stack wiped after key generation and private-key parsing: the unpacked secret vectors and packed
+/// windows need about 100 KiB (`ML-DSA-65`), more than the 64 KiB used by signing.
+const PRIVATE_KEY_STACK_WIPE: usize = 128 * 1024;
+
 // ============================================================================
 // Shared Constant-Time Helpers (`ML-DSA-44` & `ML-DSA-65`)
 // ============================================================================
@@ -54,7 +58,7 @@ pub const MLDSA44_SIG_BYTES: usize = 2_420;
 /// FIPS 204 Algorithm 36 `Decompose` for `ML-DSA-44` (`GAMMA2 = (Q - 1) / 88 = 95,232`, `m = 44`).
 #[inline(always)]
 pub fn decompose_44(r: i32) -> (i32, i32) {
-    let rp = if (0..Q).contains(&r) { r } else { mod_q(r as i64) };
+    let rp = canon_32q(r);
     let mut r1 = rp.wrapping_add(127) >> 7;
     r1 = r1.wrapping_mul(11_275).wrapping_add(1 << 23) >> 24;
     // Branchless wrap `44 -> 0` without overflow-check branches (`0x2c == 44`):
@@ -543,7 +547,7 @@ pub struct PreparedMlDsa65PrivateKey {
 impl PreparedMlDsa65PrivateKey {
     /// FIPS 204 Algorithm 6 `ML-DSA-65.KeyGen_internal(xi)` returning `(PreparedPublicKey, PreparedPrivateKey)`.
     pub fn keygen_from_seed(xi: &[u8; 32]) -> (PreparedMlDsa65PublicKey, Self) {
-        rta_ct::run_and_wipe_stack::<65536, _>(|| {
+        rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             rta_ct::secret_slice(xi);
             let mut h_seed = Zeroizing::new([0u8; 128]);
             let mut xof = Shake256::default();
@@ -600,9 +604,10 @@ impl PreparedMlDsa65PrivateKey {
         })
     }
 
-    pub fn try_from_bytes(sk_bytes: [u8; MLDSA65_SK_BYTES]) -> Result<Self, &'static str> {
-        rta_ct::run_and_wipe_stack::<65536, _>(|| {
+    pub fn try_from_bytes(mut sk_bytes: [u8; MLDSA65_SK_BYTES]) -> Result<Self, &'static str> {
+        rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             let sk_z = Zeroizing::new(sk_bytes);
+            sk_bytes.zeroize();
             let (rho, cap_k, tr, mut s1, mut s2, mut t0) =
                 sk_decode_generic::<K, L, MLDSA65_SK_BYTES>(ETA, &sk_z)?;
             rta_ct::open_slice(&rho);
@@ -908,7 +913,7 @@ pub struct PreparedMlDsa44PrivateKey {
 
 impl PreparedMlDsa44PrivateKey {
     pub fn keygen_from_seed(xi: &[u8; 32]) -> (PreparedMlDsa44PublicKey, Self) {
-        rta_ct::run_and_wipe_stack::<65536, _>(|| {
+        rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             rta_ct::secret_slice(xi);
             let mut h_seed = Zeroizing::new([0u8; 128]);
             let mut xof = Shake256::default();
@@ -967,9 +972,10 @@ impl PreparedMlDsa44PrivateKey {
         })
     }
 
-    pub fn try_from_bytes(sk_bytes: [u8; MLDSA44_SK_BYTES]) -> Result<Self, &'static str> {
-        rta_ct::run_and_wipe_stack::<65536, _>(|| {
+    pub fn try_from_bytes(mut sk_bytes: [u8; MLDSA44_SK_BYTES]) -> Result<Self, &'static str> {
+        rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             let sk_z = Zeroizing::new(sk_bytes);
+            sk_bytes.zeroize();
             let (rho, cap_k, tr, mut s1, mut s2, mut t0) =
                 sk_decode_generic::<K44, L44, MLDSA44_SK_BYTES>(ETA44, &sk_z)?;
             rta_ct::open_slice(&rho);

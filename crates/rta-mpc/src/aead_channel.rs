@@ -41,6 +41,10 @@ pub const MLKEM768_DK_BYTES: usize = ml_kem_768::DK_LEN;
 pub const MLKEM768_CT_BYTES: usize = ml_kem_768::CT_LEN;
 pub const MLDSA65_SK_BYTES: usize = ml_dsa_65::SK_LEN;
 
+/// Stack wiped after a `fips204` signature. Its expanded key, nonce and matrix frames need about
+/// 204 KiB, far more than the prepared signer in `rta_core::fast_mldsa`.
+const FIPS204_SIGN_STACK_WIPE: usize = 256 * 1024;
+
 // Fixed protocol bytes, independent of crate names.
 const HANDSHAKE_SIG_CTX: &[u8] = b"rta-mpc-aead-hs-v3";
 const ECHO_PERMIT_SIG_CTX: &[u8] = b"rta-mpc-echo-permit-v3";
@@ -101,7 +105,7 @@ impl MpcPeerPrivateIdentity {
 
     pub fn sign_context(&self, ctx: &[u8], msg: &[u8]) -> Result<[u8; SIG_BYTES], String> {
         let _hw = rta_ct::hw::HardwareCtGuard::enter();
-        rta_ct::wiped!(65536, {
+        rta_ct::wiped!(FIPS204_SIGN_STACK_WIPE, {
             rta_ct::secret_slice(&*self.auth_sk);
             let sk = ml_dsa_65::PrivateKey::try_from_bytes(*self.auth_sk)
                 .map_err(|e| format!("INVALID_AUTH_SK: {e}"))?;
@@ -122,7 +126,7 @@ impl MpcPeerPrivateIdentity {
         msg: &[u8],
     ) -> Result<[u8; SIG_BYTES], String> {
         let _hw = rta_ct::hw::HardwareCtGuard::enter();
-        rta_ct::wiped!(65536, {
+        rta_ct::wiped!(FIPS204_SIGN_STACK_WIPE, {
             rta_ct::secret_slice(&*self.auth_sk);
             rta_ct::secret_slice(seed);
             let sk = ml_dsa_65::PrivateKey::try_from_bytes(*self.auth_sk)

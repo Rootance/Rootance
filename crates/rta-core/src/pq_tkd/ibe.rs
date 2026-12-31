@@ -606,9 +606,11 @@ pub(super) fn encrypt_cached<R: Rng>(
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<TkdIbeCiphertextV3, String> {
-    let mut seed_m = [0u8; 32];
-    rng.fill(&mut seed_m);
     rta_ct::wiped!(65536, {
+        // Sampled inside the block: `wiped!` moves its captures, so a `Copy` seed declared outside
+        // would leave an unwiped original in this frame.
+        let mut seed_m = [0u8; 32];
+        rng.fill(&mut seed_m);
         rta_ct::secret_slice(&seed_m);
         let u_cached = get_cached_identity_syndrome_ntt(mpk_digest, canister_scope, identity);
         let (mut r_coins, mut k_aead, nonce_bytes) =
