@@ -1,6 +1,6 @@
 # Merkle Tree Certificates (`MTC`): Sub-Kilobyte Post-Quantum TLS
 
-> **Language**: English | [简体中文](merkle-tree-certificates.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-TKD Guide](pq-tkd.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
+> **Language**: English | [简体中文](merkle-tree-certificates.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA Guide](threshold-mldsa65.md) · [PQ-TKD Guide](pq-tkd.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
 
 This guide explains **Merkle Tree Certificates (`MTC`)** — how Rootance implements the **IETF PLANTS** architecture (`draft-ietf-plants-merkle-tree-certs-09`) and **`C2SP tlog-tiles`** to shrink post-quantum HTTPS certificates from bulky `15–25 KB` signature chains down to **under `1 KB` of proof bytes** verified in **under `2 microseconds`**. It is written for web engineers, SREs, and general technical readers.
 
@@ -182,6 +182,6 @@ In multi-host deployments, log operators collect mirror cosignatures and submit 
 
 Rootance clearly separates what runs in code today from external ecosystem gates required for public browser root inclusion (internal wire-protocol, storage-schema, and vault-format version headers will reset to `1` when the public testnet launches):
 
-1. **Independent External Mirror Cosigner Operators**: In local devnet/simulator runs, mirror cosigner keys run locally for end-to-end testing. On public testnet and mainnet, Track A Mirror Cosigners must be operated by **legally and infrastructurally independent third-party organizations** verifying append-only consistency proofs before cosigning `"subtree/v1\n\0"`.
+1. **Independent External Mirror Cosigners & On-Chain Archive Incentives**: In local devnet/simulator runs, mirror cosigner keys run locally for end-to-end testing. On public testnet and mainnet, Track A Mirror Cosigners must be operated by **legally and infrastructurally independent third-party organizations** verifying append-only consistency proofs before cosigning `"subtree/v1\n\0"`. Economically, 7-day short-lived MTC issuance costs only `2 Gas` (versus `80 / 120 Gas` for interactive threshold X.509, with `0-Gas` prepaid priority revocation), while `ARCHIVE_POOL` (`15%` of slot emissions, capped at-mint at `2%` of total `RTA` supply) sustainably funds high-availability `C2SP mtc-tlog` tile serving and independent witness cosigning without relying on corporate donations.
 2. **Browser TLS `trust_anchors` Handshake Interop**: As browser implementations of `draft-ietf-plants-merkle-tree-certs-09` and `draft-ietf-tls-trust-anchor-ids` advance in Chromium and BoringSSL/Rustls, wire-level interop testing against upstream browser builds is a continuous pre-mainnet milestone.
 3. **Hardware HSM & Root Program Audits**: Track A production root inclusion requires FIPS 140-3 Level 3 HSM key custody, WebTrust / ETSI CA compliance audits, and formal admission into the Chrome Quantum-resistant Root Program (`CQRP`) / CCADB.

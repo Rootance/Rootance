@@ -1,6 +1,6 @@
 # 链上可信时间与后量子随机信标技术指南（通俗读本）
 
-> **语言**: [English](trusted-time-and-randomness-beacon.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-TKD 指南](pq-tkd.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](trusted-time-and-randomness-beacon.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA 签名指南](threshold-mldsa65.zh-CN.md) · [PQ-TKD 指南](pq-tkd.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向应用开发者、安全工程师与普通技术读者，通俗讲解 Rootance 如何在不信任任何单台服务器、单个授时中心或经典椭圆曲线密码的前提下，从底层构建**抗拜占庭篡改的链上可信物理时间**、**双层后量子公共随机信标**（逐块 `FastBeacon` + 按轮次终局确认的 `StrongBeacon`）、**后量子公共 UTC 时间锁加密（`tlock`）**与**后量子可信时间戳服务（`PQ TSA`）**。
 
@@ -232,7 +232,7 @@ sleep 4
 | 代码路径 | 职责说明 |
 | :--- | :--- |
 | [`crates/rta-core/src/clock.rs`](../crates/rta-core/src/clock.rs) | `SLOT_MS = 2,000`、`MIN_BURST_PACE_MS = 250`、`MAX_FUTURE_CLOCK_SKEW_MS = 5,000`、`monotonic_unix_now_ms` 与 `wall_slot_emission_slots` |
-| [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT 有界单调物理时钟出块节拍、实时 `+5 s` 投票上界门禁、无状态种子 `RANDAO` 与自动 `StrongBeacon` 种子提案 |
+| [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT 有界单调物理时钟出块节拍、实时 `+5 s` 投票上界门禁、无状态种子 `RANDAO` 与自动 `StrongBeacon` 种子提案（提案 `SystemOp` 免费；签名回退交易 `SubmitBeaconSeed` `50 Gas`；垃圾密文链上罚没 `1%` L1 自质押；`PQ TSA` 时间戳锚定 `1 Gas`） |
 | [`crates/rta-node/src/bin/signer/beacon.rs`](../crates/rta-node/src/bin/signer/beacon.rs)、[`crates/rta-node/src/signer_beacon.rs`](../crates/rta-node/src/signer_beacon.rs) | `rta-signer --driver` 一次性批次调度器（各 worker 独立出份、密封份额转发、manifest 签名、reveal / 重构 / 结算）与 worker 端加密份额存储 |
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | 批次一次性 RLWE-PKE，4,720 字节密文，一轮揭示；核验已承诺份额及诚实解码的条件误差界 |
 | [`crates/rta-core/src/pq_tkd.rs`](../crates/rta-core/src/pq_tkd.rs) | 确定性公开传输密钥对 `derive_public_transport_keypair`（`tpk_pub`）、`TkdIdentityScope::{TimeLockUnixSec, BeaconRound}`、`Purpose::UtcLong` 30 年分层时间锁与 `26,880 B` 20-bit `PackedTkdIdentityKeyV3` |

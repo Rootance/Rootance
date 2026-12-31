@@ -1,6 +1,6 @@
 # RFC-002: Clean-Slate Four-Pillar Storage Architecture on Commonware `QMDB Current`, `MMB` & `Archive`
 
-**[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 Multi-Node Architecture](multi-node-architecture-rfc.md) · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [API Reference](api-reference.md)
+**[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 Multi-Node Architecture](multi-node-architecture-rfc.md) · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [API Reference](api-reference.md)
 
 - **Status**: Implemented (PR-1 through PR-4 + `RFC-004` L1 Merkle Tree Block `L1HeaderTiledLog` & split `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore` + `RFC-005` `p16m + FourCap` ten-billion-key `StateDb`, `NS_ACCT` hot row pagination, sharded `PQ-TKD` directory & zero-index `StatelessWitnessValidator` landed and verified)
 - **Baseline**: `rta-core` / `rta-node` (built on `commonware-*`; internal storage and vault version headers reset to `1` at public testnet launch)

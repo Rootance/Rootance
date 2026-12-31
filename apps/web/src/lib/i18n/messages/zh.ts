@@ -2,9 +2,9 @@ import type { Messages } from './en'
 
 export const zh: Messages = {
 	meta: {
-		homeTitle: 'Rootance · 去中心化后量子信任根网络',
+		homeTitle: 'Rootance · 去中心化后量子门限信任根区块链',
 		homeDescription:
-			'开源的后量子信任根。根密钥由 16 个独立节点分片保管，至少 11 个同意才能签名。证书和时间戳都能离线核验。',
+			'开源的后量子门限信任根区块链。根密钥由 16 个独立质押节点分片保管，至少 11 个同意才能签名；纯销毁单跳 Gas 驱动服务，证书和时间戳均可离线核验。',
 		caaTitle: 'DNS CAA 记录生成器 · Rootance',
 		caaDescription: '在本地预览测试域名的 Rootance CAA 记录。修改 DNS 前请核对现有 CA 授权。',
 		mtcSandboxTitle: 'MTC 沙盒 · Rootance',
@@ -52,7 +52,7 @@ export const zh: Messages = {
 		stage: '公开测试网上线前的原型 · 仅供评估',
 		line1: '没有任何一方，',
 		line2: '能独自动用根密钥。',
-		sub: 'Rootance 是开源的后量子信任根。根密钥由 16 个独立节点分片保管，至少 11 个同意才能签名。签发的证书和时间戳，任何人都能离线核验。',
+		sub: 'Rootance 是开源的后量子门限信任根区块链。根密钥由 16 个独立质押节点分片保管，经链上共识授权且至少 11 方协同才能签名；签发的证书、密钥派生回执与时间戳，任何人都能离线核验。',
 		verify: '在浏览器里验证一张证书',
 		run: '本地运行',
 		skipDemo: '跳过根签名演示'
@@ -73,9 +73,9 @@ export const zh: Messages = {
 		pqDesc:
 			'根 CA 和签发 CA 使用 ML-DSA-65 签名，默克尔树证书使用体积更小的 ML-DSA-44。两者都是 NIST FIPS 204 标准算法。',
 		sharedProblem: '根密钥只放在一处，攻破一处就会失守。',
-		shared: '多方保管根密钥',
+		shared: '多方质押分片托管',
 		sharedDesc:
-			'每个独立节点只持有一个分片，签名由多方共同完成。完整私钥不会出现在任何一个密钥库里。',
+			'每个独立质押节点只持有一个分片，依链上终局授权协同签名并受可归因罚没约束，完整私钥永不出现在任何单点密钥库里。',
 		compactProblem: '后量子签名体积大，一条证书链可达 15–25 KB。',
 		compact: '更小的证书',
 		compactDesc: '默克尔树证书（MTC）用不足 1 KB 的包含证明取代 CA 签名，整张证书约 2.5 KB。',
@@ -105,12 +105,13 @@ export const zh: Messages = {
 	},
 	arch: {
 		title: '两条信任路径',
-		lead: '两个信任根写入同一个可验证账本，各自执行独立的信任策略。',
-		ledger: '共享的可验证账本',
+		lead: '两个信任根锚定于同一条可验证的 PoS-BFT 区块链，各自执行隔离的信任策略。',
+		ledger: '共享的 PoS-BFT 可验证区块链',
 		bTag: 'Track B',
 		bStatus: '可在本地开发网使用',
 		b: '应用与 AI 智能体',
-		bDesc: '应用直接信任 Rootance 根，之后就能离线核验服务身份、智能体凭证和时间戳。',
+		bDesc:
+			'应用直接锚定 Rootance 主权区块链信任根，依托共识与门限质押即可离线核验服务身份、智能体凭证和时间戳。',
 		bExample:
 			'例如：服务器上线前，先为它的域名加密一份初始化凭据。运维方证明域名控制权后，服务器才能解密。',
 		keys: '门限密钥派生 (PQ-TKD)',
@@ -120,7 +121,7 @@ export const zh: Messages = {
 		aStatus: '浏览器尚未信任',
 		a: '公共 HTTPS',
 		aDesc:
-			'用本地根测试 ACME v2 签发、默克尔树证书和续期。要获得浏览器信任，还需通过硬件审计和根计划审批。',
+			'共识内核从创世起强制执行 ACME v2、CA/B 基线与默克尔树证书规则；后续通过零链上特权合规接口推进硬件审计与浏览器根计划准入。',
 		mtc: '默克尔树证书 (MTC)',
 		aLink: '浏览器信任进展'
 	},
@@ -147,10 +148,11 @@ export const zh: Messages = {
 		lock: '阻止算法降级',
 		lockDesc:
 			'账户添加 ML-DSA-65 凭证后，开启 pq_lock 会永久拒绝旧的 ES256 签名。先开启它，再试试用旧方式签名。',
-		revoke: '紧急吊销证书',
-		revokeDesc: '吊销走优先通道，不受限流影响。用一张示例证书试试。',
-		ledger: '重放每一次签发',
-		ledgerDesc: '签发、密钥轮换和吊销都记录在已终局的区块里。任何人都能重放并核对结果。'
+		revoke: '0-Gas 紧急吊销证书',
+		revokeDesc: '吊销在签发时预付（0 Gas），走独立优先通道且不受限流影响。用一张示例证书试试。',
+		ledger: '逐块重放与质押罚没',
+		ledgerDesc:
+			'签发、派生与吊销均封入终局区块；永久销毁 RTA 铸造单跳 Gas，双签与恶意份额由链上证明精准罚没。'
 	},
 	cap: {
 		caption: '核心密码学能力',
@@ -159,13 +161,13 @@ export const zh: Messages = {
 		mtc: '默克尔树证书 (MTC)',
 		mtcVal: 'IETF PLANTS · 地标证明 < 1 KB',
 		x509: '后量子门限 CA',
-		x509Val: 'ACME v2 · ML-DSA-65 · 根 11/16 · 签发 CA 9/13',
+		x509Val: 'ACME v2 · 门限 ML-DSA · 根 11/16 · 签发 CA 9/13',
 		tkd: '门限密钥派生 (PQ-TKD)',
 		tkdVal: 'Module-MP12 · 离线加密',
 		time: '可信时间',
 		timeVal: '可验证时间戳 · UTC 公开时间锁',
-		custody: '主密钥托管',
-		custodyVal: '无可信分发方的 MPC · 主动重分享'
+		custody: '主密钥托管与经济问责',
+		custodyVal: '无庄家 MPC · 主动重分享 · 分源 RTA 质押罚没'
 	},
 	crypto: {
 		lockPolicy: '账户签名策略',
@@ -177,7 +179,7 @@ export const zh: Messages = {
 		lockEngaged: 'pq_lock 已开启。现在试试用 ES256 签名。',
 		lockRejected: '已拦截。ES256 签名被永久拒绝。',
 		lockReset: '重置演示',
-		revWallet: '优先通道',
+		revWallet: '0-Gas 优先通道',
 		revActive: '证书有效',
 		revDoneBadge: '已吊销',
 		revStep1: '1. 提交吊销请求',
@@ -196,7 +198,7 @@ export const zh: Messages = {
 		paramsDesc:
 			'每个终局区块都提交域分离的状态根与透明日志根。比特安全度是内部 Core-SVP 估算值，尚待第三方审计。',
 		p1: '根 11-of-16 / 签发 CA 9-of-13；无可信分发方的抗恶意 Profile P2 MPC，配合 128 B 定长 WAL 墓碑日志。',
-		p2: '多主机 ML-DSA-65 BFT 终局，配合高度 8 默克尔树区块 (MTB) 与 30 时隙 Plonky3 STARK 地标。',
+		p2: '多主机 ML-DSA PoS-BFT 终局、高度 8 默克尔树区块 (MTB)、单跳 RTA→Gas 销毁与五池服务结算。',
 		p3: '约 52 μs 离线 FO-IBE 加密，结合 RLWE-2048 盲化提取与主公钥不变的重分享。',
 		p4: '58 次查询 Proven Johnson-Bound Plonky3 STARK 证明，支撑作恶归因、份额重分配与终局轻客户端校验。',
 		standards: '已实现的标准'
@@ -209,7 +211,7 @@ export const zh: Messages = {
 			'默克尔树证书，可在浏览器里验证',
 			'门限密钥派生（PQ-TKD）',
 			'可信时间戳与公开时间锁',
-			'多主机 BFT 共识原型'
+			'多主机 PoS-BFT 区块链与 RTA 质押经济内核'
 		],
 		next: '用于生产前还需完成',
 		nextItems: [

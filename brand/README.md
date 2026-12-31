@@ -1,7 +1,7 @@
 # Rootance Brand Assets
 
 Visual direction: **HSM Monolith** (`NO BLUR · NO FLOAT · DISCRETE GRID`)  
-Primary mark: **Quorum R** (`11-of-16` threshold `ML-DSA-65` genesis root lattice)
+Primary mark: **Quorum R** (`11-of-16` threshold `ML-DSA` genesis root lattice)
 
 ## Geometry & Meaning
 
@@ -14,7 +14,7 @@ The mark is an `R` on an exact `4 × 4` integer lattice (`16` nodes inside a `64
 ■ □ □ ◆   row 3: 2 active (1 gold), 2 hollow
 ```
 
-- **11 active shares** (`9` Bone Silver + `2` Gold Pin) map directly to the genesis **`11-of-16`** threshold `ML-DSA-65` root (`Rootance Root G1`).
+- **11 active shares** (`9` Bone Silver + `2` Gold Pin) map directly to the genesis **`11-of-16`** threshold `ML-DSA` (`ML-DSA-65`) root (`Rootance Root G1`).
 - **5 hollow slots** map to Byzantine fault tolerance **`f = 5`**.
 - The two gold shares and the bar joining them form the **leg of the `R`**, which is also its root.
 

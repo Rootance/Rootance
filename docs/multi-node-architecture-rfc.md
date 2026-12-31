@@ -1,6 +1,6 @@
-# RFC-001: Multi-Node Byzantine-Tolerant Architecture & Accountable `ML-DSA-65` Committee Resharing
+# RFC-001: Multi-Node Byzantine-Tolerant Architecture & Accountable `ML-DSA` Committee Resharing
 
-**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
+**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Blueprint](blueprint.md) · [Threshold ML-DSA](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 - **Status**: **Implemented (M1, M2, M3 & M4 Completed on `main`)** — Ready for First Public Multi-Host Testnet Launch (External Audit & Track A HSM/CCADB Certification Gate Mainnet)
 - **Baseline**: `rta-core` + `rta-zk` + `rta-mpc` + `rta-node` (Clean-Slate core subsystems & [RFC-002](storage-architecture-rfc.md) Four-Pillar Storage; internal wire, storage, and vault version headers reset to `1` at public testnet launch)
@@ -16,7 +16,7 @@
 
 ---
 
-## 1. Problem Statement: Why Pairing-Based Resharing (BLS12-381) Does Not Translate to `ML-DSA-65`
+## 1. Problem Statement: Why Pairing-Based Resharing (BLS12-381) Does Not Translate to `ML-DSA`
 
 Changing committee membership (`t-of-n` → `t'-of-n'`) while preserving a long-lived public key requires the outgoing committee to redistribute its secret shares. **Detecting whether the resulting key still works is trivial** — the new quorum simply signs a test message and verifies it under the unchanged `pk_bytes` using an independent `fips204` verifier. **Identifying which malicious participant cheated so the chain can slash its bond — without leaking honest secret shares (Identifiable Abort) — is fundamentally harder over lattices.**
 
@@ -45,7 +45,7 @@ where $s_{1,i}^{(e)} \in R_q^L$ consists of $5 \times 256 = 1{,}280$ canonical 2
 - **Hiding**: $\rho_i^{(e)}$ hides $s_{1,i}^{(e)}$ with zero information leakage in the random oracle model.
 - **Post-Quantum Binding**: 128-bit collision resistance; no invertible matrix $B$ exists, so no adversary can open $C_i^{(e)}$ to any $\tilde{s}_{1,i} \neq s_{1,i}^{(e)}$.
 - **Unbounded Epochs**: Re-committing each epoch avoids all norm growth across arbitrary sequences of $(t, n) \to (t', n')$ transitions.
-- **Multi-Modulus Reuse**: Switching the circuit modulus between $q = 8{,}380{,}417$ (`ML-DSA-65`) and $Q = 2^{30} - 2^{18} + 1$ (Module-MP12 `PQ-TKD`, alongside legacy $Q_C = 2^{52} - 4095$ support) covers both **`ML-DSA-65`** and **`PQ-TKD`** committee resharing under one protocol.
+- **Multi-Modulus Reuse**: Switching the circuit modulus between $q = 8{,}380{,}417$ (`ML-DSA-65`) and $Q = 2^{30} - 2^{18} + 1$ (Module-MP12 `PQ-TKD`, alongside legacy $Q_C = 2^{52} - 4095$ support) covers both **`ML-DSA`** (`ML-DSA-65`) and **`PQ-TKD`** committee resharing under one protocol.
 
 Every L2 signer registers two long-term keys on-chain:
 1. `node_auth_pk`: Persistent `ML-DSA-65` identity key (every protocol message is `COSE_Sign1`-signed and non-repudiable).
@@ -147,10 +147,10 @@ In the single-host simulator, `rta-core::stash` generates nonce vectors $y$ insi
 | :--- | :---: | :--- | :--- |
 | **L1 BFT Consensus (`43-of-64`)** | No (validators verify individually; light clients use STARK checkpoints) | **Commonware `simplex` + attributable independent `ML-DSA-65` signatures** (+ optional Plonky3 `FinalityAggregateAir`) | **None.** Eliminates `fast_plane.rs` unproved ROS/Wagner surface; equivocation is directly attributable for slashing. |
 | **Track A Public Root & PLANTS MTC Checkpoints** | No for MTC cosignatures; ultra-low frequency for Root CA cert/CRL signing | **Off-the-shelf FIPS 140-3 Level 3 HSMs executing `CA + >= 2` independent C2SP `0x06` `ML-DSA-44` Mirror Cosignatures** (`rta-core::mtc_plants`; Root/ICA X.509 remain `ML-DSA-65`) | **None.** Aligns directly with `draft-ietf-plants-merkle-tree-certs-09` & Chrome CQRP hardware compliance. |
-| **Module-MP12 Offline `PQ-TKD` (`t-of-n`)** | Fixed long-lived `MPK = (rho_A, B)`, **0 online rejection sampling** | 0-STARK offline FO-IBE + optimistic 0-STARK derive (dispute-only `TkdExtractShareAir`) + Schur-complement trapdoor DKG & MPK-invariant resharing | **Linear trapdoor reshare** (no `ML-DSA-65` `HighBits` nonce MPC). |
+| **Module-MP12 Offline `PQ-TKD` (`t-of-n`)** | Fixed long-lived `MPK = (rho_A, B)`, **0 online rejection sampling** | 0-STARK offline FO-IBE + optimistic 0-STARK derive (dispute-only `TkdExtractShareAir`) + Schur-complement trapdoor DKG & MPK-invariant resharing | **Linear trapdoor reshare** (no `ML-DSA` `HighBits` nonce MPC). |
 | **Online X.509 ICA & Track B Threshold CA (`9-of-13` / `11-of-16`)** | **Yes** — RFC 9881 X.509v3 / CRL wire format permits exactly one 3,309 B FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 offline MPC pre-signature pool** + 1-round online signing + short-lived rotating ICAs | **Required** (primary target of `crates/rta-mpc`). |
 
-### 3.2 Evaluation of Dealerless Threshold `ML-DSA-65` Designs
+### 3.2 Evaluation of Dealerless Threshold `ML-DSA` Designs
 
 | Criterion | **Selected Endgame**: Offline MPC Pre-Signature Pool (`arXiv:2601.20917` Profile P2) | 3-Round MLWE-Masked Direct Signing ($w_i = A y_i + y'_i$) | Replicated Secret Sharing Local Rejection (e.g., *Mithril*) |
 | :--- | :--- | :--- | :--- |
@@ -191,10 +191,10 @@ Integrating **Commonware** replaces the single-process consensus loop, localhost
 
 ```mermaid
 flowchart TB
-    subgraph L1["L1 PoS-BFT Consensus Layer — Commonware Simplex (43-of-64 Independent ML-DSA-65)"]
+    subgraph L1["L1 PoS-BFT Consensus Layer — Commonware Simplex (43-of-64 Independent ML-DSA)"]
         direction LR
         CW_NET["commonware-p2p\nMultiplexed Channels + PQ-mTLS"]
-        CW_CON["commonware-consensus::simplex\nCustom Attributable ML-DSA-65 Scheme"]
+        CW_CON["commonware-consensus::simplex\nCustom Attributable ML-DSA Scheme"]
         CW_STR["commonware-storage\nFour-Pillar QMDB Current + MMB + Archive"]
         KERN["rta-core::chain_kernel\nAutomaton + Unified State Machine + Slashing"]
         CW_NET <--> CW_CON
@@ -300,7 +300,7 @@ flowchart LR
 | Component | Target Specification | External Dependencies Before Testnet |
 | :--- | :--- | :---: |
 | **Zero-Knowledge Backend** | `Plonky3` (`KoalaBear` quintic-extension + `Poseidon2KoalaBear<16>` + SIMD LogUp AIRs in `crates/rta-zk`) | None (open-source pure Rust) |
-| **Consensus, P2P & Storage** | `Commonware` (`simplex` + attributable `ML-DSA-65` `Scheme`, `p2p` + PQ-mTLS, `runtime` deterministic sim, four-pillar `StorageEngine`: `p64k` `QMDB Current` over `mmb::Family` + `L1HeaderTiledLog` + `MtcTiledLogStore` + `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore`) | None (open-source pure Rust) |
+| **Consensus, P2P & Storage** | `Commonware` (`simplex` + attributable `ML-DSA` `Scheme`, `p2p` + PQ-mTLS, `runtime` deterministic sim, four-pillar `StorageEngine`: `p64k` `QMDB Current` over `mmb::Family` + `L1HeaderTiledLog` + `MtcTiledLogStore` + `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore`) | None (open-source pure Rust) |
 | **Accountable Resharing** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` deterministic dispute slashing | None (FIPS 203/204 finalized) |
 | **Dealerless Nonce & Rejection** | `crates/rta-mpc` (`arXiv:2601.20917` Profile P2 offline MPC + private rejection; no TEE dependency) | None (pure software; third-party audit gates mainnet) |
 | **Public Testnet Launch Gate** | Complete M1–M4 and pass deterministic + live multi-host Byzantine fault suites | None |

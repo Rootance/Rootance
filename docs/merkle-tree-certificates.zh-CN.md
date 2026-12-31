@@ -1,6 +1,6 @@
 # `MTC` 默克尔树证书技术指南：不到 `1 KB` 的抗量子 HTTPS 证书（通俗读本）
 
-> **语言**: [English](merkle-tree-certificates.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [PQ-TKD 指南](pq-tkd.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](merkle-tree-certificates.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA 签名指南](threshold-mldsa65.zh-CN.md) · [PQ-TKD 指南](pq-tkd.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向前端/后端工程师、运维架构师与普通技术读者，通俗讲解 **MTC（Merkle Tree Certificates，默克尔树证书）**：为什么传统 X.509 证书一旦换成抗量子算法就会让网页握手体积暴涨数倍，以及 Rootance 如何遵循 **IETF PLANTS 标准**（`draft-ietf-plants-merkle-tree-certs-09`）与 **`C2SP tlog-tiles`**，把抗量子证书证明压缩到 **不足 `1 KB`**、验签耗时压到 **不足 `2 微秒`**。
 
@@ -180,6 +180,6 @@ RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 
 Rootance 清晰区分“仓库内已交付的协议代码能力”与“进入公网主流浏览器根库所需的外部生态合规门禁”（当前项目处于活跃开发阶段，线上协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`）：
 
-1. **跨机构独立第三方镜像共签运营**：在本地开发网与单机模拟器中，镜像共签密钥由本地进程模拟以便跑通端到端测试；在公开测试网与主网上，Track A 的 Mirror Cosigners 必须由**法律实体、机房网络与运维权限完全独立的外部第三方机构**运营，先独立拉取瓦片验证追加一致性证明后再签署 `"subtree/v1\n\0"`。
+1. **跨机构独立第三方镜像共签与链上经济激励**：在本地开发网与单机模拟器中，镜像共签密钥由本地进程模拟以便跑通端到端测试；在公开测试网与主网上，Track A 的 Mirror Cosigners 必须由**法律实体、机房网络与运维权限完全独立的外部第三方机构**运营，先独立拉取瓦片验证追加一致性证明后再签署 `"subtree/v1\n\0"`。在链上 E-RoT 经济层，7 天短期 MTC 入树仅消耗 `2 Gas`（相较 `80 / 120 Gas` 的在线门限 X.509 形成强经济迁移引导，且紧急吊销 `0 Gas` 签发预付），同时协议将槽位排放的 `15%` 注入 `ARCHIVE_POOL`（总供应量 `2%` 铸造封顶），持续激励高可用瓦片归档与独立镜像见证，无需依赖外部商业捐赠。
 2. **主流浏览器 TLS `trust_anchors` 握手互通联调**：随着 Chromium、BoringSSL 与 Rustls 对 `draft-ietf-plants-merkle-tree-certs-09` 及 `draft-ietf-tls-trust-anchor-ids` 标准草案的持续跟进，与上游浏览器真实 TLS 握手的跨实现互通测试将持续推进。
 3. **硬件 HSM 托管与浏览器根库合规审计**：Track A 公网根证书上线前须完成 FIPS 140-3 Level 3 认证硬件加密机（HSM）托管、WebTrust / ETSI 国际 CA 审计，并正式通过 Chrome 抗量子根计划（`CQRP`）/ CCADB 入根审核。

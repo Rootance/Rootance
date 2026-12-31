@@ -1,13 +1,14 @@
-# Rootance 协议与密码学规范
+# Rootance 协议、密码学与经济模型规范
 
-**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 > **成熟度声明**：`rootance` 当前处于活跃开发阶段的**多主机测试网就绪原型**（包含 `rta-node` Commonware BFT + 统一主动安全 `GF(2^4) \subset GF(2^128)` `rta-mpc` + `rta-zk` Plonky3 `KoalaBear` STARK 多进程栈，以及单机 `rta-core --serve --dev-single-host-direct-sign --dev` 联调模拟器；线协议、存储 Schema 与签名密钥库等内部版本号将在公开测试网启动时统一重置为 `1`），并非已完成外部审计的生产主网软件。本文明确区分 *（1）当前已实现的多进程测试网能力*、*（2）单机联调模拟器边界* 与 *（3）外部第三方密码学审计、FIPS 140-3 Level 3 HSM 及 CCADB 主网上线前置条件*。
 
 - **官方域名与 DNS `CAA` 标识**：`rootance.org`（`0 issue "rootance.org"`）
 - **官方代码仓库**：`https://github.com/Rootance/rootance`
 - **根证书与签发机构标识**：`O=Rootance Authority, CN=Rootance Root G1` / `CN=Rootance Issuing CA G1`
-- **核心标准**：NIST **FIPS 204**（`ML-DSA-65`）、IETF **RFC 9881**（X.509 ML-DSA）、IETF **RFC 9964**（JOSE/COSE ML-DSA，`COSE -49`、`kty: AKP`）、IETF **RFC 9052 / 9053**（`COSE_Sign1` / `COSE_Key`）、IETF **RFC 8949**（CBOR）、IETF **RFC 8555**（ACME v2）、IETF **RFC 9773**（ARI）
+- **核心标准**：NIST **FIPS 204**（`ML-DSA`）、NIST **FIPS 203**（`ML-KEM`）、IETF **RFC 9881**（X.509 ML-DSA）、IETF **RFC 9964**（JOSE/COSE ML-DSA，`COSE -49`、`kty: AKP`）、IETF **RFC 9052 / 9053**（`COSE_Sign1` / `COSE_Key`）、IETF **RFC 8949**（CBOR）、IETF **RFC 8555**（ACME v2）、IETF **RFC 9773**（ARI）
+- **原生资产与服务燃料**：主权质押与结算代币 **`RTA`**（`1 RTA = 1,000,000 uRTA`）+ **纯销毁铸造单跳 `Gas`**（`minted_gas` + `received_gas`，`100%` 永久销毁 `RTA` 单向铸造、不可反向赎回、所有账户权利平等、紧急吊销 `0 Gas` 签发预付）
 
 ---
 
@@ -19,7 +20,7 @@ Rootance 定位为一条**去中心化、经济自持续的后量子 PKI 主权�
 | :--- | :--- | :--- |
 | **目标依赖方** | 公共浏览器（Chrome 抗量子根库 CQRS、Mozilla、Safari） | AI Agent 网络（`PQ-ICCSA`）、多云零信任 mTLS、加密通信（`dMsg`）、IoT、Web3 RPC 与跨链桥 |
 | **落地节奏** | 需完成年度 WebTrust / ETSI 与 CCADB 公审 | **立即可用**：通过轻客户端 SDK / Sidecar 离线验证 `43-of-64` BFT 终局与 MTC 证明 |
-| **私钥托管方式** | 非营利基金会 `Rootance Authority` + **现成 FIPS 140-3 Level 3 HSM 执行 `t-of-n` 独立标准 `ML-DSA-65` 共同签名（共签）**（不受限于定制门限 HSM 固件认证） | 去中心化 `9-of-13` / `11-of-16` 门限 `ML-DSA-65` + 可归因 ZK/MPC 故障证明与 28 天委员会退出冷却 |
+| **私钥托管与问责** | Phase 3 零链上特权合规接口载体（`O=Rootance Authority`）+ **现成认证 FIPS 140-3 Level 3 HSM 执行 `t-of-n` 独立标准 `ML-DSA` 共签**（不受限于定制门限 HSM 固件认证） | 去中心化 `9-of-13` / `11-of-16` 门限 `ML-DSA`（`ML-DSA-65`）+ 分源 `RTA` 质押罚没担保（28 天物理墙钟退出冷却）与可归因 ZK/MPC 故障证明 |
 | **证书格式** | IETF PLANTS **追加型稠密默克尔树证书**（7 天短期证书 + ACME ARI + 独立第三方镜像共签）+ RFC 9881 X.509 回退 | 紧凑默克尔包含证明 + 纯 `serverAuth` / 纯 `emailProtection` 隔离的 RFC 9881 X.509v3 |
 
 ### 1.1 WebPKI 合规对齐（Chrome 2027 CQRP 与 CA/B BR）
@@ -36,31 +37,59 @@ Rootance 定位为一条**去中心化、经济自持续的后量子 PKI 主权�
 
 | 单地标窗口内证书规模（`W`） | 包含路径兄弟节点数 | 0 签名 Landmark-Relative `mtcProof` 体积 | Standalone MTC（`CA + 2 Mirrors`，`3 × 2,420 B` `ML-DSA-44`） |
 | :---: | :---: | :---: | :---: |
-| `256`（`1` 枚高度-8 瓦片） | `8` | **`~300 B`**（`0` 枚 `ML-DSA-65` 签名） | `~9.7 KB` X.509 总 DER（`mtcProof` `~7.5 KB`） |
-| `65,536`（`256` 枚瓦片） | `16` | **`~556 B`**（`0` 枚 `ML-DSA-65` 签名） | `~9.9 KB` X.509 总 DER（`mtcProof` `~7.8 KB`） |
-| `1,048,576`（百万窗口） | `20` | **`~684 B`**（`0` 枚 `ML-DSA-65` 签名） | `~10.1 KB` X.509 总 DER（`mtcProof` `~7.9 KB`） |
+| `256`（`1` 枚高度-8 瓦片） | `8` | **`~300 B`**（`0` 枚 `ML-DSA` 签名） | `~9.7 KB` X.509 总 DER（`mtcProof` `~7.5 KB`） |
+| `65,536`（`256` 枚瓦片） | `16` | **`~556 B`**（`0` 枚 `ML-DSA` 签名） | `~9.9 KB` X.509 总 DER（`mtcProof` `~7.8 KB`） |
+| `1,048,576`（百万窗口） | `20` | **`~684 B`**（`0` 枚 `ML-DSA` 签名） | `~10.1 KB` X.509 总 DER（`mtcProof` `~7.9 KB`） |
 | `16,777,216`（`16.7M` 窗口） | `24` | **`~812 B`（严格 `< 1 KB`）** | `~10.2 KB` X.509 总 DER（`mtcProof` `~8.0 KB`） |
 
 ---
 
-## 2. 共识问责、优先吊销与资源准入控制
+## 2. E-RoT（均衡信任根）PoS-BFT 经济模型、优先吊销与资源准入控制
 
-### 2.1 有界单调 BFT 物理墙钟与槽位解耦
+### 2.1 有界单调 BFT 物理墙钟与外部现金流 / EAB 解耦
 
-Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与物理共识时间戳 `timestamp_unix_ms` 严格解耦：
+1. **有界单调 BFT 物理墙钟与槽位解耦（`clock.rs`）**：Simplex 区块高度 `height`（`1, 2, 3, ...`）与物理共识时间戳 `timestamp_unix_ms` 严格解耦。在线 BFT 投票要求 `timestamp_unix_ms > parent.timestamp_unix_ms` 且超前本机时间不超过 `MAX_FUTURE_CLOCK_SKEW_MS = 5_000`（5 秒），历史重放则完全不读 `SystemTime::now()`。代币槽位排放（`wall_slot_emission_slots`）、1 小时 `GasRateState` 窗口、4 小时 `gas_price_urta` 调价步、30 天衰减周期、委员会退出冷却期（L1 `14 天` / L2 `28 天` `unlock_unix_ms`）以及 `StrongBeacon` 收集窗口（`W = 30` 个墙钟槽）均严格按 **2 秒物理墙钟槽**推进；同一 2 秒槽内的突发快块排放槽差为 `0`，绝不膨胀供应量或缩短安全冷却期。
+2. **经济自持续与链下法币解耦**：链上协议**零外部法币预言机、零特权 `Sponsor` 角色**。外部需求（跨网 AI 智能体 `PQ-ICCSA`、多云 `mTLS`、`PQ-TKD` 无托管机密密钥派生、`PQ-Auth` 恢复、可验证应用记录押金与 `CQRP` 独立镜像见证）通过两条无许可路径转化为 `RTA` 永久销毁：
+   - **链上原生路径**：调用 `BurnRtaForGas { recipient, gas_amount, max_burn_urta }` 将 `RTA` **`100%` 永久销毁**，单向铸入 `recipient.minted_gas`；
+   - **Web2 企业代付路径**：任意第三方在链下收取法币，在链上自购销毁 `RTA` 代铸 `Gas`、通过单跳 `TransferGas` 划拨（或退单回收），或签发标准 **RFC 8555 §7.3.4 `HS256` 外部账户绑定（EAB）** / `ShardedOnboardingPool` 代付开户与发证。
 
-- **严格单调与时钟偏斜边界**：每个终局区块强制满足 `timestamp_unix_ms > parent.timestamp_unix_ms`。在线 BFT 投票阶段拒绝超前本机墙钟超过 `MAX_FUTURE_CLOCK_SKEW_MS = 5_000`（5 秒）的提案；历史区块重放与冷启动追赶则仅校验父子单调约束，绝不读取本机 `SystemTime::now()`，确保 100% 确定性重放。
-- **2 秒物理墙钟槽**：协议时间窗口、委员会退出冷却期限（L1 验证者 `14 天` / L2 门限签名节点 `28 天`，绑定各批次 `unlock_unix_ms`）以及 `StrongBeacon` 强随机信标收集窗口（`W = 30` 个墙钟槽）均严格按 2 秒物理墙钟槽推进。同一 2 秒窗口内的突发快块绝不会缩短安全冷却期或信标收集窗口。
+### 2.2 参考创世分配（`100M RTA`）、平滑指数排放（`0%` 回收）与双守恒方程
 
-### 2.2 独立优先吊销通道与限流豁免
+- **主网参考创世供应量**（`MAINNET_GENESIS_SUPPLY_URTA = 100,000,000 RTA`；本地开发网 `Chain::new()` 默认从 `0` 起步；主网创世快照由 `PublicGenesis::validate_mainnet_economics` 与 `rta-cli genesis validate-mainnet` 强制核验 64 名 L1 验证者、三组 L2 门限委员会、质押门槛、系统池储备及归属锁仓）：
+  - **30%（`30,000,000 RTA`）** — 首日无私钥 `AccountId::TREASURY_POOL` 链上治理财库储备（`GENESIS_ALLOC_TREASURY_SEED_BPS = 3,000`，由 `G2` 凭审计报告摘要统一拨付生态资助、独立镜像冷启动与 Phase 3 Track A 合规审计）；
+  - **22%（`22,000,000 RTA`）** — 生态建设与创世节点运营商（`GENESIS_ALLOC_ECOSYSTEM_BPS = 2,200`，链上 `VestingSchedule` **6 个月悬崖 + 3.5 年线性解锁**）；
+  - **18%（`18,000,000 RTA`）** — 核心研发贡献者（`GENESIS_ALLOC_TEAM_BPS = 1,800`，链上 `VestingSchedule` **1 年悬崖 + 4 年线性解锁**）；
+  - **15%（`15,000,000 RTA`）** — 早期基础设施与战略支持者（`GENESIS_ALLOC_SUPPORTERS_BPS = 1,500`，链上 `VestingSchedule` **1 年悬崖 + 3 年线性解锁**）；
+  - **10%（`10,000,000 RTA`）** — 初始公开流通与做市流动性（`GENESIS_ALLOC_LIQUIDITY_BPS = 1,000`）；
+  - **5%（`5,000,000 RTA`）** — 首日无私钥 `AccountId::INSURANCE_POOL` 误签风险准备金种子（`GENESIS_ALLOC_INSURANCE_SEED_BPS = 500`）。
+- **纯整数平滑指数排放（无断崖减半、零销毁回流）**：按 2 秒墙钟槽 `s`（每年 `15,768,000` 槽）、每 30 天（`EMISSION_DECAY_STEP_BLOCKS = 1,296,000` 槽）步进衰减（乘子 `EMISSION_DECAY_STEP_MUL = 977,469,294 / 10^9`，半衰期 $T_{1/2} = 2.5$ 年），从初始 $R_{\text{init}} = 1.00\text{ RTA/槽}$ 平滑收敛至永续尾部 $R_{\text{tail}} = 0.25\text{ RTA/槽}$（毛上限 **`3.942M RTA/年`**）。在创世 `81` 个 L2 工作量单元与三水位储备池铸造即封顶（零销毁保守基准）下实铸：Y1 `+10.64M`（`110.64M`, `10.64%`，其中 `2.16M` 充入 `ARCHIVE_POOL`，流通质押激励 `7.95%`）、Y2 `+7.10M`（`117.74M`, `6.42%`）、Y3 `+5.91M`（`123.65M`, `5.02%`）、Y5 `+4.39M`（`133.08M`, `3.41%`）、Y10 `+2.85M`（`149.60M`, `1.94%`）、Y15 `+2.47M`（`162.51M`, `1.54%`）（理论无顶毛排放上界为 Y1 `+14.39M`、Y5 `+7.39M`、Y10 `+4.80M`）。协议彻底取消销毁回流（**`0%` burn recycle**）：一旦年销毁量超过实际铸入五池的排放量，全网即进入净通缩。
+- **双守恒方程（每块确定性对账）**：
+  - **`RTA` 守恒**：`Supply(h) = Supply(h - 1) + Σ_pools actual_minted_urta(h) - gas_mint_burned_urta(h) - slash_burned_urta(h)`（`BurnRtaForGas` 销毁 `100%` 与罚没金 `50%` 均永久退出总供应量）；
+  - **`Gas` 守恒**：`TotalGas(h) = Σ_a (a.minted_gas + a.received_gas) = TotalGas(h - 1) + gas_minted(h) + gas_refunded(h) - gas_consumed(h) - net_deposit_locked(h)`（可退存储押金 `locked_storage_gas` 与治理押金 `locked_governance_gas` 在账户可用 `Gas` 与锁仓槽之间原子划转，不计入消耗）。
 
-- **永不阻塞的紧急吊销**：私钥泄露后的证书与身份吊销（`RevokeCert`、`POST /acme/revoke-cert`、`POST /pki/iccsa/revoke`）属于协议级公共安全红线。网关吊销请求通过独立优先通道写入 `SystemOp::RevokeCertRecord`，豁免常规区块限流与 `MAX_PENDING_SYSTEM_OPS` 队列积压上限。
-- 通过 ACME 吊销传统 X.509 叶证书时，签发 CA 会重签其 CRL。吊销 MTC 时，网关更新对应轨道的签名吊销状态。读取任一 CRL 时，网关会检查两份列表并刷新已满 3.5 天的列表。每次重签都会递增 `cRLNumber`，有效期为 7 天。
+### 2.3 「双工作池 + 三水位储备池」铸造即封顶结算（`35 / <=40 / <=15 / <=5 / <=5`）、分源质押与罚没
 
-### 2.3 标准 ACME EAB 与企业自动化集成
+- **铸造即封顶（Cap-at-Mint，零虚增再销毁）**：
+  - **固定 35% `VALIDATOR_POOL` (`6`)**：归属活跃 L1 名册内（`!l1_roster_inactive`）验证者自绑与受托佣金，以及全部委托人的净委托权重（`outbound_delegated - outbound_commission_deduction`）。非系统区块提议者直接获得当槽该池流入最高 `10%` 的打包激励（按 `min(gas_consumed, 100) / 100` 缩放，且硬封顶于 `(gas_consumed * gas_price_urta) / 2`，即使在最低单价 `100 uRTA/Gas` 下自刷交易也必亏至少 `50%`）；
+  - **最高 40% `SIGNER_POOL` (`1`)**：每槽按活跃工作量占满编容量基准线性释放 `floor((毛排放 × 40%) × min(active_l2_workload_units, target_l2_workload_units) / target_l2_workload_units)`（默认满编容量基准 `DEFAULT_TARGET_L2_WORKLOAD_UNITS = 160`，可由 `G2` 在 `[16, 1,600]` 治理；创世三委员会共 `81` 单元、缺席停奖空缺与未上线分片份额均不铸造），仅对在任、未禁闭且 `l2_missed_duties < 2` 的委员会成员按 `min(l2_signer_bond_urta, 5 × min_l2_bond) × 工作量单元`（`Root = 1`、`Ica = 2`、`Tkd = 3`）通过独立 `Q64.64` F1 指数计奖（缺席停奖后须附带绑定最新 `StrongBeacon` 的 `ML-DSA-65` `liveness_sig` 重新登记恢复）；
+  - **最高 15% `ARCHIVE_POOL` (`2`)**：MTC-CT 归档与独立镜像见证储备池，余额达总供应量 **`2%`**（`ARCHIVE_POOL_CAP_BPS = 200`）水位时停止新铸；
+  - **默认最高 5% `TREASURY_POOL` (`4`)**：生态、研发与合规审计链上财库储备池，与保险池共享 **`10%`** 联合治理包络（`TREASURY_POOL_MAX_BPS = 1,000`），且余额达总供应量 **`10%`**（`TREASURY_POOL_CAP_BPS = 1,000`）水位时停止新铸（创世注资 `30%` 期间日常增发为 `0`，未来余额低于 `10%` 水位后自动回补）；
+  - **默认最高 5% `INSURANCE_POOL` (`3`)**：PKI 误签风险准备金储备池，余额达总供应量 **`5%`**（`INSURANCE_POOL_CAP_BPS = 500`）水位时停止新铸，另持续接收全部罚没金的 `50%`。
+- **原生分源质押、单行锁定佣金与归属期锁仓（`AccountState` 键 `12` / `13`）**：
+  - 主网参考最低自绑门槛：活跃 L1 验证者 **`10,000 RTA`**（协议底线 `10 RTA`，受托上限 `inbound_delegated <= 20 × l1_self_bond`，退出冷却 **`14 天`**；治理代理计票单验证者上限 `GOV_VALIDATOR_PROXY_CAP_BPS = 1,500` 即 `15%`）；活跃 L2 门限签名者 **`100,000 RTA`**（开发网 `100 RTA`，退出冷却 **`28 天`**）。在任期间解绑不得跌破生效门槛。
+  - 每条委托边为单行 `DelegatedStake { amount_urta, warmup, locked_commission_urta }`：委托与活跃名册内无冷却即时 `RedelegateStake` 均强制校验签名 `max_commission_bps`；存量 `locked_commission_urta` 免疫验证者涨佣，降佣后追加委托自动向下棘轮刷新。
+  - `VestingSchedule` 允许锁仓本金参与质押/委托并自由支配 `ClaimStakingRewards` 收益，同时对一切对外扣减强制 `post_tx_own_total >= unvested_floor(now_ms)`（`VESTING_LOCKED`）。
+  - **分源精准罚没**：信标垃圾密文罚没 **`1%`**（`SLASH_BPS_BEACON_GARBAGE = 100`）、DKG/投诉故障罚没 **`25%`**（`SLASH_BPS_COMPLAINT_FAULT = 2,500`）、签名/`PQ-TKD` 欺诈罚没 **`50%`**（`SLASH_BPS_SIGNING_FRAUD = 5,000`）；仅扣违约者对应来源的自绑与在途解绑槽（**委托本金永不罚没**），`50%` 永久销毁、`50%` 注入 `INSURANCE_POOL`。
 
-- ACME 客户端通过 `/acme/directory` 发现端点，用 `ES256` 或 `ML-DSA-65` 签署账户请求。即使账户采用 `ES256`，最终签发仍要求提交由订户的 `ML-DSA-65` 密钥签署的 PKCS#10 CSR。
-- 运维方可在签名的 `/acme/new-account` 请求中附带 `HS256` 外部账户绑定（EAB）。链上 Passkey 交易使用独立的 `COSE_Sign1` 接口。
+### 2.4 单层 `2/3` 法定人数 `Gas` 定价、双桶准入与 `0-Gas` 优先吊销
+
+- **对称单跳 `Gas` 与防软锁死**：`BurnRtaForGas` 铸入 `minted_gas`（仅可经 `TransferGas` 转出 1 次至接收方 `received_gas`）；所有消费**优先扣减 `received_gas`**，禁止二次转出与反向赎回。`total_gas() == 0` 的持币账户执行 `BurnRtaForGas` 时自动内联铸造并消耗 `1 Gas` 本笔交易费；预注资 `>= 1.0 RTA` 的反事实信箱可通过单签名 `ActivateAccount` 自激活。
+- **双桶区块准入（`RFC-005`）与计费矩阵**：桶 1 状态上限 `MAX_BLOCK_STATE_GAS = 32,000 Gas/块`；桶 2 L2 门限订单上限为每身份分片 `16` 笔/块、`X.509` `64` 笔/块、全块总计 `256` 笔。
+  - 固定费率：轻量状态交易与 `AnchorTimestampDigest` = **`1 Gas`**；7 天短期 MTC = **`2 Gas`**；标准 MTC / `PQ-ICCSA` = **`5 Gas`**；**证书 / 身份吊销与恢复否决 = `0 Gas`（签发预付，网关 `/acme/revoke-cert` 与 `/pki/iccsa/revoke` 走豁免限流的独立优先通道，并即时重签双层 CRL / 更新轨道吊销状态）**；`PQ-TKD` 身份密钥提取与签名 `SubmitBeaconSeed` 回退 = **`50 Gas`**；门限 `ML-DSA` X.509 短期（7d / 45d 组织）= **`80 Gas`**（基准），标准（90d）= **`120 Gas`**（基准）。
+- **单层质押法定人数门控 `GasRateState`（纯整数、零预言机）**：
+  - 全网单一 `gas_price_urta`（创世 `10,000 uRTA = 0.01 RTA/Gas`，硬边界 `[100, 10,000,000] uRTA`）：仅活跃 L1 名册验证者通过常驻 `SetReserveGasRateVote` 报价；**参与质押须达全网合格质押 `>= 66.67%`（`GAS_PRICE_VOTE_QUORUM_BPS = 6,667`）** 方可推动价格每 **4 小时**（`7,200` 槽）向质押加权 `50%` 中位数最多步进 `±12.5%`（操纵价格需 `> 1/3` 活跃质押）。
+  - 每 1 小时窗口（`1,800` 槽）设宏观防囤积铸造顶 `MAX_HOURLY_GAS_MINT = 10,000,000 Gas/h`，并对未分片 `Ica` X.509 桶超出 `x509_target_gas_per_window`（默认 `10,000 Gas/h`）的部分独立施加 `1×..=4×` 拥堵乘数（受签名 `max_gas` 保护），不影响 MTC 或分片 `PQ-TKD` 费率。
+- **标准 ACME EAB 兼容**：ACME 客户端以 `ES256` 或 `ML-DSA-65` 签署账户请求（可选附带 `HS256` EAB），并在 `finalize` 时提交 `ML-DSA-44`（MTC）或 `ML-DSA-65`（X.509）PKCS#10 CSR。
 
 ---
 
@@ -70,7 +99,7 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 
 | 子系统 | 环与模数 | 维数 `N` | 密钥 / 噪声分布 | Dealer 数 | 经典 / 量子安全估算 | 实现状态与边界说明 |
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
-| **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer` + `crates/rta-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | `crates/rta-mpc` 同时包含逐线带 MAC 的 `active` 参考工作进程引擎（`signer_worker.rs`）与硬件加速 128 路位切片 `GF(2^128)` + 1-RTT 后量子 AEAD 16 槽引擎（单槽 `~19.6%` / 16 槽包 `~97%` 命中率、`ExcludeSilent` 自动隔离重试；主网审计前将收敛为单一诚实多数恶意安全位切片引擎）。 |
+| **门限 `ML-DSA`**（`ML-DSA-65`：`dkg`/`stash`/`signer` + `crates/rta-mpc`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **182.2b / 165.4b** MLWE（FIPS 204 L3） | `crates/rta-mpc` 同时包含逐线带 MAC 的 `active` 参考工作进程引擎（`signer_worker.rs`）与硬件加速 128 路位切片 `GF(2^128)` + 1-RTT 后量子 AEAD 16 槽引擎（单槽 `~19.6%` / 16 槽包 `~97%` 命中率、`ExcludeSilent` 自动隔离重试；主网审计前将收敛为单一诚实多数恶意安全位切片引擎）。 |
 | **快速 BFT 平面**（`fast_plane.rs`，仅单机 Devnet） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 仅保留用于单机 Devnet 兼容；多机 `crates/rta-node` 已由 Commonware `simplex` + 面向 `~460 B` `SimplexHeader` 的独立可归因 FIPS 204 `ML-DSA-65` 投票 + 58-query Proven Johnson-Bound（`131.85b`）双层非对称 `43-of-64` Plonky3 `KoalaBear` `FinalityAggregateAir` 地标 STARK 取代。 |
 | **Module-MP12 离线 `PQ-TKD`**（`pq_tkd.rs` + `mp12_mpc.rs` + `rta-zk`） | `Q = 2^30 - 2^18 + 1`（30-bit NTT） | `k=6, m_0=12, m_1=30`（`sk=42` 多项式） | 陷门与 IBE `U[-2, 2]`，主动安全不经意 `SampleG`（`sample_g_draws = 1`, `σ_G = 150`, `σ_pre = 64,000`, `β_sk = 480,000`），稠密三元 `tpk` `P(±1)=7/64` | 动态 `t-of-n`（`NodeId > 20`） | **148.0b / 134.4b** MPK 与 FO-IBE · **188.3b / 170.9b** 稠密 `RLWE-2048` `tpk` · **131.70b** Proven Johnson（`58` Q）/ **134.12b** 猜想争议 STARK | **真正离线 FO-IBE + 乐观提取（争议按需触发 `58` 查询 `112 × 4,096` `TkdExtractShareAir`）。** 发送方本地离线加密约 `51.64 µs`（`ValidatedMpk`、0 STARK、0 RPC）；接收方一次乐观提取 `sk_id`（正常路径 0 STARK，本地执行 `[A_0 | B] sk_id ≡ u_id (mod Q)` 与范数界自检）后即可无限次离线解密（约 `59.36 µs`）；`MPK = (rho_A, B)` 跨届重分享逐比特不变。 |
 | **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**）+ 可选启用 PQ-Auth `-65570` 混合 | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。CLI/SDK 交易默认采用未绑定 `COSE_Sign1`（上下文 `webauthn-cose-49-mldsa65-rfc9964`）；可选启用的 PQ-Auth（`Q4`）支持绑定 RP 的 WebAuthn 断言（`ES256` 与 `-65570` 混合凭证）。 |
@@ -94,7 +123,7 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 
 ### 4.1 区块、轻客户端与确定性重放（`RFC-002`）
 
-- **状态根**（`RTA-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 21 个 `RTA-STATE-V8|<NS>|` 命名空间的 `StateDb::root()`）、`block_mmb_root`（映射自 `L1HeaderTiledLog` 的 `parent_header_log_root`）、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、物理墙钟槽增量（`wall_slot_emission_slots`，`0..=1,800`）、系统操作根、出块随机熵 `block_entropy`（`FastBeacon`）与单块账务根（`RTA-BLOCK-ACCOUNTING-V8|`，同时承诺 `pos_seal.randao_reveal` 与 `next_randao_commit`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots <= 1,800`（1 小时上限，同槽突发快块为 `0`），以及交易 / 系统操作根与区块体一致。
+- **状态根**（`RTA-BLOCK-STATE-ROOT-V8|`）：链 ID、高度、出块时间、父哈希、统一状态根 `state_root`（覆盖 `RTA-STATE-V8|<NS>|` 命名空间的 `StateDb::root()`）、`block_mmb_root`（映射自 `L1HeaderTiledLog` 的 `parent_header_log_root`）、`ct_mmb_root`（双轨 IETF PLANTS 高度-8 瓦片透明日志）、交易 / 待执行系统调用 / 回执根、总供应量 `total_supply_urta`、累计永久销毁量 `cumulative_burned_urta`、流通 `Gas` 总量 `total_gas_supply`、当前生效单价 `gas_price_urta`、失败/过期退还量 `gas_refunded`、物理墙钟槽增量 `emission_slots`（`wall_slot_emission_slots`，`0..=1,800`）、系统操作根 `system_ops_root`、出块随机熵 `block_entropy`（`FastBeacon`）与单块账务根 `accounting_root`（`RTA-BLOCK-ACCOUNTING-V8|`，同时承诺 `pos_seal.randao_reveal` 与 `next_randao_commit`）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots <= 1,800`（1 小时上限，同槽突发快块为 `0`）、`gas_refunded` 等于失败/过期回执退费之和，以及交易 / 系统操作根与区块体一致。
 - **统一状态树与 `StateDb`（[RFC-002](storage-architecture-rfc.zh-CN.md)）**：退役旧版 `merkle.rs` `accounts_root`，收敛为 21 个域分离命名空间（`GLOBAL`、`ACCT`、`DELEG`、`RVOTE`、`CERT`、`IDENT`、`DACME`、`SIGNER`、`COMM`、`SLASH`、`SYSCALL`、`RECEIPT`、`SYSOP`、`THIST`、`BBUF`、`BEACON`、`TKD`、`APPC`、`APPR`、`STKCP`、`TPK`，键格式 `Sha256("RTA-STATE-V8|<NS>|" || canonical_id)`，运行于 `partitioned::p64k`），单根同时支持当前值包含证明（`KeyValueProof` / `Inclusion`）与不存在性证明（`ExclusionProof`）。
 - **轻客户端**：`GET /chain/account/{id}/proof`（及多机验证节点 `GET /rpc/account/{id}/proof`、`GET /rpc/cert/{smt_key_hex}/proof`、`GET /rpc/randomness/*`）返回账户/证书/随机信标状态、包含或不存在证明、最新区块头字段及其终局证明（`Simplex` 支持按 `--known-landmark`、`--wots-root` 与 `--trusted-pk` 选择 `Landmark` / `Stark` / `Mldsa65` 三层证明）；`rta-cli verify account-proof --consensus-pk-digest <hex>`（以及 `rta-cli beacon verify` / `verify timestamp-token`）依次校验叶子 → `state_root` → `RTA-BLOCK-STATE-ROOT-V8|` → 签名。
 - **不再有块外状态变更**：非直接用户签名的网关与 Simplex 门限动作——全部 **29 类强类型 `SystemOp` 变体**（水龙头/开户/赞助/Gas 铸造、证书与 MTC 日志追加/轮换/清理/吊销/归属、身份绑定与取代、凭证轮换、验证者罚没、`StrongBeacon` 及临时信标批次注册/种子/结算、多主钥 `PQ-TKD` 生命周期/交接/补池/争议操作、后量子 TSA 时间戳锚定、UTC 时间锁归档、`Threshold` 与 `EnqueueGatewayOrder`）——先记入日志再封装入区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
@@ -109,7 +138,7 @@ Rootance 将连续递增的 Simplex 区块高度 `height`（`1, 2, 3, ...`）与
 | :--- | :--- | :--- |
 | **BFT 共识引擎** | 多机 `rta-validator` 基于 Commonware `simplex` + 可归因 FIPS 204 `ML-DSA-65` 投票（另有单机模拟器 `FastConsensusPlane`） | 跨地域广域网激励测试网压测 + 外部独立共识审计 |
 | **DKG 与门限签名** | `crates/rta-mpc` Profile P2 无发牌方 DKG、硬件 `GF(2^128)` SPDZ MAC、无偏 20-bit FIPS 204 16 槽 Nonce（整包 `~97%` 命中率）与独立隔离副本密钥库（被拒槽 `z` 零泄露） | 全量分布式离线预处理压测与外部独立第三方密码学审计 |
-| **传输层机密性** | `rta-node` 采用 `X25519 + FIPS 203 ML-KEM-768 + ML-DSA-65` 后量子混合传输，`rta-mpc` 采用 `1-RTT` 双向后量子 AEAD 流 | 外部协议安全复核与硬件密钥库集成 |
+| **传输层机密性** | `rta-node` 采用 `X25519 + FIPS 203 ML-KEM + FIPS 204 ML-DSA`（`ML-KEM-768` / `ML-DSA-65`）后量子混合传输，`rta-mpc` 采用 `1-RTT` 双向后量子 AEAD 流 | 外部协议安全复核与硬件密钥库集成 |
 | **持久化与防重放墓碑** | 四支柱 `StorageEngine`（`p64k` QMDB + `ColdCanonicalArchive` / 24h `PrunableAuthArchive` / `LandmarkAnchorStore` + 高度-8 RFC 9162 `L1HeaderTiledLog` + `MtcTiledLogStore`）与 `128 B` `fixed::Journal` WAL（公开测试网启动时存储与密钥库版本号统一重置为 `1`） | 硬件 HSM 单调计数器与物理断电故障全量验收 |
 | **MTC 树结构** | `draft-ietf-plants-merkle-tree-certs-09` 高度-8（`8,192 B` 瓦片）`C2SP mtc-tlog` 双轨追加型日志（`Track A log 1..=32768`、`Track B log 32769..=65535`）+ Standalone 与 0 签名 Landmark-Relative X.509 MTC | 浏览器互通联调与 CCADB / Chrome CQRP 根库合规审计 |
 | **dACME 域名核验** | 默认公网 DNS `HTTP-01`（私网 SSRF 屏蔽；回环模式仅限 `--dev`）+ 加固的 `dns-01`（泛域名、TC→TCP、CNAME）+ 经单一解析器的 RFC 8659 `CAA`；副本守护进程兼任证明者，每个名称各自达到独立法定数（13 个中的 9 个），与 ICA 签名者分离 | 由分布在独立 ASN 的 L1 验证者出具证明：多视点 DNS / HTTP / CAA 交叉核验与 `TLS-ALPN-01` |

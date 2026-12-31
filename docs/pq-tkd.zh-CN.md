@@ -1,6 +1,6 @@
 # `PQ-TKD`：后量子门限密钥派生与离线身份加密指南（通俗读本）
 
-> **语言**: [English](pq-tkd.md) | 简体中文 · **关联文档**: [主密钥托管通俗科普](master-key-custody-explained.zh-CN.md) · [技术白皮书](whitepaper.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](pq-tkd.md) | 简体中文 · **关联文档**: [主密钥托管通俗科普](master-key-custody-explained.zh-CN.md) · [技术白皮书](whitepaper.zh-CN.md) · [门限 ML-DSA 签名指南](threshold-mldsa65.zh-CN.md) · [MTC 证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向应用开发者与普通技术读者，通俗讲解 Rootance 的 **`PQ-TKD`**（*Post-Quantum Threshold Key Derivation*，后量子门限密钥派生）子系统：它解决了什么真实痛点、为什么连参与计算的节点都偷看不到你的密钥，以及如何在应用里直接使用它。
 
@@ -266,7 +266,7 @@ sleep 3
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | 批量一次性门限 RLWE-PKE（`Q_MLDSA, k=6, CBD_4`、`4.7 KiB` 密文、`208.2b/188.9b` Core-SVP、0% 解密失败率），将 `StrongBeacon` 与 MP12 陷门额度彻底解耦 |
 | [`crates/rta-core/src/mp12_mpc.rs`](../crates/rta-core/src/mp12_mpc.rs) | 主动安全不经意 `SampleG`（`sample_g_draws = 1`）与 MAC 保护的密态综合征投影 |
 | [`crates/rta-mpc/src/tkd_trapdoor_dkg.rs`](../crates/rta-mpc/src/tkd_trapdoor_dkg.rs) | 基于 Schur 补的分布式格陷门生成、扰动池续池与 `MPK` 不变的动态 `t-of-n` 委员会重分享 |
-| [`crates/rta-core/src/tkd_protocol.rs`](../crates/rta-core/src/tkd_protocol.rs) | 门限提取会话状态机、`TkdSelfTestAttestation` 激活自检与密态份额聚合 |
+| [`crates/rta-core/src/tkd_protocol.rs`](../crates/rta-core/src/tkd_protocol.rs) | 门限提取会话状态机（发送方离线加密与后续离线解密恒为 `0 Gas`、单次可复用密钥提取消耗 `50 Gas`）、`TkdSelfTestAttestation` 激活自检、密态份额聚合与 `28 天`冷却 `L2` 欺诈质押罚没（`50%` `SLASH_BPS_SIGNING_FRAUD`） |
 | [`crates/rta-zk/src/tkd_share.rs`](../crates/rta-zk/src/tkd_share.rs) | `112 × 4,096` Plonky3 `KoalaBear` `TkdExtractShareAir`（`58` 查询 Proven Johnson-Bound 争议证明电路） |
 
 补池或换届终局后，即使无引用槽位分块暂时删不掉，签名者也能启用新状态。检查点同时清理在该高度到期的旧 K0 记录。私有争议输入另有持久化删除队列。新届次提交后若删除失败，worker 会报告清理待完成，重试成功后再确认就绪。[签名者存储与恢复](storage-architecture-rfc.zh-CN.md#recovery-of-imported-tkd-masters)

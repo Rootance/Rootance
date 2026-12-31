@@ -7,7 +7,7 @@
 
 [简体中文](README.zh-CN.md) · [Website](https://rootance.org) · [Quickstart](#quickstart) · [Whitepaper](docs/whitepaper.md) · [User guide](docs/user-guide.md) · [API reference](docs/api-reference.md)
 
-**Rootance** is an open-source, verifiable, decentralized root-of-trust network written in Rust — *building a decentralized root of trust for the digital world.* It provides a post-quantum threshold CA (ML-DSA-65), Merkle Tree Certificates (MTC), threshold key derivation (PQ-TKD), and trusted time. Independent operators hold key shares, and clients verify requests, authorizations, and receipts offline against cryptographic proofs.
+**Rootance** is an open-source, verifiable, decentralized root-of-trust blockchain (sovereign PoS-BFT chain) written in Rust — *building a decentralized root of trust for the digital world.* It anchors a post-quantum threshold CA (`ML-DSA`), Merkle Tree Certificates (`MTC`), threshold key derivation (`PQ-TKD`), and trusted time in deterministic blockchain consensus: independent staked operators hold lattice key shares under attributable STARK slashing; pure-BME single-hop `Gas` (`100%` permanent `RTA` burn, `0-Gas` prepaid priority revocation) funds five Proof-of-Service reward pools; and clients verify authorizations, certificates, and receipts offline against sub-kilobyte cryptographic proofs.
 
 For example, a deployment tool can encrypt a bootstrap secret for a domain before the server comes online. Once the operator proves control of that domain, a threshold committee delivers encrypted key shares. The recipient recovers the key locally and decrypts offline.
 
@@ -18,13 +18,13 @@ For example, a deployment tool can encrypt a bootstrap secret for a domain befor
 
 | Task | How it works |
 | --- | --- |
-| [Automate certificate issuance](docs/user-guide.md#4-acme-v2-certificate-automation) | Request X.509 and MTC certificates over ACME v2. Track A is restricted to TLS servers. Track B supports mutual TLS and agent identities. Revocation uses a dedicated priority path and is never blocked by rate limits. |
+| [Automate certificate issuance](docs/user-guide.md#4-acme-v2-certificate-automation) | Request X.509 and MTC certificates over ACME v2. Track A is restricted to TLS servers. Track B supports mutual TLS and agent identities. Revocation is prepaid at issuance (`0 Gas`) and uses a dedicated priority path exempt from rate limits. |
 | [Verify a Merkle Tree Certificate (MTC)](docs/merkle-tree-certificates.md) | Check an inclusion proof against a cosigned checkpoint or a previously trusted landmark. Export the evidence for sub-kilobyte offline verification. |
-| [Encrypt for an identity](docs/pq-tkd.md) | Use the master public key to encrypt offline. `PQ-TKD` controls who can obtain a decryption key for an account or verified identity. |
-| [Can a node operator steal the master key?](docs/master-key-custody-explained.md) | Plain-language guide to dealerless threshold custody, 4-layer signer vaults, proactive resharing, insider attack scenarios, and honest security boundaries. |
+| [Encrypt for an identity](docs/pq-tkd.md) | Use the master public key to encrypt offline (`0 Gas`). `PQ-TKD` controls who can extract a reusable decryption key for an on-chain account or verified identity. |
+| [Can a node operator steal the master key?](docs/master-key-custody-explained.md) | Plain-language guide to dealerless threshold custody, 4-layer signer vaults, 28-day staked STARK slashing accountability, proactive resharing, and honest security boundaries. |
 | [PQ-TKD research](docs/research/pq-tkd/README.md) · [Chinese paper](docs/research/pq-tkd/paper.zh-CN.md) | Reproduce honest-decryption vectors, cross-epoch delivery, dedicated Beacon settlement, and the measured costs of offline IBE, WAL recovery, and slot expiry. |
 | [Use consensus time and randomness](docs/trusted-time-and-randomness-beacon.md) | Timestamp a file digest, schedule public decryption at a UTC time, or verify a post-quantum randomness beacon. |
-| [Verify ledger state](docs/merkle-tree-blocks.md) | A light client checks a record against a finalized block. Merkle Tree Blocks (MTB) let it verify historical headers against a cached landmark. |
+| [Verify blockchain state](docs/merkle-tree-blocks.md) | A light client checks accounts, stake, and records against a finalized block. L1 Merkle Tree Blocks (MTB) verify historical headers in `< 1 KB` with zero signatures against a cached landmark. |
 
 ## Quickstart
 
@@ -58,11 +58,11 @@ Look for `"status": "VALID"` and `"consensusKeyPinned": true`. The field `anchor
 
 This demo trusts the simulator you started. For a remote network, obtain the consensus key or validator roster independently. The [light client guide](docs/user-guide.md#54-light-client-account-proofs) explains how to pin it.
 
-## How the multi-host network works
+## How the multi-host blockchain works
 
-1. **Validators authorize an order.** A gateway forwards a signed request. In the reference configuration, 43 of 64 validators must agree to finalize a block under Simplex consensus.
-2. **Key holders sign or derive.** Each holder checks the finalized authorization. The root CA requires 11 of 16 holders. The issuing CA and key derivation service each require 9 of 13. [Threshold signing](docs/threshold-mldsa65.md) produces a standard ML-DSA-65 signature. The [implementation study](docs/research/threshold-mldsa65/README.md) covers costs and protocol assumptions.
-3. **Clients verify the result.** The ledger records the outcome. A client checks a receipt and its proof against a trusted network key. For certificates, the client also checks current revocation status.
+1. **L1 PoS validators authorize an order.** A gateway forwards a signed request (metered by single-hop `Gas` minted from permanently burned `RTA`, or provisioned via standard EAB; emergency revocations cost `0 Gas`). In the reference configuration, 43 of 64 staked validators must agree to finalize a block under Simplex consensus.
+2. **Staked L2 threshold committees sign or derive.** Each holder independently verifies the finalized on-chain authorization and reconstructs the TBS payload locally (no blind signing). The root CA requires 11 of 16 holders; the issuing CA and key-derivation committees each require 9 of 13, backed by 28-day exit cooldowns and attributable STARK slashing. [Threshold signing](docs/threshold-mldsa65.md) produces a standard FIPS 204 `ML-DSA` signature (instantiated with `ML-DSA-65`). The [implementation study](docs/research/threshold-mldsa65/README.md) covers costs and protocol assumptions.
+3. **Proof-of-Service settlement and offline client verification.** Finalized blocks record receipts and settle cap-at-mint rewards across validators, threshold signers, and transparency archive mirrors. Clients verify receipts and `< 1 KB` proofs offline against a pinned network key or landmark, checking fresh revocation status for certificates.
 
 For deployment, start with the [multi-node architecture](docs/multi-node-architecture-rfc.md) and [signer setup](docs/threshold-protocol-21.md#issuer-driver). Use fresh storage for incompatible development builds. Keep each signer vault paired with its own journal. Each committee must pass a self-test and have the result finalized on-chain before serving requests. Full cross-host acceptance is still pending.
 
@@ -72,7 +72,7 @@ The ephemeral beacon driver uses joint custody. Dealing requires local pipes to 
 
 | Crate | Responsibility | Further reading |
 | --- | --- | --- |
-| [`rta-core`](crates/rta-core/README.md) | Ledger, account rules, certificate services, and local simulator | [Protocol and cryptographic blueprint](docs/blueprint.md) · [Governance](docs/governance-and-roles.md) · [Team voting](docs/verifiable-records-reference.md#transparent-team-governance) · [Protocol governance](docs/verifiable-records-reference.md#protocol-governance) · [Sealed voting](docs/verifiable-records-reference.md#sealed-voting) |
+| [`rta-core`](crates/rta-core/README.md) | PoS-BFT state machine, `RTA` / single-hop `Gas` economics, PKI services, and local simulator | [Protocol, crypto & economics blueprint](docs/blueprint.md) · [Governance & stake accountability](docs/governance-and-roles.md) · [Team voting](docs/verifiable-records-reference.md#transparent-team-governance) · [Protocol governance](docs/verifiable-records-reference.md#protocol-governance) · [Sealed voting](docs/verifiable-records-reference.md#sealed-voting) |
 | [`rta-records`](sdks/rust/README.md) | Publish and verify application records | [Build an application on Rootance](docs/verifiable-records.md) · [Runnable example](sdks/rust/examples/release_digest.rs) · [Protocol reference](docs/verifiable-records-reference.md) |
 | [`rta-cli`](crates/rta-cli/README.md) | Keys, requests, and offline proof verification | [Account IDs](docs/account-id-design.md) · [CLI commands](docs/user-guide.md#6-rta-cli--passkey-account-reference) |
 | [`rta-node`](crates/rta-node/README.md) | `rta-validator`, `rta-signer`, and `rta-gateway` | [Storage and recovery](docs/storage-architecture-rfc.md) |

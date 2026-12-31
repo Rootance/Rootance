@@ -1,6 +1,6 @@
-# RFC-001：多节点拜占庭容错架构与可追责 `ML-DSA-65` 委员会轮换（Resharing）规范
+# RFC-001：多节点拜占庭容错架构与可追责 `ML-DSA` 委员会轮换（Resharing）规范
 
-**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](multi-node-architecture-rfc.md) | [简体中文](multi-node-architecture-rfc.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 - **文档状态**：**全部实施完成（M1、M2、M3、M4 已全部落地 `main`）** — 已满足首个公开多主机测试网启动条件（外部独立审计与 Track A HSM / CCADB 认证作为主网上线门控）
 - **协议基线**：`rta-core` + `rta-zk` + `rta-mpc` + `rta-node`（Clean-Slate 核心子系统与 [RFC-002](storage-architecture-rfc.zh-CN.md) 四支柱存储架构；公开测试网启动时内部协议、存储与密钥库版本号将统一重置为 `1`）
@@ -16,7 +16,7 @@
 
 ---
 
-## 1. 问题定义：为什么配对群（BLS12-381）的 Resharing 方案无法直接照搬到 `ML-DSA-65`？
+## 1. 问题定义：为什么配对群（BLS12-381）的 Resharing 方案无法直接照搬到 `ML-DSA`？
 
 在保持长期公钥不变的前提下变更委员会成员（`t-of-n` → `t'-of-n'`），需要旧委员会对其私钥分片执行重分布（Resharing）。**检测轮换后的新密钥是否可用非常简单**——新委员会对测试消息生成一次门限签名，用独立 `fips204` 验证器对照原 `pk_bytes` 验签即可；**真正的难题在于：当存在恶意节点破坏轮换时，如何在不泄露诚实节点私钥分片的前提下，产出链上可公开验证、不可抵赖的“谁在作恶”证据（可识别中止，Identifiable Abort）以执行质押罚没。**
 
@@ -45,7 +45,7 @@ $$C_i^{(e)} = \mathsf{Poseidon2}\Big(\texttt{"RTA-SHARE-COM-V1|"} \parallel \mat
 - **隐藏性**：随机盐 $\rho_i^{(e)}$ 在随机预言机模型下保证 $C_i^{(e)}$ 对 $s_{1,i}^{(e)}$ 零比特泄露；
 - **后量子强绑定**：128-bit 抗碰撞安全，不存在可逆矩阵 $B$，任何恶意节点无法将 $C_i^{(e)}$ 打开为不同的 $\tilde{s}_{1,i} \neq s_{1,i}^{(e)}$；
 - **无限次轮换零膨胀**：每个 epoch 重新生成哈希承诺，支持任意次、任意 $(t, n) \to (t', n')$ 成员与门限变更；
-- **多模数统一复用**：仅需切换电路模数（`ML-DSA-65` 使用 $q = 8{,}380{,}417$，Module-MP12 `PQ-TKD` 使用 $Q = 2^{30} - 2^{18} + 1$，并向后兼容 $Q_C = 2^{52} - 4095$），同一协议同时覆盖 **`ML-DSA-65`** 与 **`PQ-TKD`** 委员会轮换。
+- **多模数统一复用**：仅需切换电路模数（`ML-DSA-65` 使用 $q = 8{,}380{,}417$，Module-MP12 `PQ-TKD` 使用 $Q = 2^{30} - 2^{18} + 1$，并向后兼容 $Q_C = 2^{52} - 4095$），同一协议同时覆盖 **`ML-DSA`**（`ML-DSA-65`）与 **`PQ-TKD`** 委员会轮换。
 
 每个 L2 签名节点在链上注册两把长期公钥：
 1. `node_auth_pk`：持久化 `ML-DSA-65` 身份公钥（所有协议消息均须 `COSE_Sign1` 签名，不可抵赖）；
@@ -147,10 +147,10 @@ Simplex 门限协议将签名头绑定到批次、承诺列表、证明和密文
 | :--- | :---: | :--- | :--- |
 | **L1 BFT 共识（`43-of-64`）** | 否（链内逐票验签；轻客户端用 STARK 检查点） | **Commonware `simplex` + 独立可归因 `ML-DSA-65` 签名**（可选叠加 Plonky3 `FinalityAggregateAir`） | **不需要。** 彻底淘汰 `fast_plane.rs` 的未证明 ROS/Wagner 风险，双签天然可归因罚没。 |
 | **Track A 公共根与 PLANTS MTC 检查点** | MTC 共签不需要；Root CA 签发 ICA / Root CRL 极低频 | **现成认证 FIPS 140-3 L3 HSM 执行 `CA + >= 2` 独立 C2SP `0x06` `ML-DSA-44` Mirror 共签**（`rta-core::mtc_plants`；Root/ICA X.509 仍保持 `ML-DSA-65`） | **不需要。** 直接对齐 `draft-ietf-plants-merkle-tree-certs-09` 与 Chrome CQRP 硬件合规要求。 |
-| **Module-MP12 离线 `PQ-TKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 乐观 0-STARK 提取（争议按需触发 `TkdExtractShareAir`）+ Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA-65` `HighBits` Nonce MPC）。 |
+| **Module-MP12 离线 `PQ-TKD`（`t-of-n`）** | 长期固定 `MPK = (rho_A, B)`，**无在线拒绝采样** | 0-STARK 离线 FO-IBE + 乐观 0-STARK 提取（争议按需触发 `TkdExtractShareAir`）+ Schur 补陷门 DKG 与 MPK 不变重分享 | **仅需线性陷门重分享**（无需 `ML-DSA` `HighBits` Nonce MPC）。 |
 | **在线 X.509 ICA 与 Track B 门限 CA（`9-of-13` / `11-of-16`）** | **是** — RFC 9881 X.509v3 与 CRL 严格仅允许 1 个 `3,309 B` FIPS 204 `signatureValue` | **`arXiv:2601.20917` Profile P2 离线 MPC 预签名池** + 1 轮在线签名 + 短周期 ICA 轮换 | **需要**（`crates/rta-mpc` 的核心目标）。 |
 
-### 3.2 无发牌方门限 `ML-DSA-65` 三大路线对比
+### 3.2 无发牌方门限 `ML-DSA` 三大路线对比
 
 | 评估维度 | **选定终局**：离线 MPC 预签名池（`arXiv:2601.20917` Profile P2） | 3 轮 MLWE 掩码直接签名（$w_i = A y_i + y'_i$） | RSS 短份额本地拒绝采样（如 *Mithril*） |
 | :--- | :--- | :--- | :--- |
@@ -191,10 +191,10 @@ Profile P2 **不依赖任何 TEE 证明硬件、芯片厂商或未冻结外部�
 
 ```mermaid
 flowchart TB
-    subgraph L1["L1 PoS-BFT 共识层 — Commonware Simplex（43-of-64 独立 ML-DSA-65）"]
+    subgraph L1["L1 PoS-BFT 共识层 — Commonware Simplex（43-of-64 独立 ML-DSA）"]
         direction LR
         CW_NET["commonware-p2p\n多路复用信道 + PQ-mTLS"]
-        CW_CON["commonware-consensus::simplex\n自定义可归因 ML-DSA-65 Scheme"]
+        CW_CON["commonware-consensus::simplex\n自定义可归因 ML-DSA Scheme"]
         CW_STR["commonware-storage\n四支柱 QMDB Current + MMB + Archive"]
         KERN["rta-core::chain_kernel\nAutomaton + 统一状态机 + Slashing"]
         CW_NET <--> CW_CON
@@ -300,7 +300,7 @@ flowchart LR
 | 模块维度 | 目标技术规范 | 测试网上线前外部依赖 |
 | :--- | :--- | :---: |
 | **零知识证明后端** | `Plonky3`（`crates/rta-zk`，`KoalaBear` 5 次扩域 + `Poseidon2KoalaBear<16>` + SIMD LogUp AIR） | 无（开源纯 Rust） |
-| **共识、P2P 与存储** | `Commonware`（`simplex` + 可归因 `ML-DSA-65` `Scheme`、`p2p` + PQ-mTLS、`runtime` 确定性仿真、四支柱 `StorageEngine`：基于 `mmb::Family` 的 `p64k` `QMDB Current` + `L1HeaderTiledLog` + `MtcTiledLogStore` + `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore`） | 无（开源纯 Rust） |
+| **共识、P2P 与存储** | `Commonware`（`simplex` + 可归因 `ML-DSA` `Scheme`、`p2p` + PQ-mTLS、`runtime` 确定性仿真、四支柱 `StorageEngine`：基于 `mmb::Family` 的 `p64k` `QMDB Current` + `L1HeaderTiledLog` + `MtcTiledLogStore` + `ColdCanonicalArchive` / `PrunableAuthArchive` / `LandmarkAnchorStore`） | 无（开源纯 Rust） |
 | **可追责委员会轮换** | Plonky3 Hash-Committed ZK-VSR + FIPS 203 `ML-KEM.Encaps_internal` 确定性争议罚没 | 无（FIPS 203/204 已冻结） |
 | **无发牌方 Nonce 与拒绝采样** | `crates/rta-mpc`（`arXiv:2601.20917` Profile P2 离线 MPC + 私有拒绝判定，无 TEE 依赖） | 无（纯软件自研；外部审计门控主网） |
 | **公开测试网准出门控** | M1–M4 全量完工并通过确定性仿真与真实多机拜占庭测试 | 无 |

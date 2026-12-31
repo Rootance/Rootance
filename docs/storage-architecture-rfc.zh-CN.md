@@ -1,6 +1,6 @@
 # RFC-002：基于 Commonware `QMDB Current`、`MMB` 与 `Archive` 的零历史包袱存储引擎重构规范
 
-**[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 多节点架构](multi-node-architecture-rfc.zh-CN.md) · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [API 参考](api-reference.md)
+**[English](storage-architecture-rfc.md) | [简体中文](storage-architecture-rfc.zh-CN.md)** · [RFC-001 多节点架构](multi-node-architecture-rfc.zh-CN.md) · [白皮书](whitepaper.zh-CN.md) · [协议蓝图](blueprint.zh-CN.md) · [门限 ML-DSA](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [API 参考](api-reference.md)
 
 - **状态**：已全量落地实施（PR-1 ~ PR-4、`RFC-004` L1 默克尔树区块 `L1HeaderTiledLog` 与冷热分层归档，以及 `RFC-005` `p16m + FourCap` 百亿键级 `StateDb`、`NS_ACCT` 普通账户全面分页、一致性前缀分片 `PQ-TKD` 目录与零索引 `StatelessWitnessValidator` 全部完成并通过验证）
 - **适用基线**：`rta-core` / `rta-node`（基于 `commonware-*`；公开测试网启动时存储与密钥库内部版本号将统一重置为 `1`）

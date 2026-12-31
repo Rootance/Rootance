@@ -8,7 +8,7 @@ Built on [Commonware](https://commonware.xyz) (`2026.12.0`, `simplex` BFT, `auth
 
 ## Upgrading validators
 
-`rta-validator` authenticates P2P links with the clockless 3-message ISO/IEC 9798-3 PQ-hybrid handshake (`clockless_pq_iso_upgrader`: `X25519 + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` + CUPS v1 `ChaCha20-Poly1305`), eliminating wall-clock NTP skew disconnects. Validators running an earlier `SAKE` handshake cannot connect to upgraded peers.
+`rta-validator` authenticates P2P links with the clockless 3-message ISO/IEC 9798-3 PQ-hybrid handshake (`clockless_pq_iso_upgrader`: `X25519 + FIPS 203 ML-KEM + FIPS 204 ML-DSA` [`ML-KEM-768` / `ML-DSA-65`] + CUPS v1 `ChaCha20-Poly1305`), eliminating wall-clock NTP skew disconnects. Validators running an earlier `SAKE` handshake cannot connect to upgraded peers.
 
 A network cannot be upgraded in place. Votes are now signed under `RTA-SIMPLEX-V2|`, so certificates in an earlier data directory or vote journal no longer verify, and peers would block a validator that sent them. Stop all validators, [sign a new genesis](../../docs/threshold-protocol-21.md#distributed-ceremonies-and-holder-processes) and start each one with an empty data directory. Upgraded binaries refuse an earlier genesis or data directory.
 
@@ -26,7 +26,7 @@ Builds that already kept a `vote-keystore` stored the validator's private seed i
 
 - **`mldsa_scheme`**: Attributable deterministic FIPS 204 `ML-DSA-65` implementation of Commonware's `simplex::Scheme` (parallelized across `Strategy`) with `(chain_id, validator_set_digest, turn_digest)` + `signer_index` domain binding (`RTA-SIMPLEX-V2|`), pre-expanded FIPS 204 keys, 16-entry signed/verified caches, Groot Bruinderink–Pessl dual-computation + self-verification fault kill-switch, 256-byte `SampleInBall` XOF enforcement, and `activity_to_l1_equivocation` bridge feeding equivocation evidence directly into `Chain` slashing.
 - **`term_keys`**: Dual-slot ping-pong [`TermVoteKeyStore`] (`0600`, `ChaCha20-Poly1305` AEAD encryption at rest for rotated/pending term seeds, coupled vote-keystore vs. chain-directory snapshot-rollback guard enforced by `rta-validator` at startup and on every committed L1 landmark boundary; point `RTA_VOTE_KEYSTORE_DIR` at another volume, because the default `<data-dir>/vote-keystore` is restored or wiped together with the data directory, which the guard then cannot notice), plus verified library primitives for term-scoped L1 consensus vote-key rotation (`VoteKeyPost` signed by the active term vote key + `PoP` under the new vote key, `<= f` carried-key cap, and post-finality `T = N - f` [`TurnHandoverCertificate`] via [`LocalFinalityLedger`], ready for future on-chain epoch handover and light-client `turn_digest` wire integration).
-- **`pq_transport`**: `clockless_pq_iso_upgrader` (active in `rta-validator`: clockless 3-message ISO challenge-response + CUPS v1, `48 B` `SHAKE256` [`PeerIdentityDigest`], self-dial rejection, static-signature [`IdentityEphemeralHedge`] ephemeral KEM RNG, and pre-crypto [`HandshakeRateLimiter`]) alongside `pq_hybrid_upgrader` (SAKE v1 + CUPS v1 library upgrader), implementing `X25519 + FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65` mutual authentication and `ChaCha20-Poly1305` transport across 11 reserved channel IDs (`CH_CONSENSUS_VOTES = 0` .. `CH_TKD = 8`, `CH_MEMPOOL_BATCH = 9`, `CH_LANDMARK_WOTS = 10`).
+- **`pq_transport`**: `clockless_pq_iso_upgrader` (active in `rta-validator`: clockless 3-message ISO challenge-response + CUPS v1, `48 B` `SHAKE256` [`PeerIdentityDigest`], self-dial rejection, static-signature [`IdentityEphemeralHedge`] ephemeral KEM RNG, and pre-crypto [`HandshakeRateLimiter`]) alongside `pq_hybrid_upgrader` (SAKE v1 + CUPS v1 library upgrader), implementing `X25519 + FIPS 203 ML-KEM + FIPS 204 ML-DSA` (`ML-KEM-768` / `ML-DSA-65`) mutual authentication and `ChaCha20-Poly1305` transport across 11 reserved channel IDs (`CH_CONSENSUS_VOTES = 0` .. `CH_TKD = 8`, `CH_MEMPOOL_BATCH = 9`, `CH_LANDMARK_WOTS = 10`).
 - **`mtc_tiled_store`**: Height-8 (`8,192 B` immutable tile) `C2SP mtc-tlog@v0.2.0` + `tlog-tiles@v1.0.0` dual-track MTC issuance log engine (`Track A <PEN>.1` `log_number 1..=32768`, `Track B <PEN>.2` `log_number 32769..=65535`), `O(1)` retired-generation whole-directory pruning (`< 1 ms` per 1,000-entry batch append), and independent [`MtcMirrorCosignerNode`] consistency/policy auditor.
 - **`storage_engine`**: Four-pillar `StorageEngine<E, S>` (`RFC-002` + `RFC-004` L1 MTB): `StateDb` (`qmdb::current::ordered::variable::partitioned::p64k::Db` over `mmb::Family`, `GRAFT_CHUNK_BYTES = 32`, `KeyValueProof` & `ExclusionProof`), split `ColdCanonicalArchive` (`StoredCanonicalBlock`, surgical PQ SegWit) + 24h `PrunableAuthArchive` (`AUTH_HOT_RETENTION_BLOCKS = 43,200`) + permanent `LandmarkAnchorStore`, height-8 RFC 9162 `L1HeaderTiledLog` + `fixed::Journal<E, FixedBytes<32>>` (retiring `BlockMmb`), dual-track `MtcTiledLogStore` + `journal::contiguous::variable::Journal`, and `HeadMeta` (`Metadata` dual-blob ping-pong) with Window A/B/C crash alignment. Blocks above the committed height are kept in the `pending-blocks` journal, synced before each vote, so consensus resumes even if all validators stopped at once.
 - **`consensus_node`**: `SimplexAutomaton`, `Relay`, `Reporter`, pull-based `AnnouncedCertificateRelay` (~100 B `Announce` with `Strategy`-parallelized verification, 0-pull local vote reconstruction, 16 B secret-salted 8 B signature fingerprints, 100 ms responder hold + `(a - f)` credit pricing, and `SkipPolicy::Enabled` liveness attribution), `BeaconShuffledElector` (per-`N`-view window Fisher-Yates leader schedule seeded from `(chain_id, validator_set_digest, turn_digest)` and the signed `EpochStart` boundary anchor on later epochs), `spawn_backfill_actor`, `spawn_micro_batch_actor` (`CH_MEMPOOL_BATCH = 9` primary 50 ms / backup 250 ms silent dedup), and `spawn_landmark_wots_actor` (`CH_LANDMARK_WOTS = 10` piggybacked 47-query STARK aggregation), wired to `Chain`'s single-pass `1,024`-tx 3-state `MapSavepoint` filter, `CompactProposal` + non-blocking `PendingBatchAssembly`, vote-window `PrebuiltNextProposal`, and `LandmarkAnchored` cold catch-up.
@@ -52,26 +52,24 @@ For [lightweight protocol 21 acceptance](../../docs/threshold-protocol-21.md#lig
 
 ```bash
 # Run targeted lightweight multi-host consensus, storage & chaos check (< 500 MB RAM)
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
-  cargo test --release -p rta-node --lib v3_lightweight_byzantine_chaos -- --test-threads=1
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo nextest run -p rta-node v3_lightweight_byzantine_chaos
 
-# Build all 3 isolated binaries into ./target/release/
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=1 \
-  cargo build --release -p rta-node --bins
+# Build all 3 isolated binaries into ./target/ci/
+CARGO_BUILD_JOBS=2 cargo build --profile ci -p rta-node --bins
 
 # 1. Run the standalone 3-of-5 Profile P2 MPC self-test
 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --profile ci -p rta-node --bin rta-signer -- --mpc-self-test
 
 # 2. Print a validator's ML-DSA-65 public key & AccountId
-./target/release/rta-validator --dev --key-seed 0101010101010101010101010101010101010101010101010101010101010101 --print-pubkey
+./target/ci/rta-validator --dev --key-seed 0101010101010101010101010101010101010101010101010101010101010101 --print-pubkey
 
 # 3. Initialize and inspect an isolated Argon2id-encrypted Commonware L2 signer vault
 (umask 077 && printf '%s\n' "replace-with-strong-passphrase" > ./signer-1.pass)
-./target/release/rta-signer --init-vault --vault-dir ./signer-1 --passphrase-file ./signer-1.pass --node-id 1 --slot ica --epoch 1
-./target/release/rta-signer --inspect-vault --vault-dir ./signer-1 --passphrase-file ./signer-1.pass
+./target/ci/rta-signer --init-vault --vault-dir ./signer-1 --passphrase-file ./signer-1.pass --node-id 1 --slot ica --epoch 1
+./target/ci/rta-signer --inspect-vault --vault-dir ./signer-1 --passphrase-file ./signer-1.pass
 
 # 4. Run a stateless edge gateway proxying one or more validators
-./target/release/rta-gateway --validators 127.0.0.1:26657 --bind 127.0.0.1:8443
+./target/ci/rta-gateway --validators 127.0.0.1:26657 --bind 127.0.0.1:8443
 ```
 
 Inspect full CLI options (`--page-cache-mb`, `--archive-mode`, `--threads`, etc.) with `--help` on each binary.

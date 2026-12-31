@@ -1,6 +1,6 @@
 # Can a Node Operator Steal the Master Key? — A Plain-Language Guide to Threshold Key Custody
 
-> **Language**: English | [简体中文](master-key-custody-explained.zh-CN.md) · **Related**: [`PQ-TKD` Guide](pq-tkd.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [Threshold Protocol 21 Spec](threshold-protocol-21.md) · [Trusted Time & Randomness Beacon](trusted-time-and-randomness-beacon.md) · [Storage Architecture RFC](storage-architecture-rfc.md) · [Governance & Roles](governance-and-roles.md)
+> **Language**: English | [简体中文](master-key-custody-explained.zh-CN.md) · **Related**: [`PQ-TKD` Guide](pq-tkd.md) · [Threshold ML-DSA Guide](threshold-mldsa65.md) · [Threshold Protocol 21 Spec](threshold-protocol-21.md) · [Trusted Time & Randomness Beacon](trusted-time-and-randomness-beacon.md) · [Storage Architecture RFC](storage-architecture-rfc.md) · [Governance & Roles](governance-and-roles.md)
 
 Whenever newcomers or engineers hear that a network has a single Master Public Key capable of encrypting to any account, domain, or future timestamp — or signing X.509 certificates — their very first question is almost always the same:
 
@@ -58,6 +58,7 @@ flowchart TB
 - **Unauthorized request.** An honest signer checks the finalized order, its master and the committee commitments before reserving a slot. A copied share gives an adversary the capabilities of the compromised member.
 - **Private extraction.** A client supplies its own transport public key and verifies the recovered identity key. Public timelocks deliberately use a reproducible transport keypair so everyone can recover the same archived result.
 - **Faulty delivery or missing data.** An optimistic delivery can be challenged against the actual signed output. A challenge has a deadline. A missing beacon ciphertext stops settlement until recovery. A quorum of available, correctly provisioned participants is required for progress.
+- **Blockchain authorization & on-chain `RTA` stake slashing.** If every threshold node belonged to one company or non-profit organization, a single administrative directive could still assemble a quorum. Rootance instead anchors threshold committees in a decentralized PoS-BFT blockchain: honest signers refuse any request lacking finalized `43-of-64` consensus authorization (no blind signing), and each independent L2 operator posts substantial per-source `RTA` self-bond (`100,000 RTA` mainnet reference floor with a mandatory **28-day physical wall-clock unbonding cooldown**). Proven DKG/reshare complaint faults (`25%` slash) or poisoned signing/`PQ-TKD` shares (`50%` slash) deterministically forfeit the offender's collateral on-chain (`50%` permanently burned, `50%` routed to `INSURANCE_POOL`), while two consecutive missed duties suspend `SIGNER_POOL` (`40%`) rewards.
 
 ## 5. Rotation and retirement
 
@@ -70,7 +71,7 @@ The prototype uses a software vault, memory clearing and logical file deletion. 
 ## 7. Further Reading & Source Map
 
 - **Application Guides**: [`PQ-TKD` Guide](pq-tkd.md) · [Trusted Time & Randomness Beacon](trusted-time-and-randomness-beacon.md)
-- **Protocol Specifications**: [Threshold Protocol 21](threshold-protocol-21.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [Storage Architecture RFC](storage-architecture-rfc.md)
+- **Protocol Specifications**: [Threshold Protocol 21](threshold-protocol-21.md) · [Threshold ML-DSA](threshold-mldsa65.md) · [Storage Architecture RFC](storage-architecture-rfc.md)
 - **Key Implementation Files**:
   - Isolated signer vault & fixed WAL: [`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs)
   - Epoch-bound vs. persistent dispute material keying: [`crates/rta-node/src/signer_material.rs`](../crates/rta-node/src/signer_material.rs)

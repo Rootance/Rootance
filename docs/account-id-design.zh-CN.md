@@ -1,6 +1,6 @@
 # Rootance 统一 `AccountId` 设计规范
 
-**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
+**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
 本文档是 **Rootance `AccountId`** 的唯一权威规范（`rta-core`）。
 
@@ -114,10 +114,10 @@ Rootance 在全协议栈使用**单一、统一的 16 字节 `AccountId`**，覆
 | 常量名 | `u32` 值 | 16 字节 Hex | 22 字符 Base64URL | 用途 |
 | :--- | :---: | :--- | :--- | :--- |
 | `ZERO` | `0` | `00000000000000000000000000000000` | `AAAAAAAAAAAAAAAAAAAAAA` | 零地址 / 空引用 |
-| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 门限签名者奖励池（按 L2 签名者自质押比例计入） |
-| `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | 15% MTC-CT 归档与见证池 |
-| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | 3% PKI 误签保险池（5% 总量上限，超额自动销毁；另接收 50% 罚没） |
-| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 7% 合规与审计国库池（硬顶 10%） |
+| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 最高 40% L2 门限签名者工作池（按满编容量基准 `target_l2_workload_units` 线性铸入，按封顶本金 × 工作量单位计奖） |
+| `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | 最高 15% MTC-CT 归档与见证储备池（2% 总供应量水位顶，达顶停铸） |
+| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | 默认最高 5% PKI 误签保险储备池（5% 总供应量水位顶，达顶停铸；另接收 50% 罚没） |
+| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 默认最高 5% 生态、研发与合规审计链上财库储备池（与保险共享 10% 治理包络，10% 总供应量水位顶，创世首日注资 30%） |
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | 单机 Devnet 默认出块者 |
 | `VALIDATOR_POOL` | `6` | `00000000000000000000000000000006` | `AAAAAAAAAAAAAAAAAAAABg` | 35% L1 验证者 / 委托人奖励池（按自质押 + 委托出的质押比例计入） |
 | `SYS_RTA` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::rta` 模块标识 |

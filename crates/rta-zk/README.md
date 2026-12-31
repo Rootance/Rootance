@@ -1,6 +1,6 @@
 # `rta-zk`
 
-Plonky3 (`0.8.0`) 31-bit **`KoalaBear`** quintic-extension (`QuinticTrinomialExtensionField<KoalaBear>`, `p^5 ≈ 2^154.94`) + `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` + SIMD LogUp Zero-Knowledge STARK circuits and deterministic FIPS 203 `ML-KEM-768` verifiable sub-share delivery for **Rootance** (`github.com/Rootance/rootance`).
+Plonky3 (`0.8.0`) 31-bit **`KoalaBear`** quintic-extension (`QuinticTrinomialExtensionField<KoalaBear>`, `p^5 ≈ 2^154.94`) + `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` + SIMD LogUp Zero-Knowledge STARK circuits and deterministic FIPS 203 `ML-KEM` (`ML-KEM-768`) verifiable sub-share delivery for **Rootance** (`github.com/Rootance/rootance`).
 
 > **Audit & Soundness Regime Notice (`ZK-01`)**: Every STARK in `rta-zk` achieves **unconditional `>= 128`-bit Proven Johnson-Bound soundness** (zero conjectured proximity-gap assumption), verified in [`scripts/verify_lattice_security.py`](../../scripts/verify_lattice_security.py):
 > 1. **Compact Proof Tier (`log_blowup = 5` / `B = 32`, `Q = 47`, `16`-bit query PoW -> `133.50` query bits)**: used for on-chain, light-client, and `MlDsaKoalaAir` proofs (`FinalityAggregateAir`, `ZkSignDisputeProofV4`, `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`, `DkgBindAir`, `NonceBindAir`, `SignAndShareAir`, `PairSeedDeriveAir`).

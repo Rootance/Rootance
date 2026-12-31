@@ -1,6 +1,6 @@
 # On-Chain Trusted Time & Post-Quantum Randomness Beacon
 
-> **Language**: English | [简体中文](trusted-time-and-randomness-beacon.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [PQ-TKD Guide](pq-tkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
+> **Language**: English | [简体中文](trusted-time-and-randomness-beacon.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [Threshold ML-DSA Guide](threshold-mldsa65.md) · [PQ-TKD Guide](pq-tkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Storage RFC-002](storage-architecture-rfc.md) · [User Guide](user-guide.md)
 
 This guide explains how Rootance provides **BFT-trusted physical wall-clock time**, a **two-layer post-quantum public randomness beacon** (`FastBeacon` + round-finalized `StrongBeacon`), **post-quantum UTC time-lock encryption (`tlock`)**, and a **post-quantum Trusted Timestamp Authority (`PQ TSA`)** — all without trusting any single server, NTP operator, or classical elliptic-curve assumption. It is written for application developers, security engineers, and general technical readers.
 
@@ -233,7 +233,7 @@ sleep 4
 | Module | Role |
 | :--- | :--- |
 | [`crates/rta-core/src/clock.rs`](../crates/rta-core/src/clock.rs) | `SLOT_MS = 2,000`, `MIN_BURST_PACE_MS = 250`, `MAX_FUTURE_CLOCK_SKEW_MS = 5,000`, `monotonic_unix_now_ms`, and `wall_slot_emission_slots` |
-| [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT monotonic wall-clock proposal pacing, live `+5 s` voter skew gate, stateless-seed `RANDAO`, and automatic `StrongBeacon` seed submission |
+| [`crates/rta-node/src/consensus_node.rs`](../crates/rta-node/src/consensus_node.rs) | Simplex BFT monotonic wall-clock proposal pacing, live `+5 s` voter skew gate, stateless-seed `RANDAO`, and automatic `StrongBeacon` seed submission (free proposer `SystemOp`, `50 Gas` signed `SubmitBeaconSeed` fallback, `1%` L1 self-bond slash on garbage ciphertexts, and `1 Gas` `PQ TSA` timestamp anchoring) |
 | [`crates/rta-node/src/bin/signer/beacon.rs`](../crates/rta-node/src/bin/signer/beacon.rs), [`crates/rta-node/src/signer_beacon.rs`](../crates/rta-node/src/signer_beacon.rs) | `rta-signer --driver` ephemeral batch scheduler (per-worker dealing, sealed share relay, manifest signatures, reveal / reconstruct / settle) and the worker-side encrypted share store |
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | Batch ephemeral RLWE-PKE with 4,720-byte ciphertexts, a single reveal round, committed share verification and a conditional honest-decoding bound |
 | [`crates/rta-core/src/pq_tkd.rs`](../crates/rta-core/src/pq_tkd.rs) | `derive_public_transport_keypair` (`tpk_pub`), `TkdIdentityScope::{TimeLockUnixSec, BeaconRound}`, `Purpose::UtcLong` 30-year tiered pulses, and `26,880 B` 20-bit `PackedTkdIdentityKeyV3` |

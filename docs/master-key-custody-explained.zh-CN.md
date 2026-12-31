@@ -1,6 +1,6 @@
 # 节点运行人能偷走主密钥吗？—— 门限主密钥托管与安全边界通俗科普
 
-> **语言**: [English](master-key-custody-explained.md) | 简体中文 · **关联文档**: [`PQ-TKD` 通俗指南](pq-tkd.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [21 步门限协议规范](threshold-protocol-21.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [存储架构 RFC](storage-architecture-rfc.zh-CN.md) · [治理与角色说明](governance-and-roles.zh-CN.md)
+> **语言**: [English](master-key-custody-explained.md) | 简体中文 · **关联文档**: [`PQ-TKD` 通俗指南](pq-tkd.zh-CN.md) · [门限 ML-DSA 签名指南](threshold-mldsa65.zh-CN.md) · [21 步门限协议规范](threshold-protocol-21.zh-CN.md) · [可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [存储架构 RFC](storage-architecture-rfc.zh-CN.md) · [治理与角色说明](governance-and-roles.zh-CN.md)
 
 每当普通用户或架构师第一次听说“全网有一把主公钥，能给任意账户和未来时间加密，或者能签发 TLS 证书”时，脑海里冒出的第一个问题几乎总是同一个：
 
@@ -54,6 +54,7 @@ flowchart TB
 - **未获授权的请求。** 诚实节点在预留槽位前检查终局订单、主钥和委员会承诺。失陷成员能使用自己的凭证参与协议。
 - **私密提取。** 客户端提交自己的传输公钥并核验恢复结果。公共时间锁使用可重现的传输密钥对，所有人都能恢复归档结果。
 - **错误交付与缺失数据。** 乐观交付允许在截止高度前针对实际签过名的输出提出质疑。缺失信标密文会停止结算，恢复完整数据后才能继续。进展还需要达到门限的在线持有人及其正确配置的材料。
+- **区块链授权与链上 `RTA` 质押罚没防线。** 如果所有门限节点都由同一家公司或非营利机构发薪统管，行政层面的单点指令仍可能凑齐门限；因此 Rootance 通过去中心化 PoS-BFT 区块链约束节点准入与经济博弈：任何签名与密钥提取都必须先取得 `43-of-64` 区块终局授权（诚实节点拒绝一切块外盲签），且每位独立 L2 门限运行人须锁定高额分源 `RTA` 自质押（主网参考门槛 `100,000 RTA`，解绑强制执行 **28 天物理墙钟冷却期**）。一旦提交恶意份额或重分享欺诈，链上零知识争议证明将确定性罚没其质押本金（投诉故障罚没 `25%`、签名或 `PQ-TKD` 欺诈罚没 `50%`——一半永久销毁、一半注入 `INSURANCE_POOL`），连续两次缺席职责还会暂停 `SIGNER_POOL`（`40%`）服务奖励。
 
 ## 五、轮换与退役
 
@@ -68,7 +69,7 @@ flowchart TB
 如果你想继续深入了解底层机制或直接核查源码：
 
 - **通俗应用指南**：[`PQ-TKD` 后量子身份加密与时间锁指南](pq-tkd.zh-CN.md)、[可信时间与随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md)
-- **协议与工程规范**：[21 步门限协议规范](threshold-protocol-21.zh-CN.md)、[门限 ML-DSA-65 签名指南](threshold-mldsa65.zh-CN.md)、[存储架构 RFC](storage-architecture-rfc.zh-CN.md)
+- **协议与工程规范**：[21 步门限协议规范](threshold-protocol-21.zh-CN.md)、[门限 ML-DSA 签名指南](threshold-mldsa65.zh-CN.md)、[存储架构 RFC](storage-architecture-rfc.zh-CN.md)
 - **核心代码位置**：
   - 签名节点隔离密钥库与 WAL：[`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs)
   - 届绑定加密与争议留存密钥分离：[`crates/rta-node/src/signer_material.rs`](../crates/rta-node/src/signer_material.rs)

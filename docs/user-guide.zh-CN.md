@@ -1,6 +1,6 @@
 # Rootance 用户与开发者指南
 
-**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA-65](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
+**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [门限 ML-DSA](threshold-mldsa65.zh-CN.md) · [PQ-TKD](pq-tkd.zh-CN.md) · [MTC 证书](merkle-tree-certificates.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 > **开发原型与安全边界提示**
 > 本仓库同时提供**单机持久化 ACME 联调模拟器**（`rta-core --serve --dev-single-host-direct-sign --dev`）与**多进程 Commonware BFT 及门限节点栈**（`rta-validator`、`rta-signer`、`rta-gateway`），配套零外部运行时依赖的 `rta-cli` 工具，完整覆盖统一 16 字节 `AccountId`、ACME v2（`ML-DSA-65` + `ES256`）、双轨 IETF PLANTS 默克尔树证书（`MTC`）、Track B `PQ-ICCSA` / `mTLS`、Module-MP12 真正离线 `PQ-TKD` 以及轻客户端状态证明。
@@ -56,7 +56,7 @@ RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 编译完成后将产出 5 个独立可执行文件：
 - `./target/ci/rta-core` — 单机 PoS-BFT 模拟器、ACME v2 / C2SP MTC 网关、Chain RPC 与本地隔离副本集群
 - `./target/ci/rta-validator` — 多主机 Commonware `simplex` L1 BFT 验证者节点（搭载四支柱 `StorageEngine`）
-- `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA-65` 与 `PQ-TKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`、`--driver`、`--replenish-tkd`、`--inspect-vault`、`--register-l2` 及 HTTP 状态守护进程模式，通过 `--passphrase-file` / `--passphrase-stdin` 解锁）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
+- `./target/ci/rta-signer` — 独立隔离 L2 门限 `ML-DSA` 与 `PQ-TKD` 签名节点（`--init-vault`、`--ceremony`、`--endorse-genesis`、`--worker`、`--driver`、`--replenish-tkd`、`--inspect-vault`、`--register-l2` 及 HTTP 状态守护进程模式，通过 `--passphrase-file` / `--passphrase-stdin` 解锁）。升级时需重新配置旧开发版密钥库和状态快照，切勿将旧 WAL 搬到新密钥库。
 - `./target/ci/rta-gateway` — 无状态水平扩展 HTTP / RPC / C2SP 静态瓦片边缘代理
 - `./target/ci/rta-cli` — 零外部运行时依赖的用户与开发者命令行工具（严格零 `commonware-*` 依赖）
 
@@ -80,16 +80,18 @@ curl -fsS http://127.0.0.1:18880/chain/status -o ./devnet.json
 # 生成 FIPS 204 ML-DSA-65（COSE -49，RFC 9964）Passkey 密钥
 ./target/ci/rta-cli keygen --alg mldsa65 --out ./alice.json
 
-# 在本地开发网注册账户并开启不可逆后量子锁 pq_lock
-./target/ci/rta-cli faucet --key ./alice.json --gas 200 --pq-lock
+# 在本地开发网注册账户（默认注入 100 RTA 流通余额 + 20 RTA L1 自质押），并自引导销毁 RTA 铸造 200 Gas
+./target/ci/rta-cli faucet --key ./alice.json --pq-lock
+./target/ci/rta-cli tx burn-gas --key ./alice.json --gas 200
 
 # 为 README.md 锚定后量子可信时间戳并离线核验
 ./target/ci/rta-cli beacon tsa --key ./alice.json --file README.md > ./token.json
 ./target/ci/rta-cli verify timestamp-token --file README.md --token ./token.json --trusted-pk ./devnet.json
 
-# 查看账户已注册凭证、pq_lock 状态与当前终局区块高度
+# 查看账户余额（含待领取质押奖励）、pq_lock 状态与当前终局区块高度，然后提取质押奖励
 ./target/ci/rta-cli account --key ./alice.json
 ./target/ci/rta-cli status
+./target/ci/rta-cli tx claim-rewards --key ./alice.json
 
 # 作为轻客户端独立验证账户状态：账户叶子 -> 默克尔路径 -> 状态根 -> BFT 终局签名
 ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["account_id"])')
@@ -111,11 +113,12 @@ ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["acco
 | **Track A（公共 WebPKI 合规根）** | 面向公共浏览器的网站 HTTPS（对齐 Chrome 2027 CQRP 与 CA/B BR）                                         | `tls-server`（90 天，纯 `serverAuth`）、`shortlived`（7 天，纯 `serverAuth`） |    是（主网需 CCADB 审批）    |
 | **Track B（原生主权根）**         | **立即可用**：AI Agent 身份（`PQ-ICCSA`）、微服务零信任 mTLS（SPIFFE）、`dMsg` 加密通信、IoT、Web3 RPC | `tls-client`（纯 `clientAuth`）、`mtls`（双 EKU + `uri` SAN）、`PQ-ICCSA`     | 否（通过 MTC / SDK 离线验证） |
 
-### 2.2 单调墙钟共识、资源准入与优先吊销
+### 2.2 单调墙钟共识、`RTA` / 单跳 `Gas` 经济与 `0-Gas` 优先吊销
 
-- **区块高度与物理墙钟槽解耦**：Simplex 区块高度按 `1, 2, 3, ...` 连续递增，而已终局 BFT 时间戳（`timestamp_unix_ms`）决定 2 秒物理墙钟槽。空闲时段可跳过墙钟槽，突发流量也可在同一墙钟槽内确认多个区块，不会缩短协议安全冷却窗口（L1 验证者 `14 天` / L2 门限签名节点 `28 天`）或 `StrongBeacon` 收集窗口。
-- **优先吊销**不受网关常规出块限流影响。通过 `POST /acme/revoke-cert` 吊销证书，通过 `POST /pki/iccsa/revoke` 吊销智能体凭证。核验 X.509 叶证书时查看签发 CA 的 CRL，核验 MTC 时查看对应轨道的签名吊销状态，核验智能体凭证时查看身份 URI 所绑定的凭证记录。
-- **外部账户绑定**（`HS256`）将新 ACME 账户绑定到企业凭据。即使账户采用 `ES256`，也请确认客户端可以提交 `ML-DSA-65` CSR。
+- **区块高度与物理墙钟槽解耦**：Simplex 区块高度按 `1, 2, 3, ...` 连续递增，而已终局 BFT 时间戳（`timestamp_unix_ms`）决定 2 秒物理墙钟槽。空闲时段可跳过墙钟槽，突发流量也可在同一墙钟槽内确认多个区块，不会虚增槽位排放或缩短协议安全冷却窗口（L1 验证者 `14 天` / L2 门限签名节点 `28 天`）及 `StrongBeacon` 收集窗口。
+- **`RTA` 与对称单跳 `Gas`（`100%` 永久销毁、防软锁死）**：`1 RTA = 1,000,000 uRTA` 用于 PoS 分源质押、可归因 STARK 罚没担保与「双工作池 + 三水位储备池」（`35 / <=40 / <=15 / <=5 / <=5` 铸造即封顶）奖励结算。账户通过 `tx burn-gas`（`BurnRtaForGas`）按当前生效的 `>= 66.67%` 活跃 L1 质押法定人数汇率 `gas_price_urta`（每 4 小时限幅 `±12.5%`）将 `RTA` **`100%` 永久销毁**铸入 `minted_gas`（仅可通过 `tx transfer-gas` 单跳转出 1 次至接收方 `received_gas`；消费时**优先扣减 `received_gas`**，禁止二次转出或反向赎回）。`0 Gas` 持币账户调用 `tx burn-gas` 时自动内联多铸并消耗 `1 Gas` 交易费，永不软锁死。核心成本：轻量状态与 `PQ TSA` 时间戳 = **`1 Gas`**；7 天短期 MTC = **`2 Gas`**；标准 MTC / `PQ-ICCSA` = **`5 Gas`**；**证书与身份吊销 = `0 Gas`（签发预付）**；`PQ-TKD` 身份密钥提取 = **`50 Gas`**（离线加解密 `0 Gas`）；门限 X.509 短期 / 标准 = **`80` / `120 Gas`**（基准，未分片 X.509 桶超载时独立 `1×..=4×` 拥堵乘数）。
+- **`0-Gas` 优先紧急吊销**：不受网关常规出块限流与零余额限制。通过 `POST /acme/revoke-cert` 吊销证书，通过 `POST /pki/iccsa/revoke` 吊销智能体凭证。核验 X.509 叶证书时查看签发 CA 的 CRL，核验 MTC 时查看对应轨道的签名吊销状态，核验智能体凭证时查看身份 URI 所绑定的凭证记录。
+- **外部账户绑定（`HS256` EAB）与企业无感代付**：将新 ACME 账户绑定到企业代付凭据，支持链下法币结算。MTC Profile 须提交 `ML-DSA-44` CSR，传统 X.509 Profile 须提交 `ML-DSA-65` CSR。
 
 
 ### 2.3 不可逆量子棘轮（`pq_lock`）与防锁死护栏
@@ -422,14 +425,14 @@ sleep 3
 | `threshold`           | 提交或查询 Simplex 门限订单（`order` / `status`）  | `order --file <f.json\|cbor>`（兼容 `--cbor-file` 别名）或 `status --call-id <id> [--validator-keys <json> --chain-id <id> --delivery-out <f> --aggregate-out <f>]` |
 | `keygen`              | 生成 `ML-DSA-65` 或 `ES256` 密钥文件               | `--alg mldsa65\|es256 --out <file> [--cred-id <id>] [--prefix/--suffix <pat>]`（所有选项均需显式传值） |
 | `status`              | 查看链高度、单调墙钟槽、共识公钥摘要与 P2P 在线状态 | `[--url <url>] [--out <file>]`                                                                       |
-| `faucet`              | 本地开发网注册账户（节点需 `--enable-faucet` / `--dev`；自动附 PoP） | `--key <file> [--pq-lock]`                                                            |
-| `account`             | 查询账户已登记凭证、`pq_lock` 状态、nonce 与守护人 | `--key <file>` 或 `--id <22-b64url>`（支持 `--id=-xxx`）`[--out <file>]`                             |
+| `faucet`              | 本地开发网注册/注资账户（节点需 `--enable-faucet` / `--dev`；自动附 PoP） | `--key <file> [--liquid <RTA>] [--bond <RTA>] [--gas <UNITS>] [--pq-lock]`                            |
+| `account`             | 查询账户 `RTA`/`Gas`/质押余额、已登记凭证、`pq_lock`、nonce 与守护人 | `--key <file>` 或 `--id <22-b64url>`（支持 `--id=-xxx`）`[--out <file>]`                             |
 | `vanity`              | 多线程零私钥并行挖取靓号 `AccountId`               | `--key <file>` 或 `--alg <alg> --pubkey <hex>`，配 `--prefix/--suffix [--ignore-case] [--threads N]`（所有选项均需显式传值） |
 | `blocks`              | 分页查询已终局区块摘要（含系统操作类型）           | `[--from 0] [--limit 20]`                                                                            |
 | `audit-smt`           | 导出证书注册表全量记录与吊销日期                   | `[--url <url>]`                                                                                      |
-| `reserve-votes`       | 查询验证者储备底价投票                             | `[--url <url>]`                                                                                      |
+| `reserve-votes`       | 查询活跃 L1 验证者 `gas_price_urta` 单价投票与法定人数中位数 | `[--url <url>]`                                                                              |
 | `genesis`             | 配置并核验未封存的创世快照                         | `set-target-gas`、`set-min-bonds`、`validate-mainnet`，详见 [门限协议 21](threshold-protocol-21.zh-CN.md) |
-| `tx`                  | Passkey 交易：`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond`、`unbond`、`bond-l2`、`unbond-l2`、`delegate`、`undelegate`、`redelegate`、`claim`、`claim-rewards`、`replenish-tkd`、`submit-tkd-dispute`、`register-l2-signer` | `--key <f> ... [--format json\|cbor]`（`replenish-tkd` / `submit-tkd-dispute` / `register-l2-signer` 使用 `--file <f.json\|cbor>`） |
+| `tx`                  | Passkey 交易：`transfer`、`burn-gas`、`transfer-gas`、`set-reserve-rate`、`add-key`、`revoke-key`、`set-guardian`、`register-account`、`bond`、`unbond`、`bond-l2`、`unbond-l2`、`delegate`、`undelegate`、`redelegate`、`claim`、`claim-rewards`、`replenish-tkd`、`submit-tkd-dispute`、`register-l2-signer` | `--key <f> ... [--format json\|cbor]`（`burn-gas --gas <N> [--to <id>] [--max-rta <RTA>]`；`transfer-gas --to <id> --gas <N>`；`transfer --to <id> --amount <RTA>`；`set-reserve-rate --rate <RTA>`；`replenish-tkd` / `submit-tkd-dispute` / `register-l2-signer` 使用 `--file <f.json\|cbor>`） |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | 详见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                |
 | `mtc`                 | `tree-head`（`--cbor`）/ `ca` / `cosigners` / `checkpoint` / `landmarks` | 仅 `tree-head` 支持 `--cbor` / `--format cbor`；其余返回 PEM、JSON 或 C2SP `text/plain` |
 | `mtc-verify`          | 带时钟锚定的 12 步 IETF PLANTS 离线校验器          | `--cert <pem> --ca <pem> --cosigners <json>`（或显式 `--allow-unpinned`）                            |
@@ -488,7 +491,7 @@ sleep 3
 
 当前代码库明确区分以下**三级部署与安全成熟度边界**：
 1. **单机 ACME 模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`）**：强制要求 `--dev`，在单台开发机上通过按副本独立隔离的密钥库（`vaults/{root,ica,mirrors}/`，网关结构体零私钥驻留；全部测试密钥由 `genesis_seed` 确定性派生）及外部独立 HTTP `MtcMirrorCosignerDaemon` 运行 Root（`11-of-16`）、ICA（`9-of-13`）与 `PQ-TKD`（`9-of-13`），用于本机快速 ACME / CLI 联调。
-2. **多进程分布式 BFT 与门限节点栈（`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`）**：通过 `X25519 + ML-KEM-768 + ML-DSA-65` 后量子混合加密传输独立运行 `rta-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `StorageEngine`）、`rta-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密密钥库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-TKD` 与争议按需触发 `TkdExtractShareAir`）与无状态边缘代理 `rta-gateway`。
+2. **多进程分布式 BFT 与门限节点栈（`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`）**：通过 `X25519 + ML-KEM + ML-DSA`（`ML-KEM-768` / `ML-DSA-65`）后量子混合加密传输独立运行 `rta-validator`（Commonware `simplex` + 可归因 `ML-DSA-65` 投票 + 四支柱 `StorageEngine`）、`rta-signer`（`--ceremony` 无发牌方 MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` 加密密钥库配合 `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + 乐观 `PQ-TKD` 与争议按需触发 `TkdExtractShareAir`）与无状态边缘代理 `rta-gateway`。
 3. **尚未完成的主网上线前置门槛（严禁宣称已完成生产认证）**：
    - **外部独立第三方密码学审计**：对可追责 `rta-mpc` Profile P2 电路、Schur 补 Module-MP12 陷门 DKG/重分享及 `KoalaBear` 5 次扩域 Plonky3 AIR 进行正式第三方审计签字。
    - **认证 HSM、跨 ASN MPIC 与公共根库（Track A）**：集成 PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM**、多视点（跨 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`** 与 WebTrust / ETSI / CCADB 年度审计。

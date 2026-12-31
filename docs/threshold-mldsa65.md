@@ -1,8 +1,8 @@
-# Threshold `ML-DSA-65` Signing: A Practical Guide
+# Threshold `ML-DSA` Signing: A Practical Guide
 
 > **Language**: English | [简体中文](threshold-mldsa65.zh-CN.md) · **Related**: [Whitepaper](whitepaper.md) · [PQ-TKD Guide](pq-tkd.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Protocol Blueprint](blueprint.md) · [Simplex Threshold Protocol](threshold-protocol-21.md) · [RFC-001](multi-node-architecture-rfc.md)
 
-This guide explains how Rootance turns **NIST FIPS 204 `ML-DSA-65`** — the primary post-quantum digital signature standard — into a **decentralized threshold Certificate Authority** without single points of compromise, custom verifier plugins, or secret-key leakage. It is written for software engineers and general technical readers who want clear intuition before diving into lattice math or source code.
+This guide explains how Rootance turns **NIST FIPS 204 `ML-DSA`** — the primary post-quantum digital signature standard (instantiated in Rootance's CA committees with **`ML-DSA-65`**) — into a **decentralized threshold Certificate Authority** without single points of compromise, custom verifier plugins, or secret-key leakage. It is written for software engineers and general technical readers who want clear intuition before diving into lattice math or source code.
 
 ---
 
@@ -25,7 +25,7 @@ Today's Internet trust rests on two fragile assumptions:
 
 If you have worked with elliptic-curve threshold signatures (such as threshold `BLS`), distributed signing looks almost effortless: each node multiplies the message hash by its secret key share, sends back a partial signature, and anyone adds the shares together in one shot.
 
-**Lattice-based signatures (`ML-DSA-65`) break that simple pattern.** Understanding *why* is the key to understanding Rootance's entire threshold architecture.
+**Lattice-based signatures (`ML-DSA`) break that simple pattern.** Understanding *why* is the key to understanding Rootance's entire threshold architecture.
 
 ### 2.1 The Intuition: Hiding Secrets Inside a Bounded Noise Box
 
@@ -43,7 +43,7 @@ To prevent $z$ from leaking *any* statistical clue about $s_1$, FIPS 204 uses **
 - If **even one** of the $1{,}280$ polynomial coefficients touches the danger zone near the boundary, the attempt is **rejected**: the signer discards $z$, picks a brand-new random $y$, and tries again.
 - In standard `ML-DSA-65`, only **~19.6% of single attempts pass** (roughly 1 in 5); on average, signing takes ~4–5 internal tries.
 
-### 2.2 Two Critical Traps When Splitting `ML-DSA-65` Across Nodes
+### 2.2 Two Critical Traps When Splitting `ML-DSA` Across Nodes
 
 When $s_1 = \sum s_{1,i}$ and $y = \sum y_i$ are split across 13 or 16 independent nodes over a network, naive distributed signing hits two severe security traps:
 
@@ -56,7 +56,7 @@ Rootance's threshold engine (`crates/rta-mpc`, `crates/rta-zk`, and `crates/rta-
 
 ---
 
-## 3. How Rootance Threshold `ML-DSA-65` Works Step by Step
+## 3. How Rootance Threshold `ML-DSA` Works Step by Step
 
 ```mermaid
 flowchart LR
@@ -124,13 +124,13 @@ Real-world infrastructure operators upgrade hardware, rotate keys, and occasiona
 Rootance pairs active MPC with **Plonky3 post-quantum STARK proofs** over the 31-bit `KoalaBear` prime field ($p = 2^{31} - 2^{24} + 1$, quintic extension $|\mathbb{F}_{p^5}| \approx 2^{154.94}$, `Poseidon2KoalaBear<16>` sponge, zero trusted setup):
 
 - **Public-Key-Invariant Resharing (`ReshareDealAir` & `ReshareAccAir`)**: Outgoing committee members re-split their secret shares to the incoming `(t', n')` roster and attach a zero-knowledge STARK proof (`HidingFriPcs`) showing that the re-dealt shares interpolate to the exact same CA key and stay strictly bounded (zero norm growth across arbitrarily many rotations).
-- **Deterministic Delivery Dispute Resolution**: Sub-shares are encrypted under each receiver's `FIPS 203 ML-KEM-768` transport key. If a dishonest dealer sends invalid ciphertext and blames the receiver, the on-chain judge deterministically replays `ML-KEM-768 Encaps_internal` against the committed ciphertext and slashes the dishonest party automatically.
+- **Deterministic Delivery Dispute Resolution**: Sub-shares are encrypted under each receiver's `FIPS 203 ML-KEM` transport key (instantiated with `ML-KEM-768`). If a dishonest dealer sends invalid ciphertext and blames the receiver, the on-chain judge deterministically replays `ML-KEM Encaps_internal` against the committed ciphertext and slashes the dishonest party automatically.
 - **Dispute evidence.** A normal signed header commits to the message digest and contains an empty proof. A ciphertext complaint or carry failure can trigger a separately signed `SignAndShareAir` proof while the witness is live. Two contradictory signed broadcast digests for a single locked round can establish equivocation. A missing proof or a timeout carries no penalty.
 - **Mandatory Epoch Self-Test**: An incoming committee roster gains authority to sign live certificates *only* after passing an on-chain self-test (`RTA-RESHARE-SELFTEST-V1|`) verified against the unchanged CA public key.
 
 ---
 
-## 5. Right-Sizing the Workload: MTC vs. Threshold `ML-DSA-65`
+## 5. Right-Sizing the Workload: MTC vs. Threshold `ML-DSA`
 
 A natural engineering question is: *"Can a 13-node MPC committee sign millions of web TLS certificates per day?"*
 
@@ -139,7 +139,7 @@ It doesn't need to — because Rootance stratifies workloads across two compleme
 | Workload | Mechanism Used | Why It Fits |
 | :--- | :--- | :--- |
 | **High-volume public web HTTPS (`Track A`)** | **[Merkle Tree Certificates (`MTC`)](merkle-tree-certificates.md)** | Millions of leaf domain certificates carry **zero CA signatures** of their own; instead, they carry a `< 1 KB` Merkle inclusion proof into periodic cosigned subtree checkpoints. |
-| **Root / Issuing CA hierarchy, CRLs, `PQ-ICCSA` agent identities, organization (`OV`/`EV`) & `Track B` enterprise X.509** | **Threshold `ML-DSA-65`** (`11-of-16` Root, `9-of-13` ICA) | Protects high-value CA lifecycle operations, revocation lists, organization-validated and mTLS/code-signing X.509 chains, and autonomous AI agent credentials where standard self-contained X.509v3 / FIPS 204 signatures are required. |
+| **Root / Issuing CA hierarchy, CRLs, `PQ-ICCSA` agent identities, organization (`OV`/`EV`) & `Track B` enterprise X.509** | **Threshold `ML-DSA`** (`ML-DSA-65`: `11-of-16` Root, `9-of-13` ICA) | Protects high-value CA lifecycle operations, revocation lists, organization-validated and mTLS/code-signing X.509 chains, and autonomous AI agent credentials where standard self-contained X.509v3 / FIPS 204 signatures are required. |
 
 ---
 
@@ -179,11 +179,11 @@ CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-cl
 
 | Module | Role |
 | :--- | :--- |
-| [`crates/rta-mpc/`](../crates/rta-mpc/) | Pure-Rust threshold `ML-DSA-65` MPC engine: hardware `GF(2^128)` SPDZ MACs, `1-RTT` PQ AEAD transport, dealerless DKG, 16-slot offline preprocessing, and private FIPS 204 bound checking |
+| [`crates/rta-mpc/`](../crates/rta-mpc/) | Pure-Rust threshold `ML-DSA` MPC engine (instantiated for `ML-DSA-65`): hardware `GF(2^128)` SPDZ MACs, `1-RTT` PQ AEAD transport, dealerless DKG, 16-slot offline preprocessing, and private FIPS 204 bound checking |
 | [`crates/rta-zk/`](../crates/rta-zk/) | Plonky3 `KoalaBear` STARK circuits for DKG binding, nonce binding, signing-share disputes, resharing, and seed derivation |
 | [`crates/rta-node/src/signer_vault.rs`](../crates/rta-node/src/signer_vault.rs) | Encrypted ping-pong vault and `128-byte` `fixed::Journal` `fsync` WAL tombstones |
 | [`crates/rta-node/src/signer_worker.rs`](../crates/rta-node/src/signer_worker.rs) | Isolated `rta-signer` worker enforcing consensus finality, `dACME`, `CAA`, and full `TBS` verification before releasing shares |
-| [`crates/rta-core/src/threshold.rs`](../crates/rta-core/src/threshold.rs) | On-chain `CommitteeEpochState`, rotation state machine, `ExcludeSilent` roster rules, and attributable slashing verifiers |
+| [`crates/rta-core/src/threshold.rs`](../crates/rta-core/src/threshold.rs) | On-chain `CommitteeEpochState`, rotation state machine, `ExcludeSilent` roster rules, workload-capped `SIGNER_POOL` (`40%`) reward gating, and attributable `L2` stake slashing (`28-day` cooldown; `25%` complaint fault / `50%` signing fraud, split `50%` burned + `50%` `INSURANCE_POOL`) |
 
 ---
 

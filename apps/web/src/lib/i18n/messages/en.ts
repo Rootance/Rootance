@@ -1,8 +1,8 @@
 export const en = {
 	meta: {
-		homeTitle: 'Rootance · Decentralized Post-Quantum Root of Trust',
+		homeTitle: 'Rootance · Decentralized Post-Quantum Threshold Blockchain',
 		homeDescription:
-			'An open-source, post-quantum root of trust. At least 11 of 16 independent nodes must agree before the root key signs. Verify certificates and timestamps offline.',
+			'An open-source post-quantum threshold root-of-trust blockchain. At least 11 of 16 independent staked nodes must agree before the root key signs; permanent-burn single-hop Gas meters capacity and proofs verify offline.',
 		caaTitle: 'DNS CAA generator · Rootance',
 		caaDescription:
 			'Preview a Rootance CAA record for your test domain locally before editing DNS.',
@@ -51,7 +51,7 @@ export const en = {
 		stage: 'Pre-testnet prototype · For evaluation only',
 		line1: 'Trust a quorum,',
 		line2: 'not a key vault.',
-		sub: 'Rootance is an open-source, post-quantum root of trust. The root key is split across 16 independent nodes, and at least 11 must agree before it signs. Anyone can verify the resulting certificates and timestamps offline.',
+		sub: 'Rootance is an open-source post-quantum threshold root-of-trust blockchain. The root key is split across 16 independent staked nodes, requiring finalized consensus authorization and at least 11 shares to sign. Verify certificates, receipts, and timestamps offline.',
 		verify: 'Verify a certificate in your browser',
 		run: 'Run locally',
 		skipDemo: 'Skip the signing demo'
@@ -72,9 +72,9 @@ export const en = {
 		pqDesc:
 			'The root and issuing CA sign with ML-DSA-65. Merkle Tree Certificates use the smaller ML-DSA-44. NIST standardized both in FIPS 204.',
 		sharedProblem: 'A root key kept in one place can be stolen from one place.',
-		shared: 'Split root custody',
+		shared: 'Staked threshold custody',
 		sharedDesc:
-			'Independent nodes each hold one share and sign together. The complete private key is never assembled in any one vault.',
+			'Independent staked nodes each hold one share, sign only finalized blockchain orders, and face attributable slashing on faults. The full key never exists in one vault.',
 		compactProblem: 'Post-quantum signatures are large. One certificate chain can reach 15–25 KB.',
 		compact: 'Smaller certificates',
 		compactDesc:
@@ -105,13 +105,13 @@ export const en = {
 	},
 	arch: {
 		title: 'Two paths to trust',
-		lead: 'Both roots write to one verifiable ledger. Each enforces its own trust policy.',
-		ledger: 'Shared verifiable ledger',
+		lead: 'Both roots anchor on one verifiable PoS-BFT blockchain while enforcing isolated trust policies.',
+		ledger: 'Shared PoS-BFT blockchain',
 		bTag: 'Track B',
 		bStatus: 'Works on a local devnet',
 		b: 'Apps and AI agents',
 		bDesc:
-			'Apps pin the Rootance root directly. They can then verify service identities, agent credentials and timestamps offline.',
+			'Apps pin the sovereign Rootance blockchain root directly—verifying service identities, agent credentials, and timestamps offline via consensus and staked quorums.',
 		bExample:
 			'Example: encrypt a bootstrap secret for a server before it goes online. The server can decrypt it only after its operator proves control of the domain.',
 		keys: 'Threshold key derivation',
@@ -121,7 +121,7 @@ export const en = {
 		aStatus: 'Not trusted by browsers yet',
 		a: 'Public HTTPS',
 		aDesc:
-			'Test ACME v2 issuance, Merkle Tree Certificates and renewal against a local root. Public browser trust still needs hardware audits and root program approval.',
+			'Consensus hard-codes ACME v2, CA/B Baseline, and Merkle Tree Certificate rules from Genesis; a zero-privilege legal compliance interface bridges future HSM audits and browser root programs.',
 		mtc: 'Merkle Tree Certificates',
 		aLink: 'Browser trust status'
 	},
@@ -149,12 +149,12 @@ export const en = {
 		lock: 'Block algorithm downgrades',
 		lockDesc:
 			'Once an account holds an ML-DSA-65 credential, pq_lock permanently rejects its older ES256 signatures. Enable it, then try to sign the old way.',
-		revoke: 'Revoke in an emergency',
+		revoke: '0-Gas emergency revocation',
 		revokeDesc:
-			'Revocation takes a priority path and is exempt from rate limits. Try it on a sample certificate.',
-		ledger: 'Replay every issuance',
+			'Revocation is prepaid at issuance (0 Gas) and takes a rate-limit-exempt priority path. Try it on a sample certificate.',
+		ledger: 'Block replay & stake slashing',
 		ledgerDesc:
-			'Issuance, key rotation and revocation are all recorded in finalized blocks. Anyone can replay them and check the result.'
+			'Issuance, derivation, and revocation settle in finalized blocks; permanently burned RTA mints single-hop Gas while fraud proofs slash faulty stake.'
 	},
 	cap: {
 		caption: 'Core cryptographic services',
@@ -163,13 +163,13 @@ export const en = {
 		mtc: 'Merkle Tree Certificates (MTC)',
 		mtcVal: 'IETF PLANTS · Landmark proof < 1 KB',
 		x509: 'Post-quantum threshold CA',
-		x509Val: 'ACME v2 · ML-DSA-65 · 11/16 root · 9/13 issuing CA',
+		x509Val: 'ACME v2 · Threshold ML-DSA · 11/16 root · 9/13 issuing CA',
 		tkd: 'Threshold key derivation (PQ-TKD)',
 		tkdVal: 'Module-MP12 · Offline encryption',
 		time: 'Trusted time',
 		timeVal: 'Verifiable timestamps · Public UTC timelocks',
-		custody: 'Master key custody',
-		custodyVal: 'Dealerless MPC · Proactive resharing'
+		custody: 'Key custody & stake security',
+		custodyVal: 'Dealerless MPC · Proactive resharing · Per-source RTA slashing'
 	},
 	crypto: {
 		lockPolicy: 'Account policy',
@@ -181,7 +181,7 @@ export const en = {
 		lockEngaged: 'pq_lock is on. Now try to sign with ES256.',
 		lockRejected: 'Blocked. ES256 signatures are permanently rejected.',
 		lockReset: 'Reset demo',
-		revWallet: 'Priority channel',
+		revWallet: '0-Gas priority lane',
 		revActive: 'Certificate active',
 		revDoneBadge: 'Revoked',
 		revStep1: '1. Submit the revocation',
@@ -201,7 +201,7 @@ export const en = {
 		paramsDesc:
 			'Finalized blocks commit domain-separated state and transparency roots. Bit-security figures are internal Core-SVP estimates that await an external audit.',
 		p1: '11-of-16 Root & 9-of-13 ICA; dealerless Profile P2 active MPC with 128 B fixed-frame WAL tombstones.',
-		p2: 'Multi-host ML-DSA-65 BFT finality with height-8 Merkle Tree Blocks (MTB) and 30-slot Plonky3 STARK landmarks.',
+		p2: 'Multi-host ML-DSA PoS-BFT finality, height-8 Merkle Tree Blocks (MTB), single-hop RTA→Gas burn, and 5-pool settlement.',
 		p3: '~52 μs offline FO-IBE encryption with RLWE-2048 blinded extraction and MPK-invariant resharing.',
 		p4: '58-query Proven Johnson-Bound Plonky3 STARKs for accountable slashing, resharing, and finality proofs.',
 		standards: 'IMPLEMENTED STANDARDS'
@@ -214,7 +214,7 @@ export const en = {
 			'Merkle Tree Certificates, verifiable in a browser',
 			'Threshold key derivation (PQ-TKD)',
 			'Trusted timestamps and public timelocks',
-			'Multi-host BFT consensus prototype'
+			'Multi-host PoS-BFT blockchain and RTA staking engine'
 		],
 		next: 'Required before production',
 		nextItems: [

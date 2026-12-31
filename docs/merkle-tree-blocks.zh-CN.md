@@ -1,6 +1,6 @@
 # L1 默克尔树区块（`MTB`）技术指南：打破后量子区块链的“签名体积墙”（通俗读本）
 
-> **语言**: [English](merkle-tree-blocks.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [MTC 默克尔树证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与后量子随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [门限签名 ML-DSA-65 指南](threshold-mldsa65.zh-CN.md) · [多节点架构 RFC-001](multi-node-architecture-rfc.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
+> **语言**: [English](merkle-tree-blocks.md) | 简体中文 · **关联文档**: [技术白皮书](whitepaper.zh-CN.md) · [MTC 默克尔树证书指南](merkle-tree-certificates.zh-CN.md) · [可信时间与后量子随机信标指南](trusted-time-and-randomness-beacon.zh-CN.md) · [门限 ML-DSA 签名指南](threshold-mldsa65.zh-CN.md) · [多节点架构 RFC-001](multi-node-architecture-rfc.zh-CN.md) · [存储架构 RFC-002](storage-architecture-rfc.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md)
 
 本文面向前后端开发者、基础架构工程师与普通技术读者，通俗讲解 Rootance 的新一代 L1 区块架构——**默克尔树区块（Merkle Tree Block，简称 `MTB`）**：为什么传统区块链的线性区块结构一旦全面换上抗量子密码就会撞上带宽、验签与磁盘三重瓶颈，以及我们如何把 **IETF PLANTS 默克尔树证书（`MTC`）** 的核心思想下沉为 L1 账本底座，实现 **`~1.35 KB` 千笔交易提案广播**、**体积缩减 `92%–96%` 的无见证确定性归档**，以及**不到 `1 KB`、`0` 个签名的微秒级轻客户端证明**。
 

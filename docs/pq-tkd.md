@@ -1,6 +1,6 @@
 # `PQ-TKD`: Post-Quantum Threshold Key Derivation & Offline Encryption
 
-> **Language**: English | [简体中文](pq-tkd.zh-CN.md) · **Related**: [Master Key Custody Explained](master-key-custody-explained.md) · [Whitepaper](whitepaper.md) · [Threshold ML-DSA-65 Guide](threshold-mldsa65.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Trusted Time & Beacon Guide](trusted-time-and-randomness-beacon.md) · [Protocol Blueprint](blueprint.md) · [AccountId Spec](account-id-design.md) · [User Guide](user-guide.md)
+> **Language**: English | [简体中文](pq-tkd.zh-CN.md) · **Related**: [Master Key Custody Explained](master-key-custody-explained.md) · [Whitepaper](whitepaper.md) · [Threshold ML-DSA Guide](threshold-mldsa65.md) · [MTC Certificates Guide](merkle-tree-certificates.md) · [Trusted Time & Beacon Guide](trusted-time-and-randomness-beacon.md) · [Protocol Blueprint](blueprint.md) · [AccountId Spec](account-id-design.md) · [User Guide](user-guide.md)
 
 This guide introduces **`PQ-TKD`** (*Post-Quantum Threshold Key Derivation*), Rootance's decentralized key-derivation and offline Identity-Based Encryption (`IBE`) subsystem. It is written for application developers and general technical readers who want to understand what `PQ-TKD` unlocks, how it stays private even from the nodes running it, and how to use it in real applications.
 
@@ -266,7 +266,7 @@ Once `register-tpk` is finalized, pass `--tpk-id <hex>` to `request-key` (or pai
 | [`crates/rta-core/src/beacon_pke.rs`](../crates/rta-core/src/beacon_pke.rs) | Batch ephemeral threshold RLWE-PKE (`Q_MLDSA, k=6, CBD_4`, `4.7 KiB` CT, `208.2b/188.9b` Core-SVP, 0% DFR) decoupling `StrongBeacon` from MP12 trapdoor budgets |
 | [`crates/rta-core/src/mp12_mpc.rs`](../crates/rta-core/src/mp12_mpc.rs) | Active-secure oblivious `SampleG` (`sample_g_draws = 1`) over `R_Q` with MAC-verified secret syndrome projection |
 | [`crates/rta-mpc/src/tkd_trapdoor_dkg.rs`](../crates/rta-mpc/src/tkd_trapdoor_dkg.rs) | Distributed Schur-complement trapdoor generation, perturbation pool replenishment, and `MPK`-invariant dynamic `t-of-n` resharing |
-| [`crates/rta-core/src/tkd_protocol.rs`](../crates/rta-core/src/tkd_protocol.rs) | Threshold extraction session state machine, `TkdSelfTestAttestation`, and share aggregation |
+| [`crates/rta-core/src/tkd_protocol.rs`](../crates/rta-core/src/tkd_protocol.rs) | Threshold extraction session state machine (`0 Gas` offline encrypt/decrypt, `50 Gas` one-time reusable key extraction), `TkdSelfTestAttestation`, share aggregation, and `28-day`-cooldown `L2` fraud stake slashing (`50%` `SLASH_BPS_SIGNING_FRAUD`) |
 | [`crates/rta-zk/src/tkd_share.rs`](../crates/rta-zk/src/tkd_share.rs) | `112 × 4,096` Plonky3 `KoalaBear` `TkdExtractShareAir` (`58`-query Proven Johnson-Bound dispute proof) |
 
 After a pool or epoch is finalized, a signer can activate it while deletion of an unreferenced slot chunk is pending. A checkpoint also expires legacy K0 records at the same height. A private dispute input has a separate durable deletion queue. If removal fails after the new epoch commits, the worker reports the pending cleanup and retries before confirming readiness. [Signer storage and recovery](storage-architecture-rfc.md#recovery-of-imported-tkd-masters)

@@ -1,6 +1,6 @@
 # Rootance Unified `AccountId` Specification
 
-**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
+**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
 This document is the canonical specification for **Rootance `AccountId`** (`rta-core`).
 
@@ -114,10 +114,10 @@ A canonical `AccountId` string MUST satisfy all of the following:
 | Constant | `u32` Value | 16-Byte Hex | 22-Char Base64URL | Purpose |
 | :--- | :---: | :--- | :--- | :--- |
 | `ZERO` | `0` | `00000000000000000000000000000000` | `AAAAAAAAAAAAAAAAAAAAAA` | Null / zero sentinel |
-| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 threshold signer reward pool (credited pro rata to L2 signers' self-bond) |
-| `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | 15% MTC-CT archive & witness pool |
-| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | 3% PKI misissuance insurance pool (5% supply cap, excess auto-burned; +50% of slashing) |
-| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 7% compliance & audit treasury pool (10% hard cap) |
+| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | Max 40% L2 threshold signer work pool (scaled by `target_l2_workload_units`, weighted by capped bond × workload units) |
+| `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | Max 15% MTC-CT archive & witness reserve pool (2% supply watermark cap-at-mint) |
+| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | Default max 5% PKI misissuance insurance reserve pool (5% supply watermark cap-at-mint; +50% of slashing) |
+| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | Default max 5% ecosystem, R&D & audit treasury reserve pool (shares 10% envelope with insurance; 10% supply watermark cap-at-mint; 30% genesis seed) |
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | Default single-host devnet block proposer |
 | `VALIDATOR_POOL` | `6` | `00000000000000000000000000000006` | `AAAAAAAAAAAAAAAAAAAABg` | 35% L1 validator / delegator reward pool (credited pro rata to bonded + delegated stake) |
 | `SYS_RTA` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::rta` module identifier |

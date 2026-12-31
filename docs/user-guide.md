@@ -1,6 +1,6 @@
 # Rootance User & Developer Guide
 
-**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA-65](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
+**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Threshold ML-DSA](threshold-mldsa65.md) · [PQ-TKD](pq-tkd.md) · [MTC Certificates](merkle-tree-certificates.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 > **Development Prototype & Security Boundary**
 > This repository ships both the **single-host persistent ACME simulator** (`rta-core --serve --dev-single-host-direct-sign --dev`) and the **multi-process Commonware BFT & threshold stack** (`rta-validator`, `rta-signer`, `rta-gateway`), alongside the zero-runtime-dependency `rta-cli` tool covering unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`), dual-track IETF PLANTS Merkle Tree Certificates (`MTC`), Track B `PQ-ICCSA` / `mTLS`, Module-MP12 offline `PQ-TKD`, and light-client state proofs.
@@ -56,7 +56,7 @@ RTA_PROFILE=ci python3 -B scripts/e2e_acme_client.py
 The build produces five standalone executables:
 - `./target/ci/rta-core` — single-host PoS-BFT simulator, ACME v2 / C2SP MTC gateway, Chain RPC, and isolated local replica cluster
 - `./target/ci/rta-validator` — multi-host Commonware `simplex` L1 BFT validator with four-pillar `StorageEngine`
-- `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA-65` & `PQ-TKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`, `--driver`, `--replenish-tkd`, `--inspect-vault`, `--register-l2`, plus HTTP status daemon mode, unlocked via `--passphrase-file` / `--passphrase-stdin`). Reprovision prior development vaults and state snapshots on upgrade; never transplant an old WAL into a new vault.
+- `./target/ci/rta-signer` — isolated L2 threshold `ML-DSA` & `PQ-TKD` signer (`--init-vault`, `--ceremony`, `--endorse-genesis`, `--worker`, `--driver`, `--replenish-tkd`, `--inspect-vault`, `--register-l2`, plus HTTP status daemon mode, unlocked via `--passphrase-file` / `--passphrase-stdin`). Reprovision prior development vaults and state snapshots on upgrade; never transplant an old WAL into a new vault.
 - `./target/ci/rta-gateway` — stateless horizontal HTTP / RPC / C2SP tile edge proxy
 - `./target/ci/rta-cli` — zero-runtime-dependency user & developer CLI (strictly zero `commonware-*` dependencies)
 
@@ -80,16 +80,18 @@ curl -fsS http://127.0.0.1:18880/chain/status -o ./devnet.json
 # Generate a FIPS 204 ML-DSA-65 (COSE -49, RFC 9964) Passkey credential
 ./target/ci/rta-cli keygen --alg mldsa65 --out ./alice.json
 
-# Register the account on the local devnet with irreversible pq_lock enabled
-./target/ci/rta-cli faucet --key ./alice.json --gas 200 --pq-lock
+# Register the account on the local devnet (defaults: 100 RTA liquid + 20 RTA L1 self-bond) and bootstrap 200 Gas via permanent RTA burn
+./target/ci/rta-cli faucet --key ./alice.json --pq-lock
+./target/ci/rta-cli tx burn-gas --key ./alice.json --gas 200
 
 # Anchor a post-quantum timestamp for README.md and verify it offline
 ./target/ci/rta-cli beacon tsa --key ./alice.json --file README.md > ./token.json
 ./target/ci/rta-cli verify timestamp-token --file README.md --token ./token.json --trusted-pk ./devnet.json
 
-# Inspect account credentials, pq_lock state, and finalized block height
+# Inspect account balances (incl. pending staking rewards), pq_lock state, and finalized height, then claim rewards
 ./target/ci/rta-cli account --key ./alice.json
 ./target/ci/rta-cli status
+./target/ci/rta-cli tx claim-rewards --key ./alice.json
 
 # Verify Alice's account state as a light client: account leaf -> Merkle path -> state root -> BFT finality signature
 ALICE_ID=$(python3 -B -c 'import json; print(json.load(open("alice.json"))["account_id"])')
@@ -111,11 +113,12 @@ For per-source stake accounting, G1/G2/G3 governance ceremonies, organization (`
 | **Track A (public WebPKI-compliant root)** | Public browser-facing HTTPS (aligned with Chrome 2027 CQRP and the CA/B BRs)                                               | `tls-server` (90 days, pure `serverAuth`), `shortlived` (7 days, pure `serverAuth`) |  Yes (mainnet needs CCADB approval)  |
 | **Track B (native sovereign root)**       | **Usable today**: AI Agent identity (`PQ-ICCSA`), zero-trust microservice mTLS (SPIFFE), `dMsg` encrypted messaging, IoT, Web3 RPC | `tls-client` (pure `clientAuth`), `mtls` (dual EKU + `uri` SANs), `PQ-ICCSA`        | No (offline verification via MTC / SDK) |
 
-### 2.2 Monotonic Wall-Clock Consensus, Admission Control & Priority Revocation
+### 2.2 Monotonic Wall-Clock Consensus, `RTA` / Single-Hop `Gas` Economics & `0-Gas` Priority Revocation
 
-- **Decoupled Block Height & Physical Wall-Clock Slots**: Simplex block `height` increases contiguously by one (`1, 2, 3, ...`), while finalized BFT timestamps (`timestamp_unix_ms`) determine 2-second physical wall slots. Idle intervals may skip wall slots and burst traffic may finalize multiple blocks within one slot without distorting protocol cooldown windows (`14 days` L1 validator / `28 days` L2 threshold signer) or `StrongBeacon` rounds.
-- **Priority revocation** bypasses the gateway’s ordinary block rate limit. Use `POST /acme/revoke-cert` for certificates and `POST /pki/iccsa/revoke` for agent identities. Check the issuing CA’s CRL for X.509 leaves, the signed revocation feed for MTCs and the credential bound to the identity URI for agents.
-- **External Account Binding** (`HS256`) links a new ACME account to enterprise credentials. Check that your client can submit an `ML-DSA-65` CSR even if it uses an `ES256` account key.
+- **Decoupled Block Height & Physical Wall-Clock Slots**: Simplex block `height` increases contiguously by one (`1, 2, 3, ...`), while finalized BFT timestamps (`timestamp_unix_ms`) determine 2-second physical wall slots. Idle intervals may skip wall slots and burst traffic may finalize multiple blocks within one slot without inflating slot emissions or shortening protocol cooldown windows (`14 days` L1 validator / `28 days` L2 threshold signer) and `StrongBeacon` rounds.
+- **`RTA` & Symmetric Single-Hop `Gas` (`100%` Permanent Burn, Anti-Soft-Lock)**: `1 RTA = 1,000,000 uRTA` backs PoS per-source staking, attributable STARK slashing, and five-pool (`35 / <=40 / <=15 / <=5 / <=5` 2-work-pool + 3-watermark-reserve cap-at-mint) Proof-of-Service settlement. Callers invoke `tx burn-gas` (`BurnRtaForGas`) at the active `>= 66.67%` active-L1-stake quorum median `gas_price_urta` (`±12.5%` max step per 4h) to **permanently burn `100%`** of spent `RTA` into `minted_gas` (transferable at most once via `tx transfer-gas` into the recipient's `received_gas`, which is **always spent first** and cannot be re-transferred or redeemed back to `RTA`). A `0-Gas` `RTA`-funded account calling `tx burn-gas` inline-mints and consumes its `1 Gas` tx fee automatically. Core schedule: light state & `PQ TSA` = **`1 Gas`**; 7-day MTC = **`2 Gas`**; standard MTC / `PQ-ICCSA` = **`5 Gas`**; **certificate & identity revocation = `0 Gas` (prepaid at issuance)**; `PQ-TKD` key extraction = **`50 Gas`** (`0 Gas` offline encrypt/decrypt); threshold X.509 short-lived / standard = **`80` / `120 Gas`** (base, with isolated `1×..=4×` hourly surge on unsharded X.509 overload).
+- **`0-Gas` Priority Emergency Revocation**: Bypasses the gateway’s ordinary block rate limits and works even at zero account balance. Use `POST /acme/revoke-cert` for certificates and `POST /pki/iccsa/revoke` for agent identities. Check the issuing CA’s CRL for X.509 leaves, the signed revocation feed for MTCs, and the credential bound to the identity URI for agents.
+- **External Account Binding (`HS256` EAB) & Enterprise Onboarding**: Links a new ACME account to off-chain fiat-billed enterprise credentials. Submit an `ML-DSA-44` CSR for MTC profiles and an `ML-DSA-65` CSR for traditional X.509 profiles.
 
 
 ### 2.3 Irreversible Quantum Ratchet (`pq_lock`) & Lockout Guards
@@ -422,14 +425,14 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 | `threshold`           | Submit or inspect Simplex threshold orders (`order` / `status`) | `order --file <f.json\|cbor>` (`--cbor-file` alias) or `status --call-id <id> [--validator-keys <json> --chain-id <id> --delivery-out <f> --aggregate-out <f>]` |
 | `keygen`              | Create an `ML-DSA-65` or `ES256` key file          | `--alg mldsa65\|es256 --out <file> [--cred-id <id>] [--prefix/--suffix <pat>]` (explicit values required on all options) |
 | `status`              | Chain height, monotonic wall-slot clock, consensus public key & P2P liveness | `[--url <url>] [--out <file>]`                                                            |
-| `faucet`              | Local devnet account registration (node needs `--enable-faucet` / `--dev`; PoP attached automatically) | `--key <file> [--pq-lock]`                               |
-| `account`             | Inspect registered credentials, `pq_lock`, nonce, and guardian state | `--key <file>` or `--id <22-b64url>` (`--id=-xxx` supported) `[--out <file>]`              |
+| `faucet`              | Local devnet account registration / top-up (node needs `--enable-faucet` / `--dev`; PoP attached automatically) | `--key <file> [--liquid <RTA>] [--bond <RTA>] [--gas <UNITS>] [--pq-lock]`         |
+| `account`             | Inspect `RTA`/`Gas`/stake balances, registered credentials, `pq_lock`, nonce, and guardian state | `--key <file>` or `--id <22-b64url>` (`--id=-xxx` supported) `[--out <file>]`    |
 | `vanity`              | Multi-threaded vanity `AccountId` mining with no private key | `--key <file>` or `--alg <alg> --pubkey <hex>`, with `--prefix/--suffix [--ignore-case] [--threads N]` (explicit values required on all options) |
 | `blocks`              | Paginated finalized block summaries (incl. system-op kinds) | `[--from 0] [--limit 20]`                                                                   |
 | `audit-smt`           | Export every certificate registry record and revocation date | `[--url <url>]`                                                                            |
-| `reserve-votes`       | Inspect validator reserve-rate votes               | `[--url <url>]`                                                                                      |
+| `reserve-votes`       | Inspect active L1 validator `gas_price_urta` votes & quorum median | `[--url <url>]`                                                                     |
 | `genesis`             | Configure and check an unsealed genesis snapshot   | `set-target-gas`, `set-min-bonds`, `validate-mainnet`. See [Threshold Protocol 21](threshold-protocol-21.md#distributed-ceremonies-and-holder-processes) |
-| `tx`                  | Passkey txs: `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond`, `unbond`, `bond-l2`, `unbond-l2`, `delegate`, `undelegate`, `redelegate`, `claim`, `claim-rewards`, `replenish-tkd`, `submit-tkd-dispute`, `register-l2-signer` | `--key <f> ... [--format json\|cbor]` (`replenish-tkd` / `submit-tkd-dispute` / `register-l2-signer` take `--file <f.json\|cbor>`) |
+| `tx`                  | Passkey txs: `transfer`, `burn-gas`, `transfer-gas`, `set-reserve-rate`, `add-key`, `revoke-key`, `set-guardian`, `register-account`, `bond`, `unbond`, `bond-l2`, `unbond-l2`, `delegate`, `undelegate`, `redelegate`, `claim`, `claim-rewards`, `replenish-tkd`, `submit-tkd-dispute`, `register-l2-signer` | `--key <f> ... [--format json\|cbor]` (`burn-gas --gas <N> [--to <id>] [--max-rta <RTA>]`; `transfer-gas --to <id> --gas <N>`; `transfer --to <id> --amount <RTA>`; `set-reserve-rate --rate <RTA>`; `replenish-tkd` / `submit-tkd-dispute` / `register-l2-signer` take `--file <f.json\|cbor>`) |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`           | See [§5.1](#51-ai-agent-pq-iccsa-credential-lifecycle)                                               |
 | `mtc`                 | `tree-head` (`--cbor`) / `ca` / `cosigners` / `checkpoint` / `landmarks` | Only `tree-head` supports `--cbor` / `--format cbor`; the others return PEM, JSON, or C2SP `text/plain` |
 | `mtc-verify`          | Clock-anchored 12-step IETF PLANTS verifier        | `--cert <pem> --ca <pem> --cosigners <json>` (or explicit `--allow-unpinned`)                         |
@@ -488,7 +491,7 @@ Global flags: `--url <URL>` (default `http://127.0.0.1:18880`) and `--format <js
 
 The current codebase cleanly distinguishes **three deployment & security tiers**:
 1. **Single-host ACME simulator (`rta-core --serve --dev-single-host-direct-sign --dev`)**: requires `--dev` and runs Root (`11-of-16`), ICA (`9-of-13`), `PQ-TKD` (`9-of-13`) and external HTTP `MtcMirrorCosignerDaemon` services over isolated per-replica vaults (`vaults/{root,ica,mirrors}/`, zero private shares in gateway structs; all simulator keys derive from `genesis_seed`) on one machine for rapid local ACME / CLI integration testing.
-2. **Multi-process BFT & Threshold stack (`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`)**: runs independent `rta-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `StorageEngine`), `rta-signer` (`--ceremony` dealerless MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` encrypted vault unlocked via `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + optimistic `PQ-TKD` with dispute-only `TkdExtractShareAir`) and stateless `rta-gateway` daemons over `X25519 + ML-KEM-768 + ML-DSA-65` PQ-hybrid P2P transport.
+2. **Multi-process BFT & Threshold stack (`crates/rta-node` + `crates/rta-mpc` + `crates/rta-zk`)**: runs independent `rta-validator` (Commonware `simplex` + attributable `ML-DSA-65` votes + four-pillar `StorageEngine`), `rta-signer` (`--ceremony` dealerless MPC DKG / `--worker` RFC 9106 `Argon2id` `64 MiB` encrypted vault unlocked via `0600` `--passphrase-file` + `128 B` `fixed::Journal` WAL + optimistic `PQ-TKD` with dispute-only `TkdExtractShareAir`) and stateless `rta-gateway` daemons over `X25519 + ML-KEM + ML-DSA` (`ML-KEM-768` / `ML-DSA-65`) PQ-hybrid P2P transport.
 3. **Remaining Mainnet Launch Gates (Not Yet Production-Certified)**:
    - **External third-party cryptographic audit**: formal external review of the accountable `rta-mpc` Profile P2 circuit, Schur-complement Module-MP12 trapdoor DKG/reshare, and `KoalaBear` quintic-extension Plonky3 AIRs.
    - **HSMs, Multi-ASN MPIC & Public Root Stores (Track A)**: PKCS#11 / KMIP **FIPS 140-3 Level 3 HSM** ceremonies, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (single resolver today), **`TLS-ALPN-01`**, and WebTrust / ETSI / CCADB audits.

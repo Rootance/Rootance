@@ -1,8 +1,8 @@
 # `rta-mpc`
 
-Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack threshold FIPS 204 `ML-DSA-65` and Module-MP12 `PQ-TKD` trapdoor keygen/resharing in **Rootance** (`github.com/Rootance/rootance`).
+Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack threshold FIPS 204 `ML-DSA` (instantiated for `ML-DSA-65`) and Module-MP12 `PQ-TKD` trapdoor keygen/resharing in **Rootance** (`github.com/Rootance/rootance`).
 
-`rta-mpc` eliminates all trusted-dealer, plaintext-aggregator, `IdealFunctionality`, and ring-Pedersen assumptions from `ML-DSA-65` key generation, offline 16-slot nonce preprocessing, online private rejection sampling, and Module-MP12 trapdoor DKG/resharing—with **zero TEE / SGX / Nitro / vendor hardware dependencies**.
+`rta-mpc` eliminates all trusted-dealer, plaintext-aggregator, `IdealFunctionality`, and ring-Pedersen assumptions from `ML-DSA` key generation, offline 16-slot nonce preprocessing, online private rejection sampling, and Module-MP12 trapdoor DKG/resharing—with **zero TEE / SGX / Nitro / vendor hardware dependencies**.
 
 > **Audit Status Notice**: `rta-mpc` implements dynamic `t-of-n` (`NodeId > 20`) accountable MPC in pure Rust (`vmull_p64` on `aarch64`, `_mm_clmulepi64_si128` on `x86_64`) and is wired into `rta-node`'s ceremony & worker runtime (`rta-signer --ceremony` and `--worker`). **Independent third-party cryptographic audit sign-off remains a mainnet prerequisite** ([RFC-001 §3.3 & §5](../../docs/multi-node-architecture-rfc.md)).
 
@@ -11,12 +11,12 @@ Hardware-accelerated accountable Multiparty Computation (MPC) for single-stack t
 - **Unified Active-Secure `GF(2^4) \subset GF(2^128)` Bit-Sliced Engine (`gf2_128_hw`, `offline`, `online`, `active`)**:
   - `aarch64` `vmull_p64` and `x86_64` `_mm_clmulepi64_si128` carryless `GF(2^128)` multiplication (with constant-time portable fallback), `DN07` double-shared PRSS, `BBCG+19` / `BGIN19` recursive `dZK` multiplication sacrifice, and 128-way bit-sliced parallel Sklansky Mersenne-`q` arithmetic & FIPS 204 interval comparators (`51 RTTs` offline ceremony).
 - **1-RTT Mutually Authenticated PQ AEAD Channels & Full 256-Bit Echo Gate (`aead_channel`)**:
-  - Session-level 1-RTT `ML-KEM-768` + `ML-DSA-65` mutual handshake establishing direction-isolated `ChaCha20-Poly1305` streams, versioned full 256-bit `EchoTranscriptHasher` quorum permits (`1` signature per signer before `OpenWinner`), and `SignedDisputeBroadcastFrame` equivocation evidence.
+  - Session-level 1-RTT `ML-KEM` + `ML-DSA` (`ML-KEM-768` / `ML-DSA-65`) mutual handshake establishing direction-isolated `ChaCha20-Poly1305` streams, versioned full 256-bit `EchoTranscriptHasher` quorum permits (`1` signature per signer before `OpenWinner`), and `SignedDisputeBroadcastFrame` equivocation evidence.
 - **Unbiased 20-Bit FIPS 204 16-Slot Offline Nonces (`dabit_esc`, `offline`, `rta_testkit::shamir_mpc`)**:
   - Extended Sacrificing & Cut-and-Choose `daBit` compiler (~`4.0` core `Fq6` triples per `daBit` at `f = 4`), unbiased 25-plane 16-slot pre-signature pipeline (`PreSigBundleManifestV3`, zero `w_0` pre-filter bias, `~19.6%` per-slot / `~97%` single-bundle hit rate).
 - **Pre-Open `dZK`/MAC Gate & Zero-`z`-Leakage Fault-Isolated Online Signing (`online`, `active`)**:
   - Evaluates all four FIPS 204 rejection predicates privately inside malicious-secure bit-sliced MPC (`opened_z_slots == 1`; rejected slots NEVER open `z` or `v_pub` and immediately `Zeroize`). Unresponsive peers trigger non-slashable `ExcludeSilent` liveness retry, while active broadcast equivocation or share poisoning freezes before `OpenWinner` and emits verifiable `Equivocation` / zero-`z`-leakage `ZkSignDisputeProofV4` `InvalidShare` evidence.
-- **Dynamic `ML-DSA-65` & Module-MP12 Trapdoor DKG / Resharing (`active::ceremony`, `tkd_trapdoor_dkg`)**:
+- **Dynamic `ML-DSA` & Module-MP12 Trapdoor DKG / Resharing (`active::ceremony`, `tkd_trapdoor_dkg`)**:
   - `rta_testkit::run_profile_p2_dkg_for_ids` for local fixtures (`Poseidon2KoalaBear` share commitments, arbitrary `NodeId > 20`) and Schur-complement `12 × 12` Module-MP12 trapdoor DKG + cross-epoch `MPK = (rho_A, B)` bit-invariant `t-of-n -> t'-of-n'` resharing (`run_distributed_mp12_trapdoor_dkg_aead` / `run_distributed_mp12_trapdoor_reshare_aead`).
 
 ## Build & Test
