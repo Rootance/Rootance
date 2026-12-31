@@ -34,6 +34,7 @@ pub mod binding;
 pub mod dabit_esc;
 pub mod gf256;
 pub mod gf2_128_hw;
+mod in_process;
 #[cfg(any(
     test,
     feature = "experimental-moulin",

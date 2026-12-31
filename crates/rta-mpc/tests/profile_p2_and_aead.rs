@@ -555,6 +555,30 @@ fn aead_9_node_offline_presig_and_online_sign_fault_isolation_gates() {
         "expected PRE_OPEN_GF128_MAC_SACRIFICE_FAILED, got {mac_err}"
     );
 
+    // An attempt that ends in an error uses its bundle up as well.
+    let mut failed_wal: BTreeMap<NodeId, BTreeSet<u64>> = BTreeMap::new();
+    for expected in [
+        "PRE_OPEN_GF128_MAC_SACRIFICE_FAILED",
+        "DUPLICATE_BUNDLE_ID_REJECTED_BY_SIGNER_WAL",
+    ] {
+        let err = run_aead_online_sign_with_fault_isolation_and_wal(
+            "rta-devnet-v3",
+            1,
+            &dkg.transcript,
+            &dkg.replicas,
+            std::slice::from_ref(&b_try0),
+            &all_13,
+            msg,
+            ctx,
+            &mac_fault,
+            ONLINE_RECV_TIMEOUT,
+            Duration::ZERO,
+            &mut failed_wal,
+        )
+        .expect_err(expected);
+        assert!(err.contains(expected), "expected {expected}, got {err}");
+    }
+
     let eq_fault = OnlineFaultInjection {
         equivocating_nodes: BTreeSet::from([4]),
         ..Default::default()

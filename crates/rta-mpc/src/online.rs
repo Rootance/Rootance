@@ -662,7 +662,14 @@ pub fn run_aead_online_sign_with_fault_isolation_and_wal(
                 ));
             }
         }
-        let (outcome, wal) = run_aead_online_sign_attempt(
+        // Reserve before the attempt starts, so that a failed attempt uses the bundle up too.
+        for &id in &active_set {
+            consumed_bundles_wal
+                .entry(id)
+                .or_default()
+                .insert(pub_b.bundle_id);
+        }
+        let (outcome, _) = run_aead_online_sign_attempt(
             chain_id,
             exec_epoch,
             attempt_idx as u8,
@@ -677,16 +684,6 @@ pub fn run_aead_online_sign_with_fault_isolation_and_wal(
             recv_timeout,
             simulated_wan_rtt,
         )?;
-        for (id, events) in &wal {
-            for ev in events {
-                if let OnlineWalEvent::ReserveBundle { bundle_id } = ev {
-                    consumed_bundles_wal
-                        .entry(*id)
-                        .or_default()
-                        .insert(*bundle_id);
-                }
-            }
-        }
         match outcome {
             SignAttemptOutcome::ExcludeSilent { silent_nodes } => {
                 excluded_silent.extend(silent_nodes);

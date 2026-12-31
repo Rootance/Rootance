@@ -406,6 +406,52 @@ fn dealerless_aead_mp12_dkg_and_zero_norm_growth_reshare_with_node_id_gt_20_and_
     .is_err());
 }
 
+/// Lowering the threshold still needs all `old threshold` dealers to rebuild the same trapdoor.
+/// This is also the state-machine run that verifies the anchor opening proofs.
+#[test]
+fn interactive_reshare_to_a_smaller_threshold_keeps_every_old_dealer() {
+    use crate::protocol_core::TrapdoorDkgStateMachine;
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
+    use rta_core::shamir::setup_pairwise_prf_network_for_ids;
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5348_524b);
+    let old_ids = [1u32, 2, 3, 4, 5];
+    let prf = setup_pairwise_prf_network_for_ids(&old_ids, &mut rng);
+    let (mpk, old) = run_pq_tkd_dkg_with_ids(1, 4, &old_ids, 1, &prf, &mut rng).unwrap();
+    let anchors: BTreeMap<_, _> = old
+        .iter()
+        .map(|(&id, r)| (id, r.public_anchor.anchor_commitment(1, id).unwrap().into()))
+        .collect();
+    let roster = [1u32, 2, 3, 4];
+    let mut keys = make_peer_identities(&roster, &mut rng);
+    let pubs: BTreeMap<NodeId, MpcPeerPublicIdentity> =
+        keys.iter().map(|(&id, k)| (id, k.public_identity())).collect();
+    let parties: BTreeMap<_, _> = roster
+        .iter()
+        .map(|&id| {
+            let sm = TrapdoorDkgStateMachine::new_reshare(
+                "shrink-test",
+                2,
+                2,
+                3,
+                mpk.clone(),
+                roster.to_vec(),
+                roster.to_vec(),
+                Some(Box::new(old[&id].clone())),
+                anchors.clone(),
+                keys.remove(&id).unwrap(),
+                pubs.clone(),
+                true,
+            )
+            .unwrap();
+            (id, sm)
+        })
+        .collect();
+    let out = drive_trapdoor_sans_io_ceremony(parties, &mut rng).unwrap();
+    let new: BTreeMap<_, _> = out.into_iter().map(|(id, o)| (id, o.replica_share)).collect();
+    let old_weights = lagrange_mp12_at_zero(&roster).unwrap();
+    verify_joint_reshare_constant(&old, &old_weights, &new, 3).unwrap();
+}
+
 #[test]
 fn cached_epoch_factor_refills_after_vault_reload() {
     use rta_core::pq_tkd::{

@@ -596,7 +596,13 @@ impl MpcAeadLink {
             domain,
             phase,
         );
-        buffer.reserve(16);
+        if buffer.capacity() - buffer.len() < 16 {
+            // `reserve` may move the buffer and leave the plaintext in freed memory.
+            let mut grown = Vec::with_capacity(buffer.len() + 16);
+            grown.extend_from_slice(&buffer);
+            buffer.zeroize();
+            buffer = grown;
+        }
         self.tx_cipher
             .encrypt_in_place((&nonce_bytes).into(), &aad, &mut buffer)
             .map_err(|_| "MPC_AEAD_ENCRYPT_FAILED".to_string())?;

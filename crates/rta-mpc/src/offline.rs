@@ -16,12 +16,9 @@
 //!    independent signer threads over mutually authenticated `ML-KEM-768` + `ML-DSA-65` ->
 //!    `ChaCha20-Poly1305` streams and emits a frozen RFC 8949 CBOR [`PreSigBundleManifestV3`].
 
-use crate::aead_channel::{MpcPeerPrivateIdentity, MpcPeerPublicIdentity};
-use crate::protocol_core::{
-    OfflinePresigStateMachine, ProtocolAction, ProtocolOutput, SansIoParty, StepEffects, StepInput,
-    WalFsyncReceipt,
-};
-use rand::RngExt;
+use crate::aead_channel::MpcPeerPrivateIdentity;
+use crate::in_process::run_in_process_ceremony;
+use crate::protocol_core::{OfflinePresigStateMachine, ProtocolOutput};
 use rta_core::dkg::PqKeyTranscript;
 use rta_core::ring::os_seeded_rng;
 use rta_core::shamir::NodeId;
@@ -31,7 +28,6 @@ use rta_core::stash::{
 };
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
-use std::sync::mpsc;
 use std::time::Duration;
 
 /// Computes a replica's 32-byte commitment root across all slots of one bundle.
@@ -166,119 +162,25 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
         }
     }
 
-    let mut inbox_txs = BTreeMap::new();
-    let mut inbox_rxs = BTreeMap::new();
-    for &b in participants {
-        let (itx, irx) = mpsc::channel::<(NodeId, Vec<u8>)>();
-        inbox_txs.insert(b, itx);
-        inbox_rxs.insert(b, irx);
+    let mut parties = Vec::with_capacity(m);
+    for &my_id in participants {
+        let party = OfflinePresigStateMachine::new(
+            chain_id,
+            exec_epoch,
+            bundle_id,
+            PRESIG_BUNDLE_SLOTS_V3,
+            transcript.clone(),
+            participants.to_vec(),
+            privs.remove(&my_id).unwrap(),
+            pubs.clone(),
+        )?;
+        parties.push((party, os_seeded_rng()));
     }
-
-    let pubs_shared: BTreeMap<NodeId, MpcPeerPublicIdentity> = pubs;
-    let roster_vec = participants.to_vec();
-
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(m);
-        for &my_id in participants {
-            let local_ident = privs.remove(&my_id).unwrap();
-            let pubs_map = pubs_shared.clone();
-            let roster = roster_vec.clone();
-            let peer_txs = inbox_txs.clone();
-            let my_inbox_rx = inbox_rxs.remove(&my_id).unwrap();
-            let tx_transcript = transcript.clone();
-
-            handles.push(scope.spawn(move || -> Result<AeadParticipantBundleOut, String> {
-                let _hw = rta_ct::hw::HardwareCtGuard::enter();
-                rta_ct::wiped!(65536, {
-                    let mut actor_rng = os_seeded_rng();
-                    let mut next_entropy = || -> [u8; 32] {
-                        let mut e = [0u8; 32];
-                        actor_rng.fill(&mut e);
-                        e
-                    };
-                    let mut sm = OfflinePresigStateMachine::new(
-                        chain_id,
-                        exec_epoch,
-                        bundle_id,
-                        PRESIG_BUNDLE_SLOTS_V3,
-                        tx_transcript,
-                        roster,
-                        local_ident,
-                        pubs_map,
-                    )?;
-
-                    let dispatch_effects =
-                        |sm_ref: &mut OfflinePresigStateMachine,
-                         eff: StepEffects|
-                         -> Result<Option<AeadParticipantBundleOut>, String> {
-                            let actions = if let Some(barrier) = eff.pre_send_wal_barrier().cloned()
-                            {
-                                let rec = WalFsyncReceipt::attest_durable(&barrier);
-                                sm_ref.notify_wal_persisted(&barrier);
-                                eff.release_after_wal_fsync(rec)?
-                            } else {
-                                eff.release_immediate()?
-                            };
-                            let mut sent_any = false;
-                            let mut finished = None;
-                            for act in actions {
-                                match act {
-                                    ProtocolAction::PersistWalBarrier(_) => {}
-                                    ProtocolAction::SendDirect { to, payload, .. } => {
-                                        peer_txs[&to]
-                                            .send((my_id, payload))
-                                            .map_err(|_| "AEAD_OFFLINE_SEND_ERR".to_string())?;
-                                        sent_any = true;
-                                    }
-                                    ProtocolAction::BroadcastSigned { payload, .. } => {
-                                        for (&to, tx) in &peer_txs {
-                                            if to != my_id {
-                                                tx.send((my_id, payload.clone())).map_err(|_| {
-                                                    "AEAD_OFFLINE_BCAST_ERR".to_string()
-                                                })?;
-                                                sent_any = true;
-                                            }
-                                        }
-                                    }
-                                    ProtocolAction::EmitDisputeEvidence(_) => {}
-                                    ProtocolAction::Completed(ProtocolOutput::OfflineBundle(
-                                        out,
-                                    )) => {
-                                        finished = Some(*out);
-                                    }
-                                    ProtocolAction::Completed(_) => {
-                                        return Err("UNEXPECTED_OFFLINE_PROTOCOL_OUTPUT".into());
-                                    }
-                                }
-                            }
-                            if sent_any && !simulated_wan_rtt.is_zero() {
-                                std::thread::sleep(simulated_wan_rtt);
-                            }
-                            Ok(finished)
-                        };
-
-                    let init_eff = sm.step(StepInput::start(next_entropy()))?;
-                    if let Some(out) = dispatch_effects(&mut sm, init_eff)? {
-                        return Ok(out);
-                    }
-                    loop {
-                        let (from_peer, wire) = my_inbox_rx
-                            .recv()
-                            .map_err(|_| "AEAD_OFFLINE_RECV_ERR".to_string())?;
-                        let eff =
-                            sm.step(StepInput::inbound(from_peer, &wire, Some(next_entropy())))?;
-                        if let Some(out) = dispatch_effects(&mut sm, eff)? {
-                            return Ok(out);
-                        }
-                    }
-                })
-            }));
-        }
-
-        let mut results = Vec::with_capacity(m);
-        for h in handles {
-            results.push(h.join().map_err(|_| "AEAD_OFFLINE_ACTOR_PANICKED".to_string())??);
-        }
-        Ok(results)
-    })
+    run_in_process_ceremony(parties, simulated_wan_rtt)?
+        .into_values()
+        .map(|output| match output {
+            ProtocolOutput::OfflineBundle(out) => Ok(*out),
+            _ => Err("UNEXPECTED_OFFLINE_PROTOCOL_OUTPUT".into()),
+        })
+        .collect()
 }

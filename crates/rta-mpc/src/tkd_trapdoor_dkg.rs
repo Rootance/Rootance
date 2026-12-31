@@ -2216,7 +2216,6 @@ pub(crate) fn seal_reshare_dealer_packages<R: Rng>(
     old_id: NodeId,
     old_rep: &ReplicaTkdShare,
     finalized_anchors: &BTreeMap<NodeId, ByteArray<32>>,
-    enforce_pinned_anchor: bool,
     old_priv_id: &MpcPeerPrivateIdentity,
     new_epoch: u64,
     new_threshold: usize,
@@ -2232,16 +2231,14 @@ pub(crate) fn seal_reshare_dealer_packages<R: Rng>(
     {
         return Err("OLD_QUORUM_MPK_MISMATCH".into());
     }
-    if enforce_pinned_anchor {
-        let header = rta_core::pq_tkd::tkd_epoch_header(old_rep)?;
-        let verified = rta_core::pq_tkd::verify_tkd_vault_bytes_and_anchor_commitment(
-            old_rep.epoch,
-            old_id,
-            &header,
-        )?;
-        if finalized_anchors.get(&old_id).map(|a| **a) != Some(verified) {
-            return Err("UNPINNED_RESHARE_DEALER_ANCHOR".into());
-        }
+    let header = rta_core::pq_tkd::tkd_epoch_header(old_rep)?;
+    let verified = rta_core::pq_tkd::verify_tkd_vault_bytes_and_anchor_commitment(
+        old_rep.epoch,
+        old_id,
+        &header,
+    )?;
+    if finalized_anchors.get(&old_id).map(|a| **a) != Some(verified) {
+        return Err("UNPINNED_RESHARE_DEALER_ANCHOR".into());
     }
 
     let deg_new = new_threshold - 1;
@@ -2452,125 +2449,35 @@ fn drive_trapdoor_sans_io_ceremony<R: Rng>(
     parties: BTreeMap<NodeId, crate::protocol_core::TrapdoorDkgStateMachine>,
     rng: &mut R,
 ) -> Result<BTreeMap<NodeId, DistributedMp12EpochMemberOut>, String> {
-    use crate::protocol_core::{
-        ProtocolAction, ProtocolOutput, SansIoParty, StepEffects, StepInput, WalFsyncReceipt,
-    };
+    use crate::protocol_core::ProtocolOutput;
 
-    let mut inbox_txs = BTreeMap::new();
-    let mut inbox_rxs = BTreeMap::new();
-    let mut party_seeds = BTreeMap::new();
-    for &id in parties.keys() {
-        let (itx, irx) = mpsc::channel::<(NodeId, Vec<u8>)>();
-        inbox_txs.insert(id, itx);
-        inbox_rxs.insert(id, irx);
-        let mut s = [0u8; 32];
-        rng.fill(&mut s);
-        party_seeds.insert(id, s);
-    }
-
-    let results: BTreeMap<NodeId, Result<DistributedMp12EpochMemberOut, String>> =
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(parties.len());
-            for (id, mut sm) in parties {
-                let peer_txs = inbox_txs.clone();
-                let my_rx = inbox_rxs.remove(&id).unwrap();
-                let seed = party_seeds.remove(&id).unwrap();
-                let h = std::thread::Builder::new()
-                    .name(format!("tkd-sans-io-{id}"))
-                    .stack_size(2 * 1024 * 1024)
-                    .spawn_scoped(s, move || -> Result<DistributedMp12EpochMemberOut, String> {
-                        let _hw = rta_ct::hw::HardwareCtGuard::enter();
-                        let mut actor_rng = ChaCha20Rng::from_seed(seed);
-                        let mut next_entropy = || -> [u8; 32] {
-                            let mut e = [0u8; 32];
-                            actor_rng.fill(&mut e);
-                            e
-                        };
-                        let dispatch_effects =
-                            |sm_ref: &mut crate::protocol_core::TrapdoorDkgStateMachine,
-                             eff: StepEffects|
-                             -> Result<Option<DistributedMp12EpochMemberOut>, String> {
-                                let actions =
-                                    if let Some(barrier) = eff.pre_send_wal_barrier().cloned() {
-                                        let rec = WalFsyncReceipt::attest_durable(&barrier);
-                                        sm_ref.notify_wal_persisted(&barrier);
-                                        eff.release_after_wal_fsync(rec)?
-                                    } else {
-                                        eff.release_immediate()?
-                                    };
-                                let mut finished = None;
-                                for act in actions {
-                                    match act {
-                                        ProtocolAction::PersistWalBarrier(_) => {}
-                                        ProtocolAction::SendDirect { to, payload, .. } => {
-                                            peer_txs[&to]
-                                                .send((id, payload))
-                                                .map_err(|_| format!("PEER_{to}_CHANNEL_CLOSED"))?;
-                                        }
-                                        ProtocolAction::BroadcastSigned { payload, .. } => {
-                                            for (&to, tx) in &peer_txs {
-                                                if to != id {
-                                                    tx.send((id, payload.clone())).map_err(
-                                                        |_| format!("PEER_{to}_CHANNEL_CLOSED"),
-                                                    )?;
-                                                }
-                                            }
-                                        }
-                                        ProtocolAction::EmitDisputeEvidence(_) => {}
-                                        ProtocolAction::Completed(
-                                            ProtocolOutput::TrapdoorDkg {
-                                                mpk,
-                                                replica_share,
-                                                all_member_commitments,
-                                                ..
-                                            },
-                                        ) => {
-                                            finished = Some(DistributedMp12EpochMemberOut {
-                                                mpk,
-                                                replica_share: *replica_share,
-                                                all_member_commitments,
-                                            });
-                                        }
-                                        ProtocolAction::Completed(_) => {
-                                            return Err("UNEXPECTED_TKD_PROTOCOL_OUTPUT".into());
-                                        }
-                                    }
-                                }
-                                Ok(finished)
-                            };
-
-                        let init_eff = sm.step(StepInput::start(next_entropy()))?;
-                        if let Some(out) = dispatch_effects(&mut sm, init_eff)? {
-                            return Ok(out);
-                        }
-                        loop {
-                            let (from_peer, wire) = my_rx
-                                .recv()
-                                .map_err(|_| format!("PEER_{id}_RECV_CLOSED"))?;
-                            let eff = sm.step(StepInput::inbound(
-                                from_peer,
-                                &wire,
-                                Some(next_entropy()),
-                            ))?;
-                            if let Some(out) = dispatch_effects(&mut sm, eff)? {
-                                return Ok(out);
-                            }
-                        }
-                    })
-                    .expect("spawn tkd-sans-io thread");
-                handles.push((id, h));
-            }
-            handles
-                .into_iter()
-                .map(|(id, h)| (id, h.join().expect("tkd-sans-io thread join")))
-                .collect()
-        });
-
-    let mut out = BTreeMap::new();
-    for (id, res) in results {
-        out.insert(id, res?);
-    }
-    Ok(out)
+    let parties = parties
+        .into_values()
+        .map(|sm| {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            rng.fill(&mut *seed);
+            (sm, ChaCha20Rng::from_seed(*seed))
+        })
+        .collect();
+    crate::in_process::run_in_process_ceremony(parties, std::time::Duration::ZERO)?
+        .into_iter()
+        .map(|(id, output)| match output {
+            ProtocolOutput::TrapdoorDkg {
+                mpk,
+                replica_share,
+                all_member_commitments,
+                ..
+            } => Ok((
+                id,
+                DistributedMp12EpochMemberOut {
+                    mpk,
+                    replica_share: *replica_share,
+                    all_member_commitments,
+                },
+            )),
+            _ => Err("UNEXPECTED_TKD_PROTOCOL_OUTPUT".into()),
+        })
+        .collect()
 }
 
 /// Runs a full dealerless Module-MP12 Genesis Trapdoor DKG across isolated 2 MiB participant threads
@@ -2890,7 +2797,6 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
             old_id,
             old_rep,
             finalized_anchors,
-            true,
             &old_priv_ids[&old_id],
             new_epoch,
             new_threshold,

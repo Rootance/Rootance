@@ -223,6 +223,7 @@ fn ct_altered_protocol_suite() {
                     tkd_roster.clone(),
                     tkd_privs.remove(&id).unwrap(),
                     tkd_pubs.clone(),
+                    false,
                 )
                 .unwrap(),
             );

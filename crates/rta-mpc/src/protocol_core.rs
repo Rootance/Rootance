@@ -842,8 +842,9 @@ impl SansIoAeadCoroutineDriver {
                     self.links.clear();
                     self.early_aead_frames.clear();
                     if let Some(w) = final_wal {
-                        debug_assert!(accumulated_wal.is_none());
-                        accumulated_wal = Some(w);
+                        if accumulated_wal.replace(w).is_some() {
+                            return Err("SANS_IO_TWO_WAL_BARRIERS_IN_ONE_STEP".into());
+                        }
                     }
                     accumulated_actions.append(&mut final_actions);
                     return Ok(match accumulated_wal {
@@ -869,8 +870,9 @@ impl SansIoAeadCoroutineDriver {
                         .take()
                         .ok_or("INTERNAL_COROUTINE_PENDING_WITHOUT_ROUND_REQUEST")?;
                     if let Some(w) = req.pre_send_wal_barrier.take() {
-                        debug_assert!(accumulated_wal.is_none());
-                        accumulated_wal = Some(w);
+                        if accumulated_wal.replace(w).is_some() {
+                            return Err("SANS_IO_TWO_WAL_BARRIERS_IN_ONE_STEP".into());
+                        }
                     }
                     // Seal outbound frames in cyclic Latin-square order `(my_pos + step) % m`:
                     for step in 1..m {
@@ -1623,6 +1625,19 @@ fn build_envelope_shifts_and_limits(expected_w1: &[Poly; K]) -> (Vec<i32>, Vec<u
     (shifts, limits)
 }
 
+/// Rejects a history longer than an honest session produces: each signer broadcasts once per slot
+/// wave and there are at most two waves. The scan below compares every pair of frames.
+fn check_dispute_history_len(
+    peer: NodeId,
+    history: &[SignedDisputeBroadcastFrame],
+    signers: usize,
+) -> Result<(), String> {
+    if history.len() > 2 * signers {
+        return Err(format!("OVERSIZED_DISPUTE_HISTORY:{peer}"));
+    }
+    Ok(())
+}
+
 fn scan_broadcast_equivocation(
     frames: &[SignedDisputeBroadcastFrame],
     roster_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
@@ -1857,6 +1872,8 @@ impl OnlineSignStateMachine {
             || !signer_set.iter().all(|id| peer_pubs.contains_key(id))
             || pub_bundle.bundle_width == 0
             || pub_bundle.bundle_width > rta_zk::threshold::SLOTS
+            || nonce_share.y_shares.len() < pub_bundle.bundle_width
+            || nonce_share.y_salts.len() < pub_bundle.bundle_width
         {
             return Err("INVALID_SANS_IO_ONLINE_CONFIG".into());
         }
@@ -2030,6 +2047,7 @@ async fn run_online_sign_coroutine(
             for &id in &peers {
                 let peer_hist: Vec<SignedDisputeBroadcastFrame> =
                     cbor2::from_slice(&recv[&id]).map_err(|e| format!("BAD_DISPUTE_HIST:{e}"))?;
+                check_dispute_history_len(id, &peer_hist, peers.len())?;
                 all_frames.extend(peer_hist);
             }
             Ok::<Option<ThresholdDisputeEvidence>, String>(scan_broadcast_equivocation(
@@ -2240,13 +2258,14 @@ async fn run_online_sign_coroutine(
             Ok(b) => b,
             Err(e) => {
                 drop(batch_singles);
-                if let Some(ev) = exchange_dispute_history_and_check_equivocation(
+                // If this exchange fails as well, report the original error below.
+                if let Ok(Some(ev)) = exchange_dispute_history_and_check_equivocation(
                     handle.clone(),
                     Arc::clone(&telemetry),
                     signer_set.clone(),
                     roster_pks.clone(),
                 )
-                .await?
+                .await
                 {
                     return Ok((
                         None,
@@ -2416,13 +2435,14 @@ async fn run_online_sign_coroutine(
             Ok(bits) => bits,
             Err(abort_err) => {
                 drop(batch_singles);
-                if let Some(ev) = exchange_dispute_history_and_check_equivocation(
+                // If this exchange fails as well, report the original error below.
+                if let Ok(Some(ev)) = exchange_dispute_history_and_check_equivocation(
                     handle.clone(),
                     Arc::clone(&telemetry),
                     signer_set.clone(),
                     roster_pks.clone(),
                 )
-                .await?
+                .await
                 {
                     return Ok((
                         None,
@@ -2572,6 +2592,7 @@ async fn run_online_sign_coroutine(
         for &id in &signer_set {
             let decoded: OnlinePermitAndHistoryPayload = cbor2::from_slice(&permit_in[&id])
                 .map_err(|e| format!("BAD_ONLINE_PERMIT_CBOR:{e}"))?;
+            check_dispute_history_len(id, &decoded.signed_history, t)?;
             all_signed_frames.extend(decoded.signed_history);
             if let Some(p) = decoded.permit {
                 ordered_permits.push(p);
@@ -3090,6 +3111,10 @@ pub struct TrapdoorDkgStateMachine {
 
 impl TrapdoorDkgStateMachine {
     /// Creates a fresh dealerless Module-MP12 Genesis Trapdoor DKG state machine (`pool_slots = 1`).
+    ///
+    /// With `independent_stark_openings = false`, nothing proves that a peer's anchor matches its
+    /// share. Pass `false` only if the caller owns every party and runs
+    /// [`crate::tkd_trapdoor_dkg::verify_joint_mp12_material`] on the outputs.
     #[allow(clippy::too_many_arguments)]
     pub fn new_dkg(
         chain_id: &str,
@@ -3100,6 +3125,7 @@ impl TrapdoorDkgStateMachine {
         roster: Vec<NodeId>,
         local_ident: MpcPeerPrivateIdentity,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        independent_stark_openings: bool,
     ) -> Result<Self, String> {
         let mut h = Sha3_256::new();
         h.update(b"RTA-SANS-IO-TKD-DKG-V1|");
@@ -3121,7 +3147,7 @@ impl TrapdoorDkgStateMachine {
             PairwisePrfBook {
                 peer_seeds: BTreeMap::new(),
             },
-            false,
+            independent_stark_openings,
         )
     }
 
@@ -3181,6 +3207,9 @@ impl TrapdoorDkgStateMachine {
     /// Configures interactive MPK-invariant cross-epoch resharing when `old_quorum ⊆ roster`,
     /// exchanging `ML-KEM-768` + `ML-DSA-65` [`SealedTrapdoorResharePackage`]s over Round 1 AEAD
     /// links before running the new epoch's `[L_R]` + Gaussian perturbation pool ceremony.
+    ///
+    /// A dealer's share must match its entry in `finalized_anchors`. See [`Self::new_dkg`] for
+    /// `independent_stark_openings`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_reshare(
         chain_id: &str,
@@ -3189,11 +3218,12 @@ impl TrapdoorDkgStateMachine {
         new_threshold: usize,
         expected_mpk: TkdIbeMasterPublicKeyV3,
         roster: Vec<NodeId>,
-        old_quorum: Vec<NodeId>,
+        mut old_quorum: Vec<NodeId>,
         old_replica_if_dealer: Option<Box<ReplicaTkdShare>>,
         finalized_anchors: BTreeMap<NodeId, ByteArray<32>>,
         local_ident: MpcPeerPrivateIdentity,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        independent_stark_openings: bool,
     ) -> Result<Self, String> {
         let my_id = local_ident.node_id;
         let mut h = Sha3_256::new();
@@ -3231,23 +3261,16 @@ impl TrapdoorDkgStateMachine {
             PairwisePrfBook {
                 peer_seeds: BTreeMap::new(),
             },
-            false,
+            independent_stark_openings,
         )?;
+        // The old threshold decides how many dealers are needed, not the new one.
+        old_quorum.truncate(expected_mpk.threshold);
         sm.mode = Some(TrapdoorCeremonyMode::ReshareInteractive {
             expected_mpk,
-            old_quorum: old_quorum.into_iter().take(sm.threshold.max(1)).collect::<Vec<_>>(),
+            old_quorum,
             old_replica_if_dealer,
             finalized_anchors,
         });
-        // Preserve exact `expected_mpk.threshold` outgoing dealers:
-        if let Some(TrapdoorCeremonyMode::ReshareInteractive {
-            ref expected_mpk,
-            ref mut old_quorum,
-            ..
-        }) = sm.mode
-        {
-            old_quorum.truncate(expected_mpk.threshold);
-        }
         sm.is_reshare_phase = true;
         Ok(sm)
     }
@@ -3360,7 +3383,6 @@ async fn run_trapdoor_dkg_coroutine(
                     my_id,
                     old_rep,
                     &finalized_anchors,
-                    !finalized_anchors.is_empty(),
                     &local_ident,
                     epoch,
                     threshold,

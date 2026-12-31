@@ -397,6 +397,25 @@ fn rule_drop_1_echo_binds_key_slot_and_ctx_prevents_cross_context_key_recovery()
                 .all(|e| e.contains("HANDSHAKE_ENVELOPE_MISMATCH")),
         "with RULE_ECHO_BINDS_KEY_SLOT_AND_CTX enabled, mixed-context session MUST abort at Round-0 handshake before any secret share is sent!"
     );
+
+    // 3) A nonce share with a missing slot is refused instead of panicking in the first step:
+    let mut short_share = nonce_shares[&1].clone();
+    short_share.y_salts.pop();
+    let refused = OnlineSignStateMachine::new(
+        "rta-cn2-audit",
+        1,
+        1,
+        dkg.transcript.clone(),
+        dkg.replicas[&1].clone(),
+        pub_bundle.clone(),
+        short_share,
+        signer_set.clone(),
+        Arc::clone(&privs[&1]),
+        signer_pubs.clone(),
+        msg.clone(),
+        ctx_b.clone(),
+    );
+    assert!(refused.is_err());
 }
 
 // ============================================================================
@@ -1252,6 +1271,7 @@ fn protocol_meter_records_all_sans_io_ceremonies_and_exports_baseline_json() {
                 roster_e1.clone(),
                 privs_e1.remove(&id).unwrap(),
                 pubs_e1.clone(),
+                false,
             )
             .unwrap(),
         );
@@ -1314,6 +1334,7 @@ fn protocol_meter_records_all_sans_io_ceremonies_and_exports_baseline_json() {
                 finalized_anchors.clone(),
                 privs_e2.remove(&id).unwrap(),
                 pubs_e2.clone(),
+                false,
             )
             .unwrap(),
         );
