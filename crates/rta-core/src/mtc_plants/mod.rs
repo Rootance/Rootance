@@ -1689,13 +1689,13 @@ pub fn verify_cosigned_subtree_signature(
     let msg = target.to_signing_bytes()?;
     match alg {
         MtcCosignerSigAlg::MlDsa65 => {
-            let pk_arr: [u8; PK_BYTES] = pk_bytes
-                .try_into()
-                .map_err(|_| "INVALID_ML_DSA_65_PK_LEN".to_string())?;
+            if pk_bytes.len() != PK_BYTES {
+                return Err("INVALID_ML_DSA_65_PK_LEN".into());
+            }
             let sig_arr: [u8; SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_65_SIG_LEN".to_string())?;
-            let pk = crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::cached_ml_dsa_65_pk(pk_bytes)
                 .map_err(|_| "MALFORMED_ML_DSA_65_PK".to_string())?;
             if pk.verify(&msg, &sig_arr, b"") {
                 Ok(())
@@ -1704,13 +1704,13 @@ pub fn verify_cosigned_subtree_signature(
             }
         }
         MtcCosignerSigAlg::MlDsa44 => {
-            let pk_arr: [u8; ML_DSA_44_PK_BYTES] = pk_bytes
-                .try_into()
-                .map_err(|_| "INVALID_ML_DSA_44_PK_LEN".to_string())?;
+            if pk_bytes.len() != ML_DSA_44_PK_BYTES {
+                return Err("INVALID_ML_DSA_44_PK_LEN".into());
+            }
             let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_44_SIG_LEN".to_string())?;
-            let pk = crate::fast_mldsa::PreparedMlDsa44PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::cached_ml_dsa_44_pk(pk_bytes)
                 .map_err(|_| "MALFORMED_ML_DSA_44_PK".to_string())?;
             if pk.verify(&msg, &sig_arr, b"") {
                 Ok(())
@@ -2520,13 +2520,13 @@ fn verify_raw_cosigner_sig(
 ) -> Result<(), String> {
     match alg {
         MtcCosignerSigAlg::MlDsa65 => {
-            let pk_arr: [u8; PK_BYTES] = pk_bytes
-                .try_into()
-                .map_err(|_| "INVALID_ML_DSA_65_PK_LEN".to_string())?;
+            if pk_bytes.len() != PK_BYTES {
+                return Err("INVALID_ML_DSA_65_PK_LEN".into());
+            }
             let sig_arr: [u8; SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_65_SIG_LEN".to_string())?;
-            let pk = crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::cached_ml_dsa_65_pk(pk_bytes)
                 .map_err(|_| "MALFORMED_ML_DSA_65_PK".to_string())?;
             if pk.verify(msg, &sig_arr, b"") {
                 Ok(())
@@ -2535,13 +2535,13 @@ fn verify_raw_cosigner_sig(
             }
         }
         MtcCosignerSigAlg::MlDsa44 => {
-            let pk_arr: [u8; ML_DSA_44_PK_BYTES] = pk_bytes
-                .try_into()
-                .map_err(|_| "INVALID_ML_DSA_44_PK_LEN".to_string())?;
+            if pk_bytes.len() != ML_DSA_44_PK_BYTES {
+                return Err("INVALID_ML_DSA_44_PK_LEN".into());
+            }
             let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_bytes
                 .try_into()
                 .map_err(|_| "INVALID_ML_DSA_44_SIG_LEN".to_string())?;
-            let pk = crate::fast_mldsa::PreparedMlDsa44PublicKey::try_from_bytes(pk_arr)
+            let pk = crate::fast_mldsa::cached_ml_dsa_44_pk(pk_bytes)
                 .map_err(|_| "MALFORMED_ML_DSA_44_PK".to_string())?;
             if pk.verify(msg, &sig_arr, b"") {
                 Ok(())

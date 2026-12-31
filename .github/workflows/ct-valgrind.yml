@@ -1,0 +1,40 @@
+name: Constant-Time Valgrind & Mutation Audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Sunday 03:17 UTC regression check for Valgrind secret taint & critical security mutants.
+    - cron: "17 3 * * 0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  valgrind-and-mutants:
+    if: github.event.repository.private == false || github.event_name == 'workflow_dispatch'
+    name: Valgrind taint & security mutation audit (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RAYON_NUM_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ct-valgrind-mutants
+          cache-on-failure: true
+      - name: Install Valgrind Memcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+      - name: Run Valgrind constant-time taint & 80-hop altered-message refusal audit
+        run: python3 -B scripts/ct_altered_runner.py --jobs 2
+      - name: Verify all critical cryptographic & protocol security mutants are killed
+        run: python3 -B scripts/mutation_audit.py --list scripts/critical_mutants.tsv --rerun-all

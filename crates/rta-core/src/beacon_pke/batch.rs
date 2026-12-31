@@ -198,7 +198,7 @@ pub fn verify_beacon_batch_signature_with_digest(
     let pk_bytes = member_auth_pks
         .get(&node_id)
         .ok_or_else(|| format!("BEACON_BATCH_SIGNER_NOT_IN_ROSTER: {node_id}"))?;
-    let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
+    let pk = crate::fast_mldsa::cached_ml_dsa_65_pk(pk_bytes)
         .map_err(|_| "INVALID_BEACON_SIGNER_PK".to_string())?;
     let sig: [u8; crate::ring::SIG_BYTES] = sig_bytes
         .try_into()

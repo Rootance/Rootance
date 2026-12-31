@@ -29,9 +29,9 @@
 use crate::field_ext::FsChallengeStream;
 use crate::impl_logup_eval_methods;
 use crate::lookup_range::{
-    classify_logup_stark_mismatch_with_config, extract_packed_challenge, finalize_perm_prefix_sums,
-    pack_matrix_rows_wrap, poseidon2_16_denom, prove_logup_stark_with_config,
-    verify_logup_stark_with_config, write_ext_to_base, LogUpAirInstance, LogUpConstraintFolder,
+    classify_logup_stark_mismatch_fast_lde, extract_packed_challenge, finalize_perm_prefix_sums,
+    pack_matrix_rows_wrap, poseidon2_16_denom, prove_logup_stark_fast_lde,
+    verify_logup_stark_fast_lde, write_ext_to_base, LogUpAirInstance, LogUpConstraintFolder,
     PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
 };
 use crate::poseidon::{
@@ -44,8 +44,7 @@ use crate::poseidon::{
 };
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
 use crate::stark_config::{
-    prover_johnson_stark_config, verifier_johnson_stark_config, Challenge, Val,
-    AIR_ID_TKD_ANCHOR_CHECK, AIR_ID_TKD_EXTRACT_SHARE,
+    Challenge, Val, AIR_ID_TKD_ANCHOR_CHECK, AIR_ID_TKD_EXTRACT_SHARE,
 };
 use crate::threshold::MAX_PROOF;
 use p3_field::{
@@ -2466,9 +2465,8 @@ fn prove_relation(
         (&air_main, main_mat, &prep_in.public_values),
         (&air_p2, p2_mat, &[]),
     ];
-    // Both relations use the same 58-query Johnson configuration and distinct proof IDs.
-    let proof_bytes = prove_logup_stark_with_config(
-        prover_johnson_stark_config(),
+    // Both relations use the Fast-LDE 58-query Proven Johnson configuration (`log_blowup = 4`, `-50%` LDE RAM).
+    let proof_bytes = prove_logup_stark_fast_lde(
         if pad_target.is_some() {
             AIR_ID_TKD_ANCHOR_CHECK
         } else {
@@ -2512,8 +2510,7 @@ fn verify_relation(
         (&air_main, TKD_EXTRACT_ROWS, &prep_in.public_values),
         (&air_p2, TKD_EXTRACT_P2_ROWS, &[]),
     ];
-    verify_logup_stark_with_config(
-        verifier_johnson_stark_config(),
+    verify_logup_stark_fast_lde(
         if pad_target.is_some() {
             AIR_ID_TKD_ANCHOR_CHECK
         } else {
@@ -2538,8 +2535,7 @@ pub fn classify_tkd_extract_share_mismatch(
         (&air_main, TKD_EXTRACT_ROWS, &prep_in.public_values),
         (&air_p2, TKD_EXTRACT_P2_ROWS, &[]),
     ];
-    classify_logup_stark_mismatch_with_config(
-        verifier_johnson_stark_config(),
+    classify_logup_stark_mismatch_fast_lde(
         AIR_ID_TKD_EXTRACT_SHARE,
         &instances,
         &prep_in.public_values,

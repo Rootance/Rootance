@@ -116,6 +116,10 @@ jobs:
       # feature set and recompiles rta-core / rta-mpc / rta-node from scratch.
       - name: Build multi-host binaries & threshold fixture (ci profile)
         run: cargo build --profile ci --locked --workspace --bins --example threshold_dev_order
+      - name: Verify clean production binary symbols & machine-code zero-float / anti-folding guards
+        run: |
+          python3 -B scripts/verify_clean_prod_features.py
+          python3 -B scripts/verify_machine_code_guards.py --profile ci --no-build --require-bin rta-validator
       - name: Smoke-test Linux io_uring runtime, offline storage scrub & signer high-water fence CLI
         run: |
           SCRUB_DIR="$RUNNER_TEMP/rta-iouring-scrub"
@@ -230,8 +234,10 @@ jobs:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
-      - name: Verify Commonware + Rootance Simplex ML-DSA-65 invariants
-        run: python3 -B scripts/verify_commonware_invariants.py
+      - name: Verify Commonware + Rootance Simplex ML-DSA-65 & clean production feature invariants
+        run: |
+          python3 -B scripts/verify_commonware_invariants.py
+          python3 -B scripts/verify_clean_prod_features.py
       - name: Check protocol parameters and acceptance runner safeguards
         if: github.event.repository.private
         run: |

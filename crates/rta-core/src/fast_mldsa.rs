@@ -1177,6 +1177,115 @@ impl PreparedMlDsa44PrivateKey {
     }
 }
 
+// ============================================================================
+// 3. Process-Wide Sharded `PreparedMlDsa{65,44}PublicKey` Caches
+// ============================================================================
+
+const MLDSA65_PK_CACHE_SHARDS: usize = 256;
+const MLDSA44_PK_CACHE_SHARDS: usize = 64;
+const MLDSA_PK_CACHE_PER_SHARD: usize = 16;
+
+type MlDsa65PkShard = std::sync::RwLock<
+    Vec<(
+        u64,
+        Box<[u8; PK_BYTES]>,
+        std::sync::Arc<PreparedMlDsa65PublicKey>,
+    )>,
+>;
+
+type MlDsa44PkShard = std::sync::RwLock<
+    Vec<(
+        u64,
+        Box<[u8; MLDSA44_PK_BYTES]>,
+        std::sync::Arc<PreparedMlDsa44PublicKey>,
+    )>,
+>;
+
+/// 256-shard (`4,096`-slot) bounded cache of pre-expanded [`PreparedMlDsa65PublicKey`] instances
+/// (`tr = SHAKE256(pk)` + SIMD-expanded `Â` + `NTT(t_1 · 2^13)`), using an inline 64-bit tag to
+/// skip non-matching entries without dereferencing `Box<[u8; 1952]>` (`RTA-CN-UPGRADE` §4.2.4).
+pub fn cached_ml_dsa_65_pk(
+    raw: &[u8],
+) -> Result<std::sync::Arc<PreparedMlDsa65PublicKey>, &'static str> {
+    static CACHE: std::sync::OnceLock<Box<[MlDsa65PkShard]>> = std::sync::OnceLock::new();
+    let pk_arr: &[u8; PK_BYTES] = raw
+        .try_into()
+        .map_err(|_| "bad ML-DSA-65 public key length (expected 1952 B)")?;
+    let shards = CACHE.get_or_init(|| {
+        (0..MLDSA65_PK_CACHE_SHARDS)
+            .map(|_| std::sync::RwLock::new(Vec::with_capacity(MLDSA_PK_CACHE_PER_SHARD)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
+        & (MLDSA65_PK_CACHE_SHARDS - 1);
+    let tag = u64::from_le_bytes(pk_arr[8..16].try_into().unwrap());
+    let shard = &shards[shard_idx];
+    if let Ok(guard) = shard.read() {
+        for (t, k, parsed) in guard.iter() {
+            if *t == tag && k.as_slice() == pk_arr {
+                return Ok(std::sync::Arc::clone(parsed));
+            }
+        }
+    }
+    let parsed = std::sync::Arc::new(PreparedMlDsa65PublicKey::try_from_bytes(*pk_arr)?);
+    if let Ok(mut guard) = shard.write() {
+        if let Some((_, _, existing)) = guard
+            .iter()
+            .find(|(t, k, _)| *t == tag && k.as_slice() == pk_arr)
+        {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        if guard.len() >= MLDSA_PK_CACHE_PER_SHARD {
+            guard.remove(0);
+        }
+        guard.push((tag, Box::new(*pk_arr), std::sync::Arc::clone(&parsed)));
+    }
+    Ok(parsed)
+}
+
+/// 64-shard (`1,024`-slot) bounded cache of pre-expanded [`PreparedMlDsa44PublicKey`] instances
+/// for PLANTS MTC cosigner / revocation-status verification and ACME `ML-DSA-44` JWS checks.
+pub fn cached_ml_dsa_44_pk(
+    raw: &[u8],
+) -> Result<std::sync::Arc<PreparedMlDsa44PublicKey>, &'static str> {
+    static CACHE: std::sync::OnceLock<Box<[MlDsa44PkShard]>> = std::sync::OnceLock::new();
+    let pk_arr: &[u8; MLDSA44_PK_BYTES] = raw
+        .try_into()
+        .map_err(|_| "bad ML-DSA-44 public key length (expected 1312 B)")?;
+    let shards = CACHE.get_or_init(|| {
+        (0..MLDSA44_PK_CACHE_SHARDS)
+            .map(|_| std::sync::RwLock::new(Vec::with_capacity(MLDSA_PK_CACHE_PER_SHARD)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
+        & (MLDSA44_PK_CACHE_SHARDS - 1);
+    let tag = u64::from_le_bytes(pk_arr[8..16].try_into().unwrap());
+    let shard = &shards[shard_idx];
+    if let Ok(guard) = shard.read() {
+        for (t, k, parsed) in guard.iter() {
+            if *t == tag && k.as_slice() == pk_arr {
+                return Ok(std::sync::Arc::clone(parsed));
+            }
+        }
+    }
+    let parsed = std::sync::Arc::new(PreparedMlDsa44PublicKey::try_from_bytes(*pk_arr)?);
+    if let Ok(mut guard) = shard.write() {
+        if let Some((_, _, existing)) = guard
+            .iter()
+            .find(|(t, k, _)| *t == tag && k.as_slice() == pk_arr)
+        {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        if guard.len() >= MLDSA_PK_CACHE_PER_SHARD {
+            guard.remove(0);
+        }
+        guard.push((tag, Box::new(*pk_arr), std::sync::Arc::clone(&parsed)));
+    }
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1226,6 +1335,15 @@ mod tests {
             let (fast_pk44, fast_sk44) = PreparedMlDsa44PrivateKey::keygen_from_seed(&xi);
             assert_eq!(*fast_pk44.as_bytes(), ref_pk44.clone().into_bytes());
             assert_eq!(*fast_sk44.as_bytes(), ref_sk44.clone().into_bytes());
+
+            let c65_a = cached_ml_dsa_65_pk(fast_pk65.as_bytes()).unwrap();
+            let c65_b = cached_ml_dsa_65_pk(fast_pk65.as_bytes()).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&c65_a, &c65_b));
+            let c44_a = cached_ml_dsa_44_pk(fast_pk44.as_bytes()).unwrap();
+            let c44_b = cached_ml_dsa_44_pk(fast_pk44.as_bytes()).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&c44_a, &c44_b));
+            assert!(cached_ml_dsa_65_pk(&[0u8; 16]).is_err());
+            assert!(cached_ml_dsa_44_pk(&[0u8; 16]).is_err());
 
             let parsed_pk44 =
                 PreparedMlDsa44PublicKey::try_from_bytes(*fast_pk44.as_bytes()).unwrap();

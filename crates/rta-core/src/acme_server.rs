@@ -456,7 +456,7 @@ impl DecodedAcmeKey {
                 let sig_arr: [u8; SIG_BYTES] = sig_bytes
                     .try_into()
                     .map_err(|_| "invalid ML-DSA-65 JWS signature length (expected 3309 B)")?;
-                let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_arr)
+                let pk = crate::fast_mldsa::cached_ml_dsa_65_pk(pk_arr)
                     .map_err(|_| "malformed ML-DSA-65 public key")?;
                 if pk.verify(signing_input, &sig_arr, b"") {
                     Ok(())
@@ -521,7 +521,7 @@ impl AcmeJwk {
                 ML_DSA_44_PK_BYTES
             )
         })?;
-        ml_dsa_44::PublicKey::try_from_bytes(arr)
+        crate::fast_mldsa::cached_ml_dsa_44_pk(&arr)
             .map_err(|_| "malformed ML-DSA-44 public key")?;
         Ok(arr)
     }
@@ -543,7 +543,7 @@ impl AcmeJwk {
                     .as_slice()
                     .try_into()
                     .map_err(|_| format!("expected {}B ML-DSA-65 public key in JWK", PK_BYTES))?;
-                ml_dsa_65::PublicKey::try_from_bytes(arr)
+                crate::fast_mldsa::cached_ml_dsa_65_pk(&arr)
                     .map_err(|_| "malformed ML-DSA-65 public key")?;
                 Ok(DecodedAcmeKey::MlDsa65(arr))
             }

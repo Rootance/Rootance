@@ -2006,57 +2006,14 @@ fn tx_signature_digest(tx: &SignedPasskeyTx) -> [u8; 32] {
     <sha2::Sha256 as sha2::Digest>::digest(tx.signature.as_slice()).into()
 }
 
-const MLDSA_PK_CACHE_SHARDS: usize = 256;
-const MLDSA_PK_CACHE_PER_SHARD: usize = 16;
-
-type MlDsaPkShard = std::sync::RwLock<
-    Vec<(
-        u64,
-        Box<[u8; PK_BYTES]>,
-        Arc<crate::fast_mldsa::PreparedMlDsa65PublicKey>,
-    )>,
->;
-
 /// 256-shard (`4,096`-slot) bounded cache of pre-expanded [`PreparedMlDsa65PublicKey`] instances
-/// (`tr = SHAKE256(pk)` + SIMD-expanded `Â` + `NTT(t_1 · 2^13)`), using an inline 64-bit tag to
-/// skip non-matching entries without dereferencing `Box<[u8; 1952]>` (`RTA-CN-UPGRADE` §4.2.4).
+/// (`tr = SHAKE256(pk)` + SIMD-expanded `Â` + `NTT(t_1 · 2^13)`), shared across L1 transactions,
+/// light-client proofs, MTC cosigners, ACME JWS, and L2 committee channels (`RTA-CN-UPGRADE` §4.2.4).
+#[inline]
 pub(crate) fn cached_ml_dsa_65_pk(
     raw: &[u8],
 ) -> Result<Arc<crate::fast_mldsa::PreparedMlDsa65PublicKey>, &'static str> {
-    static CACHE: std::sync::OnceLock<Box<[MlDsaPkShard]>> = std::sync::OnceLock::new();
-    let pk_arr: &[u8; PK_BYTES] = raw
-        .try_into()
-        .map_err(|_| "bad ML-DSA-65 Passkey PK length (expected 1952 B)")?;
-    let shards = CACHE.get_or_init(|| {
-        (0..MLDSA_PK_CACHE_SHARDS)
-            .map(|_| std::sync::RwLock::new(Vec::with_capacity(MLDSA_PK_CACHE_PER_SHARD)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    });
-    let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
-        & (MLDSA_PK_CACHE_SHARDS - 1);
-    let tag = u64::from_le_bytes(pk_arr[8..16].try_into().unwrap());
-    let shard = &shards[shard_idx];
-    if let Ok(guard) = shard.read() {
-        for (t, k, parsed) in guard.iter() {
-            if *t == tag && k.as_slice() == pk_arr {
-                return Ok(Arc::clone(parsed));
-            }
-        }
-    }
-    let parsed = Arc::new(
-        crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(*pk_arr)
-            .map_err(|_| "bad PK")?,
-    );
-    if let Ok(mut guard) = shard.write() {
-        if !guard.iter().any(|(t, k, _)| *t == tag && k.as_slice() == pk_arr) {
-            if guard.len() >= MLDSA_PK_CACHE_PER_SHARD {
-                guard.remove(0);
-            }
-            guard.push((tag, Box::new(*pk_arr), Arc::clone(&parsed)));
-        }
-    }
-    Ok(parsed)
+    crate::fast_mldsa::cached_ml_dsa_65_pk(raw)
 }
 
 /// Maximum non-staker hot accounts kept in `ChainAuthSnapshot`'s lock-free `rpds` ring when

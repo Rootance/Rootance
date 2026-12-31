@@ -19,7 +19,7 @@ pub fn verify_beacon_reveal_share(
         .member_share_roots
         .get(&share.node_id)
         .ok_or("BEACON_REVEAL_UNKNOWN_MEMBER")?;
-    let pk = ml_dsa_65::PublicKey::try_from_bytes(*member_auth_pk)
+    let pk = crate::fast_mldsa::cached_ml_dsa_65_pk(member_auth_pk)
         .map_err(|_| "INVALID_BEACON_MEMBER_AUTH_PK".to_string())?;
     let sig: [u8; crate::ring::SIG_BYTES] = share
         .auth_sig

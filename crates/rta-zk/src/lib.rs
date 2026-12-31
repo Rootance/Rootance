@@ -82,7 +82,11 @@ pub use rs_poly_multiplier::{
     RS_PM_DEFAULT_MULT_DEG, RS_PM_DEFAULT_NUM_QUERIES, RS_PM_DEFAULT_QUERY_POW_BITS,
     RS_POLY_PCS_VERSION,
 };
-pub use stark_config::{ZkStarkProofEnvelope, ZkStarkProofV3, ZK_STARK_PROOF_VERSION};
+pub use stark_config::{
+    prover_fast_lde_stark_config, verifier_fast_lde_stark_config, ZkStarkProofEnvelope,
+    ZkStarkProofV3, FAST_LDE_FRI_BATCH_POW_BITS, FAST_LDE_FRI_LOG_BLOWUP,
+    FAST_LDE_FRI_NUM_QUERIES, FAST_LDE_FRI_QUERY_POW_BITS, ZK_STARK_PROOF_VERSION,
+};
 pub use tkd_air::share::{
     add_mp12, classify_tkd_extract_share_mismatch, compute_mp12_fq5_combined_quotient_ntt512,
     inv_mp12, mp12_ntt512_forward, mp12_ntt512_inverse, mp12_poly_mul_with_quotient, mul_mp12,

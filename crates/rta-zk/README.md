@@ -2,16 +2,17 @@
 
 Plonky3 (`0.8.0`) 31-bit **`KoalaBear`** quintic-extension (`QuinticTrinomialExtensionField<KoalaBear>`, `p^5 ≈ 2^154.94`) + `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` + SIMD LogUp Zero-Knowledge STARK circuits and deterministic FIPS 203 `ML-KEM-768` verifiable sub-share delivery for **Rootance** (`github.com/Rootance/rootance`).
 
-> **Audit & Soundness Regime Notice (`ZK-01`)**: `rta-zk` explicitly reports both FRI soundness regimes in [`scripts/verify_lattice_security.py`](../../scripts/verify_lattice_security.py):
-> 1. Signing disputes (including `SignAndShareAir`), TKD share disputes and resharing use 58 FRI queries. See the parameter script for Johnson-bound estimates and the separate public finality profile.
-> 2. Offline `DkgBind` and `NonceBind` use 30 FRI queries. The higher soundness estimate relies on a proximity-gap conjecture.
+> **Audit & Soundness Regime Notice (`ZK-01`)**: Every STARK in `rta-zk` achieves **unconditional `>= 128`-bit Proven Johnson-Bound soundness** (zero conjectured proximity-gap assumption), verified in [`scripts/verify_lattice_security.py`](../../scripts/verify_lattice_security.py):
+> 1. **Compact Proof Tier (`log_blowup = 5` / `B = 32`, `Q = 47`, `16`-bit query PoW -> `133.50` query bits)**: used for on-chain, light-client, and `MlDsaKoalaAir` proofs (`FinalityAggregateAir`, `ZkSignDisputeProofV4`, `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`, `DkgBindAir`, `NonceBindAir`, `SignAndShareAir`, `PairSeedDeriveAir`).
+> 2. **Fast-LDE Large-Trace Tier (`log_blowup = 4` / `B = 16`, `Q = 58`, `16`-bit query PoW -> `132.00` query bits, `-50%` LDE RAM & FFT time)**: used for wide/tall `>= 4,096`-row circuits (`BeaconShortnessAir` `613 x 4,096`, `TkdExtractShareAir` `112 x 4,096`, and `TkdAnchorBatchAir` `8,192..32,768`).
+> 3. **Conjecture-Free RS Polynomial Multipliers (`rs_poly_multiplier`, Theorem 1G)**: `28` column openings (`139.44` unconditional composite bits) for $k \le 256$ Reed-Solomon tables.
 >
 > **Independent third-party cryptographic audit sign-off remains a mainnet prerequisite** ([RFC-001](../../docs/multi-node-architecture-rfc.md)).
 
 ## What's Included
 
-- **`KoalaBear` Quintic-Extension & `Poseidon2` Commitments (`stark_config`, `poseidon`, `secret_trace`)**:
-  - 31-bit `KoalaBear` (`p = 2^31 - 2^24 + 1`) + degree-5 extension field, 9-limb `Perm24` `MerkleTreeHidingMmcs` (`139.45`-bit digest collision resistance, `185.93`-bit sponge capacity), `HidingFriPcs` (`prover_johnson_stark_config` at `58` queries & `prover_stark_config` at `30` queries), flat single-envelope `ZkStarkProofV3`, and `ZeroizingFlatMatrix` secret-witness zeroization on drop.
+- **`KoalaBear` Quintic-Extension & `Poseidon2` Commitments (`stark_config`, `poseidon`, `secret_trace`, `rs_poly_multiplier`)**:
+  - 31-bit `KoalaBear` (`p = 2^31 - 2^24 + 1`) + degree-5 extension field, 9-limb `Perm24` `MerkleTreeHidingMmcs` (`139.45`-bit digest collision resistance, `185.93`-bit sponge capacity), two-tier unconditional Proven Johnson-Bound `HidingFriPcs` (`B=32, Q=47` compact & `B=16, Q=58` Fast-LDE), `version = 1` `ZkStarkProofEnvelope`, Theorem 1G `RsPolyMultiplierProofV1`, and `ZeroizingFlatMatrix` secret-witness zeroization on drop.
 - **SIMD Vectorized LogUp Range & Permutation Bus (`lookup_range`)**:
   - `8,192`-row `Range13` & `32,768`-row `Range15` preprocessed range tables + `Poseidon2KoalaSubAir` LogUp bus, parallelized via `<Val as Field>::Packing` / `ExtensionPacking` + `rayon`.
 - **Rate-8 `MlDsaKoalaAir` (`mldsa_air`, `reshare`, `threshold`)**:

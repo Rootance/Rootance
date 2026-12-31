@@ -7,8 +7,9 @@ use crate::secret_trace::{
     permutation_rows_koala16, wipe, SecretVec, ZeroizingFlatMatrix, P2_KOALA16_NUM_COLS,
 };
 use crate::stark_config::{
-    prover_stark_config, verifier_stark_config, Challenge, Challenger, ZkStarkConfig, Val,
-    ZkFriPcs, ZkStarkProofV3,
+    prover_fast_lde_stark_config, prover_stark_config, verifier_fast_lde_stark_config,
+    verifier_stark_config, Challenge, Challenger, Val, ZkFriPcs, ZkStarkConfig, ZkStarkProofV3,
+    FAST_LDE_FRI_LOG_BLOWUP, FRI_LOG_BLOWUP,
 };
 use p3_air::{AirBuilder, WindowAccess};
 use p3_challenger::{CanObserve, FieldChallenger, GrindingChallenger};
@@ -830,8 +831,8 @@ struct CachedPreprocessed {
     prover_data: PcsProverData,
 }
 
-fn preprocessed_cache() -> &'static RwLock<BTreeMap<(u8, usize), Arc<CachedPreprocessed>>> {
-    static CACHE: OnceLock<RwLock<BTreeMap<(u8, usize), Arc<CachedPreprocessed>>>> =
+fn preprocessed_cache() -> &'static RwLock<BTreeMap<(u8, usize, u8), Arc<CachedPreprocessed>>> {
+    static CACHE: OnceLock<RwLock<BTreeMap<(u8, usize, u8), Arc<CachedPreprocessed>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
@@ -841,17 +842,19 @@ pub(crate) fn retain_preprocessed_variant(tags: std::ops::RangeInclusive<u8>, ac
     preprocessed_cache()
         .write()
         .unwrap()
-        .retain(|&(tag, _), _| tag == active || !tags.contains(&tag));
+        .retain(|&(tag, _, _), _| tag == active || !tags.contains(&tag));
 }
 
 fn get_or_init_preprocessed(
+    det_pcs: &ZkFriPcs,
+    log_blowup: usize,
     air: &dyn LogUpAirInstance,
     log_degree: usize,
 ) -> Result<Option<Arc<CachedPreprocessed>>, String> {
     let Some(tag) = air.preprocessed_cache_tag() else {
         return Ok(None);
     };
-    let key = (tag, log_degree);
+    let key = (tag, log_degree, log_blowup as u8);
     if let Some(found) = preprocessed_cache().read().unwrap().get(&key).cloned() {
         return Ok(Some(found));
     }
@@ -862,20 +865,13 @@ fn get_or_init_preprocessed(
     assert_eq!(matrix.height(), height);
     assert_eq!(matrix.width(), air.prep_width());
 
-    debug_assert_eq!(
-        crate::stark_config::FRI_LOG_BLOWUP,
-        crate::stark_config::JOHNSON_FRI_LOG_BLOWUP,
-        "preprocessed LDE commitment cache assumes matching log_blowup across STARK configs"
-    );
-    let cfg = verifier_stark_config();
-    let pcs = cfg.pcs();
     let ext_domain = <ZkFriPcs as Pcs<Challenge, Challenger>>::natural_domain_for_degree(
-        pcs,
+        det_pcs,
         height << 1,
     );
     let (commitment, prover_data) =
         <ZkFriPcs as UnivariateStarkPcs<Challenge, Challenger>>::commit_preprocessing(
-            pcs,
+            det_pcs,
             [(ext_domain, matrix.clone())],
         )
         .map_err(|e| format!("PREPROCESSED_COMMIT_FAILED: {e:?}"))?;
@@ -958,10 +954,28 @@ pub fn prove_logup_stark_v3(
 }
 
 /// Proves 1 or more co-committed [`LogUpAirInstance`]s sharing the global LogUp Bus under an
-/// explicit [`ZkStarkConfig`] (e.g. [`crate::stark_config::prover_johnson_stark_config`], `ZK-01`)
+/// explicit compact-tier [`ZkStarkConfig`] (`log_blowup = 5`, `Q = 47`, `ZK-01`)
 /// and returns the unserialized [`ZkStarkProofV3`] struct.
 pub fn prove_logup_stark_v3_with_config(
     config: ZkStarkConfig,
+    air_id: u8,
+    instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
+    envelope_public_values: &[Val],
+) -> Result<ZkStarkProofV3, String> {
+    prove_logup_stark_v3_inner(
+        config,
+        verifier_stark_config().pcs(),
+        FRI_LOG_BLOWUP,
+        air_id,
+        instances,
+        envelope_public_values,
+    )
+}
+
+fn prove_logup_stark_v3_inner(
+    config: ZkStarkConfig,
+    det_prep_pcs: &ZkFriPcs,
+    log_blowup: usize,
     air_id: u8,
     instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
     envelope_public_values: &[Val],
@@ -994,7 +1008,7 @@ pub fn prove_logup_stark_v3_with_config(
         }
         let log_d = log2_strict_usize(h);
         let log_ext = log_d + 1; // `is_zk = 1`
-        let prep = get_or_init_preprocessed(air, log_d)?;
+        let prep = get_or_init_preprocessed(det_prep_pcs, log_blowup, air, log_d)?;
         if idx > 0 && prep.is_some() {
             return Err("ONLY_PRIMARY_INSTANCE_0_SUPPORTS_PREPROCESSED".into());
         }
@@ -1357,6 +1371,25 @@ pub fn prove_logup_stark_with_config(
     cbor2::to_canonical_vec(&env).map_err(|e| format!("ZK_PROOF_V3_CBOR_ENCODE: {e}"))
 }
 
+/// Proves 1 or more co-committed [`LogUpAirInstance`]s under the Fast-LDE `>= 128`-bit
+/// Proven Johnson-Bound tier (`log_blowup = 4`, `Q = 58`, `-50%` LDE RAM) and seals into a
+/// canonical RFC 8949 CBOR [`ZkStarkProofV3`] byte vector.
+pub fn prove_logup_stark_fast_lde(
+    air_id: u8,
+    instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
+    envelope_public_values: &[Val],
+) -> Result<Vec<u8>, String> {
+    let env = prove_logup_stark_v3_inner(
+        prover_fast_lde_stark_config(),
+        verifier_fast_lde_stark_config().pcs(),
+        FAST_LDE_FRI_LOG_BLOWUP,
+        air_id,
+        instances,
+        envelope_public_values,
+    )?;
+    cbor2::to_canonical_vec(&env).map_err(|e| format!("ZK_PROOF_V3_CBOR_ENCODE: {e}"))
+}
+
 /// Verifies an already-decoded [`ZkStarkProofV3`] struct produced by [`prove_logup_stark_v3`].
 pub fn verify_logup_stark_v3(
     expected_air_id: u8,
@@ -1373,10 +1406,30 @@ pub fn verify_logup_stark_v3(
     )
 }
 
-/// Verifies an already-decoded [`ZkStarkProofV3`] struct under an explicit [`ZkStarkConfig`]
-/// (e.g. [`crate::stark_config::verifier_johnson_stark_config`], `ZK-01`).
+/// Verifies an already-decoded [`ZkStarkProofV3`] struct under an explicit compact-tier
+/// [`ZkStarkConfig`] (`log_blowup = 5`, `Q = 47`, `ZK-01`).
 pub fn verify_logup_stark_v3_with_config(
     config: &ZkStarkConfig,
+    expected_air_id: u8,
+    instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
+    envelope_public_values: &[Val],
+    env: &ZkStarkProofV3,
+) -> Result<(), String> {
+    verify_logup_stark_v3_inner(
+        config,
+        verifier_stark_config().pcs(),
+        FRI_LOG_BLOWUP,
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        env,
+    )
+}
+
+fn verify_logup_stark_v3_inner(
+    config: &ZkStarkConfig,
+    det_prep_pcs: &ZkFriPcs,
+    log_blowup: usize,
     expected_air_id: u8,
     instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
     envelope_public_values: &[Val],
@@ -1445,7 +1498,7 @@ pub fn verify_logup_stark_v3_with_config(
         );
     }
 
-    let prep0 = get_or_init_preprocessed(airs[0], log_ext_degrees[0] - 1)?;
+    let prep0 = get_or_init_preprocessed(det_prep_pcs, log_blowup, airs[0], log_ext_degrees[0] - 1)?;
 
     // Validate exact opened shapes BEFORE invoking PCS or constraint folders.
     if payload.random_opened.len() != <Challenge as BasedVectorSpace<Val>>::DIMENSION {
@@ -1679,10 +1732,74 @@ pub(crate) fn classify_logup_stark_mismatch(
     )
 }
 
+/// Verifies a canonical RFC 8949 CBOR [`ZkStarkProofV3`] envelope produced by
+/// [`prove_logup_stark_fast_lde`] (`log_blowup = 4`, `Q = 58`, `>= 128`-bit Proven Johnson Bound).
+pub fn verify_logup_stark_fast_lde(
+    expected_air_id: u8,
+    instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
+    envelope_public_values: &[Val],
+    proof_bytes: &[u8],
+) -> Result<(), String> {
+    let env = ZkStarkProofV3::open_and_check(expected_air_id, envelope_public_values, proof_bytes)?;
+    verify_logup_stark_v3_inner(
+        verifier_fast_lde_stark_config(),
+        verifier_fast_lde_stark_config().pcs(),
+        FAST_LDE_FRI_LOG_BLOWUP,
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        &env,
+    )
+}
+
+/// Classifies *authenticated* Fast-LDE (`log_blowup = 4`, `Q = 58`) LogUp STARK proof bytes for
+/// slashing evidence without turning a verifier/configuration fault into a false slashing verdict.
+pub(crate) fn classify_logup_stark_mismatch_fast_lde(
+    expected_air_id: u8,
+    instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
+    envelope_public_values: &[Val],
+    proof_bytes: &[u8],
+    max_proof_bytes: usize,
+) -> Result<bool, String> {
+    classify_logup_stark_mismatch_inner(
+        verifier_fast_lde_stark_config(),
+        verifier_fast_lde_stark_config().pcs(),
+        FAST_LDE_FRI_LOG_BLOWUP,
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        proof_bytes,
+        max_proof_bytes,
+    )
+}
+
 /// Classifies *authenticated* LogUp STARK proof bytes under an explicit [`ZkStarkConfig`]
 /// (e.g. [`crate::stark_config::verifier_johnson_stark_config`], `R2-ZK-01`).
 pub(crate) fn classify_logup_stark_mismatch_with_config(
     config: &ZkStarkConfig,
+    expected_air_id: u8,
+    instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
+    envelope_public_values: &[Val],
+    proof_bytes: &[u8],
+    max_proof_bytes: usize,
+) -> Result<bool, String> {
+    classify_logup_stark_mismatch_inner(
+        config,
+        verifier_stark_config().pcs(),
+        FRI_LOG_BLOWUP,
+        expected_air_id,
+        instances,
+        envelope_public_values,
+        proof_bytes,
+        max_proof_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_logup_stark_mismatch_inner(
+    config: &ZkStarkConfig,
+    det_prep_pcs: &ZkFriPcs,
+    log_blowup: usize,
     expected_air_id: u8,
     instances: &[(&dyn LogUpAirInstance, usize, &[Val])],
     envelope_public_values: &[Val],
@@ -1698,7 +1815,7 @@ pub(crate) fn classify_logup_stark_mismatch_with_config(
         }
         if i == 0 {
             let log_d = log2_strict_usize(expected_height);
-            get_or_init_preprocessed(air, log_d)?;
+            get_or_init_preprocessed(det_prep_pcs, log_blowup, air, log_d)?;
         } else if air.preprocessed_cache_tag().is_some() {
             return Err("INVALID_VERIFIER_CONFIG_SECONDARY_PREPROCESSED".into());
         }
@@ -1706,13 +1823,19 @@ pub(crate) fn classify_logup_stark_mismatch_with_config(
     if proof_bytes.is_empty() || proof_bytes.len() > max_proof_bytes {
         return Ok(true);
     }
-    match verify_logup_stark_with_config(
-        config,
-        expected_air_id,
-        instances,
-        envelope_public_values,
-        proof_bytes,
-    ) {
+    let res = ZkStarkProofV3::open_and_check(expected_air_id, envelope_public_values, proof_bytes)
+        .and_then(|env| {
+            verify_logup_stark_v3_inner(
+                config,
+                det_prep_pcs,
+                log_blowup,
+                expected_air_id,
+                instances,
+                envelope_public_values,
+                &env,
+            )
+        });
+    match res {
         Ok(()) => Ok(false),
         Err(_) => Ok(true),
     }
@@ -1957,7 +2080,9 @@ fn debug_check_instance_rows(
             return Err(format!("DEBUG_CONSTRAINT_FAILURE_AT_ROW_{r}"));
         }
     }
-    debug_assert!(crate::stark_config::FRI_LOG_BLOWUP >= air.log_quotient_chunks());
+    debug_assert!(
+        FAST_LDE_FRI_LOG_BLOWUP.min(FRI_LOG_BLOWUP) >= air.log_quotient_chunks()
+    );
     Ok(())
 }
 

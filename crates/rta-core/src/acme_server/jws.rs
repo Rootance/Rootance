@@ -234,7 +234,7 @@ fn verify_acme_jws_inner(
                 "invalid ML-DSA-44 JWS signature length (expected 2420 B)".into(),
             )
         })?;
-        let pk = ml_dsa_44::PublicKey::try_from_bytes(pk_arr).map_err(|_| {
+        let pk = crate::fast_mldsa::cached_ml_dsa_44_pk(&pk_arr).map_err(|_| {
             (
                 403,
                 "urn:ietf:params:acme:error:unauthorized".into(),

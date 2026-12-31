@@ -985,7 +985,16 @@ pub struct MoulinReplicaBundleShareV1 {
     pub gram_packed_44b: ByteBuf,
     #[cbor(key = 8)]
     pub slots: Vec<MoulinReplicaSlotShareV1>,
-    /// Additive shares of the 3 global $\mathbb{F}_P$ SPDZ MAC keys (`sum_i alpha_k^{(i)} = alpha_k mod P`).
+    /// Additive shares of the 3 **single-bundle ephemeral** $\mathbb{F}_P$ SPDZ MAC keys
+    /// (`sum_i alpha_k^{(i)} = alpha_k mod P`).
+    ///
+    /// **Cryptographic Invariant**: `spdz_alpha_shares_fp` MUST remain strictly single-bundle
+    /// ephemeral (never shared across multiple bundles or reused after an abort) because
+    /// `MoulinOnlineWireFrame::OpenMac` opens unmasked `\sigma_k^{(i)} = [m_k(x)]^{(i)} - \alpha_k^{(i)} x`,
+    /// whose sum on a tampered `x + \Delta_x` reveals `-\alpha_k \Delta_x \pmod P` upon aborting
+    /// the WAL-tombstoned bundle (`WalBarrierKind::ReservePresigBundle`). A future dealerless
+    /// preprocessing ceremony using an epoch-wide global SPDZ key MUST randomize `\sigma_k` with a
+    /// fresh public coin or disposable sacrifice mask before opening.
     #[cbor(key = 9)]
     pub spdz_alpha_shares_fp: [u64; MOULIN_SPDZ_KEYS],
     /// 3-key $\mathbb{F}_P$ SPDZ MAC shares `[m_k(Gamma)]^{(i)}` (`3 * 704 B` packed 44-bit).
@@ -1742,6 +1751,13 @@ impl MoulinCompactOnlineStateMachine {
             .any(|&a| a >= MOULIN_P)
         {
             return Err("NON_CANONICAL_MOULIN_SPDZ_ALPHA".into());
+        }
+        for slot in &priv_bundle.slots {
+            if slot.masked_noise_share_fp >= MOULIN_P
+                || slot.masked_noise_mac_shares_fp.iter().any(|&m| m >= MOULIN_P)
+            {
+                return Err("NON_CANONICAL_MOULIN_MASKED_NOISE_FP".into());
+            }
         }
         let pk_prepared = PreparedMlDsa65PublicKey::try_from_bytes(pk_bytes).map_err(String::from)?;
         let mut rho = [0u8; 32];
@@ -2573,6 +2589,39 @@ mod tests {
             &[0x77u8; 32],
         )
         .unwrap();
+
+        // Non-canonical per-slot `masked_noise_share_fp` / `masked_noise_mac_shares_fp` (`>= MOULIN_P`)
+        // must be rejected upfront before online linear `fp_add` reductions run:
+        let mut bad_priv = priv_m[&1].clone();
+        bad_priv.slots[0].masked_noise_share_fp = MOULIN_P;
+        assert_eq!(
+            MoulinCompactOnlineStateMachine::new(
+                "rta-testnet-1",
+                pk_bytes,
+                b"bounds-audit".to_vec(),
+                b"ctx".to_vec(),
+                pub_b.clone(),
+                bad_priv,
+            )
+            .err()
+            .as_deref(),
+            Some("NON_CANONICAL_MOULIN_MASKED_NOISE_FP")
+        );
+        let mut bad_mac_priv = priv_m[&1].clone();
+        bad_mac_priv.slots[0].masked_noise_mac_shares_fp[2] = MOULIN_P + 7;
+        assert_eq!(
+            MoulinCompactOnlineStateMachine::new(
+                "rta-testnet-1",
+                pk_bytes,
+                b"bounds-audit".to_vec(),
+                b"ctx".to_vec(),
+                pub_b.clone(),
+                bad_mac_priv,
+            )
+            .err()
+            .as_deref(),
+            Some("NON_CANONICAL_MOULIN_MASKED_NOISE_FP")
+        );
 
         for (label, tamper_v) in [("tamper_v_share_fp", true), ("tamper_b_share_fp", false)] {
             let mut corrupt_parties: BTreeMap<NodeId, MoulinCompactOnlineStateMachine> = signer_set

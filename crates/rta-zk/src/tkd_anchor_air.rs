@@ -20,8 +20,8 @@ use crate::field_ext::FsChallengeStream;
 use crate::impl_logup_eval_methods;
 use crate::lookup_range::{
     extract_packed_challenge, finalize_perm_prefix_sums, pack_matrix_rows_wrap, poseidon2_16_denom,
-    prove_logup_stark_with_config, verify_logup_stark_with_config, write_ext_to_base,
-    LogUpAirInstance, LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
+    prove_logup_stark_fast_lde, verify_logup_stark_fast_lde, write_ext_to_base, LogUpAirInstance,
+    LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
 };
 use crate::poseidon::{
     bytes_to_digest, compute_mp12_direct_sponge_commitment, compute_mp12_perturbation_commitment,
@@ -31,9 +31,7 @@ use crate::poseidon::{
     TKD_MP12_PERTURB_POLYS, TKD_MP12_QUOT_POLYS,
 };
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
-use crate::stark_config::{
-    prover_stark_config, verifier_stark_config, Challenge, Val, AIR_ID_TKD_ANCHOR_CHECK,
-};
+use crate::stark_config::{Challenge, Val, AIR_ID_TKD_ANCHOR_CHECK};
 use crate::threshold::MAX_PROOF;
 use crate::tkd_air::share::{
     mp12_ntt512_forward, mp12_ntt512_inverse, sub_mp12, Fq5Mp12, TKD_BIND_ROWS_MP12, TKD_K_TPK,
@@ -2215,8 +2213,7 @@ pub fn prove_tkd_anchor_batch(
         (&air_main, main_mat, &prep_in.public_values),
         (&air_p2, p2_mat, &[]),
     ];
-    let proof_bytes = prove_logup_stark_with_config(
-        prover_stark_config(),
+    let proof_bytes = prove_logup_stark_fast_lde(
         AIR_ID_TKD_ANCHOR_CHECK,
         instances,
         &prep_in.public_values,
@@ -2224,7 +2221,7 @@ pub fn prove_tkd_anchor_batch(
     Ok((quot_com, proof_bytes))
 }
 
-/// Verifies a [`TkdAnchorBatchAir`] 30-query STARK proof against [`TkdAnchorBatchStatement`].
+/// Verifies a [`TkdAnchorBatchAir`] Fast-LDE 58-query Proven Johnson-Bound STARK proof against [`TkdAnchorBatchStatement`].
 pub fn verify_tkd_anchor_batch(
     stmt: &TkdAnchorBatchStatement<'_>,
     proof_bytes: &[u8],
@@ -2244,8 +2241,7 @@ pub fn verify_tkd_anchor_batch(
         ),
         (&air_p2, anchor_batch_p2_trace_height(b_slots), &[]),
     ];
-    verify_logup_stark_with_config(
-        verifier_stark_config(),
+    verify_logup_stark_fast_lde(
         AIR_ID_TKD_ANCHOR_CHECK,
         &instances,
         &prep_in.public_values,

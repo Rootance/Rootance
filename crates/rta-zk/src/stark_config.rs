@@ -3,17 +3,24 @@
 //! `Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>`, `MerkleTreeHidingMmcs`, `HidingFriPcs`,
 //! and the canonical single-envelope `version = 1` [`ZkStarkProofEnvelope`] wire format.
 //!
-//! ### Unified Conjecture-Free `>= 128`-Bit Proven Johnson-Bound Regime (`RTA-CN-UPGRADE` §4.3)
-//! Every Plonky3 STARK proof in Rootance uses the unified `log_blowup = 5` (`blowup = 32`,
-//! unconditional Johnson proximity factor $\sqrt{\rho} = 2^{-2.5}$ = `2.5` unconditional bits/query),
-//! `num_queries = 47`, `16`-bit query PoW, `8`-bit batch PoW configuration:
-//! - Unconditional Proven Johnson-Bound FRI query soundness: `47 * 2.5 + 16 = 133.50` bits
-//!   (`>= 132.1`-bit composite single-statement soundness even for `2xSTARK` disputes).
-//! - Eliminates the legacy `30`-query (`76`-bit Johnson) conjectured profile completely while
-//!   reducing Merkle query path openings by `19.0%` compared to `58`-query `log_blowup = 4`.
+//! ### Two-Tier Conjecture-Free `>= 128`-Bit Proven Johnson-Bound Regime (`RTA-CN-UPGRADE` §4.3)
+//! Every Plonky3 STARK proof in Rootance uses the `version = 1` [`ZkStarkProofEnvelope`] and
+//! achieves **unconditional `>= 128`-bit Proven Johnson-Bound soundness** (zero conjectured
+//! proximity-gap assumption!) across two memory/wire-balanced tiers:
+//! 1. **Compact Proof Tier (`log_blowup = 5` / `B = 32`, `num_queries = 47`, `16`-bit query PoW)**:
+//!    unconditional Johnson factor $\sqrt{\rho} = 2^{-2.5}$ (`2.5` bits/query) -> `47 * 2.5 + 16 = 133.50`
+//!    query bits (`>= 132.1`-bit composite soundness even for `2xSTARK` disputes), shrinking
+//!    on-chain / light-client proof bytes (`FinalityAggregateAir`, `MlDsaKoalaAir`, `Reshare*Air`,
+//!    `SignDisputeAir`, `PairSeedDeriveAir`) via `19.0%` fewer Merkle openings.
+//! 2. **Fast-LDE Large-Trace Tier (`FAST_LDE_FRI_LOG_BLOWUP = 4` / `B = 16`, `num_queries = 58`,
+//!    `16`-bit query PoW)**: unconditional Johnson factor $\sqrt{\rho} = 2^{-2.0}$ (`2.0` bits/query)
+//!    -> `58 * 2.0 + 16 = 132.00` query bits (`>= 131.5`-bit composite soundness), cutting peak
+//!    LDE memory and FFT proving time by **50%** on wide/tall `>= 4,096`-row AIRs
+//!    (`BeaconShortnessAir` `613 x 4,096`, `TkdExtractShareAir` `112 x 4,096`, and
+//!    `TkdAnchorBatchAir` `8,192..32,768` rows) so 16 GB hosts never thrash RAM.
 //! - Paired with [`crate::rs_poly_multiplier`] (`000012` Theorem 1G conjecture-free Reed-Solomon
 //!   polynomial multipliers achieving `>= 139`-bit unconditional soundness in `28` queries on
-//!   single-layer short/linear Reed-Solomon tables).
+//!   single-layer $k \le 256$ short/linear Reed-Solomon tables).
 
 use cbor2::Cbor;
 use p3_challenger::DuplexChallenger;
@@ -99,14 +106,24 @@ pub const FRI_BATCH_POW_BITS: usize = 8;
 /// Number of independent random codewords per hiding FRI commitment (`== Challenge::DIMENSION = 5`).
 pub const HIDING_RANDOM_CODEWORDS: usize = 5;
 
-/// Proven Johnson-Bound FRI blowup factor (`2^5 = 32`, unified with [`FRI_LOG_BLOWUP`]).
+/// Proven Johnson-Bound FRI blowup factor (`2^5 = 32`, compact tier [`FRI_LOG_BLOWUP`]).
 pub const JOHNSON_FRI_LOG_BLOWUP: usize = FRI_LOG_BLOWUP;
-/// Number of FRI query rounds (`47`, unified `133.50`-bit unconditional Proven Johnson Bound).
+/// Number of FRI query rounds (`47`, compact `133.50`-bit unconditional Proven Johnson Bound).
 pub const JOHNSON_FRI_NUM_QUERIES: usize = FRI_NUM_QUERIES;
 /// Query-phase grinding PoW bits (`16` bits).
 pub const JOHNSON_FRI_QUERY_POW_BITS: usize = FRI_QUERY_POW_BITS;
 /// Batch-combination grinding PoW bits (`8` bits).
 pub const JOHNSON_FRI_BATCH_POW_BITS: usize = FRI_BATCH_POW_BITS;
+
+/// Fast-LDE large-trace Proven Johnson-Bound FRI blowup factor (`2^4 = 16`, `2.0` unconditional
+/// bits/query, cutting LDE RAM & FFT time by `50%` on wide/tall `>= 4,096`-row AIRs).
+pub const FAST_LDE_FRI_LOG_BLOWUP: usize = 4;
+/// Fast-LDE large-trace FRI query count (`58 * 2.0 + 16 = 132.00` bits unconditional Proven Johnson Bound).
+pub const FAST_LDE_FRI_NUM_QUERIES: usize = 58;
+/// Query-phase grinding PoW bits (`16` bits) for the Fast-LDE tier.
+pub const FAST_LDE_FRI_QUERY_POW_BITS: usize = 16;
+/// Batch-combination grinding PoW bits (`8` bits) for the Fast-LDE tier.
+pub const FAST_LDE_FRI_BATCH_POW_BITS: usize = 8;
 
 /// Canonical AIR identifiers for [`ZkStarkProofEnvelope::air_id`].
 pub const AIR_ID_DKG_BIND: u8 = 1;
@@ -321,11 +338,38 @@ pub fn prover_johnson_stark_config() -> ZkStarkConfig {
     prover_stark_config()
 }
 
-/// Alias for [`verifier_stark_config`] (every STARK in Rootance now enforces the unified `>= 128`-bit
-/// unconditional Proven Johnson-Bound profile).
+/// Alias for [`verifier_stark_config`] (compact `B = 32, Q = 47` `>= 128`-bit Proven Johnson Bound).
 #[inline]
 pub fn verifier_johnson_stark_config() -> &'static ZkStarkConfig {
     verifier_stark_config()
+}
+
+fn build_fast_lde_unconditional_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> ZkStarkConfig {
+    build_config_with_params(
+        FAST_LDE_FRI_LOG_BLOWUP,
+        FAST_LDE_FRI_NUM_QUERIES,
+        FAST_LDE_FRI_QUERY_POW_BITS,
+        FAST_LDE_FRI_BATCH_POW_BITS,
+        mmcs_rng,
+        pcs_rng,
+    )
+}
+
+/// Builds a Fast-LDE `>= 128`-bit **Proven Johnson-Bound** prover STARK config (`58` FRI queries,
+/// `log_blowup = 4` / `B = 16`, `16`-bit query PoW -> `132.00`-bit unconditional FRI query soundness,
+/// `-50%` LDE memory & FFT time) for wide/tall `>= 4,096`-row AIRs (`BeaconShortnessAir`,
+/// `TkdExtractShareAir`, `TkdAnchorBatchAir`).
+pub fn prover_fast_lde_stark_config() -> ZkStarkConfig {
+    build_fast_lde_unconditional_config(os_seeded_std_rng(), os_seeded_std_rng())
+}
+
+/// Returns the deterministic Fast-LDE `>= 128`-bit **Proven Johnson-Bound** verifier STARK config
+/// (`58` FRI queries, `log_blowup = 4` / `B = 16`, `16`-bit query PoW).
+pub fn verifier_fast_lde_stark_config() -> &'static ZkStarkConfig {
+    static CFG: OnceLock<ZkStarkConfig> = OnceLock::new();
+    CFG.get_or_init(|| {
+        build_fast_lde_unconditional_config(StdRng::seed_from_u64(0), StdRng::seed_from_u64(0))
+    })
 }
 
 /// Non-hiding Merkle-tree MMCS for public-witness finality checkpoint STARKs (`FinalityAggregateAir`).

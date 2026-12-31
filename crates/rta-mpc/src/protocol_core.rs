@@ -17,13 +17,12 @@
 
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use crate::aead_channel::{
-    verify_broadcast_equivocation_evidence, EchoDisputeTrigger, EchoPermitVote,
-    EchoTranscriptHasher, SignedDisputeBroadcastFrame,
+    finalize_handshake_half, initiate_handshake_half_seeded,
+    verify_broadcast_equivocation_evidence, AeadRoundFrame, EchoDisputeTrigger, EchoPermitVote,
+    EchoTranscriptHasher, MpcAeadHandshakeMsg, MpcAeadLink, MpcPeerPublicIdentity,
+    PendingHandshakeHalf, SignedDisputeBroadcastFrame,
 };
-use crate::aead_channel::{
-    finalize_handshake_half, initiate_handshake_half_seeded, AeadRoundFrame, MpcAeadHandshakeMsg,
-    MpcAeadLink, MpcPeerPrivateIdentity, MpcPeerPublicIdentity, PendingHandshakeHalf,
-};
+use crate::aead_channel::MpcPeerPrivateIdentity;
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use crate::gf2_128_hw::gf2_128_mul;
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
@@ -34,12 +33,15 @@ use crate::online::MpcPrivateRejectionReport;
 use crate::online::{SignAttemptOutcome, ThresholdDisputeEvidence};
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use crate::MpcMetrics;
-use cbor2::Cbor;
-use fips204::ml_dsa_65;
-use fips204::traits::{SerDes as DsaSerDes, Verifier as DsaVerifier};
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-use fips204::traits::Signer as DsaSigner;
+use cbor2::Cbor;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use fips204::ml_dsa_65;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use fips204::traits::{SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rand::{RngExt, SeedableRng};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rand_chacha::ChaCha20Rng;
 use rta_core::beacon_pke::{
     beacon_binding_challenge, beacon_member_check, beacon_member_image, image_digest,
@@ -52,6 +54,7 @@ use rta_core::beacon_pke::{
 use rta_core::committee::RTA_COMMONWARE_MLDSA65_CTX;
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::dkg::{PqKeyTranscript, ReplicaState};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::pq_tkd::{
     add_mp12_fast, compute_mpk_digest, expand_mp12_public_matrices, lagrange_mp12_at_zero,
     mul_fast_mp12, pack_poly_slice_mp12_30, signed_to_mp12, sub_mp12_fast, NttPolyMp12, PolyMp12,
@@ -78,6 +81,7 @@ use rta_core::stash::{
     compute_slot_nonce_poseidon_commitment, PreSigBundleManifestV3, PreSignatureBundlePublic,
     ReplicaNonceBundleShare,
 };
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_zk::{
     compute_mp12_full_trapdoor_commitment, TKD_K_MP12, TKD_M0_MP12, TKD_M1_MP12,
 };
@@ -88,10 +92,12 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 const CH_SANS_IO_MPC: u64 = 7;
 const CH_SANS_IO_BEACON: u64 = 8;
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 const MANIFEST_ATTEST_CTX: &[u8] = b"rta-presig-manifest-v3";
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 const TKD_MPK_ATTEST_CTX: &[u8] = b"rta-tkd-mpk-attest-v1";
 const BEACON_ACCEPT_CTX: &[u8] = b"RTA-BEACON-ACCEPT-SIG-V1";
 const BEACON_CHECK_CTX: &[u8] = b"RTA-BEACON-CHECK-RECEIPT-V1";
@@ -334,6 +340,7 @@ impl WalFsyncReceipt {
 pub enum ProtocolOutput {
     OfflineBundle(Box<AeadParticipantBundleOut>),
     OnlineSign(SignAttemptOutcome),
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
     TrapdoorDkg {
         node_id: NodeId,
         mpk: TkdIbeMasterPublicKeyV3,
@@ -451,6 +458,7 @@ pub trait SansIoParty {
     fn step(&mut self, input: StepInput<'_>) -> Result<StepEffects, String>;
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn derive_step_rng(
     domain: &[u8],
     session_id: &[u8; 32],
@@ -2552,12 +2560,14 @@ pub fn inspect_online_round4_wire_tag(wire_bytes: &[u8]) -> Result<(NodeId, u64,
 // 5. Sans-I/O Module-MP12 Trapdoor DKG & Reshare (`TrapdoorDkgStateMachine`)
 // ============================================================================
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum TrapdoorWireEnvelope {
     Handshake(MpcAeadHandshakeMsg),
     Aead(AeadRoundFrame),
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct TrapdoorDealerPayload {
     #[cbor(key = 1)]
@@ -2566,6 +2576,7 @@ struct TrapdoorDealerPayload {
     b_contrib_packed: ByteBuf,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct TrapdoorAttestPayload {
     #[cbor(key = 1)]
@@ -2576,6 +2587,7 @@ struct TrapdoorAttestPayload {
     signature: ByteBuf,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrapdoorStage {
     Init,
@@ -2585,8 +2597,12 @@ enum TrapdoorStage {
     Done,
 }
 
-/// Pure Sans-I/O state machine for dynamic `t-of-n` (`NodeId > 20`) Module-MP12 `PQ-TKD` trapdoor
-/// DKG (`MPK = (rho_A, B = G - A_0 [R] mod Q_MP12)`) and MPK-invariant resharing.
+/// Simplified Sans-I/O rule-drop & meter audit harness for dynamic `t-of-n` (`NodeId > 20`)
+/// Module-MP12 `PQ-TKD` trapdoor DKG and MPK-invariant resharing (NOT for production keygen;
+/// production uses [`crate::tkd_trapdoor_dkg::run_distributed_mp12_trapdoor_dkg_aead`] and
+/// [`crate::tkd_trapdoor_dkg::run_distributed_mp12_trapdoor_reshare_aead`] enforcing exact
+/// `[-2, 2]` mod-5 bit-rejection bounds).
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 pub struct TrapdoorDkgStateMachine {
     chain_id: String,
     ceremony_id: u64,
@@ -2612,6 +2628,7 @@ pub struct TrapdoorDkgStateMachine {
     built_comm: [u8; 32],
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl TrapdoorDkgStateMachine {
     #[allow(clippy::too_many_arguments)]
     pub fn new_dkg(
@@ -2718,6 +2735,7 @@ impl TrapdoorDkgStateMachine {
     }
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn eval_mp12_shamir(secret: u32, higher: &[u32], x_id: NodeId) -> u32 {
     let x = ((x_id as u64) % (Q_MP12 as u64)) as u32;
     let mut acc = 0u32;
@@ -2727,6 +2745,7 @@ fn eval_mp12_shamir(secret: u32, higher: &[u32], x_id: NodeId) -> u32 {
     add_mp12_fast(mul_fast_mp12(acc, x), secret)
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl SansIoParty for TrapdoorDkgStateMachine {
     fn local_id(&self) -> NodeId {
         self.local_ident.node_id
@@ -3550,7 +3569,7 @@ impl SansIoParty for BeaconWorkerStateMachine {
                     .as_slice()
                     .try_into()
                     .map_err(|_| "INVALID_BEACON_ACCEPT_SIG_LEN".to_string())?;
-                let pk = ml_dsa_65::PublicKey::try_from_bytes(self.member_auth_pks[&peer])
+                let pk = rta_core::fast_mldsa::cached_ml_dsa_65_pk(&self.member_auth_pks[&peer])
                     .map_err(|_| "INVALID_BEACON_PEER_PK".to_string())?;
                 if !pk.verify(&digest, &raw_sig, BEACON_ACCEPT_CTX) {
                     return Err(format!("BEACON_ACCEPT_SIG_VERIFY_FAILED:{peer}"));
@@ -3659,7 +3678,7 @@ impl SansIoParty for BeaconWorkerStateMachine {
                     .as_slice()
                     .try_into()
                     .map_err(|_| "INVALID_BEACON_CHECK_SIG_LEN".to_string())?;
-                let pk = ml_dsa_65::PublicKey::try_from_bytes(self.member_auth_pks[&peer])
+                let pk = rta_core::fast_mldsa::cached_ml_dsa_65_pk(&self.member_auth_pks[&peer])
                     .map_err(|_| "INVALID_BEACON_PEER_PK".to_string())?;
                 if !pk.verify(&chk_digest, &raw_sig, BEACON_CHECK_CTX) {
                     return Err(format!("BEACON_CHECK_SIG_VERIFY_FAILED:{peer}"));
@@ -3790,7 +3809,7 @@ impl SansIoParty for BeaconWorkerStateMachine {
                         .as_slice()
                         .try_into()
                         .map_err(|_| "INVALID_BEACON_MANIFEST_SIG_LEN".to_string())?;
-                    let pk = ml_dsa_65::PublicKey::try_from_bytes(self.member_auth_pks[&id])
+                    let pk = rta_core::fast_mldsa::cached_ml_dsa_65_pk(&self.member_auth_pks[&id])
                         .map_err(|_| "INVALID_BEACON_PEER_PK".to_string())?;
                     if !pk.verify(
                         &manifest_digest,

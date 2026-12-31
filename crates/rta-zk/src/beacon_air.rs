@@ -30,8 +30,8 @@ use crate::secret_trace::{
     permutation_rows_koala16, wipe, SecretVec, ZeroizingFlatMatrix, P2_KOALA16_NUM_COLS,
 };
 use crate::stark_config::{
-    prover_johnson_stark_config, verifier_johnson_stark_config, ZkStarkProof, Val, ZkStarkProofV3,
-    AIR_ID_BEACON_SHORTNESS,
+    prover_fast_lde_stark_config, verifier_fast_lde_stark_config, Val, ZkStarkProof,
+    ZkStarkProofV3, AIR_ID_BEACON_SHORTNESS,
 };
 use crate::threshold::{strict_postcard, MAX_PROOF};
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
@@ -710,7 +710,7 @@ pub fn prove_beacon_shortness_chunk(
     }
     drop(p2_inputs);
 
-    let config = prover_johnson_stark_config();
+    let config = prover_fast_lde_stark_config();
     let proof = prove(
         &config,
         &BeaconShortnessAir,
@@ -738,7 +738,7 @@ pub fn verify_beacon_shortness_chunk(
         return Err("UNEXPECTED_BEACON_SHORTNESS_DEGREE_BITS".into());
     }
     verify(
-        verifier_johnson_stark_config(),
+        verifier_fast_lde_stark_config(),
         &BeaconShortnessAir,
         &proof,
         &public,
@@ -1017,7 +1017,7 @@ mod tests {
                 mat.values[INV_HI_GAP_START] = Val::new(12345);
                 let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     prove(
-                        &prover_johnson_stark_config(),
+                        &prover_fast_lde_stark_config(),
                         &BeaconShortnessAir,
                         mat,
                         &public,
@@ -1030,7 +1030,7 @@ mod tests {
                     Ok(Ok(forged_proof)) => {
                         assert!(
                             verify(
-                                verifier_johnson_stark_config(),
+                                verifier_fast_lde_stark_config(),
                                 &BeaconShortnessAir,
                                 &forged_proof,
                                 &public,

@@ -36,7 +36,9 @@ import time
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_MUTANTS_TSV = REPO_ROOT / "misc" / "mutants" / "critical_mutants.tsv"
+TRACKED_MUTANTS_TSV = REPO_ROOT / "scripts" / "critical_mutants.tsv"
+MISC_MUTANTS_TSV = REPO_ROOT / "misc" / "mutants" / "critical_mutants.tsv"
+DEFAULT_MUTANTS_TSV = TRACKED_MUTANTS_TSV if TRACKED_MUTANTS_TSV.is_file() else MISC_MUTANTS_TSV
 DEFAULT_KILL_MAP_TSV = REPO_ROOT / "misc" / "mutants" / "kill_map.tsv"
 
 

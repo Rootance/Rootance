@@ -24,7 +24,9 @@ use cbor2::Cbor;
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::ChaCha20Poly1305;
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use fips204::traits::{KeyGen, Signer};
+#[cfg(test)]
+use fips204::traits::SerDes;
 use rand::RngExt;
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};

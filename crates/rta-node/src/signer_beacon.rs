@@ -239,7 +239,6 @@ pub fn verify_acceptance_receipts(
     receipts: &BTreeMap<NodeId, ByteBuf>,
     auth_pks: &BTreeMap<NodeId, [u8; rta_core::ring::PK_BYTES]>,
 ) -> Result<(), String> {
-    use fips204::traits::Verifier as _;
     if !receipts.keys().eq(params.members.iter())
         || !manifest.member_share_roots.keys().eq(receipts.keys())
     {
@@ -267,8 +266,8 @@ pub fn verify_acceptance_receipts(
             .get(&id)
             .ok_or("missing beacon images")?;
         let digest = acceptance_digest(chain_id, params, id, roots, hashes)?;
-        let pk = ml_dsa_65::PublicKey::try_from_bytes(
-            *auth_pks.get(&id).ok_or("missing beacon member key")?,
+        let pk = rta_core::fast_mldsa::cached_ml_dsa_65_pk(
+            auth_pks.get(&id).ok_or("missing beacon member key")?,
         )
         .map_err(|_| "invalid beacon member key")?;
         let sig = signature[..SIZE]
@@ -436,12 +435,10 @@ pub fn verify_dealer_contribution_signature(
     signature: &[u8],
     dealer_auth_pk: &[u8; rta_core::ring::PK_BYTES],
 ) -> Result<(), String> {
-    use fips204::ml_dsa_65;
-    use fips204::traits::{SerDes, Verifier};
     let sig_arr: [u8; ml_dsa_65::SIG_LEN] = signature
         .try_into()
         .map_err(|_| format!("invalid beacon dealer {dealer} ML-DSA-65 signature length"))?;
-    let pub_key = ml_dsa_65::PublicKey::try_from_bytes(*dealer_auth_pk)
+    let pub_key = rta_core::fast_mldsa::cached_ml_dsa_65_pk(dealer_auth_pk)
         .map_err(|_| format!("invalid beacon dealer {dealer} ML-DSA-65 public key"))?;
     let digest = dealer_contribution_digest(
         chain_id,

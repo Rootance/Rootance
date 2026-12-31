@@ -347,7 +347,11 @@ def target_dir_for_profile(profile: str) -> pathlib.Path:
     return base / profile
 
 
-def find_rlibs_via_cargo(profile: str, packages: tuple[str, ...]) -> dict[str, pathlib.Path]:
+def find_rlibs_via_cargo(
+    profile: str,
+    packages: tuple[str, ...],
+    extra_bins: tuple[str, ...] = (),
+) -> dict[str, pathlib.Path]:
     """Resolves exact `.rlib` paths via `cargo build --message-format=json` (handles custom `build-dir`)."""
     env = dict(os.environ)
     env.setdefault("CARGO_BUILD_JOBS", "2")
@@ -360,6 +364,8 @@ def find_rlibs_via_cargo(profile: str, packages: tuple[str, ...]) -> dict[str, p
         cmd.extend(["--profile", profile])
     for pkg in packages:
         cmd.extend(["-p", pkg])
+    for bin_name in extra_bins:
+        cmd.extend(["--bin", bin_name])
     proc = subprocess.run(
         cmd,
         cwd=REPO_ROOT,
@@ -374,6 +380,7 @@ def find_rlibs_via_cargo(profile: str, packages: tuple[str, ...]) -> dict[str, p
         raise RuntimeError(f"cargo build --message-format=json failed (rc={proc.returncode})")
 
     out: dict[str, pathlib.Path] = {}
+    feat_counts: dict[str, int] = {}
     for line in proc.stdout.splitlines():
         if not line.startswith('{"reason":"compiler-artifact"'):
             continue
@@ -381,9 +388,11 @@ def find_rlibs_via_cargo(profile: str, packages: tuple[str, ...]) -> dict[str, p
 
         msg = json.loads(line)
         target_name = msg.get("target", {}).get("name", "").replace("-", "_")
+        f_cnt = len(msg.get("features", []))
         for fn in msg.get("filenames", []):
-            if fn.endswith(".rlib"):
+            if fn.endswith(".rlib") and f_cnt >= feat_counts.get(target_name, -1):
                 out[target_name] = pathlib.Path(fn)
+                feat_counts[target_name] = f_cnt
     return out
 
 
@@ -478,11 +487,49 @@ def scan_rlib_for_floats(
     return insn_count, len(accepted_funcs), fail_lines
 
 
-def verify_double_sign_unfolded(
-    objdump_bin: str,
-    arch: str,
-    artifact_path: pathlib.Path,
-) -> tuple[bool, str]:
+def find_target_symbol_via_nm(artifact_path: pathlib.Path) -> list[str]:
+    """Finds candidate mangled symbol names for `MlDsa65PrivateKey::sign_twice_and_verify` via `nm`
+    so linked 40+ MB binaries disassemble in <0.2s instead of ~25s."""
+    nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
+    if not nm_bin or artifact_path.suffix == ".rlib":
+        return []
+    proc = subprocess.run(
+        [nm_bin, str(artifact_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    cands: list[str] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        raw_sym = parts[-1]
+        if "sign_twice_and_verify" not in raw_sym:
+            continue
+        dem = rust_legacy_demangle(raw_sym)
+        if "MlDsa65PrivateKey" in dem and "sign_twice_and_verify" in dem:
+            cands.append(raw_sym)
+            # Mach-O `nm` prefixes symbols with `_`, while some `objdump` versions match either form.
+            if raw_sym.startswith("_") and raw_sym[1:] not in cands:
+                cands.append(raw_sym[1:])
+    return cands
+
+
+def disassemble_target_function(objdump_bin: str, artifact_path: pathlib.Path) -> str:
+    for sym in find_target_symbol_via_nm(artifact_path):
+        fast = subprocess.run(
+            [objdump_bin, "-dr", f"--disassemble-symbols={sym}", str(artifact_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if fast.returncode == 0 and "<" in fast.stdout and "sign_twice_and_verify" in fast.stdout:
+            return fast.stdout
     proc = subprocess.run(
         [objdump_bin, "-dr", str(artifact_path)],
         stdout=subprocess.PIPE,
@@ -490,6 +537,15 @@ def verify_double_sign_unfolded(
         text=True,
         check=True,
     )
+    return proc.stdout
+
+
+def verify_double_sign_unfolded(
+    objdump_bin: str,
+    arch: str,
+    artifact_path: pathlib.Path,
+) -> tuple[bool, str]:
+    disasm_text = disassemble_target_function(objdump_bin, artifact_path)
     call_mnemonics = {"bl", "blr"} if arch == "aarch64" else {"call", "callq"}
     in_target = False
     target_symbol = ""
@@ -500,7 +556,7 @@ def verify_double_sign_unfolded(
     last_call_counted_sign = False
     last_call_counted_verify = False
 
-    for line in proc.stdout.splitlines():
+    for line in disasm_text.splitlines():
         fh = FUNC_HDR_RE.match(line)
         if fh:
             dem = rust_legacy_demangle(fh.group(1))
@@ -584,16 +640,61 @@ def main() -> int:
         default=DEFAULT_ALLOWLIST,
         help="Path to floating-point display function allowlist",
     )
+    ap.add_argument(
+        "--no-build",
+        action="store_true",
+        help="Inspect already-built artifacts under `target/<profile>` without invoking `cargo build`",
+    )
+    ap.add_argument(
+        "--require-bin",
+        action="append",
+        default=[],
+        metavar="BIN",
+        help="Fail closed unless linked binary `target/<profile>/<BIN>` exists, is fresh, and passes anti-folding checks",
+    )
     args = ap.parse_args()
 
     objdump_bin = find_objdump()
     arch = detect_arch()
     prof_dir = target_dir_for_profile(args.profile)
     allowlist = load_allowlist(args.allowlist)
-    cargo_rlibs = find_rlibs_via_cargo(
-        args.profile,
-        ("rta-ct", "rta-zk", "rta-core", "rta-mpc", "rta-node"),
+    required_bins: list[str] = list(dict.fromkeys(args.require_bin))
+
+    # Snapshot pre-existing `librta_node-*.rlib` mtime BEFORE running any metadata `cargo build`
+    # so feature-set differences (`rta-core/standalone-gateway` vs multi-host `rta-node`) never
+    # falsely mark a freshly linked `rta-validator` binary as stale.
+    pre_node_rlibs = sorted(
+        (prof_dir / "deps").glob("librta_node-*.rlib"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
     )
+    pre_node_rlib_mtime = pre_node_rlibs[0].stat().st_mtime if pre_node_rlibs else None
+
+    cargo_rlibs: dict[str, pathlib.Path] = {}
+    if not args.no_build:
+        # Build `-p rta-node` (along with any `--require-bin` node binaries so they stay fresh)
+        # in one invocation: Cargo emits `compiler-artifact` records for `rta_ct` (`hw-mode`),
+        # `rta_zk`, `rta_mpc`, and `rta_node` with zero `standalone-gateway` feature pollution.
+        node_bins = tuple(
+            b for b in required_bins if b in ("rta-validator", "rta-signer", "rta-gateway")
+        )
+        cargo_rlibs.update(
+            find_rlibs_via_cargo(
+                args.profile,
+                ("rta-node",),
+                extra_bins=node_bins,
+            )
+        )
+        # Also resolve `rta-core` with its default `standalone-gateway` feature so `acme_server`
+        # and all standalone gateway modules are scanned for illegal FP instructions as well.
+        cargo_rlibs.update(
+            find_rlibs_via_cargo(
+                args.profile,
+                ("rta-core",),
+            )
+        )
+        if node_bins:
+            pre_node_rlib_mtime = None
 
     total_insns = 0
     total_accepted = 0
@@ -611,9 +712,8 @@ def main() -> int:
             f"{len(fails)} illegal FP functions, {accepted} allowlisted display functions"
         )
 
-    # Check `sign_twice_and_verify` in `librta_node.rlib`, plus `rta-validator` if a fresh
-    # binary (built at or after `librta_node.rlib`) exists under `prof_dir` (covers ThinLTO!).
-    validator_bin = prof_dir / "rta-validator"
+    # Check `sign_twice_and_verify` in `librta_node.rlib`, plus `rta-validator` (and any
+    # `--require-bin` targets) under `prof_dir` (covers ThinLTO!).
     checked_double_sign = False
     node_rlib: pathlib.Path | None = None
     try:
@@ -626,18 +726,37 @@ def main() -> int:
     except FileNotFoundError:
         pass
 
-    if validator_bin.is_file():
-        if node_rlib is not None and validator_bin.stat().st_mtime + 1.0 < node_rlib.stat().st_mtime:
-            print(
-                f"[SKIP] {validator_bin.name} is older than {node_rlib.name} "
-                f"(rebuild `--bin rta-validator --profile {args.profile}` to audit linked binary)"
+    candidate_bins = list(dict.fromkeys(["rta-validator", *required_bins]))
+    ref_rlib_mtime = (
+        pre_node_rlib_mtime
+        if pre_node_rlib_mtime is not None
+        else (node_rlib.stat().st_mtime if node_rlib is not None else None)
+    )
+    for bin_name in candidate_bins:
+        bin_path = prof_dir / bin_name
+        is_required = bin_name in required_bins
+        if not bin_path.is_file():
+            if is_required:
+                msg = f"required linked binary `{bin_path}` not found"
+                print(f"[FAIL] {msg}")
+                all_failures.append(msg)
+            continue
+        if ref_rlib_mtime is not None and bin_path.stat().st_mtime + 1.0 < ref_rlib_mtime:
+            msg = (
+                f"{bin_path.name} is older than librta_node.rlib "
+                f"(rebuild `--bin {bin_name} --profile {args.profile}` to audit linked binary)"
             )
-        else:
-            ok, detail = verify_double_sign_unfolded(objdump_bin, arch, validator_bin)
-            checked_double_sign = True
-            print(f"[{'PASS' if ok else 'FAIL'}] {detail}")
-            if not ok:
-                all_failures.append(detail)
+            if is_required:
+                print(f"[FAIL] {msg}")
+                all_failures.append(msg)
+            else:
+                print(f"[SKIP] {msg}")
+            continue
+        ok, detail = verify_double_sign_unfolded(objdump_bin, arch, bin_path)
+        checked_double_sign = True
+        print(f"[{'PASS' if ok else 'FAIL'}] {detail}")
+        if not ok:
+            all_failures.append(detail)
 
     if not checked_double_sign:
         all_failures.append(

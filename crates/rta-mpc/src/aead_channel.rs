@@ -25,7 +25,9 @@ use chacha20poly1305::ChaCha20Poly1305;
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer, Verifier};
+use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer};
+#[cfg(test)]
+use fips204::traits::Verifier;
 use rta_core::committee::MPC_DISPUTE_FRAME_CTX;
 use rta_core::ring::{PK_BYTES, SIG_BYTES};
 use rta_core::shamir::NodeId;
@@ -399,7 +401,7 @@ pub fn finalize_handshake_half(
         .as_slice()
         .try_into()
         .map_err(|_| "HANDSHAKE_INVALID_SIG_LEN".to_string())?;
-    let peer_pk = ml_dsa_65::PublicKey::try_from_bytes(*peer.auth_pk)
+    let peer_pk = rta_core::fast_mldsa::cached_ml_dsa_65_pk(&*peer.auth_pk)
         .map_err(|e| format!("INVALID_PEER_AUTH_PK: {e}"))?;
     let digest = MpcAeadHandshakeMsg::signing_transcript(
         &pending.chain_id,
@@ -833,7 +835,7 @@ impl EchoTranscriptHasher {
             let Ok(raw_sig) = <[u8; SIG_BYTES]>::try_from(vote.signature.as_slice()) else {
                 return Err(EchoDisputeTrigger::InvalidSignature { offender: expected_id });
             };
-            let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes) else {
+            let Ok(pk) = rta_core::fast_mldsa::cached_ml_dsa_65_pk(pk_bytes) else {
                 return Err(EchoDisputeTrigger::MalformedPermit { offender: expected_id });
             };
             let their_msg =
@@ -940,7 +942,7 @@ impl SignedDisputeBroadcastFrame {
         let Ok(raw_sig) = <[u8; SIG_BYTES]>::try_from(self.signature.as_slice()) else {
             return false;
         };
-        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(*sender_pk_bytes) else {
+        let Ok(pk) = rta_core::fast_mldsa::cached_ml_dsa_65_pk(sender_pk_bytes) else {
             return false;
         };
         let msg = Self::signing_bytes(&self.session_id, self.round, self.sender, &self.payload_sha3);

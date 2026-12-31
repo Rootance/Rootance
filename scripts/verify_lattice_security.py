@@ -95,6 +95,11 @@ FRI_PUB_QUERIES = 47
 FRI_PUB_POW_BITS = 16
 FRI_PUB_BATCH_POW_BITS = 8
 
+FRI_FAST_LDE_LOG_BLOWUP = 4
+FRI_FAST_LDE_QUERIES = 58
+FRI_FAST_LDE_POW_BITS = 16
+FRI_FAST_LDE_BATCH_POW_BITS = 8
+
 MLDSA_ROWS_PER_BLOCK = 168
 MLDSA_MAIN_WIDTH = 130
 RANGE_TABLE_MIN_ROWS = 2048
@@ -501,6 +506,10 @@ def verify_stark_and_protocol_soundness() -> bool:
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_NUM_QUERIES") == FRI_ZK_QUERIES
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_QUERY_POW_BITS") == FRI_ZK_POW_BITS
     assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FRI_BATCH_POW_BITS") == FRI_ZK_BATCH_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FAST_LDE_FRI_LOG_BLOWUP") == FRI_FAST_LDE_LOG_BLOWUP
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FAST_LDE_FRI_NUM_QUERIES") == FRI_FAST_LDE_QUERIES
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FAST_LDE_FRI_QUERY_POW_BITS") == FRI_FAST_LDE_POW_BITS
+    assert parse_rust_usize_const("crates/rta-zk/src/stark_config.rs", "FAST_LDE_FRI_BATCH_POW_BITS") == FRI_FAST_LDE_BATCH_POW_BITS
     assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "FINALITY_TRACE_WIDTH") == 223
     assert parse_rust_usize_const("crates/rta-zk/src/finality_air.rs", "WOTS_SLOT_TREE_DEPTH") == 11
     assert_rust_const_absent("crates/rta-zk/src/stark_config.rs", "AIR_ID_TKD_CIPHERTEXT_LEGACY")
@@ -512,12 +521,16 @@ def verify_stark_and_protocol_soundness() -> bool:
     slashing_johnson_q_err = fri_johnson_error(FRI_JOHNSON_LOG_BLOWUP, FRI_JOHNSON_QUERIES, FRI_JOHNSON_POW_BITS)
     pub_q_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
     pub_johnson_q_err = fri_johnson_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
+    fast_lde_conj_q_err = fri_query_error(FRI_FAST_LDE_LOG_BLOWUP, FRI_FAST_LDE_QUERIES, FRI_FAST_LDE_POW_BITS)
+    fast_lde_johnson_q_err = fri_johnson_error(FRI_FAST_LDE_LOG_BLOWUP, FRI_FAST_LDE_QUERIES, FRI_FAST_LDE_POW_BITS)
     zk_fri_bits = -math.log2(zk_q_err)
     zk_johnson_bits = -math.log2(zk_johnson_q_err)
     slashing_conj_bits = -math.log2(slashing_conj_q_err)
     slashing_johnson_bits = -math.log2(slashing_johnson_q_err)
     pub_fri_bits = -math.log2(pub_q_err)
     pub_johnson_bits = -math.log2(pub_johnson_q_err)
+    fast_lde_conj_bits = -math.log2(fast_lde_conj_q_err)
+    fast_lde_johnson_bits = -math.log2(fast_lde_johnson_q_err)
 
     mmcs_collision_bits = 0.5 * MMCS_DIGEST_ELEMS * math.log2(KOALABEAR_P)
     mmcs_sponge_cap_bits = 0.5 * 12 * math.log2(KOALABEAR_P)  # Perm24 capacity = 12 elements (MMCS & Challenger)
@@ -549,6 +562,8 @@ def verify_stark_and_protocol_soundness() -> bool:
         ("Worker Internal FRI [Conjectured]            (B=32,Q=47,PoW=16)", zk_fri_bits, 128.0),
         ("Public Landmark FRI [Proven Johnson]         (B=32,Q=47,PoW=16)", pub_johnson_bits, 128.0),
         ("Public Landmark FRI [Conjectured]            (B=32,Q=47,PoW=16)", pub_fri_bits, 128.0),
+        ("Fast-LDE Large-AIR FRI [Proven Johnson]      (B=16,Q=58,PoW=16)", fast_lde_johnson_bits, 128.0),
+        ("Fast-LDE Large-AIR FRI [Conjectured]         (B=16,Q=58,PoW=16)", fast_lde_conj_bits, 128.0),
         ("ReshareDealAir/AccAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_reshare, 128.0),
         ("SignDisputeAir ML-DSA-65 SZ (F_{q^6})", sz_mldsa_dispute, 128.0),
         ("ReshareDealAir/AccAir 52-bit SZ (3x Z_{Q_C})", sz_tkd_reshare, 128.0),
@@ -736,6 +751,8 @@ def verify_protocol_21() -> bool:
     slash_john_err = fri_johnson_error(FRI_JOHNSON_LOG_BLOWUP, FRI_JOHNSON_QUERIES, FRI_JOHNSON_POW_BITS)
     pub_conj_err = fri_query_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
     pub_john_err = fri_johnson_error(FRI_PUB_LOG_BLOWUP, FRI_PUB_QUERIES, FRI_PUB_POW_BITS)
+    fast_lde_conj_err = fri_query_error(FRI_FAST_LDE_LOG_BLOWUP, FRI_FAST_LDE_QUERIES, FRI_FAST_LDE_POW_BITS)
+    fast_lde_john_err = fri_johnson_error(FRI_FAST_LDE_LOG_BLOWUP, FRI_FAST_LDE_QUERIES, FRI_FAST_LDE_POW_BITS)
 
     mldsa_frac_cols = parse_rust_usize_const("crates/rta-zk/src/mldsa_air.rs", "NUM_FRAC_COLS")
     tkd_frac_cols = parse_rust_usize_const("crates/rta-zk/src/tkd_share.rs", "NUM_FRAC_COLS")
@@ -745,11 +762,12 @@ def verify_protocol_21() -> bool:
     mldsa_columns = MLDSA_MAIN_WIDTH + 5 * (mldsa_frac_cols + 1) + 17 + 165 + 10
     air_specs = (
         # (label, rows, total_base_cols_opened, max_deg, q_chunks_per_inst, profile, stark_mult, bus_events_per_row, max_tuple_w, alg_err, min_johnson_bits)
-        # profile: "johnson" (slashing/resharing/TKD dispute: >= 128b Proven Johnson Bound), "zk" (internal worker), "pub" (finality checkpoint, conjectured)
+        # profile: "johnson" (compact B=32,Q=47), "fast_lde" (large AIRs B=16,Q=58, -50% LDE RAM), "zk" (B=32,Q=47), "pub" (B=32,Q=47)
         ("ZkSignDisputeProofV4 (2xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 2, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignDisputeAir (1xSTARK)", 2048, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 514.0 / (Q_MLDSA**6 - 1), 128.0),
         ("ReshareDeal/AccAir (Q=47)", 16384, 182 + 225 + 15 + 165 + 10, 4, (8, 4), "johnson", 1, (48 * 3 + 1), 33, 341.0 / (Q_MLDSA**6 - 1), 128.0),
-        ("TkdExtractShareAir (Q=47)", 4096, 112 + 225 + (1 + tkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "johnson", 1, (tkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
+        ("TkdExtractShareAir (B=16,Q=58)", 4096, 112 + 225 + (1 + tkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "fast_lde", 1, (tkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
+        ("TkdAnchorBatchAir (B=16,Q=58)", 32768, 112 + 225 + (1 + tkd_frac_cols) * 5 + 165 + 10, 4, (8, 4), "fast_lde", 1, (tkd_frac_cols * 3 + 1), 33, 350.0 / (Q_MP12**5 - 1), 128.0),
         ("SignAndShareAir (B=2, Q=47)", 8192, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignAndShareAir (B=4, Q=47)", 16384, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
         ("SignAndShareAir (B=8, Q=47)", 32768, mldsa_columns, 4, (8, 4), "johnson", 1, (mldsa_frac_cols * 3 + 1), 33, 516.0 / (Q_MLDSA**6 - 1), 128.0),
@@ -759,7 +777,7 @@ def verify_protocol_21() -> bool:
         # `p3-uni-stark` with `HidingFriPcs` (`is_zk = 1`) and `max_constraint_degree = 3`
         # emits `1 << (log2_ceil(3 + 1 - 1) + 1) = 8` quotient chunks (verified in Rust unit tests).
         ("PairSeedDeriveAir (Q=47)", 128, 220, 3, (8,), "zk", 1, 0, 0, 0.0, 128.0),
-        ("BeaconShortnessAir (Q=47)", 4096, 613, 3, (8,), "johnson", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
+        ("BeaconShortnessAir (B=16,Q=58)", 4096, 613, 3, (8,), "fast_lde", 1, 0, 0, (2.0**-140) + (21504.0 / KOALABEAR_P) ** 9, 128.0),
         ("FinalityAggregateAir (43/64)", 16384, 223, 4, (4,), "pub", 1, 0, 0, (127.0 / KOALABEAR_P) ** 6, 128.0),
     )
 
@@ -771,6 +789,11 @@ def verify_protocol_21() -> bool:
             batch_pow = FRI_JOHNSON_BATCH_POW_BITS
             conj_q_err = slash_conj_err
             john_q_err = slash_john_err
+        elif profile == "fast_lde":
+            log_blowup = FRI_FAST_LDE_LOG_BLOWUP
+            batch_pow = FRI_FAST_LDE_BATCH_POW_BITS
+            conj_q_err = fast_lde_conj_err
+            john_q_err = fast_lde_john_err
         elif profile == "zk":
             log_blowup = FRI_ZK_LOG_BLOWUP
             batch_pow = FRI_ZK_BATCH_POW_BITS

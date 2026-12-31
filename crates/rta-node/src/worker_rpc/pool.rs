@@ -727,7 +727,7 @@ impl WorkerNetwork {
         mut pending: PendingPool,
     ) -> Result<rta_core::system_ops::SystemOp, String> {
         use fips204::ml_dsa_65;
-        use fips204::traits::{SerDes, Signer, Verifier};
+        use fips204::traits::{SerDes, Signer};
 
         let target_id = pending
             .master_key_id
@@ -867,7 +867,7 @@ impl WorkerNetwork {
                 .as_slice()
                 .try_into()
                 .map_err(|_| "invalid peer replenishment signature length".to_string())?;
-            let pub_key = ml_dsa_65::PublicKey::try_from_bytes(*self.peers[&id].auth)
+            let pub_key = rta_core::fast_mldsa::cached_ml_dsa_65_pk(&*self.peers[&id].auth)
                 .map_err(|_| "invalid peer ML-DSA-65 public key".to_string())?;
             if !pub_key.verify(&digest, &sig_arr, b"RTA-TKD-MASTER-REPLENISH-SIG-V1") {
                 return Err(format!("invalid master pool replenishment signature from node {id}"));
