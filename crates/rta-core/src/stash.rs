@@ -106,6 +106,16 @@ impl PreSigBundleManifestV3 {
     /// Validates canonical roster ordering, fixed 16-slot width (`PRESIG_BUNDLE_SLOTS_V3`),
     /// `768 B` `w1Encode` lengths, commitment-root alignment, and attestation signature arity (`Z06`).
     pub fn validate_shape(&self, min_quorum: usize) -> Result<(), String> {
+        self.validate_shape_for_slots(min_quorum, PRESIG_BUNDLE_SLOTS_V3)
+    }
+
+    /// Validates canonical roster ordering, explicit `expected_slots` (`1..=PRESIG_BUNDLE_SLOTS_V3`),
+    /// `768 B` `w1Encode` lengths, commitment-root alignment, and attestation signature arity.
+    pub fn validate_shape_for_slots(
+        &self,
+        min_quorum: usize,
+        expected_slots: usize,
+    ) -> Result<(), String> {
         if !matches!(self.key_slot, 1 | 2) || self.exec_epoch == 0 || self.bundle_id == 0 {
             return Err("INVALID_PRESIG_MANIFEST_V3_HEADER".into());
         }
@@ -117,7 +127,9 @@ impl PreSigBundleManifestV3 {
         {
             return Err("INVALID_PRESIG_MANIFEST_V3_PARTICIPANTS".into());
         }
-        if self.slot_w1_packed.len() != PRESIG_BUNDLE_SLOTS_V3
+        if expected_slots == 0
+            || expected_slots > PRESIG_BUNDLE_SLOTS_V3
+            || self.slot_w1_packed.len() != expected_slots
             || self.slot_w1_packed.iter().any(|w| w.len() != W1_BYTES)
         {
             return Err("INVALID_PRESIG_MANIFEST_V3_W1_SLOTS".into());

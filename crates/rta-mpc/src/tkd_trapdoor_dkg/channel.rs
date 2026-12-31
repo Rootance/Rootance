@@ -6,7 +6,7 @@ use super::*;
 
 /// Opens degree-`deg` Shamir shares across all `n >= deg + 1` members with full Reed-Solomon
 /// consistency verification on every redundant point `deg + 1 .. n`.
-pub(super) fn channel_open_degree_checked<C: TrapdoorMpcChannel>(
+pub(super) async fn channel_open_degree_checked_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -29,7 +29,7 @@ pub(super) fn channel_open_degree_checked<C: TrapdoorMpcChannel>(
     let mut opened = Vec::with_capacity(my_shares.len());
     for chunk in my_shares.chunks(MAX_U32_PER_PACKET) {
         let enc = encode_u32_slice(chunk);
-        let rows_raw = ch.broadcast_public(phase, &enc)?;
+        let rows_raw = ch.broadcast_public(phase, &enc).await?;
         let mut rows = Vec::with_capacity(ids.len());
         for raw in &rows_raw {
             rows.push(decode_u32_slice(raw, chunk.len())?);
@@ -60,7 +60,10 @@ pub(super) fn channel_open_degree_checked<C: TrapdoorMpcChannel>(
 
 /// 2-round commit-and-reveal public coin toss over `TrapdoorMpcChannel`, binding the synchronized
 /// session transcript digest, round counter, and sorted roster into both commitments and output.
-pub(super) fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8]) -> Result<[u8; 32], String> {
+pub(super) async fn channel_coin_toss_async<C: AsyncTrapdoorMpcChannel>(
+    ch: &mut C,
+    label: &[u8],
+) -> Result<[u8; 32], String> {
     let ids = ch.member_ids().to_vec();
     let my_id = ch.local_id();
     let (pre_transcript, pre_round) = ch.transcript_binding();
@@ -83,8 +86,8 @@ pub(super) fn channel_coin_toss<C: TrapdoorMpcChannel>(ch: &mut C, label: &[u8])
         h.finalize().into()
     };
     let my_com = commit_of(my_id, &*my_seed);
-    let coms = ch.broadcast_public(1, &my_com)?;
-    let revs = ch.broadcast_public(2, &*my_seed)?;
+    let coms = ch.broadcast_public(1, &my_com).await?;
+    let revs = ch.broadcast_public(2, &*my_seed).await?;
     my_seed.zeroize();
     if coms.len() != ids.len() || revs.len() != ids.len() {
         return Err("INCOMPLETE_TKD_COIN_ROSTER".into());
@@ -141,7 +144,7 @@ fn lagrange_zero_pinned_weights_mp12(basis: &[NodeId], target_x: u32) -> Result<
 /// Dealerless joint Shamir sharing of `count` uniformly random `F_{Q_MP12}` elements of degree `deg`
 /// (sum of `f_priv + 1` independent dealers so no coalition of `<= f_priv` peers knows any secret).
 /// Uses 32-byte PRG seed compression for the `deg + 1` basis peers whenever `count >= 64`.
-pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
+pub(super) async fn channel_random_shares_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -218,7 +221,7 @@ pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
                 }
             }
 
-            let incoming = ch.exchange_private(phase, wire_out)?;
+            let incoming = ch.exchange_private(phase, wire_out).await?;
             if my_pos < basis_len {
                 if chunk_start == 0 {
                     recv_rngs.reserve(num_dealers);
@@ -279,7 +282,7 @@ pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
                 }
             })
             .collect();
-        let incoming = ch.exchange_private(phase, wire_out)?;
+        let incoming = ch.exchange_private(phase, wire_out).await?;
         for row_raw in incoming.iter().take(num_dealers) {
             let row = decode_u32_slice(row_raw, chunk_len)?;
             for j in 0..chunk_len {
@@ -293,7 +296,7 @@ pub(super) fn channel_random_shares<C: TrapdoorMpcChannel>(
 /// Dealerless joint Shamir sharing of `count` zero-at-0 random polynomials of degree `deg` (`P(0) == 0`)
 /// used to mask active-security verification openings with zero secret leakage (`V08`).
 /// Uses 32-byte PRG seed compression for the `deg` non-origin basis peers whenever `count >= 64`.
-pub(super) fn channel_zero_shares<C: TrapdoorMpcChannel>(
+pub(super) async fn channel_zero_shares_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -369,7 +372,7 @@ pub(super) fn channel_zero_shares<C: TrapdoorMpcChannel>(
                 }
             }
 
-            let incoming = ch.exchange_private(phase, wire_out)?;
+            let incoming = ch.exchange_private(phase, wire_out).await?;
             if my_pos < deg {
                 if chunk_start == 0 {
                     recv_rngs.reserve(num_dealers);
@@ -429,7 +432,7 @@ pub(super) fn channel_zero_shares<C: TrapdoorMpcChannel>(
                 }
             })
             .collect();
-        let incoming = ch.exchange_private(phase, wire_out)?;
+        let incoming = ch.exchange_private(phase, wire_out).await?;
         for row_raw in incoming.iter().take(num_dealers) {
             let row = decode_u32_slice(row_raw, chunk_len)?;
             for j in 0..chunk_len {
@@ -443,7 +446,7 @@ pub(super) fn channel_zero_shares<C: TrapdoorMpcChannel>(
 /// Active-secure 6-lane Beaver triple verification (`V08`, `< 2^{-179}` soundness error, 0 leakage):
 /// verifies `deg(a_low) <= f_low`, `deg(b_low) <= f_low`, `deg(c_deg) <= deg`, AND
 /// `a_low[i](0) * b_low[i](0) == c_deg[i](0)` for all `i in 0..m`.
-fn verify_beaver_triples_active<C: TrapdoorMpcChannel>(
+async fn verify_beaver_triples_active_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_low: usize,
@@ -457,11 +460,11 @@ fn verify_beaver_triples_active<C: TrapdoorMpcChannel>(
     if d_check >= ch.member_ids().len() {
         return Err("ROSTER_TOO_SMALL_FOR_ACTIVE_BEAVER_CHECK".into());
     }
-    let m_ab = channel_random_shares(ch, 30, f_low, f_low, LANES)?;
-    let m_c = channel_random_shares(ch, 31, deg, f_low, LANES)?;
-    let z_zero = channel_zero_shares(ch, 32, d_check, f_low, LANES)?;
+    let m_ab = channel_random_shares_async(ch, 30, f_low, f_low, LANES).await?;
+    let m_c = channel_random_shares_async(ch, 31, deg, f_low, LANES).await?;
+    let z_zero = channel_zero_shares_async(ch, 32, d_check, f_low, LANES).await?;
 
-    let coin = channel_coin_toss(ch, b"BEAVER-ACTIVE-CHECK-V5")?;
+    let coin = channel_coin_toss_async(ch, b"BEAVER-ACTIVE-CHECK-V5").await?;
     let mut ch_rng = ChaCha20Rng::from_seed(coin);
 
     let mut deg_ab = vec![0u32; LANES];
@@ -487,9 +490,9 @@ fn verify_beaver_triples_active<C: TrapdoorMpcChannel>(
         w_zero[lane] = w_acc;
     }
 
-    let _ = channel_open_degree_checked(ch, 33, f_low, &deg_ab)?;
-    let _ = channel_open_degree_checked(ch, 34, deg, &deg_c)?;
-    let w_opened = channel_open_degree_checked(ch, 35, d_check, &w_zero)?;
+    let _ = channel_open_degree_checked_async(ch, 33, f_low, &deg_ab).await?;
+    let _ = channel_open_degree_checked_async(ch, 34, deg, &deg_c).await?;
+    let w_opened = channel_open_degree_checked_async(ch, 35, d_check, &w_zero).await?;
     if w_opened.iter().any(|&v| v != 0) {
         return Err("ACTIVE_BEAVER_TRIPLE_PRODUCT_CHECK_FAILED".into());
     }
@@ -498,21 +501,22 @@ fn verify_beaver_triples_active<C: TrapdoorMpcChannel>(
 
 /// Six independent random combinations of a committed batch. The extra zero
 /// sharings are sampled before the joint coin and mask the polynomial coefficients.
-pub(super) fn check_zero_batch<C: TrapdoorMpcChannel>(
+pub(super) async fn check_zero_batch_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
     values: &[u32],
     domain: &[u8],
 ) -> Result<(), String> {
-    let mut checks = channel_zero_shares(ch, 47, deg, f_priv, 6)?;
-    let mut rng = ChaCha20Rng::from_seed(channel_coin_toss(ch, domain)?);
+    let mut checks = channel_zero_shares_async(ch, 47, deg, f_priv, 6).await?;
+    let mut rng = ChaCha20Rng::from_seed(channel_coin_toss_async(ch, domain).await?);
     for check in checks.iter_mut() {
         for &v in values {
             *check = add_mp12_fast(*check, mul_fast_mp12(rng.random_range(1..Q_MP12), v));
         }
     }
-    if channel_open_degree_checked(ch, 48, deg, &checks)?
+    if channel_open_degree_checked_async(ch, 48, deg, &checks)
+        .await?
         .iter()
         .any(|&v| v != 0)
     {
@@ -523,7 +527,7 @@ pub(super) fn check_zero_batch<C: TrapdoorMpcChannel>(
 
 /// Dealerless degree-`deg` scalar multiplication `[z]_deg = [x]_deg * [y]_deg mod Q_MP12`
 /// via on-the-fly degree-`f_low` (`2 * f_low < n`) Damgård-Nielsen Beaver triples reshared to degree `deg`.
-pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
+pub(super) async fn channel_mul_scalars_deg_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -543,8 +547,8 @@ pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
         return Err("ROSTER_TOO_SMALL_FOR_BEAVER_TRIPLE_GENERATION".into());
     }
 
-    let a_low = channel_random_shares(ch, 10, f_low, f_low, m)?;
-    let b_low = channel_random_shares(ch, 11, f_low, f_low, m)?;
+    let a_low = channel_random_shares_async(ch, 10, f_low, f_low, m).await?;
+    let b_low = channel_random_shares_async(ch, 11, f_low, f_low, m).await?;
 
     let basis_len = 2 * f_low + 1;
     let basis_ids = &ids[..basis_len];
@@ -585,7 +589,7 @@ pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
                 }
             })
             .collect();
-        let incoming = ch.exchange_private(13, wire_out)?;
+        let incoming = ch.exchange_private(13, wire_out).await?;
         for (b_idx, &w) in lam_basis.iter().enumerate() {
             let row = decode_u32_slice(&incoming[b_idx], chunk_len)?;
             for j in 0..chunk_len {
@@ -596,13 +600,13 @@ pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
     }
 
     // `V08`: Active-secure 6-lane Beaver triple verification BEFORE opening `(x - a, y - b)`!
-    verify_beaver_triples_active(ch, deg, f_low, &a_low, &b_low, &c_deg)?;
+    verify_beaver_triples_active_async(ch, deg, f_low, &a_low, &b_low, &c_deg).await?;
 
     // Refresh both public differences independently at the input degree.
     // Validate the zero constants before using the refresh shares.
     let mut de_shares = if deg > f_low {
-        let masks = channel_zero_shares(ch, 46, deg, f_low, 2 * m)?;
-        check_zero_batch(ch, deg, f_low, &masks, b"MP12-MUL-REFRESH-V1")?;
+        let masks = channel_zero_shares_async(ch, 46, deg, f_low, 2 * m).await?;
+        check_zero_batch_async(ch, deg, f_low, &masks, b"MP12-MUL-REFRESH-V1").await?;
         masks
     } else {
         Zeroizing::new(vec![0; 2 * m])
@@ -611,7 +615,7 @@ pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
         de_shares[i] = add_mp12_fast(de_shares[i], sub_mp12_fast(xs_share[i], a_low[i]));
         de_shares[m + i] = add_mp12_fast(de_shares[m + i], sub_mp12_fast(ys_share[i], b_low[i]));
     }
-    let de_open = channel_open_degree_checked(ch, 14, deg, &de_shares)?;
+    let de_open = channel_open_degree_checked_async(ch, 14, deg, &de_shares).await?;
     let (d_pub, e_pub) = de_open.split_at(m);
 
     let mut out = Zeroizing::new(Vec::with_capacity(m));
@@ -627,7 +631,7 @@ pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
 }
 
 /// Dealerless random-square shared bit generator (`[b]_deg ∈ {0, 1}` in `F_{Q_MP12}`).
-fn channel_random_bits<C: TrapdoorMpcChannel>(
+async fn channel_random_bits_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -641,9 +645,9 @@ fn channel_random_bits<C: TrapdoorMpcChannel>(
             break;
         }
         let batch = need + (need / 32) + 16;
-        let r = channel_random_shares(ch, 15, deg, f_priv, batch)?;
-        let sq = channel_mul_scalars_deg(ch, deg, f_priv, &r, &r)?;
-        let opened_sq = channel_open_degree_checked(ch, 16, deg, &sq)?;
+        let r = channel_random_shares_async(ch, 15, deg, f_priv, batch).await?;
+        let sq = channel_mul_scalars_deg_async(ch, deg, f_priv, &r, &r).await?;
+        let opened_sq = channel_open_degree_checked_async(ch, 16, deg, &sq).await?;
         for (&r_sh, &a_pub) in r.iter().zip(opened_sq.iter()) {
             if a_pub == 0 || bits.len() == count {
                 continue;
@@ -663,7 +667,7 @@ fn channel_random_bits<C: TrapdoorMpcChannel>(
 
 /// Dealerless exact uniform `U[-2, 2]` (`mod 5`) sampler in `F_{Q_MP12}` (`2` Beaver gates per candidate,
 /// `62.5%` acceptance rate, zero dealer knows any accepted sample!).
-pub(super) fn channel_sample_uniform_eta2<C: TrapdoorMpcChannel>(
+pub(super) async fn channel_sample_uniform_eta2_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -676,7 +680,7 @@ pub(super) fn channel_sample_uniform_eta2<C: TrapdoorMpcChannel>(
             break;
         }
         let cand = (rem * 7) / 4 + 64;
-        let bits = channel_random_bits(ch, deg, f_priv, 3 * cand)?;
+        let bits = channel_random_bits_async(ch, deg, f_priv, 3 * cand).await?;
         let mut b0 = Zeroizing::new(Vec::with_capacity(cand));
         let mut b1 = Zeroizing::new(Vec::with_capacity(cand));
         let mut b2 = Zeroizing::new(Vec::with_capacity(cand));
@@ -685,13 +689,13 @@ pub(super) fn channel_sample_uniform_eta2<C: TrapdoorMpcChannel>(
             b1.push(tri[1]);
             b2.push(tri[2]);
         }
-        let b0_and_b1 = channel_mul_scalars_deg(ch, deg, f_priv, &b0, &b1)?;
+        let b0_and_b1 = channel_mul_scalars_deg_async(ch, deg, f_priv, &b0, &b1).await?;
         let mut or_01 = Zeroizing::new(Vec::with_capacity(cand));
         for i in 0..cand {
             or_01.push(sub_mp12_fast(add_mp12_fast(b0[i], b1[i]), b0_and_b1[i]));
         }
-        let invalid = channel_mul_scalars_deg(ch, deg, f_priv, &b2, &or_01)?;
-        let flags = channel_open_degree_checked(ch, 17, deg, &invalid)?;
+        let invalid = channel_mul_scalars_deg_async(ch, deg, f_priv, &b2, &or_01).await?;
+        let flags = channel_open_degree_checked_async(ch, 17, deg, &invalid).await?;
         for i in 0..cand {
             if flags[i] > 1 {
                 return Err("INVALID_U_ETA2_REJECTION_FLAG".into());
@@ -713,7 +717,7 @@ pub(super) fn channel_sample_uniform_eta2<C: TrapdoorMpcChannel>(
 
 /// Computes the secret rejection flag for each 30-bit word in candidate-major order.
 /// `Q_MP12 - 1` has twelve leading ones and eighteen low zeroes and is a valid field element.
-pub(super) fn channel_invalid_mask_shares<C: TrapdoorMpcChannel>(
+pub(super) async fn channel_invalid_mask_shares_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -750,7 +754,7 @@ pub(super) fn channel_invalid_mask_shares<C: TrapdoorMpcChannel>(
                 rhs.extend_from_slice(&pair[1]);
             }
         }
-        let products = channel_mul_scalars_deg(ch, deg, f_priv, &lhs, &rhs)?;
+        let products = channel_mul_scalars_deg_async(ch, deg, f_priv, &lhs, &rhs).await?;
         let mut rows = products.chunks_exact(count);
         for group in &mut groups {
             let mut next: Vec<_> = rows
@@ -770,12 +774,12 @@ pub(super) fn channel_invalid_mask_shares<C: TrapdoorMpcChannel>(
             .map(|&v| sub_mp12_fast(1, v))
             .collect::<Vec<_>>(),
     );
-    channel_mul_scalars_deg(ch, deg, f_priv, &groups[0][0], &low_nonzero)
+    channel_mul_scalars_deg_async(ch, deg, f_priv, &groups[0][0], &low_nonzero).await
 }
 
 /// Zero-leakage full-field masked fixed-point truncation `[round(x / 2^shift_k)]_deg` for signed
 /// shared integers `|x| < 2^27` in `F_{Q_MP12}` (`C = (x + 2^27 + R_full) mod Q_MP12`).
-pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
+pub(super) async fn channel_trunc_signed_zero_leakage_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -793,9 +797,9 @@ pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
             break;
         }
         let cand = need + (need / 256) + 16;
-        let raw_bits = channel_random_bits(ch, deg, f_priv, 30 * cand)?;
-        let invalid = channel_invalid_mask_shares(ch, deg, f_priv, &raw_bits)?;
-        let invalid_flags = channel_open_degree_checked(ch, 18, deg, &invalid)?;
+        let raw_bits = channel_random_bits_async(ch, deg, f_priv, 30 * cand).await?;
+        let invalid = channel_invalid_mask_shares_async(ch, deg, f_priv, &raw_bits).await?;
+        let invalid_flags = channel_open_degree_checked_async(ch, 18, deg, &invalid).await?;
         for (i, &flag) in invalid_flags.iter().enumerate() {
             if flag > 1 {
                 return Err("INVALID_TOP12_MASK_FLAG".into());
@@ -832,7 +836,7 @@ pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
         let xb = add_mp12_fast(xs_signed_mod_q[i], bias);
         masked_vec[i] = add_mp12_fast(xb, masked_vec[i]);
     }
-    let c_pub = channel_open_degree_checked(ch, 19, deg, &masked_vec)?;
+    let c_pub = channel_open_degree_checked_async(ch, 19, deg, &masked_vec).await?;
 
     // Log-depth suffix-equality product tree for `[w_i] = [C_i < R_full_i]`:
     let mut suf: Vec<Vec<u32>> = (0..30)
@@ -868,7 +872,7 @@ pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
             }
         }
         if !targets.is_empty() {
-            let prods = channel_mul_scalars_deg(ch, deg, f_priv, &lhs, &rhs)?;
+            let prods = channel_mul_scalars_deg_async(ch, deg, f_priv, &lhs, &rhs).await?;
             for (t_idx, &j) in targets.iter().enumerate() {
                 suf[j].copy_from_slice(&prods[t_idx * m..(t_idx + 1) * m]);
             }
@@ -888,7 +892,7 @@ pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
             }
         }
     }
-    let lt_terms = channel_mul_scalars_deg(ch, deg, f_priv, &lt_lhs, &lt_rhs)?;
+    let lt_terms = channel_mul_scalars_deg_async(ch, deg, f_priv, &lt_lhs, &lt_rhs).await?;
     let mut w_bits = Zeroizing::new(vec![0u32; m]);
     for (&owner, &term) in lt_owner.iter().zip(lt_terms.iter()) {
         w_bits[owner] = add_mp12_fast(w_bits[owner], term);
@@ -906,4 +910,41 @@ pub(super) fn channel_trunc_signed_zero_leakage<C: TrapdoorMpcChannel>(
         out.push(sub_mp12_fast(pos, neg));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub(super) fn channel_open_degree_checked<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    phase: u8,
+    deg: usize,
+    my_shares: &[u32],
+) -> Result<Vec<u32>, String> {
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(channel_open_degree_checked_async(
+        ch, phase, deg, my_shares,
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn channel_mul_scalars_deg<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_priv: usize,
+    xs_share: &[u32],
+    ys_share: &[u32],
+) -> Result<Zeroizing<Vec<u32>>, String> {
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(channel_mul_scalars_deg_async(
+        ch, deg, f_priv, xs_share, ys_share,
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn channel_invalid_mask_shares<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_priv: usize,
+    bits: &[u32],
+) -> Result<Zeroizing<Vec<u32>>, String> {
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(channel_invalid_mask_shares_async(
+        ch, deg, f_priv, bits,
+    ))
 }

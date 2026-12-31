@@ -73,9 +73,15 @@ pub use online::{
     MpcPrivateRejectionReport, OnlineFaultInjection, OnlineWalEvent, SignAttemptOutcome,
     ThresholdDisputeEvidence,
 };
+pub use protocol_core::{
+    BeaconWorkerStateMachine, OfflinePresigStateMachine, OnlineSignStateMachine, ProtocolAction,
+    ProtocolOutput, ProtocolPhase, RuleId, RuleMask, SansIoOnlineFaultConfig, SansIoParty,
+    StepEffects, StepInput, TrapdoorDkgStateMachine, WalBarrierKind, WalFsyncReceipt,
+};
 pub use tkd_trapdoor_dkg::{
     run_distributed_mp12_trapdoor_dkg_aead, run_distributed_mp12_trapdoor_reshare_aead,
-    run_participant_mp12_trapdoor_dkg, DistributedMp12EpochMemberOut,
-    EncryptedTrapdoorReshareEnvelope, ScopedAeadChannelEndpoint, TrapdoorMpcChannel,
+    run_participant_mp12_trapdoor_dkg, AsyncTrapdoorMpcChannel, DistributedMp12EpochMemberOut,
+    EncryptedTrapdoorReshareEnvelope, ScopedAeadChannelEndpoint, SealedTrapdoorResharePackage,
+    TrapdoorMpcChannel,
 };
 pub use wire::{MpcOfflineWireMessage, MAX_MPC_WIRE_FRAME_BYTES};

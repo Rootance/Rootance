@@ -661,11 +661,55 @@ struct RecordedMulWordBatch {
     is_squaring: bool,
 }
 
+/// Round-by-round transport abstraction for [`MaliciousBitslicedMpcEngine`].
+///
+/// Implemented automatically for every synchronous `FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> ...`
+/// closure (resolving immediately with zero suspension overhead) as well as for pure Sans-I/O
+/// stackless coroutine drivers (`rta_mpc::protocol_core`) that suspend at each round boundary
+/// until inbound peer frames arrive via `SansIoParty::step`.
+pub trait BitslicedMpcExchange {
+    fn exchange_round(
+        &mut self,
+        phase: u8,
+        outbound: BTreeMap<NodeId, Vec<u8>>,
+    ) -> impl core::future::Future<Output = Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>>;
+}
+
+impl<F> BitslicedMpcExchange for F
+where
+    F: FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    #[inline]
+    fn exchange_round(
+        &mut self,
+        phase: u8,
+        outbound: BTreeMap<NodeId, Vec<u8>>,
+    ) -> impl core::future::Future<Output = Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>>
+    {
+        core::future::ready((self)(phase, outbound))
+    }
+}
+
+/// Evaluates a non-suspending stackless MPC future synchronously in place using
+/// [`core::task::Waker::noop`] (zero threads, zero heap allocation, zero runtime dependencies).
+#[inline]
+pub fn poll_ready_mpc_future<F: core::future::Future>(fut: F) -> F::Output {
+    let mut pinned = core::pin::pin!(fut);
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    match pinned.as_mut().poll(&mut cx) {
+        core::task::Poll::Ready(out) => out,
+        core::task::Poll::Pending => {
+            unreachable!("synchronous MPC exchange closure never returns Poll::Pending")
+        }
+    }
+}
+
 /// Unified Honest-Majority Malicious-Secure 128-Way Bit-Sliced MPC Engine (`TS-01`, `TS-03`, `X-01`).
 pub struct MaliciousBitslicedMpcEngine<'a, FExchange> {
     pub my_id: NodeId,
     pub my_idx: usize,
-    pub roster: &'a [NodeId],
+    pub roster: std::borrow::Cow<'a, [NodeId]>,
     pub f: usize,
     pub m_core: usize,
     pub num_dealers: usize,
@@ -699,40 +743,33 @@ pub struct MaliciousBitslicedMpcEngine<'a, FExchange> {
     pub exchange_fn: FExchange,
 }
 
-impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
-where
-    FExchange:
-        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
-{
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
     /// Returns `true` iff this participant is one of the `2f + 1` active Shamir core parties.
     #[inline]
     pub fn is_core(&self) -> bool {
         self.my_idx < self.m_core
     }
 
-    pub fn bootstrap(
-        my_id: NodeId,
-        roster: &'a [NodeId],
-        mpc_degree: usize,
-        initial_gates: usize,
-        exchange_fn: FExchange,
-    ) -> Result<Self, String> {
-        Self::bootstrap_with_max_words(
-            my_id,
-            roster,
-            mpc_degree,
-            initial_gates,
-            DEFAULT_MAX_WORDS_PER_MPC_ROUND,
-            exchange_fn,
-        )
+    #[inline]
+    fn next_phase(&mut self) -> u8 {
+        let p = self.phase_seq;
+        self.phase_seq = self.phase_seq.wrapping_add(1);
+        p
     }
 
-    pub fn bootstrap_with_max_words(
+    #[inline]
+    fn max_bcast_bytes(&self) -> usize {
+        self.max_words_per_round
+            .saturating_mul(WORD_WIRE_BYTES)
+            .clamp(192 * 1024, 8 * 1024 * 1024)
+    }
+
+    fn construct_uninitialized(
         my_id: NodeId,
-        roster: &'a [NodeId],
+        roster: std::borrow::Cow<'a, [NodeId]>,
         mpc_degree: usize,
-        initial_gates: usize,
         max_words_per_round: usize,
+        rng: ChaCha20Rng,
         exchange_fn: FExchange,
     ) -> Result<Self, String> {
         let m = roster.len();
@@ -751,7 +788,7 @@ where
         // Always include at least `f + 1` independent dealers (`R2-TS-02` / `S02`): never truncate
         // below `f + 1` (which at `f = 7, t = 15` would allow `f` corrupt parties to control `y`).
         let num_dealers = f + 1;
-        let fq_ctx = FqShamirContext::new(roster, f)?;
+        let fq_ctx = FqShamirContext::new(&roster, f)?;
 
         let core_xs_gf16: Vec<u8> = (0..m_core).map(|p| (p + 1) as u8).collect();
         let core_xs_gf128: Vec<u128> = core_xs_gf16
@@ -787,7 +824,7 @@ where
         }
         let rec_2f_gf128 = gf128_lagrange_weights_at(&core_xs_gf128, 0);
 
-        let mut engine = Self {
+        Ok(Self {
             my_id,
             my_idx,
             roster,
@@ -795,7 +832,7 @@ where
             m_core,
             num_dealers,
             fq_ctx,
-            rng: os_seeded_rng(),
+            rng,
             max_words_per_round: max_words_per_round.max(64),
             core_xs_gf16,
             core_xs_gf128,
@@ -821,36 +858,94 @@ where
             test_corrupt_gate_mask: None,
             cached_sw_h_pairs: None,
             exchange_fn,
-        };
+        })
+    }
+}
+
+impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
+    #[inline]
+    pub async fn exchange_round_async(
+        &mut self,
+        phase: u8,
+        outbound: BTreeMap<NodeId, Vec<u8>>,
+    ) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String> {
+        self.exchange_fn.exchange_round(phase, outbound).await
+    }
+
+    pub async fn bootstrap_async_with_rng(
+        my_id: NodeId,
+        roster: std::borrow::Cow<'a, [NodeId]>,
+        mpc_degree: usize,
+        initial_gates: usize,
+        max_words_per_round: usize,
+        rng: ChaCha20Rng,
+        exchange_fn: FExchange,
+    ) -> Result<Self, String> {
+        let mut engine = Self::construct_uninitialized(
+            my_id,
+            roster,
+            mpc_degree,
+            max_words_per_round,
+            rng,
+            exchange_fn,
+        )?;
         if initial_gates > 0 {
             let prss_out = engine.prepare_committed_dn07_gf128_prss_outbound();
             let prss_in = engine
-                .refill_dn07_gf16_pool_with_piggyback(
+                .refill_dn07_gf16_pool_with_piggyback_async(
                     initial_gates.div_ceil(128),
                     Some(prss_out),
-                )?
+                )
+                .await?
                 .expect("piggyback inbound present");
             engine.finalize_committed_dn07_gf128_prss_inbound(&prss_in)?;
         } else {
-            engine.init_committed_dn07_gf128_prss_seeds()?;
+            engine.init_committed_dn07_gf128_prss_seeds_async().await?;
         }
         Ok(engine)
     }
+}
 
-    #[inline]
-    fn next_phase(&mut self) -> u8 {
-        let p = self.phase_seq;
-        self.phase_seq = self.phase_seq.wrapping_add(1);
-        p
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
+where
+    FExchange:
+        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    pub fn bootstrap(
+        my_id: NodeId,
+        roster: &'a [NodeId],
+        mpc_degree: usize,
+        initial_gates: usize,
+        exchange_fn: FExchange,
+    ) -> Result<Self, String> {
+        Self::bootstrap_with_max_words(
+            my_id,
+            roster,
+            mpc_degree,
+            initial_gates,
+            DEFAULT_MAX_WORDS_PER_MPC_ROUND,
+            exchange_fn,
+        )
     }
 
-    #[inline]
-    fn max_bcast_bytes(&self) -> usize {
-        self.max_words_per_round
-            .saturating_mul(WORD_WIRE_BYTES)
-            .clamp(192 * 1024, 8 * 1024 * 1024)
+    pub fn bootstrap_with_max_words(
+        my_id: NodeId,
+        roster: &'a [NodeId],
+        mpc_degree: usize,
+        initial_gates: usize,
+        max_words_per_round: usize,
+        exchange_fn: FExchange,
+    ) -> Result<Self, String> {
+        poll_ready_mpc_future(Self::bootstrap_async_with_rng(
+            my_id,
+            std::borrow::Cow::Borrowed(roster),
+            mpc_degree,
+            initial_gates,
+            max_words_per_round,
+            os_seeded_rng(),
+            exchange_fn,
+        ))
     }
-
 }
 
 #[cfg(test)]

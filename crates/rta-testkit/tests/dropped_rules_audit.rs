@@ -194,14 +194,31 @@ fn rule_drop_1_echo_binds_key_slot_and_ctx_prevents_cross_context_key_recovery()
     let mu_b = compute_mu(&dkg.transcript.tr, &msg, &ctx_b);
     let c_b = sample_in_ball(&compute_c_tilde(&mu_b, &pub_bundle.slots_w1_encoded[win_slot]));
 
-    // Pick a single-slot view pinned to `win_slot` and find an alternate `ctx_a` whose challenge
-    // `c_a` on `win_slot` is accepted by the mixed session AND `c_a - c_b` is invertible in `R_Q`!
+    // Pick a single-slot view pinned to `win_slot` (rebound to `slot_idx = 0`) and find an alternate
+    // `ctx_a` whose challenge `c_a` on `win_slot` is accepted AND `c_a - c_b` is invertible in `R_Q`!
+    let single_slot_comms: BTreeMap<NodeId, [u8; 32]> = nonce_shares
+        .iter()
+        .map(|(&id, sh)| {
+            (
+                id,
+                rta_core::stash::compute_slot_nonce_poseidon_commitment(
+                    dkg.transcript.key_slot_tag,
+                    pub_bundle.bundle_id,
+                    id,
+                    0,
+                    &sh.y_shares[win_slot],
+                    &sh.y_salts[win_slot],
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
     let single_slot_pub = rta_core::stash::PreSignatureBundlePublic {
         bundle_id: pub_bundle.bundle_id,
         bundle_width: 1,
         slots_w1_encoded: vec![pub_bundle.slots_w1_encoded[win_slot]],
         slots_w1_polys: vec![pub_bundle.slots_w1_polys[win_slot]],
-        nonce_poseidon_commitments: vec![pub_bundle.nonce_poseidon_commitments[win_slot].clone()],
+        nonce_poseidon_commitments: vec![single_slot_comms],
     };
     let single_slot_nonces: BTreeMap<NodeId, rta_core::stash::ReplicaNonceBundleShare> = signer_set
         .iter()
@@ -613,12 +630,29 @@ fn rule_drop_3_spdz_mac_before_z_release_prevents_rejected_z_leakage() {
         })
         .expect("at ~19.6% pass rate, >= 1 of 16 slots must reject `||z||_inf >= GAMMA1 - BETA`");
 
+    let one_slot_comms: BTreeMap<NodeId, [u8; 32]> = nonce_shares
+        .iter()
+        .map(|(&id, sh)| {
+            (
+                id,
+                rta_core::stash::compute_slot_nonce_poseidon_commitment(
+                    dkg.transcript.key_slot_tag,
+                    pub_bundle.bundle_id,
+                    id,
+                    0,
+                    &sh.y_shares[rej_slot],
+                    &sh.y_salts[rej_slot],
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
     let one_slot_pub = rta_core::stash::PreSignatureBundlePublic {
         bundle_id: pub_bundle.bundle_id,
         bundle_width: 1,
         slots_w1_encoded: vec![pub_bundle.slots_w1_encoded[rej_slot]],
         slots_w1_polys: vec![pub_bundle.slots_w1_polys[rej_slot]],
-        nonce_poseidon_commitments: vec![pub_bundle.nonce_poseidon_commitments[rej_slot].clone()],
+        nonce_poseidon_commitments: vec![one_slot_comms],
     };
     let one_slot_nonces: BTreeMap<NodeId, rta_core::stash::ReplicaNonceBundleShare> = signer_set
         .iter()
@@ -671,11 +705,11 @@ fn rule_drop_3_spdz_mac_before_z_release_prevents_rejected_z_leakage() {
         );
     }
     let dropped_res = ProtocolMeter::new("spdz-dropped", [0x41; 32]).run(&mut dropped_parties);
-    // Verify honest Parties 1 and 3 ACTUALLY TRANSMITTED Round 4 (`domain == 1` OpenWinner) `z` frames!
+    // Verify honest Parties 1 and 3 ACTUALLY TRANSMITTED `OpenWinner` (`aead_domain == Some(1)`) `z` frames!
     let leaked_open_winner_hops = dropped_res
         .recorded_hops
         .iter()
-        .filter(|h| h.step >= 5 && (h.from_party == 1 || h.from_party == 3))
+        .filter(|h| h.aead_domain == Some(1) && (h.from_party == 1 || h.from_party == 3))
         .count();
     assert!(
         leaked_open_winner_hops >= 2
@@ -724,7 +758,7 @@ fn rule_drop_3_spdz_mac_before_z_release_prevents_rejected_z_leakage() {
     let guarded_open_winner_hops = guarded_res
         .recorded_hops
         .iter()
-        .filter(|h| h.step >= 5)
+        .filter(|h| h.aead_domain == Some(1))
         .count();
     assert_eq!(
         guarded_open_winner_hops, 0,
@@ -732,7 +766,61 @@ fn rule_drop_3_spdz_mac_before_z_release_prevents_rejected_z_leakage() {
     );
     assert!(
         guarded_res.errors[&1].contains("PRE_OPEN_GF128_SPDZ_MAC_SACRIFICE_FAILED")
+            && guarded_res.errors[&1].contains("DZK_GF128_DEGREE_F_RS_CHECK_FAILED")
             && guarded_res.errors[&3].contains("PRE_OPEN_GF128_SPDZ_MAC_SACRIFICE_FAILED")
+            && guarded_res.errors[&3].contains("DZK_GF128_DEGREE_F_RS_CHECK_FAILED")
+    );
+
+    // Also verify consistent bit-sliced AND-gate wire tampering (`TS-01`) aborts in BGIN19 Round 1
+    // sum-check strictly BEFORE any `OpenWinner` packet is emitted:
+    let mut gate_tamper_parties = BTreeMap::new();
+    for &id in &signer_set {
+        let fault = if id == 5 {
+            SansIoOnlineFaultConfig {
+                corrupt_gate_output: true,
+                ..Default::default()
+            }
+        } else {
+            SansIoOnlineFaultConfig::default()
+        };
+        gate_tamper_parties.insert(
+            id,
+            OnlineSignStateMachine::with_rules_and_faults(
+                "rta-cn2-audit",
+                1,
+                2,
+                dkg.transcript.clone(),
+                dkg.replicas[&id].clone(),
+                one_slot_pub.clone(),
+                one_slot_nonces[&id].clone(),
+                signer_set.clone(),
+                Arc::clone(&privs[&id]),
+                signer_pubs.clone(),
+                msg.clone(),
+                b"".to_vec(),
+                RuleMask::ALL_ENABLED,
+                fault,
+                BTreeSet::new(),
+            )
+            .unwrap(),
+        );
+    }
+    let gate_res =
+        ProtocolMeter::new("spdz-bgin19-gate-tamper", [0x42; 32]).run(&mut gate_tamper_parties);
+    assert_eq!(
+        gate_res
+            .recorded_hops
+            .iter()
+            .filter(|h| h.aead_domain == Some(1))
+            .count(),
+        0,
+        "BGIN19 dZK gate-tamper abort must emit 0 OpenWinner packets"
+    );
+    assert!(
+        gate_res.errors[&1].contains("DZK_GF128_DEGREE_F_RS_CHECK_FAILED")
+            && gate_res.errors[&3].contains("DZK_GF128_DEGREE_F_RS_CHECK_FAILED"),
+        "unexpected BGIN19 gate-tamper errors: {:?}",
+        gate_res.errors
     );
 }
 
@@ -1175,17 +1263,30 @@ fn protocol_meter_records_all_sans_io_ceremonies_and_exports_baseline_json() {
 
     let mut mpk_e1 = None;
     let mut old_shares = BTreeMap::new();
+    let mut finalized_anchors = BTreeMap::new();
+    let mut raw_commits_e1 = BTreeMap::new();
     for (id, out) in dkg_res.outputs {
         let ProtocolOutput::TrapdoorDkg {
-            mpk, r_share_polys, ..
+            mpk,
+            share_commitment,
+            replica_share,
+            ..
         } = out
         else {
             panic!("expected TrapdoorDkg");
         };
         mpk_e1 = Some(mpk);
-        old_shares.insert(id, r_share_polys);
+        finalized_anchors.insert(id, ByteArray::new(share_commitment));
+        raw_commits_e1.insert(id, share_commitment);
+        old_shares.insert(id, replica_share);
     }
     let mpk_e1 = mpk_e1.unwrap();
+    let e1_check_map: BTreeMap<NodeId, _> = old_shares
+        .iter()
+        .map(|(&id, b)| (id, (**b).clone()))
+        .collect();
+    rta_mpc::tkd_trapdoor_dkg::verify_joint_mp12_material(&e1_check_map, &raw_commits_e1)
+        .expect("Sans-I/O TrapdoorDkgStateMachine fresh DKG material must verify");
 
     // Reshare from quorum `[21, 25, 42]` into a dynamic 6-party committee `[21, 25, 33, 42, 50, 61]` (`4-of-6`):
     let roster_e2 = vec![21u32, 25, 33, 42, 50, 61];
@@ -1210,6 +1311,7 @@ fn protocol_meter_records_all_sans_io_ceremonies_and_exports_baseline_json() {
                 roster_e2.clone(),
                 old_quorum.clone(),
                 old_shares.remove(&id),
+                finalized_anchors.clone(),
                 privs_e2.remove(&id).unwrap(),
                 pubs_e2.clone(),
             )
@@ -1223,6 +1325,25 @@ fn protocol_meter_records_all_sans_io_ceremonies_and_exports_baseline_json() {
         "reshare errors: {:?}",
         reshare_res.errors
     );
+    let mut e2_replicas = BTreeMap::new();
+    let mut e2_commits = BTreeMap::new();
+    for (id, out) in reshare_res.outputs {
+        let ProtocolOutput::TrapdoorDkg {
+            mpk,
+            share_commitment,
+            replica_share,
+            ..
+        } = out
+        else {
+            panic!("expected TrapdoorDkg");
+        };
+        assert_eq!(mpk.rho_a, mpk_e1.rho_a);
+        assert_eq!(mpk.b_packed, mpk_e1.b_packed);
+        e2_commits.insert(id, share_commitment);
+        e2_replicas.insert(id, *replica_share);
+    }
+    rta_mpc::tkd_trapdoor_dkg::verify_joint_mp12_material(&e2_replicas, &e2_commits)
+        .expect("Sans-I/O TrapdoorDkgStateMachine reshare material must verify");
     reports.push(reshare_res.report);
 
     // 2. Offline Pre-Signature Ceremony (`4` slots, `3-of-5`) + Online Sign (`3-of-5`):

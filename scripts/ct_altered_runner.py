@@ -114,11 +114,19 @@ def run_once(
     call_prefix: list[str],
     alter_spec: str,
     timeout_s: float,
+    phase_isolate: tuple[str, str, int] | None = None,
 ) -> tuple[str, str]:
     """Executes one harness run with `ALTER=<alter_spec>` and classifies how it ended."""
     env = dict(os.environ)
     env["ALTER"] = alter_spec
     env["RTA_ALTER"] = alter_spec
+    if phase_isolate is not None:
+        only_phase, meter_s, first_hop = phase_isolate
+        env["RTA_ALTER_ONLY_PHASE"] = only_phase
+        env["RTA_ALTER_INIT_COUNTERS"] = f"{meter_s}:{first_hop}"
+    else:
+        env.pop("RTA_ALTER_ONLY_PHASE", None)
+        env.pop("RTA_ALTER_INIT_COUNTERS", None)
     env["RAYON_NUM_THREADS"] = env.get("RAYON_NUM_THREADS", "2")
     env["RUST_TEST_THREADS"] = "1"
 
@@ -221,13 +229,19 @@ def main() -> int:
         print(f"FAIL: baseline `ALTER=list` ended unexpectedly: {base_end}", file=sys.stderr)
         return 1
 
-    kinds: dict[tuple[str, str, str], dict[tuple[int, int], tuple[int, int, str]]] = {}
+    kinds: dict[tuple[str, str, str], dict[tuple[int, int], tuple[int, int, str, str]]] = {}
+    meter_first_hop: dict[str, int] = {}
     total_hops = 0
     for k_s, size_s, meter_s, phase, step_s, way in HOP_RE.findall(base_out):
         total_hops += 1
+        hop_k = int(k_s)
+        meter_first_hop.setdefault(meter_s, hop_k)
+        # Bucket steps beyond 32 by message byte_len so 6,000-round dealerless CRT ceremonies
+        # probe every distinct wire message shape in their early steps (<1s native, <15s Valgrind).
+        step_bucket = min(int(step_s), 32)
         kinds.setdefault((meter_s, phase, way), {}).setdefault(
-            (int(step_s), int(size_s)),
-            (int(k_s), int(size_s), phase),
+            (step_bucket, int(size_s)),
+            (hop_k, int(size_s), phase, meter_s),
         )
 
     if total_hops == 0:
@@ -241,8 +255,8 @@ def main() -> int:
     )
     tried = spread(candidates, args.max_kinds)
     calls = [
-        (change, phase)
-        for k, size, phase in tried
+        (change, phase, (phase, meter_s, meter_first_hop[meter_s]))
+        for k, size, phase, meter_s in tried
         for change in (f"{k}:{size // 2}", f"{k}:{size - 1}")
     ]
 
@@ -251,15 +265,18 @@ def main() -> int:
         f"{sum(len(v) for v in kinds.values())} message kinds); probing {len(calls)} single-bit flips..."
     )
 
-    ends: dict[tuple[str, str], tuple[str, str, str]] = {}
+    ends: dict[tuple[str, str], tuple[str, str, str, tuple[str, str, int]]] = {}
     unexpected_failures: list[str] = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         results = list(
-            pool.map(lambda item: run_once(base_cmd, item[0], timeout_s=timeout_s), calls)
+            pool.map(
+                lambda item: run_once(base_cmd, item[0], timeout_s=timeout_s, phase_isolate=item[2]),
+                calls,
+            )
         )
 
-    for (change, phase), (end, raw_out) in zip(calls, results):
+    for (change, phase, iso), (end, raw_out) in zip(calls, results):
         if end == "too long":
             unexpected_failures.append(f"{change} ({phase}): timed out after {timeout_s:.1f}s")
             continue
@@ -267,7 +284,7 @@ def main() -> int:
             unexpected_failures.append(f"{change} ({phase}): unexpected crash -> {end}\n{raw_out[:400]}")
             continue
         norm_key = (phase, re.sub(r"\d+", "#", end))
-        ends.setdefault(norm_key, (change, phase, end))
+        ends.setdefault(norm_key, (change, phase, end, iso))
 
     if unexpected_failures:
         for msg in unexpected_failures:
@@ -284,8 +301,8 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="rta-ct-valgrind-") as tmp:
             tmp_dir = pathlib.Path(tmp)
 
-            def run_vg(item: tuple[str, str, str]) -> tuple[str, str, str, list[str]]:
-                change, phase, expected_end = item
+            def run_vg(item: tuple[str, str, str, tuple[str, str, int]]) -> tuple[str, str, str, list[str]]:
+                change, phase, expected_end, iso = item
                 xml_path = tmp_dir / f"vg-{change.replace(':', '_')}.xml"
                 vg_cmd = [
                     valgrind_bin,
@@ -299,6 +316,7 @@ def main() -> int:
                     vg_cmd,
                     change,
                     timeout_s=max(180.0, timeout_s * 6.0),
+                    phase_isolate=iso,
                 )
                 leaks: list[str] = []
                 if xml_path.is_file():
@@ -313,7 +331,7 @@ def main() -> int:
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
                 vg_results = list(pool.map(run_vg, chosen))
 
-            for (change, phase, expected_end), (_, _, again, leaks) in zip(chosen, vg_results):
+            for (change, phase, expected_end, _), (_, _, again, leaks) in zip(chosen, vg_results):
                 print(f"  [valgrind] {change:<10s} ({phase:<14s}) -> {again[:120]}")
                 if again != expected_end:
                     print(
@@ -336,12 +354,13 @@ def main() -> int:
                     base_cmd,
                     item[0],
                     timeout_s=timeout_s,
+                    phase_isolate=item[3],
                 ),
                 chosen,
             )
         )
 
-    for (change, phase, expected_end), (again, _) in zip(chosen, re_results):
+    for (change, phase, expected_end, _), (again, _) in zip(chosen, re_results):
         print(f"  [native] {change:<10s} ({phase:<14s}) -> {again[:120]}")
         if again != expected_end:
             print(

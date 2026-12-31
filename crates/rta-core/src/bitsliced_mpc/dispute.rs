@@ -1,9 +1,6 @@
 use super::*;
 
-impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
-where
-    FExchange:
-        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>, {
+impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
     /// Executes the zero-`z`-leakage online signing dispute ceremony (`TS-02`, `TS-06`) across
     /// `signer_set` when `!env_ok` fires on `disputed_slot`, returning this signer's signed
     /// [`WireReplicaSlotDisputePacket`] and all received peer packets.
@@ -17,7 +14,7 @@ where
     ///   exposes ONLY that broken pair's 32-byte seed against `compute_pairwise_seed_commitment`
     ///   so only the lying party is blamed.
     #[allow(clippy::too_many_arguments)]
-    pub fn run_zero_z_online_dispute_ceremony(
+    pub async fn run_zero_z_online_dispute_ceremony_async(
         &mut self,
         session_id: [u8; 32],
         transcript: &PqKeyTranscript,
@@ -88,7 +85,7 @@ where
             out_d1.insert(tid, buf);
         }
         let phase_d1 = self.next_phase();
-        let in_d1 = (self.exchange_fn)(phase_d1, out_d1)?;
+        let in_d1 = self.exchange_fn.exchange_round(phase_d1, out_d1).await?;
 
         let mut peer_v_coms: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
         let mut peer_b_coms: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
@@ -116,7 +113,9 @@ where
         }
 
         // 2. Post-commitment commit-and-open challenge `(alpha_d, gamma_d, rho_d) in (F_{q^6}^*)^3`:
-        let mut coin_d = self.sample_commit_and_open_coin(b"ZERO-Z-DISPUTE-CHAL", &session_id)?;
+        let mut coin_d = self
+            .sample_commit_and_open_coin_async(b"ZERO-Z-DISPUTE-CHAL", &session_id)
+            .await?;
         let sample_fq6_nonzero = |rng: &mut ChaCha20Rng| -> Fq6 {
             loop {
                 let e = Fq6(core::array::from_fn(|_| rng.random_range(0..Q_MLDSA)));
@@ -155,8 +154,9 @@ where
                 pair_eval_bytes.extend_from_slice(&limb.to_le_bytes());
             }
         }
-        let pair_rows = self.broadcast_vec(&pair_eval_bytes)?;
-        self.verify_broadcast_echo(b"DISPUTE-PAIR-EVALS", &pair_rows)?;
+        let pair_rows = self.broadcast_vec_async(&pair_eval_bytes).await?;
+        self.verify_broadcast_echo_async(b"DISPUTE-PAIR-EVALS", &pair_rows)
+            .await?;
         let expected_pair_peers = signer_set.len().saturating_sub(1);
         let mut all_pair_evals: BTreeMap<NodeId, BTreeMap<NodeId, Fq6>> = BTreeMap::new();
         for (p_idx, row) in pair_rows.iter().enumerate() {
@@ -242,8 +242,9 @@ where
         for &v in &my_blinded_eval_shares {
             eval_share_bytes.extend_from_slice(&(v as u32).to_le_bytes()[..3]);
         }
-        let eval_rows_raw = self.broadcast_vec(&eval_share_bytes)?;
-        self.verify_broadcast_echo(b"DISPUTE-BLINDED-EVALS", &eval_rows_raw)?;
+        let eval_rows_raw = self.broadcast_vec_async(&eval_share_bytes).await?;
+        self.verify_broadcast_echo_async(b"DISPUTE-BLINDED-EVALS", &eval_rows_raw)
+            .await?;
         let mut eval_rows_i32 = Vec::with_capacity(signer_set.len());
         for r in &eval_rows_raw {
             let mut row = Vec::with_capacity(my_blinded_eval_shares.len());
@@ -368,7 +369,7 @@ where
             .map(|&id| (id, my_pkt_cbor.clone()))
             .collect();
         let phase_p = self.next_phase();
-        let in_pkts = (self.exchange_fn)(phase_p, out_pkts)?;
+        let in_pkts = self.exchange_fn.exchange_round(phase_p, out_pkts).await?;
         let mut all_pkts = BTreeMap::new();
         for (&pid, raw) in &in_pkts {
             if let Ok(decoded) = cbor2::from_slice::<WireReplicaSlotDisputePacket>(raw) {
@@ -378,5 +379,46 @@ where
             }
         }
         Ok((my_pkt, all_pkts))
+    }
+}
+
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
+where
+    FExchange:
+        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_zero_z_online_dispute_ceremony(
+        &mut self,
+        session_id: [u8; 32],
+        transcript: &PqKeyTranscript,
+        my_rep: &ReplicaState,
+        pub_bundle: &PreSignatureBundlePublic,
+        my_nonce: &ReplicaNonceBundleShare,
+        my_auth_sk_bytes: &[u8; ml_dsa_65::SK_LEN],
+        signer_set: &[NodeId],
+        disputed_slot: usize,
+        c_poly: &Poly,
+        tbs_der: &[u8],
+        ctx: &[u8],
+        slot_blind_z_by_signer: &BTreeMap<NodeId, Vec<i32>>,
+        slot_dealer_mz_fq_share: &[i32],
+    ) -> Result<(WireReplicaSlotDisputePacket, BTreeMap<NodeId, WireReplicaSlotDisputePacket>), String>
+    {
+        poll_ready_mpc_future(self.run_zero_z_online_dispute_ceremony_async(
+            session_id,
+            transcript,
+            my_rep,
+            pub_bundle,
+            my_nonce,
+            my_auth_sk_bytes,
+            signer_set,
+            disputed_slot,
+            c_poly,
+            tbs_der,
+            ctx,
+            slot_blind_z_by_signer,
+            slot_dealer_mz_fq_share,
+        ))
     }
 }

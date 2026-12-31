@@ -27,7 +27,9 @@ use rta_mpc::protocol_core::{
     TrapdoorDkgStateMachine,
 };
 use rta_testkit::dkg::run_profile_p2_dkg;
-use rta_testkit::meter::{reset_global_alter_counters, MeterRunResult, ProtocolMeter};
+use rta_testkit::meter::{
+    reset_global_alter_counters, set_global_alter_counters, MeterRunResult, ProtocolMeter,
+};
 use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -48,205 +50,244 @@ fn classify_meter_end(phase_label: &str, res: &MeterRunResult) {
 #[test]
 fn ct_altered_protocol_suite() {
     reset_global_alter_counters();
+    let only_phase = std::env::var("RTA_ALTER_ONLY_PHASE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let init_counters: Option<(usize, usize)> = std::env::var("RTA_ALTER_INIT_COUNTERS")
+        .ok()
+        .and_then(|s| {
+            let (m, h) = s.split_once(':')?;
+            Some((m.parse().ok()?, h.parse().ok()?))
+        });
+    let should_run = |phase: &str| only_phase.as_deref().is_none_or(|p| p == phase);
+    let restore_target_counters = || {
+        if let Some((m, h)) = init_counters {
+            set_global_alter_counters(m, h);
+        }
+    };
 
-    let mut rng = ChaCha20Rng::seed_from_u64(0x51A0_0001);
+    let roster = vec![1u32, 2, 3, 4];
+    let dkg = if should_run("Offline") || should_run("Online") {
+        let mut dkg_rng = ChaCha20Rng::seed_from_u64(0x51A0_0001);
+        Some(run_profile_p2_dkg("ct-altered-dsa", 2, 3, 4, &mut dkg_rng).unwrap())
+    } else {
+        None
+    };
 
     // 1. Offline Pre-Signature Ceremony (`3-of-4`, `2` slots for crisp fast altered sweeps):
-    let dkg = run_profile_p2_dkg("ct-altered-dsa", 2, 3, 4, &mut rng).unwrap();
-    let roster = vec![1u32, 2, 3, 4];
-    let mut off_privs = BTreeMap::new();
-    let mut off_pubs = BTreeMap::new();
-    for &id in &roster {
-        let p = MpcPeerPrivateIdentity::generate_random(id, &mut rng);
-        off_pubs.insert(id, p.public_identity());
-        off_privs.insert(id, p);
-    }
-    let mut off_parties = BTreeMap::new();
-    for &id in &roster {
-        off_parties.insert(
-            id,
-            OfflinePresigStateMachine::new(
-                "rta-ct-altered",
-                1,
-                1,
-                4,
-                dkg.transcript.clone(),
-                roster.clone(),
-                off_privs.remove(&id).unwrap(),
-                off_pubs.clone(),
-            )
-            .unwrap(),
-        );
-    }
-    let off_res = ProtocolMeter::new("ct-offline", [0x81; 32]).run(&mut off_parties);
-    classify_meter_end("Offline", &off_res);
-
-    // Build an untampered fixture bundle for the Online ceremony so Online hops always execute
-    // even when an `ALTER` flip caused `off_res` above to abort cleanly!
-    let mut fix_rng = ChaCha20Rng::seed_from_u64(0x51A0_0002);
-    let mut fix_privs = BTreeMap::new();
-    let mut fix_pubs = BTreeMap::new();
-    for &id in &roster {
-        let p = MpcPeerPrivateIdentity::generate_random(id, &mut fix_rng);
-        fix_pubs.insert(id, p.public_identity());
-        fix_privs.insert(id, p);
-    }
-    let saved_alter = std::env::var("RTA_ALTER").ok();
-    let saved_alter2 = std::env::var("ALTER").ok();
-    std::env::remove_var("RTA_ALTER");
-    std::env::remove_var("ALTER");
-    let mut fix_off = BTreeMap::new();
-    for &id in &roster {
-        fix_off.insert(
-            id,
-            OfflinePresigStateMachine::new(
-                "rta-ct-fix",
-                1,
-                9,
-                8,
-                dkg.transcript.clone(),
-                roster.clone(),
-                fix_privs.remove(&id).unwrap(),
-                fix_pubs.clone(),
-            )
-            .unwrap(),
-        );
-    }
-    let fix_res = ProtocolMeter::new("ct-fixture-off", [0x82; 32]).run(&mut fix_off);
-    if let Some(v) = saved_alter {
-        std::env::set_var("RTA_ALTER", v);
-    }
-    if let Some(v) = saved_alter2 {
-        std::env::set_var("ALTER", v);
+    if should_run("Offline") {
+        let dkg = dkg.as_ref().unwrap();
+        let mut off_rng = ChaCha20Rng::seed_from_u64(0x51A0_0011);
+        let mut off_privs = BTreeMap::new();
+        let mut off_pubs = BTreeMap::new();
+        for &id in &roster {
+            let p = MpcPeerPrivateIdentity::generate_random(id, &mut off_rng);
+            off_pubs.insert(id, p.public_identity());
+            off_privs.insert(id, p);
+        }
+        let mut off_parties = BTreeMap::new();
+        for &id in &roster {
+            off_parties.insert(
+                id,
+                OfflinePresigStateMachine::new(
+                    "rta-ct-altered",
+                    1,
+                    1,
+                    2,
+                    dkg.transcript.clone(),
+                    roster.clone(),
+                    off_privs.remove(&id).unwrap(),
+                    off_pubs.clone(),
+                )
+                .unwrap(),
+            );
+        }
+        restore_target_counters();
+        let off_res = ProtocolMeter::new("ct-offline", [0x81; 32]).run(&mut off_parties);
+        classify_meter_end("Offline", &off_res);
     }
 
-    let mut pub_bundle = None;
-    let mut nonce_shares = BTreeMap::new();
-    for (id, out) in fix_res.outputs {
-        if let ProtocolOutput::OfflineBundle(b) = out {
-            pub_bundle = Some(b.public_bundle);
-            nonce_shares.insert(id, b.local_share);
+    // 2. Online Signing Ceremony (`3-of-4`, using an untampered fixture bundle so Online hops
+    //    always execute identically whether Offline was run or altered):
+    if should_run("Online") {
+        let dkg = dkg.as_ref().unwrap();
+        let mut fix_rng = ChaCha20Rng::seed_from_u64(0x51A0_0002);
+        let mut fix_privs = BTreeMap::new();
+        let mut fix_pubs = BTreeMap::new();
+        for &id in &roster {
+            let p = MpcPeerPrivateIdentity::generate_random(id, &mut fix_rng);
+            fix_pubs.insert(id, p.public_identity());
+            fix_privs.insert(id, p);
+        }
+        let saved_alter = std::env::var("RTA_ALTER").ok();
+        let saved_alter2 = std::env::var("ALTER").ok();
+        std::env::remove_var("RTA_ALTER");
+        std::env::remove_var("ALTER");
+        let mut fix_off = BTreeMap::new();
+        for &id in &roster {
+            fix_off.insert(
+                id,
+                OfflinePresigStateMachine::new(
+                    "rta-ct-fix",
+                    1,
+                    9,
+                    4,
+                    dkg.transcript.clone(),
+                    roster.clone(),
+                    fix_privs.remove(&id).unwrap(),
+                    fix_pubs.clone(),
+                )
+                .unwrap(),
+            );
+        }
+        let fix_res = ProtocolMeter::new("ct-fixture-off", [0x82; 32]).run(&mut fix_off);
+        if let Some(v) = saved_alter {
+            std::env::set_var("RTA_ALTER", v);
+        }
+        if let Some(v) = saved_alter2 {
+            std::env::set_var("ALTER", v);
+        }
+
+        let mut pub_bundle = None;
+        let mut nonce_shares = BTreeMap::new();
+        for (id, out) in fix_res.outputs {
+            if let ProtocolOutput::OfflineBundle(b) = out {
+                pub_bundle = Some(b.public_bundle);
+                nonce_shares.insert(id, b.local_share);
+            }
+        }
+        let pub_bundle = pub_bundle.unwrap();
+
+        let mut on_rng = ChaCha20Rng::seed_from_u64(0x51A0_0012);
+        let signers = vec![1u32, 2, 3];
+        let mut on_privs = BTreeMap::new();
+        let mut on_pubs = BTreeMap::new();
+        for &id in &signers {
+            let p = MpcPeerPrivateIdentity::generate_random(id, &mut on_rng);
+            on_pubs.insert(id, p.public_identity());
+            on_privs.insert(id, Arc::new(p));
+        }
+        let mut on_parties = BTreeMap::new();
+        for &id in &signers {
+            on_parties.insert(
+                id,
+                OnlineSignStateMachine::new(
+                    "rta-ct-altered",
+                    1,
+                    1,
+                    dkg.transcript.clone(),
+                    dkg.replicas[&id].clone(),
+                    pub_bundle.clone(),
+                    nonce_shares[&id].clone(),
+                    signers.clone(),
+                    Arc::clone(&on_privs[&id]),
+                    on_pubs.clone(),
+                    b"ct-altered-online-message".to_vec(),
+                    b"".to_vec(),
+                )
+                .unwrap(),
+            );
+        }
+        restore_target_counters();
+        let on_res = ProtocolMeter::new("ct-online", [0x83; 32]).run(&mut on_parties);
+        if let Some(ProtocolOutput::OnlineSign(SignAttemptOutcome::AllSlotsRejected { .. })) =
+            on_res.outputs.get(&1)
+        {
+            eprintln!("end Online ok:all_rejected");
+        } else {
+            classify_meter_end("Online", &on_res);
         }
     }
-    let pub_bundle = pub_bundle.unwrap();
 
-    // 2. Online Signing Ceremony (`3-of-4`):
-    let signers = vec![1u32, 2, 3];
-    let mut on_privs = BTreeMap::new();
-    let mut on_pubs = BTreeMap::new();
-    for &id in &signers {
-        let p = MpcPeerPrivateIdentity::generate_random(id, &mut rng);
-        on_pubs.insert(id, p.public_identity());
-        on_privs.insert(id, Arc::new(p));
+    // 3. Trapdoor DKG (`Keygen` phase, dynamic `NodeId > 20`, `3-of-4` `mp12_offline_privacy` `f = 1`):
+    if should_run("Keygen") {
+        let mut tkd_rng = ChaCha20Rng::seed_from_u64(0x51A0_0013);
+        let tkd_roster = vec![21u32, 24, 29, 34];
+        let mut tkd_privs = BTreeMap::new();
+        let mut tkd_pubs = BTreeMap::new();
+        for &id in &tkd_roster {
+            let p = MpcPeerPrivateIdentity::generate_random(id, &mut tkd_rng);
+            tkd_pubs.insert(id, p.public_identity());
+            tkd_privs.insert(id, p);
+        }
+        let mut tkd_parties = BTreeMap::new();
+        for &id in &tkd_roster {
+            tkd_parties.insert(
+                id,
+                TrapdoorDkgStateMachine::new_dkg(
+                    "rta-ct-altered",
+                    1,
+                    1,
+                    3,
+                    [0x4B; 32],
+                    tkd_roster.clone(),
+                    tkd_privs.remove(&id).unwrap(),
+                    tkd_pubs.clone(),
+                )
+                .unwrap(),
+            );
+        }
+        restore_target_counters();
+        let tkd_res = ProtocolMeter::new("ct-tkd-dkg", [0x84; 32]).run(&mut tkd_parties);
+        classify_meter_end("Keygen", &tkd_res);
     }
-    let mut on_parties = BTreeMap::new();
-    for &id in &signers {
-        on_parties.insert(
-            id,
-            OnlineSignStateMachine::new(
-                "rta-ct-altered",
-                1,
-                1,
-                dkg.transcript.clone(),
-                dkg.replicas[&id].clone(),
-                pub_bundle.clone(),
-                nonce_shares[&id].clone(),
-                signers.clone(),
-                Arc::clone(&on_privs[&id]),
-                on_pubs.clone(),
-                b"ct-altered-online-message".to_vec(),
-                b"".to_vec(),
-            )
-            .unwrap(),
-        );
-    }
-    let on_res = ProtocolMeter::new("ct-online", [0x83; 32]).run(&mut on_parties);
-    if let Some(ProtocolOutput::OnlineSign(SignAttemptOutcome::AllSlotsRejected { .. })) =
-        on_res.outputs.get(&1)
-    {
-        eprintln!("end Online ok:all_rejected");
-    } else {
-        classify_meter_end("Online", &on_res);
-    }
-
-    // 3. Trapdoor DKG (`Keygen` phase, dynamic `NodeId > 20`):
-    let tkd_roster = vec![21u32, 24, 29];
-    let mut tkd_privs = BTreeMap::new();
-    let mut tkd_pubs = BTreeMap::new();
-    for &id in &tkd_roster {
-        let p = MpcPeerPrivateIdentity::generate_random(id, &mut rng);
-        tkd_pubs.insert(id, p.public_identity());
-        tkd_privs.insert(id, p);
-    }
-    let mut tkd_parties = BTreeMap::new();
-    for &id in &tkd_roster {
-        tkd_parties.insert(
-            id,
-            TrapdoorDkgStateMachine::new_dkg(
-                "rta-ct-altered",
-                1,
-                1,
-                2,
-                [0x4B; 32],
-                tkd_roster.clone(),
-                tkd_privs.remove(&id).unwrap(),
-                tkd_pubs.clone(),
-            )
-            .unwrap(),
-        );
-    }
-    let tkd_res = ProtocolMeter::new("ct-tkd-dkg", [0x84; 32]).run(&mut tkd_parties);
-    classify_meter_end("Keygen", &tkd_res);
 
     // 4. `StrongBeacon` Worker Ceremony (`Beacon` phase):
-    let b_members = vec![1u32, 2, 3];
-    let (b_manifest, mut b_pks, b_vaults) =
-        run_beacon_batch_keygen("rta-ct-beacon", 1, 1, 5, 2, 2, &b_members, &mut rng).unwrap();
-    let (r_pk, r_proof) = b_pks.remove(&5).unwrap();
-    let b_params = BeaconBatchParams {
-        batch_id: 1,
-        epoch: 1,
-        start_round: 5,
-        count: 2,
-        threshold: 2,
-        members: b_members.clone(),
-    };
-    let mut b_seeds = BTreeMap::new();
-    let mut b_auth_pks = BTreeMap::new();
-    for &id in &b_members {
-        let s = [0xA0 + id as u8; 32];
-        let ident = MpcPeerPrivateIdentity::from_seeds(id, &s, &[0x12; 64]);
-        b_seeds.insert(id, s);
-        b_auth_pks.insert(id, ident.auth_pk);
+    if should_run("Beacon") {
+        let mut b_rng = ChaCha20Rng::seed_from_u64(0x51A0_0014);
+        let b_members = vec![1u32, 2, 3];
+        let (b_manifest, mut b_pks, b_vaults) =
+            run_beacon_batch_keygen("rta-ct-beacon", 1, 1, 5, 2, 2, &b_members, &mut b_rng)
+                .unwrap();
+        let (r_pk, r_proof) = b_pks.remove(&5).unwrap();
+        let b_params = BeaconBatchParams {
+            batch_id: 1,
+            epoch: 1,
+            start_round: 5,
+            count: 2,
+            threshold: 2,
+            members: b_members.clone(),
+        };
+        let mut b_seeds = BTreeMap::new();
+        let mut b_auth_pks = BTreeMap::new();
+        for &id in &b_members {
+            let s = [0xA0 + id as u8; 32];
+            let ident = MpcPeerPrivateIdentity::from_seeds(id, &s, &[0x12; 64]);
+            b_seeds.insert(id, s);
+            b_auth_pks.insert(id, ident.auth_pk);
+        }
+        let ct_seed =
+            beacon_pke_encrypt("rta-ct-beacon", &r_pk, &[0x55; 32], &mut b_rng).unwrap();
+        let subs = vec![(1, ct_seed)];
+        let frozen_root = compute_frozen_beacon_seed_set_root("rta-ct-beacon", 5, &subs);
+        let mut b_parties = BTreeMap::new();
+        for &id in &b_members {
+            b_parties.insert(
+                id,
+                BeaconWorkerStateMachine::new(
+                    "rta-ct-beacon",
+                    b_params.clone(),
+                    *b_manifest.batch_pk_root,
+                    [0xCD; 32],
+                    5,
+                    r_pk.clone(),
+                    r_proof.clone(),
+                    frozen_root,
+                    subs.clone(),
+                    &b_vaults[&id],
+                    b_seeds[&id],
+                    b_auth_pks.clone(),
+                )
+                .unwrap(),
+            );
+        }
+        restore_target_counters();
+        let b_res = ProtocolMeter::new("ct-beacon", [0x85; 32]).run(&mut b_parties);
+        classify_meter_end("Beacon", &b_res);
     }
-    let ct_seed = beacon_pke_encrypt("rta-ct-beacon", &r_pk, &[0x55; 32], &mut rng).unwrap();
-    let subs = vec![(1, ct_seed)];
-    let frozen_root = compute_frozen_beacon_seed_set_root("rta-ct-beacon", 5, &subs);
-    let mut b_parties = BTreeMap::new();
-    for &id in &b_members {
-        b_parties.insert(
-            id,
-            BeaconWorkerStateMachine::new(
-                "rta-ct-beacon",
-                b_params.clone(),
-                *b_manifest.batch_pk_root,
-                [0xCD; 32],
-                5,
-                r_pk.clone(),
-                r_proof.clone(),
-                frozen_root,
-                subs.clone(),
-                &b_vaults[&id],
-                b_seeds[&id],
-                b_auth_pks.clone(),
-            )
-            .unwrap(),
-        );
-    }
-    let b_res = ProtocolMeter::new("ct-beacon", [0x85; 32]).run(&mut b_parties);
-    classify_meter_end("Beacon", &b_res);
 
     // 5. Constant-time `tkd_ibe_decrypt` FO implicit-rejection refusal path + `DeterministicMlDsaFaultGuard`:
+    let mut rng = ChaCha20Rng::seed_from_u64(0x51A0_0015);
     let rho_a = [0x99u8; 32];
     let pub_mats = expand_mp12_public_matrices(&rho_a);
     let mut b_polys = vec![PolyMp12::ZERO; TKD_K_MP12 * TKD_M1_MP12];

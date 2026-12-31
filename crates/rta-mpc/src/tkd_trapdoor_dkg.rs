@@ -65,11 +65,15 @@ mod anchor_check;
 mod channel;
 mod crt_p2;
 use channel::{
-    channel_coin_toss, channel_mul_scalars_deg, channel_open_degree_checked, channel_random_shares,
-    channel_sample_uniform_eta2, channel_trunc_signed_zero_leakage, channel_zero_shares,
-    check_zero_batch,
+    channel_coin_toss_async, channel_mul_scalars_deg_async, channel_open_degree_checked_async,
+    channel_random_shares_async, channel_sample_uniform_eta2_async,
+    channel_trunc_signed_zero_leakage_async, channel_zero_shares_async, check_zero_batch_async,
 };
-pub use anchor_check::{verify_mp12_private_openings, VerifiedAnchorOpenings};
+#[cfg(test)]
+use channel::{channel_mul_scalars_deg, channel_open_degree_checked};
+pub use anchor_check::{
+    verify_mp12_private_openings, verify_mp12_private_openings_async, VerifiedAnchorOpenings,
+};
 
 const DOMAIN_TKD_DKG: u8 = 23;
 const RESHARE_HANDOVER_SIG_CTX: &[u8] = b"rta-tkd-mp12-reshare-v3";
@@ -97,6 +101,60 @@ pub trait TrapdoorMpcChannel {
     ) -> Result<Vec<Zeroizing<Vec<u8>>>, String>;
     /// Public echo-consistent broadcast round returning payloads ordered parallel to `member_ids()`.
     fn broadcast_public(&mut self, phase: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, String>;
+}
+
+/// Stackless-async round channel abstraction for Module-MP12 trapdoor ceremonies, unifying
+/// synchronous [`TrapdoorMpcChannel`] endpoints and step-driven [`crate::protocol_core::SansIoParty`]
+/// state machines under one single protocol implementation.
+pub trait AsyncTrapdoorMpcChannel {
+    fn local_id(&self) -> NodeId;
+    fn member_ids(&self) -> &[NodeId];
+    fn rng_mut(&mut self) -> &mut ChaCha20Rng;
+    fn transcript_binding(&self) -> ([u8; 32], u64);
+    fn exchange_private(
+        &mut self,
+        phase: u8,
+        out: Vec<Zeroizing<Vec<u8>>>,
+    ) -> impl core::future::Future<Output = Result<Vec<Zeroizing<Vec<u8>>>, String>>;
+    fn broadcast_public(
+        &mut self,
+        phase: u8,
+        payload: &[u8],
+    ) -> impl core::future::Future<Output = Result<Vec<Vec<u8>>, String>>;
+}
+
+impl<C: TrapdoorMpcChannel> AsyncTrapdoorMpcChannel for C {
+    fn local_id(&self) -> NodeId {
+        TrapdoorMpcChannel::local_id(self)
+    }
+
+    fn member_ids(&self) -> &[NodeId] {
+        TrapdoorMpcChannel::member_ids(self)
+    }
+
+    fn rng_mut(&mut self) -> &mut ChaCha20Rng {
+        TrapdoorMpcChannel::rng_mut(self)
+    }
+
+    fn transcript_binding(&self) -> ([u8; 32], u64) {
+        TrapdoorMpcChannel::transcript_binding(self)
+    }
+
+    fn exchange_private(
+        &mut self,
+        phase: u8,
+        out: Vec<Zeroizing<Vec<u8>>>,
+    ) -> impl core::future::Future<Output = Result<Vec<Zeroizing<Vec<u8>>>, String>> {
+        core::future::ready(TrapdoorMpcChannel::exchange_private(self, phase, out))
+    }
+
+    fn broadcast_public(
+        &mut self,
+        phase: u8,
+        payload: &[u8],
+    ) -> impl core::future::Future<Output = Result<Vec<Vec<u8>>, String>> {
+        core::future::ready(TrapdoorMpcChannel::broadcast_public(self, phase, payload))
+    }
 }
 
 /// Isolated per-member AEAD channel endpoint executing over `ChaCha20-Poly1305` [`MpcAeadLink`]s
@@ -176,7 +234,7 @@ impl TrapdoorMpcChannel for ScopedAeadChannelEndpoint {
 
     fn broadcast_public(&mut self, phase: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let fanout = vec![Zeroizing::new(payload.to_vec()); self.member_ids.len()];
-        let recv = self.exchange_private(phase, fanout)?;
+        let recv = TrapdoorMpcChannel::exchange_private(self, phase, fanout)?;
         let rows: Vec<Vec<u8>> = recv.into_iter().map(|z| z.to_vec()).collect();
 
         let mut h = Sha3_256::new();
@@ -416,13 +474,24 @@ fn unflatten_12x12_hermitian_upper(
 
 /// Computes the distributed Q2 fixed-point `12 x 12` Schur-complement factor `[L_{R, q2}]`
 /// (`[L_R * 4]_deg`) over `F_{Q_MP12}` from degree-`deg` shares `[R]_deg` without ever opening `R` or `L_R`!
+pub async fn run_schur_factor_lr_mpc_async<C: AsyncTrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_priv: usize,
+    r_share: &[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
+) -> Result<Box<[[[u32; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12]>, String> {
+    crt_p2::run_schur_factor_lr_crt_mpc_async(ch, deg, f_priv, r_share).await
+}
+
 pub fn run_schur_factor_lr_mpc<C: TrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
     r_share: &[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
 ) -> Result<Box<[[[u32; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12]>, String> {
-    crt_p2::run_schur_factor_lr_crt_mpc(ch, deg, f_priv, r_share)
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(run_schur_factor_lr_mpc_async(
+        ch, deg, f_priv, r_share,
+    ))
 }
 
 #[inline]
@@ -443,7 +512,7 @@ const fn isqrt_u128(x: u128) -> u128 {
 /// Generates `pool_slots` offline perturbation syndrome slots starting at `slot_id = 0`
 /// using `([R]_deg, [L_{R, q2}]_deg)` without opening `(p_0, p_1)` (`R2-VK-01`).
 #[allow(clippy::too_many_arguments)]
-pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
+pub async fn run_offline_perturbation_pool_mpc_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
     deg: usize,
@@ -454,7 +523,7 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
     r_share: &[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
     lr_q2_share: &[[[u32; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12],
 ) -> Result<(BTreeMap<u64, Mp12ReplicaPerturbationSlot>, BTreeMap<u64, ByteBuf>), String> {
-    run_offline_perturbation_pool_mpc_from_slot(
+    run_offline_perturbation_pool_mpc_from_slot_async(
         ch,
         epoch,
         deg,
@@ -466,6 +535,32 @@ pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
         r_share,
         lr_q2_share,
     )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_offline_perturbation_pool_mpc<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    epoch: u64,
+    deg: usize,
+    f_priv: usize,
+    pool_slots: usize,
+    a0_ntt: &[[NttPolyMp12; TKD_M0_MP12]; TKD_K_MP12],
+    b_ntt: &[[NttPolyMp12; TKD_M1_MP12]; TKD_K_MP12],
+    r_share: &[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
+    lr_q2_share: &[[[u32; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12],
+) -> Result<(BTreeMap<u64, Mp12ReplicaPerturbationSlot>, BTreeMap<u64, ByteBuf>), String> {
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(run_offline_perturbation_pool_mpc_async(
+        ch,
+        epoch,
+        deg,
+        f_priv,
+        pool_slots,
+        a0_ntt,
+        b_ntt,
+        r_share,
+        lr_q2_share,
+    ))
 }
 
 /// Production (non-dev) online MPC replenishment for an active epoch's perturbation pool (`R2-VK-03`, `V04`):
@@ -514,17 +609,19 @@ pub fn run_offline_perturbation_pool_replenish_mpc<C: TrapdoorMpcChannel>(
     }
     let b_ntt_arr: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_K_MP12]> =
         b_ntt.into_boxed_slice().try_into().unwrap();
-    run_offline_perturbation_pool_mpc_from_slot(
-        ch,
-        epoch,
-        deg,
-        f_priv,
-        start_slot_id,
-        add_slots,
-        &pub_mats.a0_ntt,
-        &b_ntt_arr,
-        r_share,
-        lr_q2_share,
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(
+        run_offline_perturbation_pool_mpc_from_slot_async(
+            ch,
+            epoch,
+            deg,
+            f_priv,
+            start_slot_id,
+            add_slots,
+            &pub_mats.a0_ntt,
+            &b_ntt_arr,
+            r_share,
+            lr_q2_share,
+        ),
     )
 }
 
@@ -712,7 +809,7 @@ fn bits_value(bits: &[u32]) -> u32 {
 
 /// Batch the degree and product checks while retaining a separate norm band
 /// for each slot, component and dealer. Only masked checks are opened.
-fn checked_gaussian_dealing<C: TrapdoorMpcChannel>(
+async fn checked_gaussian_dealing_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     xs: &[u32],
     dealers: usize,
@@ -773,8 +870,9 @@ fn checked_gaussian_dealing<C: TrapdoorMpcChannel>(
                 }
             }
         }
-        let incoming =
-            ch.exchange_private(20, outgoing.iter().map(|v| encode_u32_slice(v)).collect())?;
+        let incoming = ch
+            .exchange_private(20, outgoing.iter().map(|v| encode_u32_slice(v)).collect())
+            .await?;
         if incoming.len() != xs.len() {
             return Err("INCOMPLETE_MP12_GAUSSIAN_DEALING".into());
         }
@@ -782,8 +880,9 @@ fn checked_gaussian_dealing<C: TrapdoorMpcChannel>(
             row.extend_from_slice(&decode_u32_slice(&raw, len)?);
         }
     }
-    let mut degrees = channel_random_shares(ch, 53, f, f, 6)?;
-    let mut rng = ChaCha20Rng::from_seed(channel_coin_toss(ch, b"MP12-GAUSSIAN-DEGREE-V3")?);
+    let mut degrees = channel_random_shares_async(ch, 53, f, f, 6).await?;
+    let mut rng =
+        ChaCha20Rng::from_seed(channel_coin_toss_async(ch, b"MP12-GAUSSIAN-DEGREE-V3").await?);
     for check in degrees.iter_mut() {
         for row in &rows {
             for &b in row.iter() {
@@ -791,7 +890,7 @@ fn checked_gaussian_dealing<C: TrapdoorMpcChannel>(
             }
         }
     }
-    channel_open_degree_checked(ch, 54, f, &degrees)?;
+    channel_open_degree_checked_async(ch, 54, f, &degrees).await?;
     let mut residuals = Zeroizing::new(Vec::with_capacity(
         (m + 2 * NORM_DIGITS * bands.len()) * dealers,
     ));
@@ -804,10 +903,11 @@ fn checked_gaussian_dealing<C: TrapdoorMpcChannel>(
             rest = tail;
         }
     }
-    check_zero_batch(ch, 2 * f, f, &residuals, b"MP12-GAUSSIAN-NORM-V3")?;
+    check_zero_batch_async(ch, 2 * f, f, &residuals, b"MP12-GAUSSIAN-NORM-V3").await?;
     // Independent signed permutations after commitment preserve the honest
     // law and keep different dealers from choosing aligned coordinates.
-    let mut signs = ChaCha20Rng::from_seed(channel_coin_toss(ch, b"MP12-GAUSSIAN-SHUFFLE-V3")?);
+    let mut signs =
+        ChaCha20Rng::from_seed(channel_coin_toss_async(ch, b"MP12-GAUSSIAN-SHUFFLE-V3").await?);
     for row in rows {
         let mut rest = row.as_slice();
         for &(start, band) in bands {
@@ -829,7 +929,7 @@ fn checked_gaussian_dealing<C: TrapdoorMpcChannel>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
+async fn run_offline_perturbation_pool_mpc_from_slot_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
     deg: usize,
@@ -894,10 +994,11 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
                 [(base, p1), (base + p1_len, xi)]
             })
             .collect();
-        checked_gaussian_dealing(ch, &eval_xs, num_dealers, f_priv, &bands, batch)?;
+        checked_gaussian_dealing_async(ch, &eval_xs, num_dealers, f_priv, &bands, batch).await?;
         if deg > f_priv {
-            let refresh = channel_zero_shares(ch, 55, deg, f_priv, count * gaussian_len)?;
-            check_zero_batch(ch, deg, f_priv, &refresh, b"MP12-GAUSSIAN-REFRESH-V3")?;
+            let refresh =
+                channel_zero_shares_async(ch, 55, deg, f_priv, count * gaussian_len).await?;
+            check_zero_batch_async(ch, deg, f_priv, &refresh, b"MP12-GAUSSIAN-REFRESH-V3").await?;
             for (slot, masks) in batch
                 .chunks_exact_mut(per_slot_len)
                 .zip(refresh.chunks_exact(gaussian_len))
@@ -907,15 +1008,19 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
                 }
             }
         }
-        let masks = channel_random_shares(ch, 20, f_sample_g, f_priv, count * p1_len)?;
-        let mut checks = channel_random_shares(ch, 49, f_sample_g, f_priv, 6)?;
-        let mut rng = ChaCha20Rng::from_seed(channel_coin_toss(ch, b"MP12-SAMPLE-G-DEGREE-V1")?);
+        let masks =
+            channel_random_shares_async(ch, 20, f_sample_g, f_priv, count * p1_len).await?;
+        let mut checks = channel_random_shares_async(ch, 49, f_sample_g, f_priv, 6).await?;
+        let mut rng = ChaCha20Rng::from_seed(
+            channel_coin_toss_async(ch, b"MP12-SAMPLE-G-DEGREE-V1").await?,
+        );
         for check in checks.iter_mut() {
             for &mask in masks.iter() {
                 *check = add_mp12_fast(*check, mul_fast_mp12(rng.random_range(1..Q_MP12), mask));
             }
         }
-        channel_open_degree_checked(ch, 50, f_sample_g, &checks)
+        channel_open_degree_checked_async(ch, 50, f_sample_g, &checks)
+            .await
             .map_err(|e| format!("INVALID_MP12_SAMPLE_G_MASK_DEGREE: {e}"))?;
         for (slot, mask) in batch
             .chunks_exact_mut(per_slot_len)
@@ -999,7 +1104,7 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
     r_ntt.zeroize();
     lr_ntt.zeroize();
 
-    let mul_out = channel_mul_scalars_deg(ch, deg, f_priv, &mul_lhs, &mul_rhs)?;
+    let mul_out = channel_mul_scalars_deg_async(ch, deg, f_priv, &mul_lhs, &mul_rhs).await?;
 
     let mut rp1_flat = Zeroizing::new(Vec::with_capacity(num_slots * TKD_M0_MP12 * MP12_N));
     let mut lrxi_flat = Zeroizing::new(Vec::with_capacity(num_slots * TKD_M0_MP12 * MP12_N));
@@ -1039,12 +1144,12 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
         }
     }
 
-    let rp1_t15 = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &rp1_flat, 15)?;
+    let rp1_t15 = channel_trunc_signed_zero_leakage_async(ch, deg, f_priv, &rp1_flat, 15).await?;
     let mut p0_q6 = Zeroizing::new(Vec::with_capacity(rp1_t15.len()));
     for i in 0..rp1_t15.len() {
         p0_q6.push(sub_mp12_fast(lrxi_flat[i], mul_fast_mp12(alpha_q21, rp1_t15[i])));
     }
-    let p0_flat = channel_trunc_signed_zero_leakage(ch, deg, f_priv, &p0_q6, 6)?;
+    let p0_flat = channel_trunc_signed_zero_leakage_async(ch, deg, f_priv, &p0_q6, 6).await?;
 
     let mut v_tilde_shares_flat =
         Zeroizing::new(Vec::with_capacity(num_slots * TKD_K_MP12 * MP12_N));
@@ -1150,7 +1255,7 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
                 }
             })
             .collect();
-        let incoming = ch.exchange_private(36, wire_out)?;
+        let incoming = ch.exchange_private(36, wire_out).await?;
         for (b_idx, &w) in w_zero_deg.iter().enumerate() {
             let row = decode_u32_slice(&incoming[b_idx], chunk_len)?;
             for j in 0..chunk_len {
@@ -1161,9 +1266,9 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
     }
     {
         const LANES: usize = 6;
-        let m_low = channel_random_shares(ch, 37, f_sample_g, f_priv, LANES)?;
-        let z_diff = channel_zero_shares(ch, 38, deg, f_priv, LANES)?;
-        let coin = channel_coin_toss(ch, b"VOFF-RESHARE-ACTIVE-CHECK-V5")?;
+        let m_low = channel_random_shares_async(ch, 37, f_sample_g, f_priv, LANES).await?;
+        let z_diff = channel_zero_shares_async(ch, 38, deg, f_priv, LANES).await?;
+        let coin = channel_coin_toss_async(ch, b"VOFF-RESHARE-ACTIVE-CHECK-V5").await?;
         let mut ch_rng = ChaCha20Rng::from_seed(coin);
         let mut deg_low_chk = vec![0u32; LANES];
         let mut diff_chk = vec![0u32; LANES];
@@ -1182,8 +1287,8 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
             deg_low_chk[lane] = l_acc;
             diff_chk[lane] = d_acc;
         }
-        let _ = channel_open_degree_checked(ch, 39, f_sample_g, &deg_low_chk)?;
-        let diff_opened = channel_open_degree_checked(ch, 40, deg, &diff_chk)?;
+        let _ = channel_open_degree_checked_async(ch, 39, f_sample_g, &deg_low_chk).await?;
+        let diff_opened = channel_open_degree_checked_async(ch, 40, deg, &diff_chk).await?;
         if diff_opened.iter().any(|&v| v != 0) {
             return Err("ACTIVE_VOFF_DEGREE_REDUCTION_CHECK_FAILED".into());
         }
@@ -1201,7 +1306,7 @@ fn run_offline_perturbation_pool_mpc_from_slot<C: TrapdoorMpcChannel>(
         local_v_off_share_packed.push(pack_poly_slice_mp12_30(&v_off_i_polys));
     }
 
-    let v_tilde_opened = channel_open_degree_checked(ch, 21, deg, &v_tilde_shares_flat)?;
+    let v_tilde_opened = channel_open_degree_checked_async(ch, 21, deg, &v_tilde_shares_flat).await?;
 
     let mut my_pool = BTreeMap::new();
     let mut v_off_map = BTreeMap::new();
@@ -1322,7 +1427,7 @@ pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
         u64,
     )>,
 ) -> Result<BTreeMap<NodeId, [u8; 32]>, String> {
-    exchange_anchors(
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(exchange_anchors_async(
         ch,
         epoch,
         threshold,
@@ -1331,11 +1436,11 @@ pub fn verify_mp12_anchor_exchange<C: TrapdoorMpcChannel>(
         Some(openings),
         setup_yr,
         refill,
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exchange_anchors<C: TrapdoorMpcChannel>(
+pub(crate) async fn exchange_anchors_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
     threshold: usize,
@@ -1371,7 +1476,9 @@ fn exchange_anchors<C: TrapdoorMpcChannel>(
     let raw = cbor2::to_canonical_vec(&(compact, prior)).map_err(|e| e.to_string())?;
     const MAX_HEADER: usize = 2 * 1024 * 1024;
     const CHUNK: usize = 96 * 1024;
-    let lengths = ch.broadcast_public(22, &(raw.len() as u64).to_be_bytes())?;
+    let lengths = ch
+        .broadcast_public(22, &(raw.len() as u64).to_be_bytes())
+        .await?;
     let lengths: Vec<_> = lengths
         .iter()
         .map(|v| {
@@ -1392,7 +1499,9 @@ fn exchange_anchors<C: TrapdoorMpcChannel>(
     let mut buffers = vec![Vec::new(); ids.len()];
     for off in (0..*lengths.iter().max().unwrap()).step_by(CHUNK) {
         let chunk = raw.get(off..).unwrap_or_default();
-        let chunks = ch.broadcast_public(22, &chunk[..chunk.len().min(CHUNK)])?;
+        let chunks = ch
+            .broadcast_public(22, &chunk[..chunk.len().min(CHUNK)])
+            .await?;
         if chunks.len() != ids.len() {
             return Err("missing anchor messages".into());
         }
@@ -1466,7 +1575,7 @@ fn exchange_anchors<C: TrapdoorMpcChannel>(
                 }
                 opening.extend_from_slice(leaf);
             }
-            let rows = ch.broadcast_public(52, &opening)?;
+            let rows = ch.broadcast_public(52, &opening).await?;
             if rows.len() != ids.len() {
                 return Err("missing retained openings".into());
             }
@@ -1508,7 +1617,7 @@ fn exchange_anchors<C: TrapdoorMpcChannel>(
                 }
                 images.extend_from_slice(&pair[IMAGE_BYTES..]);
             }
-            page = ch.broadcast_public(51, &images)?;
+            page = ch.broadcast_public(51, &images).await?;
             if page.len() != ids.len() || page.iter().any(|p| p.len() != images.len()) {
                 return Err("incomplete slot images".into());
             }
@@ -1561,7 +1670,7 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
     r_share: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]>,
     prf_book: PairwisePrfBook,
 ) -> Result<DistributedMp12EpochMemberOut, String> {
-    finalize_epoch(
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(finalize_epoch_async(
         ch,
         epoch,
         threshold,
@@ -1571,19 +1680,19 @@ pub fn finalize_mp12_epoch_from_r_share<C: TrapdoorMpcChannel>(
         r_share,
         prf_book,
         Custody::Independent,
-    )
+    ))
 }
 
-/// Only the two in-process collection helpers can choose Joint. They own every
-/// opening and always verify the raw vectors before releasing any output.
+/// Only in-process joint-custody ceremonies (where `verify_joint_mp12_material` checks every raw
+/// share across all committee members) and fast non-STARK `ProtocolMeter` audits choose `Joint`.
 #[derive(Clone, Copy)]
-enum Custody {
+pub(crate) enum Custody {
     Independent,
     Joint,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_epoch<C: TrapdoorMpcChannel>(
+pub(crate) async fn finalize_epoch_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
     threshold: usize,
@@ -1604,9 +1713,10 @@ fn finalize_epoch<C: TrapdoorMpcChannel>(
     let pub_mats = expand_mp12_public_matrices(&mpk.rho_a);
 
     // 1. Distributed `12 x 12` Schur-complement factor `[L_{R, q2}]` MPC + 1-round perturbation pool:
-    let lr_q2 =
-        rta_core::pq_tkd::SecretMatrix(run_schur_factor_lr_mpc(ch, deg, f_priv, &r_share)?);
-    let (perturbation_pool, pool_v_off_packed) = run_offline_perturbation_pool_mpc(
+    let lr_q2 = rta_core::pq_tkd::SecretMatrix(
+        run_schur_factor_lr_mpc_async(ch, deg, f_priv, &r_share).await?,
+    );
+    let (perturbation_pool, pool_v_off_packed) = run_offline_perturbation_pool_mpc_async(
         ch,
         epoch,
         deg,
@@ -1616,7 +1726,8 @@ fn finalize_epoch<C: TrapdoorMpcChannel>(
         b_ntt,
         &r_share,
         &lr_q2,
-    )?;
+    )
+    .await?;
     // 2. Sample private zero-kernel ternary pad `(s_pad, e_pad, salt_pad)` and compute `(Y_R^{(i)}, Z_R^{(i)})`
     //    matching `TkdExtractShareAir` (`Y_R = A_0 R^{(i)}`, `Z_R = A_bind R^{(i)} + s_pad A_pad + e_pad`):
     let mut r_i_ntt: Vec<[NttPolyMp12; TKD_M1_MP12]> =
@@ -1702,7 +1813,7 @@ fn finalize_epoch<C: TrapdoorMpcChannel>(
     let zr_packed = pack_poly_slice_mp12_30(&zr_vec);
 
     // Publicly verify across all `n` members that `Y_R^{(i)}` is degree-`deg` consistent with `G - B`!
-    let all_yr_raw = ch.broadcast_public(24, &yr_packed)?;
+    let all_yr_raw = ch.broadcast_public(24, &yr_packed).await?;
     if all_yr_raw.len() != ids.len() {
         return Err("incomplete MP12 Y roster".into());
     }
@@ -1767,7 +1878,7 @@ fn finalize_epoch<C: TrapdoorMpcChannel>(
             s.zeroize();
         }
     }
-    let prf_in = ch.exchange_private(25, prf_out)?;
+    let prf_in = ch.exchange_private(25, prf_out).await?;
     for (&peer_id, raw) in ids.iter().zip(&prf_in) {
         if peer_id != my_id && peer_id < my_id && !prf_book.peer_seeds.contains_key(&peer_id) {
             let s: [u8; 32] = raw
@@ -1795,14 +1906,12 @@ fn finalize_epoch<C: TrapdoorMpcChannel>(
     };
     let range = 0..pool_slots.max(1) as u64;
     let openings = match custody {
-        Custody::Independent => Some(verify_mp12_private_openings(
-            ch,
-            &replica_share,
-            range.clone(),
-        )?),
+        Custody::Independent => Some(
+            verify_mp12_private_openings_async(ch, &replica_share, range.clone()).await?,
+        ),
         Custody::Joint => None,
     };
-    let all_member_commitments = exchange_anchors(
+    let all_member_commitments = exchange_anchors_async(
         ch,
         epoch,
         threshold,
@@ -1811,7 +1920,8 @@ fn finalize_epoch<C: TrapdoorMpcChannel>(
         openings.as_ref(),
         Some(&all_yr_raw),
         None,
-    )?;
+    )
+    .await?;
     Ok(DistributedMp12EpochMemberOut {
         mpk,
         replica_share,
@@ -1830,7 +1940,7 @@ pub fn run_participant_mp12_trapdoor_dkg<C: TrapdoorMpcChannel>(
 ) -> Result<DistributedMp12EpochMemberOut, String> {
     let _hw = rta_ct::hw::HardwareCtGuard::enter();
     rta_ct::run_and_wipe_stack::<65536, _>(|| {
-        participant_dkg(
+        rta_core::bitsliced_mpc::poll_ready_mpc_future(participant_dkg_async(
             ch,
             epoch,
             threshold,
@@ -1838,7 +1948,7 @@ pub fn run_participant_mp12_trapdoor_dkg<C: TrapdoorMpcChannel>(
             prf_book,
             None,
             Custody::Independent,
-        )
+        ))
     })
 }
 
@@ -1859,7 +1969,7 @@ pub fn run_participant_mp12_trapdoor_dkg_for_plan<C: TrapdoorMpcChannel>(
     }
     let _hw = rta_ct::hw::HardwareCtGuard::enter();
     rta_ct::run_and_wipe_stack::<65536, _>(|| {
-        participant_dkg(
+        rta_core::bitsliced_mpc::poll_ready_mpc_future(participant_dkg_async(
             ch,
             epoch,
             threshold,
@@ -1867,11 +1977,11 @@ pub fn run_participant_mp12_trapdoor_dkg_for_plan<C: TrapdoorMpcChannel>(
             prf_book,
             Some((plan_id, *genesis.raw_mpk().rho_a)),
             Custody::Independent,
-        )
+        ))
     })
 }
 
-fn participant_dkg<C: TrapdoorMpcChannel>(
+pub(crate) async fn participant_dkg_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     epoch: u64,
     threshold: usize,
@@ -1910,18 +2020,18 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
                 &ids,
             ),
         )?;
-        let peers = ch.broadcast_public(37, &digest)?;
+        let peers = ch.broadcast_public(37, &digest).await?;
         if peers.len() != n || peers.iter().any(|v| v.as_slice() != digest) {
             return Err("TKD_DKG_PLAN_MISMATCH".into());
         }
         rho
     } else {
-        channel_coin_toss(ch, b"rho_a")?
+        channel_coin_toss_async(ch, b"rho_a").await?
     };
     let pub_mats = expand_mp12_public_matrices(&rho_a);
 
     let r_total = TKD_M0_MP12 * TKD_M1_MP12 * MP12_N;
-    let r_flat = channel_sample_uniform_eta2(ch, deg, f_priv, r_total)?;
+    let r_flat = channel_sample_uniform_eta2_async(ch, deg, f_priv, r_total).await?;
     let mut r_share: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
         vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
             .into_boxed_slice()
@@ -1958,7 +2068,7 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
     }
     r_ntt.zeroize();
 
-    let b_opened = channel_open_degree_checked(ch, 23, deg, &b_share_flat)?;
+    let b_opened = channel_open_degree_checked_async(ch, 23, deg, &b_share_flat).await?;
     let mut b_polys = Vec::with_capacity(TKD_K_MP12 * TKD_M1_MP12);
     let mut b_ntt = vec![[NttPolyMp12::ZERO; TKD_M1_MP12]; TKD_K_MP12];
     for row in 0..TKD_K_MP12 {
@@ -1984,9 +2094,10 @@ fn participant_dkg<C: TrapdoorMpcChannel>(
     let b_ntt_arr: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_K_MP12]> =
         b_ntt.into_boxed_slice().try_into().unwrap();
 
-    finalize_epoch(
+    finalize_epoch_async(
         ch, epoch, threshold, pool_slots, mpk, &b_ntt_arr, r_share, prf_book, custody,
     )
+    .await
 }
 
 // ============================================================================
@@ -2061,8 +2172,410 @@ fn derive_reshare_aead_key_nonce(ss: &[u8; 32], aad: &[u8]) -> (Zeroizing<[u8; 3
     (Zeroizing::new(key), nonce)
 }
 
+/// Self-contained signed reshare dealer package transmitted to an incoming epoch member,
+/// bundling the `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305` sub-share envelope together
+/// with the dealer's public polynomial image commitments `(dealer_yr_packed, coeff_images_packed)`
+/// committed into the signed AEAD AAD (`dealer_root`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct SealedTrapdoorResharePackage {
+    #[cbor(key = 1)]
+    pub envelope: EncryptedTrapdoorReshareEnvelope,
+    #[cbor(key = 2)]
+    pub dealer_yr_packed: ByteBuf,
+    #[cbor(key = 3)]
+    pub coeff_images_packed: Vec<ByteBuf>,
+}
+
+pub(crate) fn compute_reshare_dealer_root(
+    session_id: &[u8; 32],
+    dealer_id: NodeId,
+    new_threshold: usize,
+    dealer_yr_packed: &[u8],
+    coeff_images_packed: &[ByteBuf],
+) -> [u8; 32] {
+    let mut transcript = Sha3_256::new();
+    transcript.update(b"RTA-TKD-RESHARE-DEALER-V1|");
+    transcript.update(session_id);
+    transcript.update(dealer_id.to_be_bytes());
+    transcript.update((new_threshold as u32).to_be_bytes());
+    transcript.update(dealer_yr_packed);
+    for packed in coeff_images_packed {
+        transcript.update(packed);
+    }
+    transcript.finalize().into()
+}
+
+/// Seals outgoing dealer `old_id`'s degree-`(new_threshold - 1)` sub-shares of `old_rep.r_trap_share`
+/// for every `new_id` in `new_member_ids` using explicit `rng` entropy (zero ambient OS RNG calls),
+/// returning `(per_receiver_packages, per_receiver_plaintext_sha3)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn seal_reshare_dealer_packages<R: Rng>(
+    chain_id: &str,
+    session_id: [u8; 32],
+    preserved_mpk: &TkdIbeMasterPublicKeyV3,
+    old_id: NodeId,
+    old_rep: &ReplicaTkdShare,
+    finalized_anchors: &BTreeMap<NodeId, ByteArray<32>>,
+    enforce_pinned_anchor: bool,
+    old_priv_id: &MpcPeerPrivateIdentity,
+    new_epoch: u64,
+    new_threshold: usize,
+    new_member_ids: &[NodeId],
+    new_pub_ids: &BTreeMap<NodeId, MpcPeerPublicIdentity>,
+    rng: &mut R,
+) -> Result<(BTreeMap<NodeId, SealedTrapdoorResharePackage>, BTreeMap<NodeId, [u8; 32]>), String> {
+    if old_rep.mpk.rho_a != preserved_mpk.rho_a
+        || old_rep.mpk.b_packed != preserved_mpk.b_packed
+        || old_rep.mpk.mpk_digest != preserved_mpk.mpk_digest
+        || old_rep.node_id != old_id
+        || old_rep.epoch.checked_add(1) != Some(new_epoch)
+    {
+        return Err("OLD_QUORUM_MPK_MISMATCH".into());
+    }
+    if enforce_pinned_anchor {
+        let header = rta_core::pq_tkd::tkd_epoch_header(old_rep)?;
+        let verified = rta_core::pq_tkd::verify_tkd_vault_bytes_and_anchor_commitment(
+            old_rep.epoch,
+            old_id,
+            &header,
+        )?;
+        if finalized_anchors.get(&old_id).map(|a| **a) != Some(verified) {
+            return Err("UNPINNED_RESHARE_DEALER_ANCHOR".into());
+        }
+    }
+
+    let deg_new = new_threshold - 1;
+    let total_polys = TKD_M0_MP12 * TKD_M1_MP12;
+    let new_eval_xs: Vec<u32> = new_member_ids
+        .iter()
+        .map(|&id| eval_point_mp12(id))
+        .collect::<Result<_, _>>()?;
+    let mut higher = Zeroizing::new(vec![0u32; deg_new]);
+    let mut coefficients = Zeroizing::new(vec![vec![PolyMp12::ZERO; total_polys]; deg_new]);
+    let mut sub_polys_per_new: Vec<Vec<PolyMp12>> = (0..new_member_ids.len())
+        .map(|_| Vec::with_capacity(total_polys))
+        .collect();
+    for l in 0..TKD_M0_MP12 {
+        for c in 0..TKD_M1_MP12 {
+            let mut per_new_coeffs = vec![[0u32; MP12_N]; new_member_ids.len()];
+            for m in 0..MP12_N {
+                let s0 = old_rep.r_trap_share[l][c][m];
+                for (d, coeff) in higher.iter_mut().enumerate() {
+                    *coeff = rng.random_range(0..Q_MP12);
+                    coefficients[d][l * TKD_M1_MP12 + c].0[m] = *coeff;
+                }
+                for (r_idx, &x_j) in new_eval_xs.iter().enumerate() {
+                    per_new_coeffs[r_idx][m] = eval_poly_mp12(s0, &higher, x_j);
+                }
+            }
+            for (r_idx, coeffs) in per_new_coeffs.into_iter().enumerate() {
+                sub_polys_per_new[r_idx].push(PolyMp12(coeffs));
+            }
+        }
+    }
+
+    let mut coeff_images_packed = Vec::with_capacity(deg_new);
+    for coeff in coefficients.iter() {
+        let packed = rta_core::pq_tkd::mp12_reshare_image(&preserved_mpk.rho_a, coeff)?;
+        coeff_images_packed.push(ByteBuf::from(packed));
+    }
+    drop(coefficients);
+    let dealer_yr_packed = old_rep.public_anchor.yr_packed.clone();
+    let root = compute_reshare_dealer_root(
+        &session_id,
+        old_id,
+        new_threshold,
+        &dealer_yr_packed,
+        &coeff_images_packed,
+    );
+
+    let mut packages = BTreeMap::new();
+    let mut pinned = BTreeMap::new();
+    for (r_idx, &new_id) in new_member_ids.iter().enumerate() {
+        let mut packed = Zeroizing::new(pack_poly_slice_mp12_30(&sub_polys_per_new[r_idx]));
+        sub_polys_per_new[r_idx].zeroize();
+        pinned.insert(new_id, Sha3_256::digest(packed.as_slice()).into());
+
+        let pub_new = new_pub_ids
+            .get(&new_id)
+            .ok_or_else(|| format!("MISSING_NEW_SIGNER_PUBLIC_IDENTITY_{new_id}"))?;
+        let ek = ml_kem_768::EncapsKey::try_from_bytes(*pub_new.kem_ek)
+            .map_err(|e| format!("INVALID_NEW_KEM_EK: {e}"))?;
+        let mut kem_seed = Zeroizing::new([0u8; 32]);
+        let mut sig_seed = Zeroizing::new([0u8; 32]);
+        rng.fill(&mut *kem_seed);
+        rng.fill(&mut *sig_seed);
+        let (ssk, kem_ct) = ek.encaps_from_seed(&kem_seed);
+        let kem_ct_bytes = kem_ct.into_bytes();
+        let ss_bytes = Zeroizing::new(ssk.into_bytes());
+        let aad = EncryptedTrapdoorReshareEnvelope::aad_bytes(
+            chain_id,
+            new_epoch,
+            &preserved_mpk.mpk_digest,
+            old_id,
+            new_id,
+            &kem_ct_bytes,
+            &root,
+        );
+        let (aead_key, nonce) = derive_reshare_aead_key_nonce(&ss_bytes, &aad);
+        let cipher = ChaCha20Poly1305::new((&*aead_key).into());
+        let ct_and_tag = cipher
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &packed,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "RESHARE_AEAD_ENCRYPT_FAILED".to_string())?;
+        packed.zeroize();
+
+        let sig_digest = EncryptedTrapdoorReshareEnvelope::signing_digest(&aad, &ct_and_tag);
+        let sig = old_priv_id.sign_context_with_seed(
+            &sig_seed,
+            RESHARE_HANDOVER_SIG_CTX,
+            &sig_digest,
+        )?;
+        packages.insert(
+            new_id,
+            SealedTrapdoorResharePackage {
+                envelope: EncryptedTrapdoorReshareEnvelope {
+                    target_epoch: new_epoch,
+                    sender: old_id,
+                    receiver: new_id,
+                    kem_ciphertext: ByteArray::new(kem_ct_bytes),
+                    ciphertext_and_tag: ByteBuf::from(ct_and_tag),
+                    signature: ByteBuf::from(sig.to_vec()),
+                },
+                dealer_yr_packed: dealer_yr_packed.clone(),
+                coeff_images_packed: coeff_images_packed.clone(),
+            },
+        );
+    }
+    Ok((packages, pinned))
+}
+
+/// Verifies the `ML-DSA-65` signature, `ML-KEM-768` + `ChaCha20-Poly1305` decryption, and
+/// `A_0 * R_{old -> new}` polynomial image consistency of a [`SealedTrapdoorResharePackage`],
+/// returning `(sub_polys, dealer_root, plaintext_sha3)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_and_decrypt_reshare_package(
+    chain_id: &str,
+    session_id: &[u8; 32],
+    preserved_mpk: &TkdIbeMasterPublicKeyV3,
+    new_epoch: u64,
+    new_threshold: usize,
+    old_id: NodeId,
+    old_pub_id: &MpcPeerPublicIdentity,
+    new_id: NodeId,
+    new_priv_id: &MpcPeerPrivateIdentity,
+    pkg: &SealedTrapdoorResharePackage,
+) -> Result<(Zeroizing<Vec<PolyMp12>>, [u8; 32], [u8; 32]), String> {
+    let env = &pkg.envelope;
+    if env.target_epoch != new_epoch
+        || env.sender != old_id
+        || env.receiver != new_id
+        || pkg.coeff_images_packed.len() != new_threshold.saturating_sub(1)
+    {
+        return Err("INVALID_RESHARE_PACKAGE_HEADER".into());
+    }
+    let dealer_root = compute_reshare_dealer_root(
+        session_id,
+        old_id,
+        new_threshold,
+        &pkg.dealer_yr_packed,
+        &pkg.coeff_images_packed,
+    );
+    let aad = EncryptedTrapdoorReshareEnvelope::aad_bytes(
+        chain_id,
+        new_epoch,
+        &preserved_mpk.mpk_digest,
+        old_id,
+        new_id,
+        &env.kem_ciphertext,
+        &dealer_root,
+    );
+    let sig_digest = EncryptedTrapdoorReshareEnvelope::signing_digest(&aad, &env.ciphertext_and_tag);
+    let raw_sig: [u8; SIG_BYTES] = env
+        .signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| "INVALID_RESHARE_SIG_LEN".to_string())?;
+    let old_pk = ml_dsa_65::PublicKey::try_from_bytes(*old_pub_id.auth_pk)
+        .map_err(|e| format!("INVALID_OLD_AUTH_PK: {e}"))?;
+    if !old_pk.verify(&sig_digest, &raw_sig, RESHARE_HANDOVER_SIG_CTX) {
+        return Err(format!("INVALID_RESHARE_SIGNATURE_FROM_{old_id}"));
+    }
+
+    let ss_bytes = new_priv_id.decaps_kem(&env.kem_ciphertext)?;
+    let (aead_key, nonce) = derive_reshare_aead_key_nonce(&ss_bytes, &aad);
+    let cipher = ChaCha20Poly1305::new((&*aead_key).into());
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: &env.ciphertext_and_tag,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| format!("RESHARE_AEAD_DECRYPT_FAILED_FROM_{old_id}"))?,
+    );
+    let pt_sha3: [u8; 32] = Sha3_256::digest(pt.as_slice()).into();
+
+    let total_polys = TKD_M0_MP12 * TKD_M1_MP12;
+    let sub_polys = Zeroizing::new(
+        unpack_poly_vec_mp12_30(&pt, total_polys)
+            .map_err(|e| format!("INVALID_RESHARE_ENCODING_FROM_{old_id}: {e}"))?,
+    );
+    let image_len = TKD_K_MP12 * TKD_M1_MP12;
+    let mut images = Vec::with_capacity(1 + pkg.coeff_images_packed.len());
+    images.push(unpack_poly_vec_mp12_30(&pkg.dealer_yr_packed, image_len)?);
+    for packed_img in &pkg.coeff_images_packed {
+        images.push(unpack_poly_vec_mp12_30(packed_img, image_len)?);
+    }
+    let x = eval_point_mp12(new_id)?;
+    let mut expected = vec![PolyMp12::ZERO; image_len];
+    for coeff in images.iter().rev() {
+        for (v, c) in expected.iter_mut().zip(coeff) {
+            *v = v.scale(x).add(c);
+        }
+    }
+    let actual = rta_core::pq_tkd::mp12_reshare_image(&preserved_mpk.rho_a, &sub_polys)?;
+    if actual != pack_poly_slice_mp12_30(&expected) {
+        return Err(format!("INVALID_RESHARE_IMAGE_FROM_{old_id}_TO_{new_id}"));
+    }
+    Ok((sub_polys, dealer_root, pt_sha3))
+}
+
+fn drive_trapdoor_sans_io_ceremony<R: Rng>(
+    parties: BTreeMap<NodeId, crate::protocol_core::TrapdoorDkgStateMachine>,
+    rng: &mut R,
+) -> Result<BTreeMap<NodeId, DistributedMp12EpochMemberOut>, String> {
+    use crate::protocol_core::{
+        ProtocolAction, ProtocolOutput, SansIoParty, StepEffects, StepInput, WalFsyncReceipt,
+    };
+
+    let mut inbox_txs = BTreeMap::new();
+    let mut inbox_rxs = BTreeMap::new();
+    let mut party_seeds = BTreeMap::new();
+    for &id in parties.keys() {
+        let (itx, irx) = mpsc::channel::<(NodeId, Vec<u8>)>();
+        inbox_txs.insert(id, itx);
+        inbox_rxs.insert(id, irx);
+        let mut s = [0u8; 32];
+        rng.fill(&mut s);
+        party_seeds.insert(id, s);
+    }
+
+    let results: BTreeMap<NodeId, Result<DistributedMp12EpochMemberOut, String>> =
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(parties.len());
+            for (id, mut sm) in parties {
+                let peer_txs = inbox_txs.clone();
+                let my_rx = inbox_rxs.remove(&id).unwrap();
+                let seed = party_seeds.remove(&id).unwrap();
+                let h = std::thread::Builder::new()
+                    .name(format!("tkd-sans-io-{id}"))
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn_scoped(s, move || -> Result<DistributedMp12EpochMemberOut, String> {
+                        let _hw = rta_ct::hw::HardwareCtGuard::enter();
+                        let mut actor_rng = ChaCha20Rng::from_seed(seed);
+                        let mut next_entropy = || -> [u8; 32] {
+                            let mut e = [0u8; 32];
+                            actor_rng.fill(&mut e);
+                            e
+                        };
+                        let dispatch_effects =
+                            |sm_ref: &mut crate::protocol_core::TrapdoorDkgStateMachine,
+                             eff: StepEffects|
+                             -> Result<Option<DistributedMp12EpochMemberOut>, String> {
+                                let actions =
+                                    if let Some(barrier) = eff.pre_send_wal_barrier().cloned() {
+                                        let rec = WalFsyncReceipt::attest_durable(&barrier);
+                                        sm_ref.notify_wal_persisted(&barrier);
+                                        eff.release_after_wal_fsync(rec)?
+                                    } else {
+                                        eff.release_immediate()?
+                                    };
+                                let mut finished = None;
+                                for act in actions {
+                                    match act {
+                                        ProtocolAction::PersistWalBarrier(_) => {}
+                                        ProtocolAction::SendDirect { to, payload, .. } => {
+                                            peer_txs[&to]
+                                                .send((id, payload))
+                                                .map_err(|_| format!("PEER_{to}_CHANNEL_CLOSED"))?;
+                                        }
+                                        ProtocolAction::BroadcastSigned { payload, .. } => {
+                                            for (&to, tx) in &peer_txs {
+                                                if to != id {
+                                                    tx.send((id, payload.clone())).map_err(
+                                                        |_| format!("PEER_{to}_CHANNEL_CLOSED"),
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                        ProtocolAction::EmitDisputeEvidence(_) => {}
+                                        ProtocolAction::Completed(
+                                            ProtocolOutput::TrapdoorDkg {
+                                                mpk,
+                                                replica_share,
+                                                all_member_commitments,
+                                                ..
+                                            },
+                                        ) => {
+                                            finished = Some(DistributedMp12EpochMemberOut {
+                                                mpk,
+                                                replica_share: *replica_share,
+                                                all_member_commitments,
+                                            });
+                                        }
+                                        ProtocolAction::Completed(_) => {
+                                            return Err("UNEXPECTED_TKD_PROTOCOL_OUTPUT".into());
+                                        }
+                                    }
+                                }
+                                Ok(finished)
+                            };
+
+                        let init_eff = sm.step(StepInput::start(next_entropy()))?;
+                        if let Some(out) = dispatch_effects(&mut sm, init_eff)? {
+                            return Ok(out);
+                        }
+                        loop {
+                            let (from_peer, wire) = my_rx
+                                .recv()
+                                .map_err(|_| format!("PEER_{id}_RECV_CLOSED"))?;
+                            let eff = sm.step(StepInput::inbound(
+                                from_peer,
+                                &wire,
+                                Some(next_entropy()),
+                            ))?;
+                            if let Some(out) = dispatch_effects(&mut sm, eff)? {
+                                return Ok(out);
+                            }
+                        }
+                    })
+                    .expect("spawn tkd-sans-io thread");
+                handles.push((id, h));
+            }
+            handles
+                .into_iter()
+                .map(|(id, h)| (id, h.join().expect("tkd-sans-io thread join")))
+                .collect()
+        });
+
+    let mut out = BTreeMap::new();
+    for (id, res) in results {
+        out.insert(id, res?);
+    }
+    Ok(out)
+}
+
 /// Runs a full dealerless Module-MP12 Genesis Trapdoor DKG across isolated 2 MiB participant threads
-/// communicating strictly over mutually authenticated `ML-KEM-768` + `ML-DSA-65` AEAD channels.
+/// driving [`crate::protocol_core::TrapdoorDkgStateMachine`] over mutually authenticated
+/// `ML-KEM-768` + `ML-DSA-65` AEAD channels.
 pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
     chain_id: &str,
     epoch: u64,
@@ -2077,46 +2590,47 @@ pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
         return Err("INVALID_TKD_DKG_THRESHOLD".into());
     }
     mp12_offline_privacy(priv_ids.len(), threshold)?;
-    let endpoints = build_scoped_aead_endpoints(chain_id, epoch, session_id, priv_ids, rng)?;
-    let results: BTreeMap<NodeId, Result<DistributedMp12EpochMemberOut, String>> =
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(endpoints.len());
-            for (id, mut ep) in endpoints {
-                let book = prf_books
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| PairwisePrfBook {
-                        peer_seeds: BTreeMap::new(),
-                    });
-                let h = std::thread::Builder::new()
-                    .name(format!("tkd-dkg-{id}"))
-                    .stack_size(2 * 1024 * 1024)
-                    .spawn_scoped(s, move || {
-                        let _hw = rta_ct::hw::HardwareCtGuard::enter();
-                        participant_dkg(
-                            &mut ep,
-                            epoch,
-                            threshold,
-                            pool_slots,
-                            book,
-                            None,
-                            Custody::Joint,
-                        )
-                    })
-                    .expect("spawn tkd-dkg thread");
-                handles.push((id, h));
-            }
-            handles
-                .into_iter()
-                .map(|(id, h)| (id, h.join().expect("tkd-dkg thread join")))
-                .collect()
-        });
+    let roster: Vec<NodeId> = priv_ids.keys().copied().collect();
+    if roster[0] == 0 {
+        return Err("INVALID_ZERO_NODE_ID".into());
+    }
+    let peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity> = priv_ids
+        .iter()
+        .map(|(&id, p)| (id, p.public_identity()))
+        .collect();
+    let pool_eff = pool_slots.max(1);
+    let mut parties = BTreeMap::new();
+    for (&id, p) in priv_ids {
+        let local_clone = p.duplicate();
+        let book = prf_books
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| PairwisePrfBook {
+                peer_seeds: BTreeMap::new(),
+            });
+        parties.insert(
+            id,
+            crate::protocol_core::TrapdoorDkgStateMachine::new_dkg_with_options(
+                chain_id,
+                epoch,
+                epoch,
+                threshold,
+                pool_eff,
+                session_id,
+                roster.clone(),
+                local_clone,
+                peer_pubs.clone(),
+                book,
+                false,
+            )?,
+        );
+    }
 
+    let results = drive_trapdoor_sans_io_ceremony(parties, rng)?;
     let mut mpk_common: Option<TkdIbeMasterPublicKeyV3> = None;
     let mut coms_common: Option<BTreeMap<NodeId, [u8; 32]>> = None;
     let mut replicas = BTreeMap::new();
-    for (id, res) in results {
-        let out = res?;
+    for (id, out) in results {
         if let Some(ref exp) = mpk_common {
             if exp != &out.mpk {
                 return Err("TKD_DKG_MPK_DISAGREEMENT".into());
@@ -2342,10 +2856,6 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
     target_mpk.dealer_count = old_quorum_ids.len();
     let old_lams = lagrange_mp12_at_zero(&old_quorum_ids)?;
     let new_member_ids: Vec<NodeId> = new_priv_ids.keys().copied().collect();
-    let new_eval_xs: Vec<u32> = new_member_ids
-        .iter()
-        .map(|&id| eval_point_mp12(id))
-        .collect::<Result<_, _>>()?;
     let new_pub_ids: BTreeMap<NodeId, MpcPeerPublicIdentity> = new_priv_ids
         .iter()
         .map(|(&id, p)| (id, p.public_identity()))
@@ -2361,268 +2871,104 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
         .collect::<Result<_, _>>()?;
 
     // 1. Old quorum members seal degree-`(new_threshold - 1)` sub-shares `R_{i -> j}` via ML-KEM-768 + ML-DSA-65:
-    let deg_new = new_threshold - 1;
-    let total_polys = TKD_M0_MP12 * TKD_M1_MP12;
-    let mut higher = Zeroizing::new(vec![0u32; deg_new]);
-    let mut envelopes: BTreeMap<(NodeId, NodeId), EncryptedTrapdoorReshareEnvelope> =
-        BTreeMap::new();
+    let mut packages_by_new: BTreeMap<NodeId, BTreeMap<NodeId, SealedTrapdoorResharePackage>> =
+        new_member_ids
+            .iter()
+            .map(|&id| (id, BTreeMap::new()))
+            .collect();
+    let mut pinned_packets: BTreeMap<(NodeId, NodeId), [u8; 32]> = BTreeMap::new();
 
-    // One common public polynomial per outgoing dealer. Every envelope authenticates
-    // this same transcript, so an invalid subshare is rejected before aggregation.
-    // Local joint custody can pin the exact private packet before sealing.
-    // The digest stays private and is never sent to a remote verifier.
-    let mut pinned_packets = BTreeMap::new();
-    let mut dealer_commitments = BTreeMap::new();
     for &old_id in &old_quorum_ids {
         let old_rep = &old_quorum_shares[&old_id];
-        if old_rep.mpk != preserved_mpk
-            || old_rep.node_id != old_id
-            || old_rep.epoch.checked_add(1) != Some(new_epoch)
-        {
+        if old_rep.mpk != preserved_mpk {
             return Err("OLD_QUORUM_MPK_MISMATCH".into());
         }
-        // Bind the dealer's constant term to the old finalized Y, Z and pad
-        // commitment, checking the actual private matrix against both images.
-        let header = rta_core::pq_tkd::tkd_epoch_header(old_rep)?;
-        let verified = rta_core::pq_tkd::verify_tkd_vault_bytes_and_anchor_commitment(
-            old_rep.epoch,
+        let (pkgs, pinned) = seal_reshare_dealer_packages(
+            chain_id,
+            session_id,
+            &preserved_mpk,
             old_id,
-            &header,
+            old_rep,
+            finalized_anchors,
+            true,
+            &old_priv_ids[&old_id],
+            new_epoch,
+            new_threshold,
+            &new_member_ids,
+            &new_pub_ids,
+            rng,
         )?;
-        if finalized_anchors.get(&old_id).map(|a| **a) != Some(verified) {
-            return Err("UNPINNED_RESHARE_DEALER_ANCHOR".into());
+        for (new_id, sha) in pinned {
+            pinned_packets.insert((old_id, new_id), sha);
         }
-        let mut coefficients = Zeroizing::new(vec![vec![PolyMp12::ZERO; total_polys]; deg_new]);
-        let mut sub_polys_per_new: Vec<Vec<PolyMp12>> = (0..new_member_ids.len())
-            .map(|_| Vec::with_capacity(total_polys))
-            .collect();
-        for l in 0..TKD_M0_MP12 {
-            for c in 0..TKD_M1_MP12 {
-                let mut per_new_coeffs = vec![[0u32; MP12_N]; new_member_ids.len()];
-                for m in 0..MP12_N {
-                    let s0 = old_rep.r_trap_share[l][c][m];
-                    for (d, coeff) in higher.iter_mut().enumerate() {
-                        *coeff = rng.random_range(0..Q_MP12);
-                        coefficients[d][l * TKD_M1_MP12 + c].0[m] = *coeff;
-                    }
-                    for (r_idx, &x_j) in new_eval_xs.iter().enumerate() {
-                        per_new_coeffs[r_idx][m] = eval_poly_mp12(s0, &higher, x_j);
-                    }
-                }
-                for (r_idx, coeffs) in per_new_coeffs.into_iter().enumerate() {
-                    sub_polys_per_new[r_idx].push(PolyMp12(coeffs));
-                }
-            }
-        }
-
-        let image_len = TKD_K_MP12 * TKD_M1_MP12;
-        let mut images = vec![unpack_poly_vec_mp12_30(
-            &old_rep.public_anchor.yr_packed,
-            image_len,
-        )?];
-        let mut transcript = Sha3_256::new();
-        transcript.update(b"RTA-TKD-RESHARE-DEALER-V1|");
-        transcript.update(session_id);
-        transcript.update(old_id.to_be_bytes());
-        transcript.update((new_threshold as u32).to_be_bytes());
-        transcript.update(&old_rep.public_anchor.yr_packed);
-        for coeff in coefficients.iter() {
-            let packed = rta_core::pq_tkd::mp12_reshare_image(&preserved_mpk.rho_a, coeff)?;
-            transcript.update(&packed);
-            images.push(unpack_poly_vec_mp12_30(&packed, image_len)?);
-        }
-        drop(coefficients);
-        let root: [u8; 32] = transcript.finalize().into();
-        dealer_commitments.insert(old_id, (root, images));
-        for (r_idx, &new_id) in new_member_ids.iter().enumerate() {
-            let mut packed = Zeroizing::new(pack_poly_slice_mp12_30(&sub_polys_per_new[r_idx]));
-            sub_polys_per_new[r_idx].zeroize();
-            pinned_packets.insert((old_id, new_id), Sha3_256::digest(packed.as_slice()));
-
-            let ek = ml_kem_768::EncapsKey::try_from_bytes(*new_pub_ids[&new_id].kem_ek)
-                .map_err(|e| format!("INVALID_NEW_KEM_EK: {e}"))?;
-            let (ssk, kem_ct) = ek
-                .try_encaps()
-                .map_err(|e| format!("RESHARE_KEM_ENCAPS_FAILED: {e}"))?;
-            let kem_ct_bytes = kem_ct.into_bytes();
-            let ss_bytes = Zeroizing::new(ssk.into_bytes());
-            let aad = EncryptedTrapdoorReshareEnvelope::aad_bytes(
-                chain_id,
-                new_epoch,
-                &preserved_mpk.mpk_digest,
-                old_id,
-                new_id,
-                &kem_ct_bytes,
-                &root,
-            );
-            let (aead_key, nonce) = derive_reshare_aead_key_nonce(&ss_bytes, &aad);
-            let cipher = ChaCha20Poly1305::new((&*aead_key).into());
-            let ct_and_tag = cipher
-                .encrypt(
-                    (&nonce).into(),
-                    Payload {
-                        msg: &packed,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|_| "RESHARE_AEAD_ENCRYPT_FAILED".to_string())?;
-            packed.zeroize();
-
-            let sig_digest = EncryptedTrapdoorReshareEnvelope::signing_digest(&aad, &ct_and_tag);
-            let sig = old_priv_ids[&old_id].sign_context(RESHARE_HANDOVER_SIG_CTX, &sig_digest)?;
-            envelopes.insert(
-                (old_id, new_id),
-                EncryptedTrapdoorReshareEnvelope {
-                    target_epoch: new_epoch,
-                    sender: old_id,
-                    receiver: new_id,
-                    kem_ciphertext: ByteArray::new(kem_ct_bytes),
-                    ciphertext_and_tag: ByteBuf::from(ct_and_tag),
-                    signature: ByteBuf::from(sig.to_vec()),
-                },
-            );
+        for (new_id, pkg) in pkgs {
+            packages_by_new
+                .get_mut(&new_id)
+                .unwrap()
+                .insert(old_id, pkg);
         }
     }
 
-    // 2. New committee members decrypt, verify signatures, and linearly combine `[R_new^{(j)}]`:
-    let mut new_r_shares: BTreeMap<
-        NodeId,
-        Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]>,
-    > = BTreeMap::new();
+    // Joint-custody pre-check matching pinned plaintext digests before launching incoming actors:
     for &new_id in &new_member_ids {
-        let mut r_j: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
-            vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap();
         for &old_id in &old_quorum_ids {
-            let env = &envelopes[&(old_id, new_id)];
-            let aad = EncryptedTrapdoorReshareEnvelope::aad_bytes(
+            let pkg = &packages_by_new[&new_id][&old_id];
+            let (_, _, pt_sha3) = verify_and_decrypt_reshare_package(
                 chain_id,
+                &session_id,
+                &preserved_mpk,
                 new_epoch,
-                &preserved_mpk.mpk_digest,
+                new_threshold,
                 old_id,
+                &old_pub_ids[&old_id],
                 new_id,
-                &env.kem_ciphertext,
-                &dealer_commitments[&old_id].0,
-            );
-            let sig_digest =
-                EncryptedTrapdoorReshareEnvelope::signing_digest(&aad, &env.ciphertext_and_tag);
-            let raw_sig: [u8; SIG_BYTES] = env
-                .signature
-                .as_slice()
-                .try_into()
-                .map_err(|_| "INVALID_RESHARE_SIG_LEN".to_string())?;
-            let old_pk = ml_dsa_65::PublicKey::try_from_bytes(*old_pub_ids[&old_id].auth_pk)
-                .map_err(|e| format!("INVALID_OLD_AUTH_PK: {e}"))?;
-            if !old_pk.verify(&sig_digest, &raw_sig, RESHARE_HANDOVER_SIG_CTX) {
-                return Err(format!("INVALID_RESHARE_SIGNATURE_FROM_{old_id}"));
-            }
-
-            let ss_bytes = new_priv_ids[&new_id].decaps_kem(&env.kem_ciphertext)?;
-            let (aead_key, nonce) = derive_reshare_aead_key_nonce(&ss_bytes, &aad);
-            let cipher = ChaCha20Poly1305::new((&*aead_key).into());
-            let pt = Zeroizing::new(
-                cipher
-                    .decrypt(
-                        (&nonce).into(),
-                        Payload {
-                            msg: &env.ciphertext_and_tag,
-                            aad: &aad,
-                        },
-                    )
-                    .map_err(|_| format!("RESHARE_AEAD_DECRYPT_FAILED_FROM_{old_id}"))?,
-            );
-            if pinned_packets.remove(&(old_id, new_id)) != Some(Sha3_256::digest(pt.as_slice())) {
+                &new_priv_ids[&new_id],
+                pkg,
+            )?;
+            if pinned_packets.remove(&(old_id, new_id)) != Some(pt_sha3) {
                 return Err("RESHARE_PACKET_MISMATCH".into());
             }
-            let mut sub_polys = Zeroizing::new(
-                unpack_poly_vec_mp12_30(&pt, total_polys)
-                    .map_err(|e| format!("INVALID_RESHARE_ENCODING_FROM_{old_id}: {e}"))?,
-            );
-            let x = eval_point_mp12(new_id)?;
-            let images = &dealer_commitments[&old_id].1;
-            let mut expected = vec![PolyMp12::ZERO; TKD_K_MP12 * TKD_M1_MP12];
-            for coeff in images.iter().rev() {
-                for (v, c) in expected.iter_mut().zip(coeff) {
-                    *v = v.scale(x).add(c);
-                }
-            }
-            let actual = rta_core::pq_tkd::mp12_reshare_image(&preserved_mpk.rho_a, &sub_polys)?;
-            if actual != pack_poly_slice_mp12_30(&expected) {
-                return Err(format!("INVALID_RESHARE_IMAGE_FROM_{old_id}_TO_{new_id}"));
-            }
-            let lam = old_lams[&old_id];
-            for l in 0..TKD_M0_MP12 {
-                for c in 0..TKD_M1_MP12 {
-                    let p = &sub_polys[l * TKD_M1_MP12 + c];
-                    for m in 0..MP12_N {
-                        r_j[l][c][m] = add_mp12_fast(r_j[l][c][m], mul_fast_mp12(lam, p.0[m]));
-                    }
-                }
-            }
-            sub_polys.zeroize();
-        }
-        new_r_shares.insert(new_id, r_j);
-    }
-
-    // 3. New committee runs distributed `[L_R]` MPC + perturbation pool + `Y_R == G - B` check
-    //    over mutually authenticated AEAD channels, returning `preserved_mpk` bit-for-bit untouched!
-    let b_polys = unpack_poly_vec_mp12_30(&preserved_mpk.b_packed, TKD_K_MP12 * TKD_M1_MP12)?;
-    let mut b_ntt_vec = vec![[NttPolyMp12::ZERO; TKD_M1_MP12]; TKD_K_MP12];
-    for r in 0..TKD_K_MP12 {
-        for c in 0..TKD_M1_MP12 {
-            b_ntt_vec[r][c] = b_polys[r * TKD_M1_MP12 + c].ntt();
         }
     }
-    let b_ntt_shared: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_K_MP12]> =
-        b_ntt_vec.into_boxed_slice().try_into().unwrap();
 
-    let endpoints =
-        build_scoped_aead_endpoints(chain_id, new_epoch, session_id, new_priv_ids, rng)?;
-    let results: BTreeMap<NodeId, Result<DistributedMp12EpochMemberOut, String>> =
-        std::thread::scope(|s| {
-            let b_ntt_ref = &b_ntt_shared;
-            let mut handles = Vec::with_capacity(endpoints.len());
-            for (id, mut ep) in endpoints {
-                let r_j = new_r_shares.remove(&id).unwrap();
-                let mpk_clone = target_mpk.clone();
-                let book = new_prf_books
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(|| PairwisePrfBook {
-                        peer_seeds: BTreeMap::new(),
-                    });
-                let h = std::thread::Builder::new()
-                    .name(format!("tkd-reshare-{id}"))
-                    .stack_size(2 * 1024 * 1024)
-                    .spawn_scoped(s, move || {
-                        let _hw = rta_ct::hw::HardwareCtGuard::enter();
-                        finalize_epoch(
-                            &mut ep,
-                            new_epoch,
-                            new_threshold,
-                            pool_slots,
-                            mpk_clone,
-                            b_ntt_ref,
-                            r_j,
-                            book,
-                            Custody::Joint,
-                        )
-                    })
-                    .expect("spawn tkd-reshare thread");
-                handles.push((id, h));
-            }
-            handles
-                .into_iter()
-                .map(|(id, h)| (id, h.join().expect("tkd-reshare thread join")))
-                .collect()
-        });
+    // 2. Incoming committee members drive `TrapdoorDkgStateMachine::new_reshare_from_packages`
+    //    across isolated 2 MiB actor threads over mutually authenticated AEAD channels:
+    let pool_eff = pool_slots.max(1);
+    let mut parties = BTreeMap::new();
+    for (&id, p) in new_priv_ids {
+        let local_clone = p.duplicate();
+        let book = new_prf_books
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| PairwisePrfBook {
+                peer_seeds: BTreeMap::new(),
+            });
+        parties.insert(
+            id,
+            crate::protocol_core::TrapdoorDkgStateMachine::new_reshare_from_packages(
+                chain_id,
+                new_epoch,
+                new_epoch,
+                new_threshold,
+                pool_eff,
+                session_id,
+                preserved_mpk.clone(),
+                new_member_ids.clone(),
+                old_quorum_ids.clone(),
+                old_pub_ids.clone(),
+                packages_by_new.remove(&id).unwrap(),
+                local_clone,
+                new_pub_ids.clone(),
+                book,
+                false,
+            )?,
+        );
+    }
 
+    let results = drive_trapdoor_sans_io_ceremony(parties, rng)?;
     let mut replicas = BTreeMap::new();
     let mut coms_common: Option<BTreeMap<NodeId, [u8; 32]>> = None;
-    for (id, res) in results {
-        let out = res?;
+    for (id, out) in results {
         if out.mpk.rho_a != preserved_mpk.rho_a
             || out.mpk.b_packed != preserved_mpk.b_packed
             || out.mpk.mpk_digest != preserved_mpk.mpk_digest

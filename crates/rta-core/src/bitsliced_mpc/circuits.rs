@@ -1,10 +1,7 @@
 use super::*;
 
-impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
-where
-    FExchange:
-        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>, {
-    pub fn kogge_stone_add(
+impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
+    pub async fn kogge_stone_add_async(
         &mut self,
         a_bits: &[PackedShareBits],
         b_bits: &[PackedShareBits],
@@ -21,15 +18,17 @@ where
             a_refs.push(&a_bits[i]);
             b_refs.push(&b_bits[i]);
         }
-        let flat_g = self.and_batch_packed(
-            &PackedShareBits::concat(&a_refs, is_core),
-            &PackedShareBits::concat(&b_refs, is_core),
-        )?;
+        let flat_g = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&a_refs, is_core),
+                &PackedShareBits::concat(&b_refs, is_core),
+            )
+            .await?;
         let g: Vec<PackedShareBits> = (0..w).map(|i| flat_g.slice(i * n, n)).collect();
-        self.sklansky_finish_prefix_sum(&p_init, g)
+        self.sklansky_finish_prefix_sum_async(&p_init, g).await
     }
 
-    pub(super) fn sklansky_finish_prefix_sum(
+    pub(super) async fn sklansky_finish_prefix_sum_async(
         &mut self,
         p_init: &[PackedShareBits],
         mut g: Vec<PackedShareBits>,
@@ -63,10 +62,12 @@ where
                 lhs_refs.push(&p[i]);
                 rhs_refs.push(&p[src]);
             }
-            let prod = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-            )?;
+            let prod = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                )
+                .await?;
             let mut off = 0usize;
             for &(i, _) in &g_ops {
                 let pg = prod.slice(off, n);
@@ -88,7 +89,7 @@ where
         Ok(sum)
     }
 
-    pub fn kogge_stone_lt_public(
+    pub async fn kogge_stone_lt_public_async(
         &mut self,
         x_bits: &[PackedShareBits],
         bounds: &[u32],
@@ -129,10 +130,12 @@ where
                 lhs_refs.push(&segs[2 * k + 1].1);
                 rhs_refs.push(&segs[2 * k].1);
             }
-            let prod = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-            )?;
+            let prod = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                )
+                .await?;
             let mut next_segs = Vec::with_capacity(pairs + (segs.len() % 2));
             for k in 0..pairs {
                 let pg = prod.slice(k * n, n);
@@ -168,7 +171,7 @@ where
         Ok(self.xor_public_packed(&kept, &flip_or_one_mask))
     }
 
-    pub fn csa_sum_dealer_bits(
+    pub async fn csa_sum_dealer_bits_async(
         &mut self,
         mut operands: Vec<Vec<PackedShareBits>>,
         out_width: usize,
@@ -199,10 +202,12 @@ where
             }
             let lhs_refs: Vec<&PackedShareBits> = ac_vec.iter().collect();
             let rhs_refs: Vec<&PackedShareBits> = bc_vec.iter().collect();
-            let flat_prod = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-            )?;
+            let flat_prod = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                )
+                .await?;
             let mut next_ops = Vec::new();
             for t in 0..triples {
                 let a = &operands[3 * t];
@@ -226,12 +231,12 @@ where
             }
             operands = next_ops;
         }
-        let mut res = self.kogge_stone_add(&operands[0], &operands[1])?;
+        let mut res = self.kogge_stone_add_async(&operands[0], &operands[1]).await?;
         res.truncate(out_width);
         Ok(res)
     }
 
-    pub fn reconstruct_masked_mod_q_bits(
+    pub async fn reconstruct_masked_mod_q_bits_async(
         &mut self,
         dealer_23bit_shares: Vec<Vec<PackedShareBits>>,
         delta_mod_q: &[u32],
@@ -242,7 +247,7 @@ where
         let is_core = self.is_core();
         let wlen = n.div_ceil(128);
 
-        let mut s_26 = self.csa_sum_dealer_bits(dealer_23bit_shares, 26)?;
+        let mut s_26 = self.csa_sum_dealer_bits_async(dealer_23bit_shares, 26).await?;
         s_26.truncate(26);
 
         let h0 = &s_26[23];
@@ -253,15 +258,17 @@ where
         // - When `k <= 7`, `H <= 6` so `h012 = h0 & h1 & h2 == 0` identically (0 extra gates).
         // - When `k == 8` (`f = 7, t = 15`), compute the single degree-3 term `h012 = h01 & h2`
         //   so `nonzero = h0 | h1 | h2` and `m15 = h2 & (h0 | h1)` remain exact for `H = 7`.
-        let h_pairs = self.and_batch_packed(
-            &PackedShareBits::concat(&[h0, h0, h1], is_core),
-            &PackedShareBits::concat(&[h1, h2, h2], is_core),
-        )?;
+        let h_pairs = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&[h0, h0, h1], is_core),
+                &PackedShareBits::concat(&[h1, h2, h2], is_core),
+            )
+            .await?;
         let h01 = h_pairs.slice(0, n);
         let h02 = h_pairs.slice(n, n);
         let h12 = h_pairs.slice(2 * n, n);
         let h012 = if k >= 8 {
-            Some(self.and_batch_packed(&h01, h2)?)
+            Some(self.and_batch_packed_async(&h01, h2).await?)
         } else {
             None
         };
@@ -320,10 +327,12 @@ where
         }
         let csa_lhs_refs: Vec<&PackedShareBits> = csa_ac.iter().collect();
         let csa_rhs_refs: Vec<&PackedShareBits> = csa_bc.iter().collect();
-        let csa_prod = self.and_batch_packed(
-            &PackedShareBits::concat(&csa_lhs_refs, is_core),
-            &PackedShareBits::concat(&csa_rhs_refs, is_core),
-        )?;
+        let csa_prod = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&csa_lhs_refs, is_core),
+                &PackedShareBits::concat(&csa_rhs_refs, is_core),
+            )
+            .await?;
 
         let mut sum_a = vec![PackedShareBits::zeros(n, is_core); 24];
         let mut carry_b = vec![PackedShareBits::zeros(n, is_core); 24];
@@ -338,7 +347,7 @@ where
                 carry_b[bit + 1] = self.and_public_packed(&s_26[bit], &pub_delta_planes[bit]);
             }
         }
-        let z_25 = self.kogge_stone_add(&sum_a, &carry_b)?;
+        let z_25 = self.kogge_stone_add_async(&sum_a, &carry_b).await?;
 
         let par_z: Vec<PackedShareBits> = (0..25)
             .map(|b| PackedShareBits::concat(&[&z_25[b], &z_25[b]], is_core))
@@ -346,7 +355,7 @@ where
         let mut bounds_2q = Vec::with_capacity(2 * n);
         bounds_2q.resize(n, Q as u32);
         bounds_2q.resize(2 * n, 2 * (Q as u32));
-        let lt_2q = self.kogge_stone_lt_public(&par_z, &bounds_2q)?;
+        let lt_2q = self.kogge_stone_lt_public_async(&par_z, &bounds_2q).await?;
         let ge_1 = self.not_packed(&lt_2q.slice(0, n));
         let ge_2 = self.not_packed(&lt_2q.slice(n, n));
         let e1 = Self::xor_packed(&ge_1, &ge_2);
@@ -368,12 +377,12 @@ where
                 (true, true) => e1_x_e2.clone(),
             });
         }
-        let mut out_24 = self.kogge_stone_add(&z_25[..24], &c_planes)?;
+        let mut out_24 = self.kogge_stone_add_async(&z_25[..24], &c_planes).await?;
         out_24.truncate(24);
         Ok(out_24)
     }
 
-    pub fn secret_shared_modular_interval_lt(
+    pub async fn secret_shared_modular_interval_lt_async(
         &mut self,
         r_bits_24: &[PackedShareBits],
         deltas: &[u32],
@@ -414,7 +423,7 @@ where
         let mut par_bounds = Vec::with_capacity(2 * n);
         par_bounds.extend_from_slice(&lo_bounds);
         par_bounds.extend_from_slice(&hi_bounds);
-        let lt_both = self.kogge_stone_lt_public(&par_r, &par_bounds)?;
+        let lt_both = self.kogge_stone_lt_public_async(&par_r, &par_bounds).await?;
         let lt_lo = lt_both.slice(0, n);
         let lt_hi = lt_both.slice(n, n);
 
@@ -428,7 +437,7 @@ where
             &self.and_public_packed(&lt_lo, &reg1_mask),
             &self.and_public_packed(&lt_hi, &reg2_mask),
         );
-        let prod = self.and_batch_packed(&lhs, &rhs)?;
+        let prod = self.and_batch_packed_async(&lhs, &rhs).await?;
         let r12 = self.xor_public_packed(&prod, &reg1_mask);
         let r0 = self.and_public_packed(&lt_hi, &reg0_mask);
         Ok(Self::xor_packed(&r0, &r12))
@@ -471,7 +480,7 @@ where
         debug_assert_eq!(offset, products.bit_len);
     }
 
-    pub fn and_reduce_tree_multi(
+    pub async fn and_reduce_tree_multi_async(
         &mut self,
         trees: &[PackedShareBits],
     ) -> Result<PackedShareBits, String> {
@@ -483,28 +492,31 @@ where
             Self::tree_inputs(&cur, &mut lhs_parts, &mut rhs_parts);
             let lhs_refs: Vec<&PackedShareBits> = lhs_parts.iter().collect();
             let rhs_refs: Vec<&PackedShareBits> = rhs_parts.iter().collect();
-            let prods = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-            )?;
+            let prods = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                )
+                .await?;
             Self::tree_outputs(&mut cur, &prods, 0, is_core);
         }
         let refs: Vec<&PackedShareBits> = cur.iter().collect();
         Ok(PackedShareBits::concat(&refs, is_core))
     }
 
-    pub fn popcount_le_public_multi(
+    pub async fn popcount_le_public_multi_async(
         &mut self,
         slots: &[PackedShareBits],
         max_weight: u32,
     ) -> Result<PackedShareBits, String> {
-        self.popcount_with_trees(slots, max_weight, &mut [])
+        self.popcount_with_trees_async(slots, max_weight, &mut [])
+            .await
     }
 
     /// The envelope and norm reductions are independent of the hint counter.
     /// Append their gates to each carry-save layer. All products are still
     /// recorded on the same multiplication tape before any result is opened.
-    pub fn signing_reductions(
+    pub async fn signing_reductions_async(
         &mut self,
         mut trees: Vec<PackedShareBits>,
         slots: &[PackedShareBits],
@@ -519,11 +531,13 @@ where
         {
             return Err("invalid signing reduction shape".into());
         }
-        let hints = self.popcount_with_trees(slots, max_weight, &mut trees)?;
-        Ok((self.and_reduce_tree_multi(&trees)?, hints))
+        let hints = self
+            .popcount_with_trees_async(slots, max_weight, &mut trees)
+            .await?;
+        Ok((self.and_reduce_tree_multi_async(&trees).await?, hints))
     }
 
-    fn popcount_with_trees(
+    async fn popcount_with_trees_async(
         &mut self,
         slots: &[PackedShareBits],
         max_weight: u32,
@@ -598,10 +612,12 @@ where
             Self::tree_inputs(trees, &mut lhs1, &mut rhs1);
             let lhs1_refs: Vec<&PackedShareBits> = lhs1.iter().collect();
             let rhs1_refs: Vec<&PackedShareBits> = rhs1.iter().collect();
-            let prods1 = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs1_refs, is_core),
-                &PackedShareBits::concat(&rhs1_refs, is_core),
-            )?;
+            let prods1 = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs1_refs, is_core),
+                    &PackedShareBits::concat(&rhs1_refs, is_core),
+                )
+                .await?;
 
             let mut next_cols: Vec<Vec<PackedShareBits>> = vec![Vec::new(); WIDTH];
             let mut fa4_groups: Vec<(usize, PackedShareBits, PackedShareBits, PackedShareBits)> =
@@ -680,10 +696,12 @@ where
             Self::tree_inputs(trees, &mut lhs2, &mut rhs2);
             let lhs2_refs: Vec<&PackedShareBits> = lhs2.iter().collect();
             let rhs2_refs: Vec<&PackedShareBits> = rhs2.iter().collect();
-            let prods2 = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs2_refs, is_core),
-                &PackedShareBits::concat(&rhs2_refs, is_core),
-            )?;
+            let prods2 = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs2_refs, is_core),
+                    &PackedShareBits::concat(&rhs2_refs, is_core),
+                )
+                .await?;
             let mut off2 = 0usize;
             for (bit, _, _, c1) in &fa4_groups {
                 let p4 = prods2.slice(off2, num_slots);
@@ -715,10 +733,12 @@ where
             Self::tree_inputs(trees, &mut lhs_vec, &mut rhs_vec);
             let lhs_refs: Vec<&PackedShareBits> = lhs_vec.iter().collect();
             let rhs_refs: Vec<&PackedShareBits> = rhs_vec.iter().collect();
-            let prods = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-            )?;
+            let prods = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                )
+                .await?;
 
             let mut next_cols: Vec<Vec<PackedShareBits>> = vec![Vec::new(); WIDTH];
             let mut off = 0usize;
@@ -777,10 +797,12 @@ where
         Self::tree_inputs(trees, &mut csa_lhs, &mut csa_rhs);
         let csa_lhs_refs: Vec<&PackedShareBits> = csa_lhs.iter().collect();
         let csa_rhs_refs: Vec<&PackedShareBits> = csa_rhs.iter().collect();
-        let ab_and_all = self.and_batch_packed(
-            &PackedShareBits::concat(&csa_lhs_refs, is_core),
-            &PackedShareBits::concat(&csa_rhs_refs, is_core),
-        )?;
+        let ab_and_all = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&csa_lhs_refs, is_core),
+                &PackedShareBits::concat(&csa_rhs_refs, is_core),
+            )
+            .await?;
         Self::tree_outputs(trees, &ab_and_all, WIDTH * num_slots, is_core);
 
         let mut sum_bits = Vec::with_capacity(WIDTH);
@@ -803,10 +825,12 @@ where
         Self::tree_inputs(trees, &mut g_lhs, &mut g_rhs);
         let g_lhs_refs: Vec<&PackedShareBits> = g_lhs.iter().collect();
         let g_rhs_refs: Vec<&PackedShareBits> = g_rhs.iter().collect();
-        let g_prods = self.and_batch_packed(
-            &PackedShareBits::concat(&g_lhs_refs, is_core),
-            &PackedShareBits::concat(&g_rhs_refs, is_core),
-        )?;
+        let g_prods = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&g_lhs_refs, is_core),
+                &PackedShareBits::concat(&g_rhs_refs, is_core),
+            )
+            .await?;
         Self::tree_outputs(trees, &g_prods, (WIDTH - 1) * num_slots, is_core);
 
         let mut segs: Vec<(PackedShareBits, PackedShareBits)> = (1..WIDTH)
@@ -831,10 +855,12 @@ where
             Self::tree_inputs(trees, &mut m_lhs, &mut m_rhs);
             let m_lhs_refs: Vec<&PackedShareBits> = m_lhs.iter().collect();
             let m_rhs_refs: Vec<&PackedShareBits> = m_rhs.iter().collect();
-            let m_prods = self.and_batch_packed(
-                &PackedShareBits::concat(&m_lhs_refs, is_core),
-                &PackedShareBits::concat(&m_rhs_refs, is_core),
-            )?;
+            let m_prods = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&m_lhs_refs, is_core),
+                    &PackedShareBits::concat(&m_rhs_refs, is_core),
+                )
+                .await?;
             let mut next_segs = Vec::with_capacity(pairs + (segs.len() % 2));
             for k in 0..pairs {
                 let pg = m_prods.slice(k * num_slots, num_slots);
@@ -854,5 +880,76 @@ where
         }
         let ge_bound = Self::xor_packed(&carry_bits[WIDTH], &segs[0].0);
         Ok(self.not_packed(&ge_bound))
+    }
+}
+
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
+where
+    FExchange:
+        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    pub fn kogge_stone_add(
+        &mut self,
+        a_bits: &[PackedShareBits],
+        b_bits: &[PackedShareBits],
+    ) -> Result<Vec<PackedShareBits>, String> {
+        poll_ready_mpc_future(self.kogge_stone_add_async(a_bits, b_bits))
+    }
+
+    pub fn kogge_stone_lt_public(
+        &mut self,
+        x_bits: &[PackedShareBits],
+        bounds: &[u32],
+    ) -> Result<PackedShareBits, String> {
+        poll_ready_mpc_future(self.kogge_stone_lt_public_async(x_bits, bounds))
+    }
+
+    pub fn csa_sum_dealer_bits(
+        &mut self,
+        operands: Vec<Vec<PackedShareBits>>,
+        out_width: usize,
+    ) -> Result<Vec<PackedShareBits>, String> {
+        poll_ready_mpc_future(self.csa_sum_dealer_bits_async(operands, out_width))
+    }
+
+    pub fn reconstruct_masked_mod_q_bits(
+        &mut self,
+        dealer_23bit_shares: Vec<Vec<PackedShareBits>>,
+        delta_mod_q: &[u32],
+    ) -> Result<Vec<PackedShareBits>, String> {
+        poll_ready_mpc_future(self.reconstruct_masked_mod_q_bits_async(dealer_23bit_shares, delta_mod_q))
+    }
+
+    pub fn secret_shared_modular_interval_lt(
+        &mut self,
+        r_bits_24: &[PackedShareBits],
+        deltas: &[u32],
+        bounds: &[u32],
+    ) -> Result<PackedShareBits, String> {
+        poll_ready_mpc_future(self.secret_shared_modular_interval_lt_async(r_bits_24, deltas, bounds))
+    }
+
+    pub fn and_reduce_tree_multi(
+        &mut self,
+        trees: &[PackedShareBits],
+    ) -> Result<PackedShareBits, String> {
+        poll_ready_mpc_future(self.and_reduce_tree_multi_async(trees))
+    }
+
+    pub fn popcount_le_public_multi(
+        &mut self,
+        slots: &[PackedShareBits],
+        max_weight: u32,
+    ) -> Result<PackedShareBits, String> {
+        poll_ready_mpc_future(self.popcount_le_public_multi_async(slots, max_weight))
+    }
+
+    pub fn signing_reductions(
+        &mut self,
+        trees: Vec<PackedShareBits>,
+        slots: &[PackedShareBits],
+        max_weight: u32,
+    ) -> Result<(PackedShareBits, PackedShareBits), String> {
+        poll_ready_mpc_future(self.signing_reductions_async(trees, slots, max_weight))
     }
 }

@@ -163,6 +163,17 @@ impl MpcPeerPrivateIdentity {
     pub fn auth_sk_bytes(&self) -> &[u8; MLDSA65_SK_BYTES] {
         &self.auth_sk
     }
+
+    #[inline]
+    pub(crate) fn duplicate(&self) -> Self {
+        Self {
+            node_id: self.node_id,
+            auth_pk: self.auth_pk,
+            auth_sk: self.auth_sk.clone(),
+            kem_ek: self.kem_ek,
+            kem_dk: self.kem_dk.clone(),
+        }
+    }
 }
 
 /// Canonical CBOR 1-RTT handshake contribution sent from `sender` to `receiver`.

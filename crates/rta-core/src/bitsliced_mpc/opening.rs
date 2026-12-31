@@ -1,9 +1,6 @@
 use super::*;
 
-impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
-where
-    FExchange:
-        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>, {
+impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
     /// Executes the 3-Phase Pre-Open `dZK` verification across all `2f + 1` parties strictly
     /// **before** opening any output bit in `packed_bits` (`TS-01`):
     /// - **Phase 1**: Commit-and-open public coin -> degree-`<= f` Reed-Solomon check across all
@@ -12,21 +9,88 @@ where
     ///   Beaver Sacrifice in `GF(2^128)` over all recorded Booleanity & multiplication triples.
     /// - **Phase 3**: Degree-`f` Reed-Solomon `consistent_open` of `packed_bits` (asserting every
     ///   reconstructed secret lies in `{0, 1} ⊂ GF(2^8)`), executed **only after** Phases 1 & 2 pass.
-    pub fn authenticate_and_open_bits_with_spdz_mac(
+    pub async fn authenticate_and_open_bits_with_spdz_mac_async(
         &mut self,
         session_id: [u8; 32],
         context_tag: u64,
         packed_bits: &PackedShareBits,
         corrupt_local_check: bool,
     ) -> Result<Vec<u8>, String> {
-        let (bits, _) = self.authenticate_and_open_bits_with_spdz_mac_and_piggyback(
-            session_id,
-            context_tag,
-            packed_bits,
-            corrupt_local_check,
-            |_| Ok(Vec::new()),
-        )?;
+        let (bits, _) = self
+            .authenticate_and_open_bits_with_spdz_mac_and_piggyback_async(
+                session_id,
+                context_tag,
+                packed_bits,
+                corrupt_local_check,
+                |_| Ok(Vec::new()),
+            )
+            .await?;
         Ok(bits)
+    }
+
+    /// Returns `rec_2f_gf16[self.my_idx]^{-1}` in `GF(2^4)` so the adversarial one-rule-dropped
+    /// audit (`RuleId::SpdzMacBeforeZRelease`) can perturb a single bit of `decision_bits` on any
+    /// core party (causing an immediate Pre-Open `dZK` / RS abort when enabled, and flipping the
+    /// unauthenticated degree-`2f` opening when the SPDZ MAC / `dZK` rule is dropped).
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+    #[doc(hidden)]
+    pub fn __audit_my_gf16_deg2f_inv_weight(&self) -> u8 {
+        if self.is_core() {
+            gf16_inv(self.rec_2f_gf16[self.my_idx])
+        } else {
+            0
+        }
+    }
+
+    /// Adversarial rule-dropped opening (`RuleId::SpdzMacBeforeZRelease` disabled ONLY):
+    /// skips Pre-Open `BGIN19 dZK`, `GF(2^128)` SPDZ MAC sacrifice, and degree-`f` RS consistency
+    /// checks, interpolating `packed_bits` at `0` using degree-`2f` weights across `0..m_core`.
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+    #[doc(hidden)]
+    pub async fn __audit_open_degree_2f_boolean_unchecked_async(
+        &mut self,
+        packed_bits: &PackedShareBits,
+    ) -> Result<Vec<u8>, String> {
+        let k_len = packed_bits.bit_len;
+        if k_len == 0 {
+            return Ok(Vec::new());
+        }
+        let words = k_len.div_ceil(128);
+        let mut out_bits_words = vec![0u128; words];
+        let mut word_off = 0usize;
+        while word_off < words {
+            let chunk_w = (words - word_off).min(self.max_words_per_round);
+            let my_slice = if self.is_core() {
+                PackedShareBits {
+                    planes: packed_bits.planes[word_off..word_off + chunk_w].to_vec(),
+                    bit_len: chunk_w * 128,
+                }
+                .to_bytes()
+            } else {
+                Vec::new()
+            };
+            let core_rows = self
+                .broadcast_core_to_all_async(chunk_w * WORD_WIRE_BYTES, &my_slice)
+                .await?;
+            let mut parsed = Vec::with_capacity(self.m_core);
+            for r in &core_rows {
+                parsed.push(PackedShareBits::from_bytes(r, chunk_w * 128)?);
+            }
+            for w in 0..chunk_w {
+                let mut acc = [0u128; SHAMIR_SUBFIELD_PLANES];
+                for p in 0..self.m_core {
+                    let term = gf16_scale_bitsliced(&parsed[p].planes[w], self.rec_2f_gf16[p]);
+                    gf16_xor_in_place(&mut acc, &term);
+                }
+                out_bits_words[word_off + w] = acc[0];
+            }
+            word_off += chunk_w;
+        }
+        let mut out_bits = Vec::with_capacity(k_len);
+        for idx in 0..k_len {
+            out_bits.push(((out_bits_words[idx >> 7] >> (idx & 127)) & 1) as u8);
+        }
+        Ok(out_bits)
     }
 
     pub(super) fn decode_rs_boolean_core_rows(
@@ -80,7 +144,10 @@ where
 
     /// Degree-`f` Reed-Solomon verified opening of `packed_bits` (used both for one-time-pad
     /// intermediate bit masks after recording onto `base_sharings`, and in Phase 3 after `dZK`).
-    fn rs_open_boolean_packed_bits(&mut self, packed_bits: &PackedShareBits) -> Result<Vec<u8>, String> {
+    async fn rs_open_boolean_packed_bits_async(
+        &mut self,
+        packed_bits: &PackedShareBits,
+    ) -> Result<Vec<u8>, String> {
         let k_len = packed_bits.bit_len;
         if k_len == 0 {
             return Ok(Vec::new());
@@ -99,7 +166,9 @@ where
             } else {
                 Vec::new()
             };
-            let core_rows = self.broadcast_core_to_all(chunk_w * WORD_WIRE_BYTES, &my_slice)?;
+            let core_rows = self
+                .broadcast_core_to_all_async(chunk_w * WORD_WIRE_BYTES, &my_slice)
+                .await?;
 
             let mut parsed = Vec::with_capacity(self.m_core);
             for r in &core_rows {
@@ -146,18 +215,18 @@ where
         Ok(out_bits)
     }
 
-    pub(super) fn open_one_time_padded_bits_deferred_dzk(
+    pub(super) async fn open_one_time_padded_bits_deferred_dzk_async(
         &mut self,
         padded_bits: &PackedShareBits,
     ) -> Result<Vec<u8>, String> {
         self.extra_base_sharings.push(padded_bits.clone());
-        self.rs_open_boolean_packed_bits(padded_bits)
+        self.rs_open_boolean_packed_bits_async(padded_bits).await
     }
 
     /// Executes 1 `BGIN19` folding round in 2 RTTs (`0` rushing bias):
     /// - Sub-round A: degree-`2f` opening of `h_2f ^ prss_2f` + SHA3-256 commitment `Commit(seed_r)`.
     /// - Sub-round B: degree-`f` RS-checked opening of `checks_f` + reveal `seed_r -> r_chal`.
-    fn bgin19_degree_reduce_and_sample_rng<FCheck>(
+    async fn bgin19_degree_reduce_and_sample_rng_async<FCheck>(
         &mut self,
         domain_tag: &[u8],
         context: &[u8],
@@ -199,7 +268,7 @@ where
             .collect();
         my_pkt_a.zeroize();
         let phase_a = self.next_phase();
-        let in_a = (self.exchange_fn)(phase_a, out_a)?;
+        let in_a = self.exchange_fn.exchange_round(phase_a, out_a).await?;
 
         let mut commits = Vec::with_capacity(self.roster.len());
         let mut opened_m = vec![0u128; n_coeffs];
@@ -248,7 +317,7 @@ where
             .collect();
         my_pkt_b.zeroize();
         let phase_b = self.next_phase();
-        let in_b = (self.exchange_fn)(phase_b, out_b)?;
+        let in_b = self.exchange_fn.exchange_round(phase_b, out_b).await?;
 
         let mut parsed_checks = vec![vec![0u128; check_count]; self.m_core];
         let mut joint = Sha3_256::new();
@@ -300,7 +369,7 @@ where
         Ok((h_f, opened_checks, crng))
     }
 
-    pub fn authenticate_and_open_bits_with_spdz_mac_and_piggyback<FSign>(
+    pub async fn authenticate_and_open_bits_with_spdz_mac_and_piggyback_async<FSign>(
         &mut self,
         session_id: [u8; 32],
         context_tag: u64,
@@ -317,7 +386,7 @@ where
             let pb_rows = if empty_pb.is_empty() {
                 vec![Vec::new(); self.roster.len()]
             } else {
-                self.broadcast_vec(&empty_pb)?
+                self.broadcast_vec_async(&empty_pb).await?
             };
             return Ok((Vec::new(), pb_rows));
         }
@@ -345,9 +414,10 @@ where
         // check (`R2-TS-01`, `R2-TS-04`): every multiplied wire is fixed before any seed reveals!
         self.dzk_coin0_revealed = None;
         let mut coin_p12 = if let Some(mut my_seed0) = self.dzk_coin0_seed.take() {
-            let reveals = self.broadcast_vec(&my_seed0)?;
+            let reveals = self.broadcast_vec_async(&my_seed0).await?;
             my_seed0.zeroize();
-            self.verify_broadcast_echo(b"PHASE12-DZK-COIN0", &reveals)?;
+            self.verify_broadcast_echo_async(b"PHASE12-DZK-COIN0", &reveals)
+                .await?;
             let mut joint = Sha3_256::new();
             joint.update(b"RTA-DZK-COIN-OUT-V4|");
             joint.update(b"PHASE12-DZK-COIN");
@@ -368,7 +438,8 @@ where
             }
             ChaCha20Rng::from_seed(joint.finalize().into())
         } else {
-            self.sample_commit_and_open_coin(b"PHASE12-DZK-COIN", &ctx_buf)?
+            self.sample_commit_and_open_coin_async(b"PHASE12-DZK-COIN", &ctx_buf)
+                .await?
         };
 
         let alpha_p1_step = coin_p12.random::<u128>() | 1;
@@ -420,7 +491,7 @@ where
                     deg_acc ^= 1;
                 }
             }
-            let _ = self.open_degree_f_gf128_count(1, &[deg_acc])?;
+            let _ = self.open_degree_f_gf128_count_async(1, &[deg_acc]).await?;
         } else {
             let total_words: usize = tape.iter().map(|b| b.lhs.bit_len.div_ceil(128)).sum();
             let num_word_blocks = total_words.div_ceil(BGIN19_R0_WORDS);
@@ -582,14 +653,16 @@ where
                 batch.out.planes.shrink_to_fit();
             }
 
-            let (h_f_r0_and_mc, _checks_r0, mut crng_r0) = self.bgin19_degree_reduce_and_sample_rng(
-                b"PHASE2-BGIN-R0",
-                &ctx_buf,
-                &h_2f_r0_and_mc,
-                BGIN19_R0_QUOT_COEFFS + 1,
-                1,
-                |_| vec![deg_acc],
-            )?;
+            let (h_f_r0_and_mc, _checks_r0, mut crng_r0) = self
+                .bgin19_degree_reduce_and_sample_rng_async(
+                    b"PHASE2-BGIN-R0",
+                    &ctx_buf,
+                    &h_2f_r0_and_mc,
+                    BGIN19_R0_QUOT_COEFFS + 1,
+                    1,
+                    |_| vec![deg_acc],
+                )
+                .await?;
             let c_prime_f = if self.is_core() {
                 h_f_r0_and_mc[BGIN19_R0_QUOT_COEFFS]
             } else {
@@ -785,14 +858,16 @@ where
             let mut r1_ctx = [0u8; 76];
             r1_ctx[..72].copy_from_slice(&ctx_buf);
             r1_ctx[72..76].copy_from_slice(&1u32.to_be_bytes());
-            let (h_f_r1, checks_r1, mut crng_r1) = self.bgin19_degree_reduce_and_sample_rng(
-                b"PHASE2-BGIN-RN",
-                &r1_ctx,
-                &h_2f_r1,
-                BGIN19_COEFFS_R1,
-                1,
-                |hf| vec![target_f ^ hf[BGIN19_FAN_IN_R1 - 1]],
-            )?;
+            let (h_f_r1, checks_r1, mut crng_r1) = self
+                .bgin19_degree_reduce_and_sample_rng_async(
+                    b"PHASE2-BGIN-RN",
+                    &r1_ctx,
+                    &h_2f_r1,
+                    BGIN19_COEFFS_R1,
+                    1,
+                    |hf| vec![target_f ^ hf[BGIN19_FAN_IN_R1 - 1]],
+                )
+                .await?;
             if checks_r1[0] != 0 {
                 return Err("DZK_BGIN19_ROUND_1_SUM_CHECK_FAILED".into());
             }
@@ -895,14 +970,16 @@ where
                 let mut r_ctx = [0u8; 76];
                 r_ctx[..72].copy_from_slice(&ctx_buf);
                 r_ctx[72..76].copy_from_slice(&round_idx.to_be_bytes());
-                let (h_f, checks_rn, mut crng_rn) = self.bgin19_degree_reduce_and_sample_rng(
-                    b"PHASE2-BGIN-RN",
-                    &r_ctx,
-                    &h_2f,
-                    n_coeffs,
-                    1,
-                    |hf| vec![target_f ^ hf[fan_in - 1]],
-                )?;
+                let (h_f, checks_rn, mut crng_rn) = self
+                    .bgin19_degree_reduce_and_sample_rng_async(
+                        b"PHASE2-BGIN-RN",
+                        &r_ctx,
+                        &h_2f,
+                        n_coeffs,
+                        1,
+                        |hf| vec![target_f ^ hf[fan_in - 1]],
+                    )
+                    .await?;
                 if checks_rn[0] != 0 {
                     return Err(format!("DZK_BGIN19_ROUND_{round_idx}_SUM_CHECK_FAILED"));
                 }
@@ -954,7 +1031,9 @@ where
                     uv_sh[2 * i + 1] = vec_b[i] ^ ab_f[2 * i + 1];
                 }
             }
-            let uv_open = self.open_degree_f_gf128_count(2 * cur_len, &uv_sh)?;
+            let uv_open = self
+                .open_degree_f_gf128_count_async(2 * cur_len, &uv_sh)
+                .await?;
 
             let sac_sh = if self.is_core() {
                 let mut acc = gf2_128_mul(r_sac, target_f) ^ c_prime_f;
@@ -969,7 +1048,7 @@ where
             } else {
                 0u128
             };
-            let sac_open = self.open_degree_f_gf128_count(1, &[sac_sh])?;
+            let sac_open = self.open_degree_f_gf128_count_async(1, &[sac_sh]).await?;
             if sac_open[0] != 0 {
                 return Err("DZK_PRE_OPEN_MULTIPLICATION_SACRIFICE_FAILED".into());
             }
@@ -978,14 +1057,57 @@ where
         // ====================================================================
         // Phase 3: Verified Degree-`f` Opening of `packed_bits` (ONLY after Phases 1–2 pass!)
         // ====================================================================
-        let out_bits = self.rs_open_boolean_packed_bits(packed_bits)?;
+        let out_bits = self.rs_open_boolean_packed_bits_async(packed_bits).await?;
         rta_ct::open_slice(&out_bits);
         let my_pb = build_piggyback(&out_bits)?;
         let pb_rows = if my_pb.is_empty() {
             vec![Vec::new(); self.roster.len()]
         } else {
-            self.broadcast_vec(&my_pb)?
+            self.broadcast_vec_async(&my_pb).await?
         };
         Ok((out_bits, pb_rows))
+    }
+}
+
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
+where
+    FExchange:
+        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    pub fn authenticate_and_open_bits_with_spdz_mac(
+        &mut self,
+        session_id: [u8; 32],
+        context_tag: u64,
+        packed_bits: &PackedShareBits,
+        corrupt_local_check: bool,
+    ) -> Result<Vec<u8>, String> {
+        poll_ready_mpc_future(self.authenticate_and_open_bits_with_spdz_mac_async(
+            session_id,
+            context_tag,
+            packed_bits,
+            corrupt_local_check,
+        ))
+    }
+
+    pub fn authenticate_and_open_bits_with_spdz_mac_and_piggyback<FSign>(
+        &mut self,
+        session_id: [u8; 32],
+        context_tag: u64,
+        packed_bits: &PackedShareBits,
+        corrupt_local_check: bool,
+        build_piggyback: FSign,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), String>
+    where
+        FSign: FnOnce(&[u8]) -> Result<Vec<u8>, String>,
+    {
+        poll_ready_mpc_future(
+            self.authenticate_and_open_bits_with_spdz_mac_and_piggyback_async(
+                session_id,
+                context_tag,
+                packed_bits,
+                corrupt_local_check,
+                build_piggyback,
+            ),
+        )
     }
 }

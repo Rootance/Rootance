@@ -36,6 +36,13 @@ pub fn reset_global_alter_counters() {
     GLOBAL_HOP_COUNTER.store(0, Ordering::SeqCst);
 }
 
+/// Initializes global `ALTER` meter/hop counters to a known phase start offset when running
+/// phase-isolated altered-message sweeps in `scripts/ct_altered_runner.py`.
+pub fn set_global_alter_counters(meter_id: usize, hop_index: usize) {
+    GLOBAL_METER_COUNTER.store(meter_id, Ordering::SeqCst);
+    GLOBAL_HOP_COUNTER.store(hop_index, Ordering::SeqCst);
+}
+
 /// Metadata identifying a single wire message hop passing through [`ProtocolMeter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireHopMeta {
@@ -48,6 +55,7 @@ pub struct WireHopMeta {
     pub channel: u64,
     pub is_broadcast: bool,
     pub byte_len: usize,
+    pub aead_domain: Option<u8>,
 }
 
 /// Programmable network & crash-rollback fault plan for [`ProtocolMeter`].
@@ -369,7 +377,7 @@ impl ProtocolMeter {
                     continue;
                 }
 
-                let meta = WireHopMeta {
+                let mut meta = WireHopMeta {
                     hop_index: hop_idx,
                     meter_id: self.meter_id,
                     phase,
@@ -379,6 +387,7 @@ impl ProtocolMeter {
                     channel: pkt.channel,
                     is_broadcast: pkt.is_broadcast,
                     byte_len: pkt.payload.len(),
+                    aead_domain: rta_mpc::protocol_core::inspect_wire_aead_domain(&pkt.payload),
                 };
                 let mut wire = pkt.payload;
                 if let TamperPlan::FlipBit {
@@ -392,6 +401,7 @@ impl ProtocolMeter {
                     }
                 }
                 wire = apply_env_alter_hook(self.meter_id, &meta, wire);
+                meta.aead_domain = rta_mpc::protocol_core::inspect_wire_aead_domain(&wire);
 
                 let bytes = wire.len() as u64;
                 total_messages += 1;

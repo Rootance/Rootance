@@ -79,14 +79,16 @@ fn header_bytes(
     Ok(bytes)
 }
 
-fn exchange<C: TrapdoorMpcChannel>(
+async fn exchange_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     local: &[u8],
     max: usize,
 ) -> Result<Vec<Vec<u8>>, String> {
     let n = ch.member_ids().len();
-    let sizes = ch.broadcast_public(phase, &(local.len() as u64).to_be_bytes())?;
+    let sizes = ch
+        .broadcast_public(phase, &(local.len() as u64).to_be_bytes())
+        .await?;
     if sizes.len() != n {
         return Err("incomplete anchor proof roster".into());
     }
@@ -103,7 +105,9 @@ fn exchange<C: TrapdoorMpcChannel>(
     let mut all = vec![Vec::new(); n];
     for off in (0..sizes.iter().copied().max().unwrap_or(0)).step_by(CHUNK) {
         let part = local.get(off..).unwrap_or_default();
-        let parts = ch.broadcast_public(phase, &part[..part.len().min(CHUNK)])?;
+        let parts = ch
+            .broadcast_public(phase, &part[..part.len().min(CHUNK)])
+            .await?;
         if parts.len() != n {
             return Err("incomplete anchor proof messages".into());
         }
@@ -400,7 +404,7 @@ fn check_degree(ids: &[NodeId], threshold: usize, rows: &[Vec<PolyMp12>]) -> Res
 
 /// Run before final anchor publication. Proves up to `22` new slots + all `5` independent
 /// zero-kernel `Z_R` challenges in a single 30-query `TkdAnchorBatchAir` STARK proof per batch.
-pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
+pub async fn verify_mp12_private_openings_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     rep: &ReplicaTkdShare,
     range: std::ops::Range<u64>,
@@ -423,7 +427,7 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
     }
     let count = (range.end - range.start) as usize;
     let local = header_bytes(&rep.public_anchor, range.clone())?;
-    let all = exchange(ch, 57, &local, local.len())?;
+    let all = exchange_async(ch, 57, &local, local.len()).await?;
     let mut transcript = Sha3_256::new();
     transcript.update(b"RTA-MP12-ANCHOR-ROSTER-V2|");
     transcript.update(rep.mpk.master_key_id()?);
@@ -451,7 +455,8 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
         let session = chunk_idx as u64 + 1;
 
         let mask_scalars =
-            channel_random_shares(ch, 58, threshold - 1, f, ANCHOR_MASK_POLYS * MP12_N)?;
+            channel_random_shares_async(ch, 58, threshold - 1, f, ANCHOR_MASK_POLYS * MP12_N)
+                .await?;
         let mut masks_box = Box::new([[0u32; MP12_N]; ANCHOR_MASK_POLYS]);
         for (out, values) in masks_box.iter_mut().zip(mask_scalars.chunks_exact(MP12_N)) {
             out.copy_from_slice(values);
@@ -469,7 +474,7 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
             &masks,
             &salt_mask,
         )?;
-        let commitments = ch.broadcast_public(59, &mask_com)?;
+        let commitments = ch.broadcast_public(59, &mask_com).await?;
         if commitments.len() != ids.len() || commitments[me] != mask_com {
             return Err("incomplete anchor mask commitments".into());
         }
@@ -482,7 +487,7 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
             context.update(&bytes);
             fixed.push(bytes.try_into().map_err(|_| "bad anchor mask commitment")?);
         }
-        let seed = channel_coin_toss(ch, &context.finalize())?;
+        let seed = channel_coin_toss_async(ch, &context.finalize()).await?;
         let round = BatchRound {
             session,
             epoch: rep.epoch,
@@ -493,12 +498,13 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
             matrices: &matrices,
         };
         let proof = round.prove(rep, &headers[me], mask_com, &masks, &salt_mask, &quot_salt)?;
-        let proofs = exchange(
+        let proofs = exchange_async(
             ch,
             60,
             &proof,
             RESPONSE_BYTES + 32 + rta_zk::threshold::MAX_PROOF,
-        )?;
+        )
+        .await?;
         let mut rows = Vec::with_capacity(ids.len());
         for (j, raw) in proofs.iter().enumerate() {
             let response = round.verify(ids[j], &headers[j], fixed[j], raw).map_err(|e| {
@@ -517,6 +523,17 @@ pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
         range,
         digests,
     })
+}
+
+/// Synchronous wrapper over [`verify_mp12_private_openings_async`].
+pub fn verify_mp12_private_openings<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    rep: &ReplicaTkdShare,
+    range: std::ops::Range<u64>,
+) -> Result<VerifiedAnchorOpenings, String> {
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(verify_mp12_private_openings_async(
+        ch, rep, range,
+    ))
 }
 
 #[test]

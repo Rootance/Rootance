@@ -131,10 +131,7 @@ fn apply_merge_outputs(
     *digits = next;
 }
 
-impl<'a, E> MaliciousBitslicedMpcEngine<'a, E>
-where
-    E: FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
-{
+impl<'a, E: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, E> {
     fn build_2bit_segment(
         &self,
         a: &PackedShareBits,
@@ -233,7 +230,7 @@ where
 
     /// Test `(x + delta) mod q < bound` on canonical residues `< q < 2^23`.
     /// For an interval `[s, e)`, membership is `(x < s) XOR (x < e) XOR wrap`.
-    pub fn signing_interval_lt(
+    pub async fn signing_interval_lt_async(
         &mut self,
         x: &[PackedShareBits],
         deltas: &[u32],
@@ -248,10 +245,12 @@ where
         let core = self.is_core();
         let pack = |parts: &[&PackedShareBits]| PackedShareBits::concat(parts, core);
 
-        let products = self.and_batch_packed(
-            &pack(&Z_PAIRS.map(|i| &x[i])),
-            &pack(&Z_PAIRS.map(|i| &x[i + 1])),
-        )?;
+        let products = self
+            .and_batch_packed_async(
+                &pack(&Z_PAIRS.map(|i| &x[i])),
+                &pack(&Z_PAIRS.map(|i| &x[i + 1])),
+            )
+            .await?;
         let mut digits = Vec::with_capacity(12);
         for (j, i) in Z_PAIRS.into_iter().enumerate() {
             let a = repeat_packed(&x[i], 2, core);
@@ -273,7 +272,7 @@ where
             let mut left = Vec::new();
             let mut right = Vec::new();
             append_merge_inputs(&digits, &pairs, &mut left, &mut right);
-            let gates = self.and_batch_packed(&pack(&left), &pack(&right))?;
+            let gates = self.and_batch_packed_async(&pack(&left), &pack(&right)).await?;
             let mut offset = 0;
             apply_merge_outputs(&mut digits, &pairs, &gates, &mut offset, 2 * n);
             debug_assert_eq!(offset, gates.bit_len);
@@ -291,7 +290,7 @@ where
     /// - `v` (`n_v` words): 3 intervals (envelope, `r0`, hint -> 6 public endpoints), 3-bit shared
     ///   monomials across all 6 endpoints (95 ANDs/word instead of `3 * 51 = 153`).
     #[allow(clippy::too_many_arguments)]
-    pub fn signing_intervals_for_batch(
+    pub async fn signing_intervals_for_batch_async(
         &mut self,
         z_bits: &[PackedShareBits],
         z_deltas: &[u32],
@@ -357,7 +356,7 @@ where
         }
         r1_lhs.push(&v_bits[V_LAST_PAIR]);
         r1_rhs.push(&v_bits[V_LAST_PAIR + 1]);
-        let r1 = self.and_batch_packed(&pack(&r1_lhs), &pack(&r1_rhs))?;
+        let r1 = self.and_batch_packed_async(&pack(&r1_lhs), &pack(&r1_rhs)).await?;
 
         // Build `z` initial 12 digits locally.
         let mut z_digits = Vec::with_capacity(12);
@@ -398,7 +397,7 @@ where
             r2_lhs.push(&v_ab[j]);
             r2_rhs.push(&v_bits[i + 2]);
         }
-        let r2 = self.and_batch_packed(&pack(&r2_lhs), &pack(&r2_rhs))?;
+        let r2 = self.and_batch_packed_async(&pack(&r2_lhs), &pack(&r2_rhs)).await?;
         let mut r2_off = 0usize;
         apply_merge_outputs(&mut z_digits, &z_pairs_2, &r2, &mut r2_off, 2 * n_z);
         z_low_len = z_low_len.div_ceil(2);
@@ -450,7 +449,7 @@ where
             if v_digits.len() > 1 {
                 append_merge_inputs(&v_digits, &v_pairs, &mut lhs, &mut rhs);
             }
-            let gates = self.and_batch_packed(&pack(&lhs), &pack(&rhs))?;
+            let gates = self.and_batch_packed_async(&pack(&lhs), &pack(&rhs)).await?;
             let mut off = 0usize;
             if z_digits.len() > 1 {
                 apply_merge_outputs(&mut z_digits, &z_pairs, &gates, &mut off, 2 * n_z);
@@ -481,5 +480,55 @@ where
             &wraps_hint,
         );
         Ok((z_lt, env_lt, r0_lt, hint_lt))
+    }
+}
+
+impl<'a, E> MaliciousBitslicedMpcEngine<'a, E>
+where
+    E: FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    pub fn signing_interval_lt(
+        &mut self,
+        x: &[PackedShareBits],
+        deltas: &[u32],
+        bounds: &[u32],
+    ) -> Result<PackedShareBits, String> {
+        poll_ready_mpc_future(self.signing_interval_lt_async(x, deltas, bounds))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn signing_intervals_for_batch(
+        &mut self,
+        z_bits: &[PackedShareBits],
+        z_deltas: &[u32],
+        z_bounds: &[u32],
+        v_bits: &[PackedShareBits],
+        env_deltas: &[u32],
+        env_bounds: &[u32],
+        r0_deltas: &[u32],
+        r0_bounds: &[u32],
+        hint_deltas: &[u32],
+        hint_bounds: &[u32],
+    ) -> Result<
+        (
+            PackedShareBits,
+            PackedShareBits,
+            PackedShareBits,
+            PackedShareBits,
+        ),
+        String,
+    > {
+        poll_ready_mpc_future(self.signing_intervals_for_batch_async(
+            z_bits,
+            z_deltas,
+            z_bounds,
+            v_bits,
+            env_deltas,
+            env_bounds,
+            r0_deltas,
+            r0_bounds,
+            hint_deltas,
+            hint_bounds,
+        ))
     }
 }

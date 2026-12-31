@@ -7,6 +7,7 @@
 pub use rta_core::bitsliced_mpc::{
     build_bucket_shifts_and_limits, build_envelope_shifts_and_limits, gf256_mul_bitsliced,
     gf256_scale_bitsliced, gf256_xor_in_place, gf2_128_inv, gf2_128_mul, gf2_128_pow,
-    phi_gf256_to_gf128, FqShamirContext, MaliciousBitslicedMpcEngine,
-    MaliciousBitslicedMpcEngine as AeadActorMpcEngine, PackedShareBits,
+    phi_gf256_to_gf128, poll_ready_mpc_future, BitslicedMpcExchange, FqShamirContext,
+    MaliciousBitslicedMpcEngine, MaliciousBitslicedMpcEngine as AeadActorMpcEngine,
+    PackedShareBits,
 };

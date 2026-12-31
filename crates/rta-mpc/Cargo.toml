@@ -14,7 +14,7 @@ default = []
 experimental-moulin = []
 # Internal adversarial rule-drop audit harnesses & centralized test dealers (enabled ONLY by
 # `rta-testkit`; banned in production binaries by `scripts/verify_clean_prod_features.py`).
-__internal_rule_drop_audit = []
+__internal_rule_drop_audit = ["rta-core/__internal_rule_drop_audit"]
 
 [dependencies]
 rta-ct = { workspace = true, features = ["hw-mode"] }

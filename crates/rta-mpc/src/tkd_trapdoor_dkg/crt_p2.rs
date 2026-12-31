@@ -15,7 +15,7 @@
 //! 4. **0-Beaver-gate dual-field projection** `[L_{R, q2}]_{P_2} -> [L_{R, q2}]_Q` (`1` scalar per
 //!    coordinate, verified via `140`-lane `S_Q == S_{P_2} mod Q_MP12`).
 
-use super::channel::{channel_invalid_mask_shares, sample_mp12_det};
+use super::channel::{channel_invalid_mask_shares_async, sample_mp12_det};
 use super::*;
 use std::sync::OnceLock;
 
@@ -537,7 +537,7 @@ fn lagrange_pinned_with_origin_mp12(
     Ok((l_zero, l_basis))
 }
 
-fn p2_open_degree_checked<C: TrapdoorMpcChannel>(
+async fn p2_open_degree_checked_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -557,7 +557,7 @@ fn p2_open_degree_checked<C: TrapdoorMpcChannel>(
     let mut opened = Vec::with_capacity(my_shares.len());
     for chunk in my_shares.chunks(MAX_P2_PER_PACKET) {
         let enc = encode_p2_slice(chunk);
-        let rows_raw = ch.broadcast_public(phase, &enc)?;
+        let rows_raw = ch.broadcast_public(phase, &enc).await?;
         let mut rows = Vec::with_capacity(ids.len());
         for raw in &rows_raw {
             rows.push(decode_p2_slice(raw, chunk.len())?);
@@ -586,7 +586,7 @@ fn p2_open_degree_checked<C: TrapdoorMpcChannel>(
 }
 
 /// PRG-compressed dealerless joint Shamir sharing of `count` uniform `F_{P_2}` elements of degree `deg`.
-fn p2_random_shares<C: TrapdoorMpcChannel>(
+async fn p2_random_shares_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -653,7 +653,7 @@ fn p2_random_shares<C: TrapdoorMpcChannel>(
                 wire_out[basis_len + r_off] = encode_p2_slice(v);
             }
         }
-        let incoming = ch.exchange_private(phase, wire_out)?;
+        let incoming = ch.exchange_private(phase, wire_out).await?;
         if my_pos < basis_len {
             if chunk_start == 0 {
                 for raw in incoming.iter().take(num_dealers) {
@@ -684,7 +684,7 @@ fn p2_random_shares<C: TrapdoorMpcChannel>(
 }
 
 /// PRG-compressed dealerless joint Shamir sharing of `count` zero-at-0 degree-`deg` polynomials in `F_{P_2}`.
-fn p2_zero_shares<C: TrapdoorMpcChannel>(
+async fn p2_zero_shares_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -751,7 +751,7 @@ fn p2_zero_shares<C: TrapdoorMpcChannel>(
                 wire_out[deg + r_off] = encode_p2_slice(v);
             }
         }
-        let incoming = ch.exchange_private(phase, wire_out)?;
+        let incoming = ch.exchange_private(phase, wire_out).await?;
         if my_pos < deg {
             if chunk_start == 0 {
                 for raw in incoming.iter().take(num_dealers) {
@@ -784,7 +784,7 @@ fn p2_zero_shares<C: TrapdoorMpcChannel>(
 /// PRG-compressed dealing of per-dealer known `F_{P_2}` secrets (`my_secrets = Some(...)` on the
 /// `num_dealers` active dealers, `None` on non-dealers), returning per-dealer received shares
 /// `[dealer_idx][0..count]` of degree `deg` (`P(0) == secret`).
-fn p2_deal_dealer_secrets<C: TrapdoorMpcChannel>(
+async fn p2_deal_dealer_secrets_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -863,7 +863,7 @@ fn p2_deal_dealer_secrets<C: TrapdoorMpcChannel>(
                 wire_out[deg + r_off] = encode_p2_slice(v);
             }
         }
-        let incoming = ch.exchange_private(phase, wire_out)?;
+        let incoming = ch.exchange_private(phase, wire_out).await?;
         if my_pos < deg {
             if chunk_start == 0 {
                 for raw in incoming.iter().take(num_dealers) {
@@ -892,7 +892,7 @@ fn p2_deal_dealer_secrets<C: TrapdoorMpcChannel>(
 }
 
 /// PRG-compressed dealing of per-dealer known `F_{Q_MP12}` secrets of degree `deg`.
-fn mp12_deal_dealer_secrets<C: TrapdoorMpcChannel>(
+async fn mp12_deal_dealer_secrets_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     phase: u8,
     deg: usize,
@@ -974,7 +974,7 @@ fn mp12_deal_dealer_secrets<C: TrapdoorMpcChannel>(
                 wire_out[deg + r_off] = encode_u32_slice(v);
             }
         }
-        let incoming = ch.exchange_private(phase, wire_out)?;
+        let incoming = ch.exchange_private(phase, wire_out).await?;
         if my_pos < deg {
             if chunk_start == 0 {
                 for raw in incoming.iter().take(num_dealers) {
@@ -1002,21 +1002,22 @@ fn mp12_deal_dealer_secrets<C: TrapdoorMpcChannel>(
     Ok(per_dealer)
 }
 
-fn check_zero_batch_p2<C: TrapdoorMpcChannel>(
+async fn check_zero_batch_p2_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
     values: &[Fp2],
     domain: &[u8],
 ) -> Result<(), String> {
-    let mut checks = p2_zero_shares(ch, 70, deg, f_priv, 4)?;
-    let mut rng = ChaCha20Rng::from_seed(channel_coin_toss(ch, domain)?);
+    let mut checks = p2_zero_shares_async(ch, 70, deg, f_priv, 4).await?;
+    let mut rng = ChaCha20Rng::from_seed(channel_coin_toss_async(ch, domain).await?);
     for check in checks.iter_mut() {
         for &v in values {
             *check = check.add(sample_p2_det(&mut rng).mul(v));
         }
     }
-    if p2_open_degree_checked(ch, 71, deg, &checks)?
+    if p2_open_degree_checked_async(ch, 71, deg, &checks)
+        .await?
         .iter()
         .any(|&v| v != Fp2::ZERO)
     {
@@ -1026,7 +1027,7 @@ fn check_zero_batch_p2<C: TrapdoorMpcChannel>(
 }
 
 /// Active-secure Beaver multiplication `[z]_deg = [x]_deg * [y]_deg mod P_2` (`< 2^{-370}` soundness).
-fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
+async fn p2_mul_scalars_deg_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -1040,8 +1041,8 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
     let ids = ch.member_ids().to_vec();
     let f_low = f_priv;
     let basis_len = 2 * f_low + 1;
-    let a_low = p2_random_shares(ch, 72, f_low, f_low, m)?;
-    let b_low = p2_random_shares(ch, 73, f_low, f_low, m)?;
+    let a_low = p2_random_shares_async(ch, 72, f_low, f_low, m).await?;
+    let b_low = p2_random_shares_async(ch, 73, f_low, f_low, m).await?;
 
     let my_pos = ids.iter().position(|&id| id == ch.local_id()).unwrap();
     let my_prods = (my_pos < basis_len).then(|| {
@@ -1051,7 +1052,7 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
         }
         v
     });
-    let dealt_c = p2_deal_dealer_secrets(
+    let dealt_c = p2_deal_dealer_secrets_async(
         ch,
         74,
         deg,
@@ -1059,7 +1060,8 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
         m,
         my_prods.as_deref().map(|v| v.as_slice()),
         false,
-    )?;
+    )
+    .await?;
     let lam_basis = lagrange_weights_at_p2(&ids[..basis_len], Fp2::ZERO)?;
     let mut c_deg = Zeroizing::new(vec![Fp2::ZERO; m]);
     for (b_idx, &w) in lam_basis.iter().enumerate() {
@@ -1071,10 +1073,10 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
     // 2-lane `F_{P_2}` Beaver verification (`P_2^{-2} < 2^{-370}` soundness, 0 leakage):
     const LANES: usize = 2;
     let d_check = (2 * f_low).max(deg);
-    let m_ab = p2_random_shares(ch, 75, f_low, f_low, LANES)?;
-    let m_c = p2_random_shares(ch, 76, deg, f_low, LANES)?;
-    let z_zero = p2_zero_shares(ch, 77, d_check, f_low, LANES)?;
-    let coin = channel_coin_toss(ch, b"P2-BEAVER-ACTIVE-CHECK-V1")?;
+    let m_ab = p2_random_shares_async(ch, 75, f_low, f_low, LANES).await?;
+    let m_c = p2_random_shares_async(ch, 76, deg, f_low, LANES).await?;
+    let z_zero = p2_zero_shares_async(ch, 77, d_check, f_low, LANES).await?;
+    let coin = channel_coin_toss_async(ch, b"P2-BEAVER-ACTIVE-CHECK-V1").await?;
     let mut ch_rng = ChaCha20Rng::from_seed(coin);
     let mut deg_ab = [Fp2::ZERO; LANES];
     let mut deg_c = [Fp2::ZERO; LANES];
@@ -1096,9 +1098,10 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
         deg_c[lane] = c_acc;
         w_zero[lane] = w_acc;
     }
-    let _ = p2_open_degree_checked(ch, 78, f_low, &deg_ab)?;
-    let _ = p2_open_degree_checked(ch, 79, deg, &deg_c)?;
-    if p2_open_degree_checked(ch, 80, d_check, &w_zero)?
+    let _ = p2_open_degree_checked_async(ch, 78, f_low, &deg_ab).await?;
+    let _ = p2_open_degree_checked_async(ch, 79, deg, &deg_c).await?;
+    if p2_open_degree_checked_async(ch, 80, d_check, &w_zero)
+        .await?
         .iter()
         .any(|&v| v != Fp2::ZERO)
     {
@@ -1106,8 +1109,8 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
     }
 
     let mut de_shares = if deg > f_low {
-        let masks = p2_zero_shares(ch, 81, deg, f_low, 2 * m)?;
-        check_zero_batch_p2(ch, deg, f_low, &masks, b"P2-MUL-REFRESH-V1")?;
+        let masks = p2_zero_shares_async(ch, 81, deg, f_low, 2 * m).await?;
+        check_zero_batch_p2_async(ch, deg, f_low, &masks, b"P2-MUL-REFRESH-V1").await?;
         masks
     } else {
         Zeroizing::new(vec![Fp2::ZERO; 2 * m])
@@ -1116,7 +1119,7 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
         de_shares[i] = de_shares[i].add(xs_share[i].sub(a_low[i]));
         de_shares[m + i] = de_shares[m + i].add(ys_share[i].sub(b_low[i]));
     }
-    let de_open = p2_open_degree_checked(ch, 82, deg, &de_shares)?;
+    let de_open = p2_open_degree_checked_async(ch, 82, deg, &de_shares).await?;
     let (d_pub, e_pub) = de_open.split_at(m);
 
     let mut out = Zeroizing::new(Vec::with_capacity(m));
@@ -1134,7 +1137,7 @@ fn p2_mul_scalars_deg<C: TrapdoorMpcChannel>(
 
 /// Lifts `m` shared signed scalars `g_i ∈ [-30720, +30720]` from degree-`deg` shares in `F_{Q_MP12}`
 /// to degree-`deg` shares in `F_{P_2}` with zero secret leakage and `< 2^{-140}` active soundness.
-fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
+async fn lift_bounded_g_from_q_to_p2_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -1169,7 +1172,7 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
     } else {
         (None, None)
     };
-    let dealt_q = mp12_deal_dealer_secrets(
+    let dealt_q = mp12_deal_dealer_secrets_async(
         ch,
         83,
         f_priv,
@@ -1177,8 +1180,9 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
         total_bits,
         my_q_bits.as_deref().map(|v| v.as_slice()),
         true,
-    )?;
-    let dealt_p2 = p2_deal_dealer_secrets(
+    )
+    .await?;
+    let dealt_p2 = p2_deal_dealer_secrets_async(
         ch,
         84,
         f_priv,
@@ -1186,13 +1190,14 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
         total_bits,
         my_p2_bits.as_deref().map(|v| v.as_slice()),
         true,
-    )?;
+    )
+    .await?;
 
     // 2. 0-Beaver-gate active booleanity (`b(1-b) == 0` at degree `2 * f_priv` in both fields)
     //    AND 140-lane cross-field equality (`S_Q == S_{P_2} mod Q_MP12` at degree `f_priv`):
-    let mut z_q = channel_zero_shares(ch, 85, 2 * f_priv, f_priv, 6)?;
-    let mut z_p2 = p2_zero_shares(ch, 86, 2 * f_priv, f_priv, 4)?;
-    let coin = channel_coin_toss(ch, b"MP12-DUAL-FIELD-BITS-CHECK-V1")?;
+    let mut z_q = channel_zero_shares_async(ch, 85, 2 * f_priv, f_priv, 6).await?;
+    let mut z_p2 = p2_zero_shares_async(ch, 86, 2 * f_priv, f_priv, 4).await?;
+    let coin = channel_coin_toss_async(ch, b"MP12-DUAL-FIELD-BITS-CHECK-V1").await?;
     let mut v_rng = ChaCha20Rng::from_seed(coin);
 
     for check in z_q.iter_mut() {
@@ -1203,7 +1208,8 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
             }
         }
     }
-    if channel_open_degree_checked(ch, 87, 2 * f_priv, &z_q)?
+    if channel_open_degree_checked_async(ch, 87, 2 * f_priv, &z_q)
+        .await?
         .iter()
         .any(|&v| v != 0)
     {
@@ -1218,7 +1224,8 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
             }
         }
     }
-    if p2_open_degree_checked(ch, 88, 2 * f_priv, &z_p2)?
+    if p2_open_degree_checked_async(ch, 88, 2 * f_priv, &z_p2)
+        .await?
         .iter()
         .any(|&v| v != Fp2::ZERO)
     {
@@ -1262,8 +1269,8 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
             lane_p2.push(sp);
         }
     }
-    let open_q = channel_open_degree_checked(ch, 89, f_priv, &lane_q)?;
-    let open_p2 = p2_open_degree_checked(ch, 90, f_priv, &lane_p2)?;
+    let open_q = channel_open_degree_checked_async(ch, 89, f_priv, &lane_q).await?;
+    let open_p2 = p2_open_degree_checked_async(ch, 90, f_priv, &lane_p2).await?;
     for (&sq, &sp) in open_q.iter().zip(open_p2.iter()) {
         if !sp.lt_pow2(74) || sq != sp.mod_q_mp12() {
             return Err("DUAL_FIELD_CROSS_EQUALITY_CHECK_FAILED".into());
@@ -1292,8 +1299,8 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
             lhs_p2.extend_from_slice(&cur_p2[2 * p]);
             rhs_p2.extend_from_slice(&cur_p2[2 * p + 1]);
         }
-        let prod_q = channel_mul_scalars_deg(ch, f_priv, f_priv, &lhs_q, &rhs_q)?;
-        let prod_p2 = p2_mul_scalars_deg(ch, f_priv, f_priv, &lhs_p2, &rhs_p2)?;
+        let prod_q = channel_mul_scalars_deg_async(ch, f_priv, f_priv, &lhs_q, &rhs_q).await?;
+        let prod_p2 = p2_mul_scalars_deg_async(ch, f_priv, f_priv, &lhs_p2, &rhs_p2).await?;
         let mut next_q = Vec::with_capacity(pairs + (cur_q.len() % 2));
         let mut next_p2 = Vec::with_capacity(pairs + (cur_p2.len() % 2));
         for p in 0..pairs {
@@ -1325,8 +1332,8 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
     let bits_p2 = &cur_p2[0];
 
     // 4. Accept every canonical field word, including Q_MP12 - 1, to sample a full-field mask.
-    let invalid = channel_invalid_mask_shares(ch, f_priv, f_priv, bits_q)?;
-    let invalid_flags = channel_open_degree_checked(ch, 91, f_priv, &invalid)?;
+    let invalid = channel_invalid_mask_shares_async(ch, f_priv, f_priv, bits_q).await?;
+    let invalid_flags = channel_open_degree_checked_async(ch, 91, f_priv, &invalid).await?;
     let mut accepted_idx = Vec::with_capacity(m);
     for (idx, &fl) in invalid_flags.iter().enumerate() {
         if fl > 1 {
@@ -1342,8 +1349,8 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
 
     // 5. Open `c_i = (g_i + 30720 + r_i) mod Q_MP12` (refreshed to degree `deg`):
     let mut masked_q = if deg > f_priv {
-        let z = channel_zero_shares(ch, 92, deg, f_priv, m)?;
-        check_zero_batch(ch, deg, f_priv, &z, b"DUAL-LIFT-OPEN-REFRESH-V1")?;
+        let z = channel_zero_shares_async(ch, 92, deg, f_priv, m).await?;
+        check_zero_batch_async(ch, deg, f_priv, &z, b"DUAL-LIFT-OPEN-REFRESH-V1").await?;
         z
     } else {
         Zeroizing::new(vec![0u32; m])
@@ -1360,7 +1367,7 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
         masked_q[i] = add_mp12_fast(masked_q[i], add_mp12_fast(u_i, rq));
         r_p2_vec.push(rp);
     }
-    let c_pub = channel_open_degree_checked(ch, 93, deg, &masked_q)?;
+    let c_pub = channel_open_degree_checked_async(ch, 93, deg, &masked_q).await?;
 
     // 6. Only coordinates with `c_pub[i] < 61,440` (`~1` coordinate out of `19,968`!) can possibly wrap!
     let ambiguous: Vec<usize> = (0..m).filter(|&i| c_pub[i] < 2 * G_BIAS).collect();
@@ -1401,7 +1408,7 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
                 }
             }
             if !targets.is_empty() {
-                let prods = p2_mul_scalars_deg(ch, f_priv, f_priv, &lhs, &rhs)?;
+                let prods = p2_mul_scalars_deg_async(ch, f_priv, f_priv, &lhs, &rhs).await?;
                 for (t_idx, &j) in targets.iter().enumerate() {
                     suf[j].copy_from_slice(&prods[t_idx * k_len..(t_idx + 1) * k_len]);
                 }
@@ -1422,7 +1429,7 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
             }
         }
         if !lt_lhs.is_empty() {
-            let lt_terms = p2_mul_scalars_deg(ch, f_priv, f_priv, &lt_lhs, &lt_rhs)?;
+            let lt_terms = p2_mul_scalars_deg_async(ch, f_priv, f_priv, &lt_lhs, &lt_rhs).await?;
             for (&owner, &term) in lt_owner.iter().zip(lt_terms.iter()) {
                 wrap_bits_p2[owner] = wrap_bits_p2[owner].add(term);
             }
@@ -1432,8 +1439,8 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
     let q_p2 = Fp2::from_u64(Q_MP12 as u64);
     let bias_p2 = Fp2::from_u64(G_BIAS as u64);
     let mut out = if deg > f_priv {
-        let z = p2_zero_shares(ch, 94, deg, f_priv, m)?;
-        check_zero_batch_p2(ch, deg, f_priv, &z, b"DUAL-LIFT-P2-OUT-REFRESH-V1")?;
+        let z = p2_zero_shares_async(ch, 94, deg, f_priv, m).await?;
+        check_zero_batch_p2_async(ch, deg, f_priv, &z, b"DUAL-LIFT-P2-OUT-REFRESH-V1").await?;
         z
     } else {
         Zeroizing::new(vec![Fp2::ZERO; m])
@@ -1453,7 +1460,7 @@ fn lift_bounded_g_from_q_to_p2<C: TrapdoorMpcChannel>(
 /// Active-secure 0-Beaver-gate statistical fixed-point truncation `[round(x / 2^shift_k)]_deg`
 /// in `F_{P_2}` for signed integers `|x_i| < 2^60` (`1 <= shift_k <= 38`, statistical distance `< 2^{-44}`,
 /// active soundness error `< 2^{-140}`).
-fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
+async fn trunc_signed_statistical_p2_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -1497,7 +1504,7 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
         (None, None)
     };
 
-    let dealt_lo = p2_deal_dealer_secrets(
+    let dealt_lo = p2_deal_dealer_secrets_async(
         ch,
         95,
         f_priv,
@@ -1505,9 +1512,10 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
         lo_bits_len,
         my_lo_bits.as_deref().map(|v| v.as_slice()),
         true,
-    )?;
+    )
+    .await?;
     // Deal `r_hi` unscaled so verifiers compute `2^k * [r_hi]` locally and avoid any misalignment between `2^k r_hi` and `r_hi`.
-    let dealt_hi = p2_deal_dealer_secrets(
+    let dealt_hi = p2_deal_dealer_secrets_async(
         ch,
         96,
         f_priv,
@@ -1515,15 +1523,16 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
         hi_total_len,
         my_hi_vals.as_deref().map(|v| v.as_slice()),
         false,
-    )?;
+    )
+    .await?;
 
     // 2. Active verification (`0` Beaver gates):
     //    (a) `dealt_lo` has Shamir degree `<= f_priv` (`< 2^{-370}` soundness, 0 leakage) AND
     //        `b(1 - b) == 0` at degree `2 * f_priv` (`< 2^{-740}` soundness).
     //    (b) `140`-lane binary-challenge interval check `< 2^(165 - k)` on `dealt_hi` at degree `f_priv` (`< 2^{-140}` soundness).
-    let mut deg_lo = p2_random_shares(ch, 110, f_priv, f_priv, 2)?;
-    let mut z_bool = p2_zero_shares(ch, 97, 2 * f_priv, f_priv, 4)?;
-    let coin = channel_coin_toss(ch, b"P2-STAT-TRUNC-ACTIVE-CHECK-V1")?;
+    let mut deg_lo = p2_random_shares_async(ch, 110, f_priv, f_priv, 2).await?;
+    let mut z_bool = p2_zero_shares_async(ch, 97, 2 * f_priv, f_priv, 4).await?;
+    let coin = channel_coin_toss_async(ch, b"P2-STAT-TRUNC-ACTIVE-CHECK-V1").await?;
     let mut v_rng = ChaCha20Rng::from_seed(coin);
 
     for d in 0..num_dealers {
@@ -1537,8 +1546,9 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
             }
         }
     }
-    let _ = p2_open_degree_checked(ch, 111, f_priv, &deg_lo)?;
-    if p2_open_degree_checked(ch, 98, 2 * f_priv, &z_bool)?
+    let _ = p2_open_degree_checked_async(ch, 111, f_priv, &deg_lo).await?;
+    if p2_open_degree_checked_async(ch, 98, 2 * f_priv, &z_bool)
+        .await?
         .iter()
         .any(|&v| v != Fp2::ZERO)
     {
@@ -1567,7 +1577,7 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
             hi_lanes.push(acc);
         }
     }
-    let opened_hi = p2_open_degree_checked(ch, 99, f_priv, &hi_lanes)?;
+    let opened_hi = p2_open_degree_checked_async(ch, 99, f_priv, &hi_lanes).await?;
     let bound_bits = 165 - shift_k;
     for &val in &opened_hi {
         if !val.lt_pow2(bound_bits) {
@@ -1585,8 +1595,8 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
 
     let mut r_hi_sum = Zeroizing::new(vec![Fp2::ZERO; m]);
     let mut c_shares = if deg > f_priv {
-        let z = p2_zero_shares(ch, 100, deg, f_priv, m)?;
-        check_zero_batch_p2(ch, deg, f_priv, &z, b"STAT-TRUNC-OPEN-REFRESH-V1")?;
+        let z = p2_zero_shares_async(ch, 100, deg, f_priv, m).await?;
+        check_zero_batch_p2_async(ch, deg, f_priv, &z, b"STAT-TRUNC-OPEN-REFRESH-V1").await?;
         z
     } else {
         Zeroizing::new(vec![Fp2::ZERO; m])
@@ -1611,10 +1621,10 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
             .add(full_mask);
     }
 
-    let c_pub = p2_open_degree_checked(ch, 101, deg, &c_shares)?;
+    let c_pub = p2_open_degree_checked_async(ch, 101, deg, &c_shares).await?;
     let mut out = if deg > f_priv {
-        let z = p2_zero_shares(ch, 102, deg, f_priv, m)?;
-        check_zero_batch_p2(ch, deg, f_priv, &z, b"STAT-TRUNC-OUT-REFRESH-V1")?;
+        let z = p2_zero_shares_async(ch, 102, deg, f_priv, m).await?;
+        check_zero_batch_p2_async(ch, deg, f_priv, &z, b"STAT-TRUNC-OUT-REFRESH-V1").await?;
         z
     } else {
         Zeroizing::new(vec![Fp2::ZERO; m])
@@ -1630,7 +1640,7 @@ fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
 // Step 3: 0-Beaver-Gate Dual-Field Projection `[L_{R, q2}]_{P_2} -> [L_{R, q2}]_Q`
 // ============================================================================
 
-fn project_p2_to_q<C: TrapdoorMpcChannel>(
+async fn project_p2_to_q_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -1661,7 +1671,7 @@ fn project_p2_to_q<C: TrapdoorMpcChannel>(
         (None, None)
     };
 
-    let dealt_q = mp12_deal_dealer_secrets(
+    let dealt_q = mp12_deal_dealer_secrets_async(
         ch,
         103,
         f_priv,
@@ -1669,8 +1679,9 @@ fn project_p2_to_q<C: TrapdoorMpcChannel>(
         total_len,
         my_q.as_deref().map(|v| v.as_slice()),
         false,
-    )?;
-    let dealt_p2 = p2_deal_dealer_secrets(
+    )
+    .await?;
+    let dealt_p2 = p2_deal_dealer_secrets_async(
         ch,
         104,
         f_priv,
@@ -1678,9 +1689,10 @@ fn project_p2_to_q<C: TrapdoorMpcChannel>(
         total_len,
         my_p2.as_deref().map(|v| v.as_slice()),
         false,
-    )?;
+    )
+    .await?;
 
-    let coin = channel_coin_toss(ch, b"P2-TO-Q-PROJECTION-CHECK-V1")?;
+    let coin = channel_coin_toss_async(ch, b"P2-TO-Q-PROJECTION-CHECK-V1").await?;
     let mut v_rng = ChaCha20Rng::from_seed(coin);
     let mut lane_q = Vec::with_capacity(num_dealers * ACTIVE_STAT_LANES);
     let mut lane_p2 = Vec::with_capacity(num_dealers * ACTIVE_STAT_LANES);
@@ -1706,8 +1718,8 @@ fn project_p2_to_q<C: TrapdoorMpcChannel>(
             lane_p2.push(sp);
         }
     }
-    let open_q = channel_open_degree_checked(ch, 105, f_priv, &lane_q)?;
-    let open_p2 = p2_open_degree_checked(ch, 106, f_priv, &lane_p2)?;
+    let open_q = channel_open_degree_checked_async(ch, 105, f_priv, &lane_q).await?;
+    let open_p2 = p2_open_degree_checked_async(ch, 106, f_priv, &lane_p2).await?;
     for (&sq, &sp) in open_q.iter().zip(open_p2.iter()) {
         if !sp.lt_pow2(126) || sq != sp.mod_q_mp12() {
             return Err("P2_TO_Q_PROJECTION_CHECK_FAILED".into());
@@ -1717,8 +1729,8 @@ fn project_p2_to_q<C: TrapdoorMpcChannel>(
     let bias_p2 = Fp2::from_pow2(180);
     let bias_q = bias_p2.mod_q_mp12();
     let mut c_p2_shares = if deg > f_priv {
-        let z = p2_zero_shares(ch, 107, deg, f_priv, m)?;
-        check_zero_batch_p2(ch, deg, f_priv, &z, b"P2-TO-Q-OPEN-REFRESH-V1")?;
+        let z = p2_zero_shares_async(ch, 107, deg, f_priv, m).await?;
+        check_zero_batch_p2_async(ch, deg, f_priv, &z, b"P2-TO-Q-OPEN-REFRESH-V1").await?;
         z
     } else {
         Zeroizing::new(vec![Fp2::ZERO; m])
@@ -1730,11 +1742,11 @@ fn project_p2_to_q<C: TrapdoorMpcChannel>(
         }
         c_p2_shares[i] = c_p2_shares[i].add(xs_p2[i]).add(bias_p2).add(mask_p2);
     }
-    let c_pub = p2_open_degree_checked(ch, 108, deg, &c_p2_shares)?;
+    let c_pub = p2_open_degree_checked_async(ch, 108, deg, &c_p2_shares).await?;
 
     let mut out_q = if deg > f_priv {
-        let z = channel_zero_shares(ch, 109, deg, f_priv, m)?;
-        check_zero_batch(ch, deg, f_priv, &z, b"P2-TO-Q-OUT-REFRESH-V1")?;
+        let z = channel_zero_shares_async(ch, 109, deg, f_priv, m).await?;
+        check_zero_batch_async(ch, deg, f_priv, &z, b"P2-TO-Q-OUT-REFRESH-V1").await?;
         z
     } else {
         Zeroizing::new(vec![0u32; m])
@@ -1780,7 +1792,7 @@ fn unflatten_12x12_hermitian_p2(upper_flat: &[Fp2]) -> Mat12P2 {
 
 /// Multiplies one or more pairs of `12 x 12` shared Hermitian `R_{P_2}` matrices (`78` upper-triangle
 /// polynomials per pair) in **one single batched NTT Beaver round**!
-fn p2_mul_12x12_hermitian_pairs<C: TrapdoorMpcChannel>(
+async fn p2_mul_12x12_hermitian_pairs_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -1812,7 +1824,7 @@ fn p2_mul_12x12_hermitian_pairs<C: TrapdoorMpcChannel>(
         b_ntt.zeroize();
     }
 
-    let prods = p2_mul_scalars_deg(ch, deg, f_priv, &lhs, &rhs)?;
+    let prods = p2_mul_scalars_deg_async(ch, deg, f_priv, &lhs, &rhs).await?;
     let mut outputs = Vec::with_capacity(pairs.len());
     let mut idx = 0usize;
     for _ in 0..pairs.len() {
@@ -1836,7 +1848,7 @@ fn p2_mul_12x12_hermitian_pairs<C: TrapdoorMpcChannel>(
 /// Evaluates `[L_{R, q2}]_deg` (`[L_R * 4]_deg` in `F_{Q_MP12}`) via the 186-bit Proth CRT field
 /// `F_{P_2}`, 0-Beaver-gate active-secure statistical truncation, and Paterson-Stockmeyer (`m = 4`)
 /// 6-matrix-multiply 16-term binomial series.
-pub(super) fn run_schur_factor_lr_crt_mpc<C: TrapdoorMpcChannel>(
+pub(super) async fn run_schur_factor_lr_crt_mpc_async<C: AsyncTrapdoorMpcChannel>(
     ch: &mut C,
     deg: usize,
     f_priv: usize,
@@ -1869,7 +1881,7 @@ pub(super) fn run_schur_factor_lr_crt_mpc<C: TrapdoorMpcChannel>(
             }
         }
     }
-    let g_prods = channel_mul_scalars_deg(ch, deg, f_priv, &g_lhs, &g_rhs)?;
+    let g_prods = channel_mul_scalars_deg_async(ch, deg, f_priv, &g_lhs, &g_rhs).await?;
     r_ntt.zeroize();
     r_conj_ntt.zeroize();
 
@@ -1888,7 +1900,7 @@ pub(super) fn run_schur_factor_lr_crt_mpc<C: TrapdoorMpcChannel>(
     }
 
     // 2. Lift `[G_mat]_Q -> [G_mat]_{P_2}` once, scale by `gamma_q30`, and shift `>> 10` to `E_1` in Q20:
-    let g_upper_p2 = lift_bounded_g_from_q_to_p2(ch, deg, f_priv, &g_upper_q)?;
+    let g_upper_p2 = lift_bounded_g_from_q_to_p2_async(ch, deg, f_priv, &g_upper_q).await?;
     let sg_sq = effective_sample_g_var_for_draws(1);
     let spre_sq: u128 = (TKD_SIGMA_PRE as u128) * (TKD_SIGMA_PRE as u128);
     let den = spre_sq - sg_sq;
@@ -1898,22 +1910,23 @@ pub(super) fn run_schur_factor_lr_crt_mpc<C: TrapdoorMpcChannel>(
     for &g_val in g_upper_p2.iter() {
         e1_q30.push(gamma_q30.mul(g_val));
     }
-    let e1_upper = trunc_signed_statistical_p2(ch, deg, f_priv, &e1_q30, 10)?;
+    let e1_upper = trunc_signed_statistical_p2_async(ch, deg, f_priv, &e1_q30, 10).await?;
     let e1 = unflatten_12x12_hermitian_p2(&e1_upper);
 
     // 3. Paterson-Stockmeyer (`m = 4`) powers:
     //    - Round 1: `E_2 = trunc_20(E_1 * E_1)`
     //    - Round 2 (batched!): `(E_3, E_4) = trunc_20(E_2 * E_1, E_2 * E_2)`
-    let e2_raw = p2_mul_12x12_hermitian_pairs(ch, deg, f_priv, &[(&e1, &e1)])?;
-    let e2_upper = trunc_signed_statistical_p2(ch, deg, f_priv, &e2_raw[0], 20)?;
+    let e2_raw = p2_mul_12x12_hermitian_pairs_async(ch, deg, f_priv, &[(&e1, &e1)]).await?;
+    let e2_upper = trunc_signed_statistical_p2_async(ch, deg, f_priv, &e2_raw[0], 20).await?;
     let e2 = unflatten_12x12_hermitian_p2(&e2_upper);
 
-    let mut e34_raw = p2_mul_12x12_hermitian_pairs(ch, deg, f_priv, &[(&e2, &e1), (&e2, &e2)])?;
+    let mut e34_raw =
+        p2_mul_12x12_hermitian_pairs_async(ch, deg, f_priv, &[(&e2, &e1), (&e2, &e2)]).await?;
     let mut e34_concat = Zeroizing::new(Vec::with_capacity(2 * upper_scalars));
     e34_concat.extend_from_slice(&e34_raw[0]);
     e34_concat.extend_from_slice(&e34_raw[1]);
     e34_raw.clear();
-    let e34_upper = trunc_signed_statistical_p2(ch, deg, f_priv, &e34_concat, 20)?;
+    let e34_upper = trunc_signed_statistical_p2_async(ch, deg, f_priv, &e34_concat, 20).await?;
     let e3_upper = &e34_upper[..upper_scalars];
     let e4_upper = &e34_upper[upper_scalars..];
     let e4 = unflatten_12x12_hermitian_p2(e4_upper);
@@ -1988,24 +2001,24 @@ pub(super) fn run_schur_factor_lr_crt_mpc<C: TrapdoorMpcChannel>(
 
     // 3 Horner giant steps (`H_2`, `H_1`, `H_0`, each `Q20 * Q36 -> Q56 >> 20 -> Q36`):
     let b3_mat = unflatten_12x12_hermitian_p2(&b3_upper);
-    let h2_raw = p2_mul_12x12_hermitian_pairs(ch, deg, f_priv, &[(&e4, &b3_mat)])?;
-    let h2_upper = trunc_signed_statistical_p2(ch, deg, f_priv, &h2_raw[0], 20)?;
+    let h2_raw = p2_mul_12x12_hermitian_pairs_async(ch, deg, f_priv, &[(&e4, &b3_mat)]).await?;
+    let h2_upper = trunc_signed_statistical_p2_async(ch, deg, f_priv, &h2_raw[0], 20).await?;
 
     let mut b2_plus_h2 = Zeroizing::new(Vec::with_capacity(upper_scalars));
     for i in 0..upper_scalars {
         b2_plus_h2.push(b2_upper[i].add(h2_upper[i]));
     }
     let b2h2_mat = unflatten_12x12_hermitian_p2(&b2_plus_h2);
-    let h1_raw = p2_mul_12x12_hermitian_pairs(ch, deg, f_priv, &[(&e4, &b2h2_mat)])?;
-    let h1_upper = trunc_signed_statistical_p2(ch, deg, f_priv, &h1_raw[0], 20)?;
+    let h1_raw = p2_mul_12x12_hermitian_pairs_async(ch, deg, f_priv, &[(&e4, &b2h2_mat)]).await?;
+    let h1_upper = trunc_signed_statistical_p2_async(ch, deg, f_priv, &h1_raw[0], 20).await?;
 
     let mut b1_plus_h1 = Zeroizing::new(Vec::with_capacity(upper_scalars));
     for i in 0..upper_scalars {
         b1_plus_h1.push(b1_upper[i].add(h1_upper[i]));
     }
     let b1h1_mat = unflatten_12x12_hermitian_p2(&b1_plus_h1);
-    let h0_raw = p2_mul_12x12_hermitian_pairs(ch, deg, f_priv, &[(&e4, &b1h1_mat)])?;
-    let h0_upper = trunc_signed_statistical_p2(ch, deg, f_priv, &h0_raw[0], 20)?;
+    let h0_raw = p2_mul_12x12_hermitian_pairs_async(ch, deg, f_priv, &[(&e4, &b1h1_mat)]).await?;
+    let h0_upper = trunc_signed_statistical_p2_async(ch, deg, f_priv, &h0_raw[0], 20).await?;
 
     // `S_q36 = (2^36 I - c_1 E_1 - c_2 E_2 - c_3 E_3) - H_0`, scaled by `TKD_SIGMA_PRE` and shifted `>> 34` to Q2!
     let sigma_p2 = Fp2::from_u64(TKD_SIGMA_PRE as u64);
@@ -2029,9 +2042,34 @@ pub(super) fn run_schur_factor_lr_crt_mpc<C: TrapdoorMpcChannel>(
         }
     }
 
-    let lr_q2_p2 = trunc_signed_statistical_p2(ch, deg, f_priv, &lr_q36_upper, 34)?;
-    let lr_q2_q = project_p2_to_q(ch, deg, f_priv, &lr_q2_p2)?;
+    let lr_q2_p2 = trunc_signed_statistical_p2_async(ch, deg, f_priv, &lr_q36_upper, 34).await?;
+    let lr_q2_q = project_p2_to_q_async(ch, deg, f_priv, &lr_q2_p2).await?;
     Ok(unflatten_12x12_hermitian_upper(&lr_q2_q))
+}
+
+#[cfg(test)]
+fn trunc_signed_statistical_p2<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_priv: usize,
+    xs_p2: &[Fp2],
+    shift_k: u32,
+) -> Result<Zeroizing<Vec<Fp2>>, String> {
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(trunc_signed_statistical_p2_async(
+        ch, deg, f_priv, xs_p2, shift_k,
+    ))
+}
+
+#[cfg(test)]
+pub(super) fn run_schur_factor_lr_crt_mpc<C: TrapdoorMpcChannel>(
+    ch: &mut C,
+    deg: usize,
+    f_priv: usize,
+    r_share: &[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12],
+) -> Result<Box<[[[u32; MP12_N]; TKD_M0_MP12]; TKD_M0_MP12]>, String> {
+    rta_core::bitsliced_mpc::poll_ready_mpc_future(run_schur_factor_lr_crt_mpc_async(
+        ch, deg, f_priv, r_share,
+    ))
 }
 
 #[cfg(test)]

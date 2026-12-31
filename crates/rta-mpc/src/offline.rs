@@ -16,27 +16,23 @@
 //!    independent signer threads over mutually authenticated `ML-KEM-768` + `ML-DSA-65` ->
 //!    `ChaCha20-Poly1305` streams and emits a frozen RFC 8949 CBOR [`PreSigBundleManifestV3`].
 
-use crate::aead_bitsliced_circuit::{AeadActorMpcEngine, PackedShareBits};
-use crate::aead_channel::{
-    finalize_handshake_half, initiate_handshake_half, AeadRoundFrame, MpcAeadHandshakeMsg,
-    MpcPeerPrivateIdentity, MpcPeerPublicIdentity,
-};
-use rta_core::dkg::PqKeyTranscript;
-use rta_core::ring::{mat_vec_mul, mod_q, os_seeded_rng, w1_decode, w1_encode, Poly, K, L, Q};
-use rta_core::shamir::NodeId;
-use rta_core::stash::{
-    compute_slot_nonce_poseidon_commitment, PreSigBundleManifestV3, PreSignatureBundlePublic,
-    ReplicaNonceBundleShare, PRESIG_BUNDLE_SLOTS_V3,
+use crate::aead_channel::{MpcPeerPrivateIdentity, MpcPeerPublicIdentity};
+use crate::protocol_core::{
+    OfflinePresigStateMachine, ProtocolAction, ProtocolOutput, SansIoParty, StepEffects, StepInput,
+    WalFsyncReceipt,
 };
 use rand::RngExt;
-use serde_bytes::{ByteArray, ByteBuf};
+use rta_core::dkg::PqKeyTranscript;
+use rta_core::ring::os_seeded_rng;
+use rta_core::shamir::NodeId;
+use rta_core::stash::{
+    PreSigBundleManifestV3, PreSignatureBundlePublic, ReplicaNonceBundleShare,
+    PRESIG_BUNDLE_SLOTS_V3,
+};
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::Duration;
-use zeroize::{Zeroize, Zeroizing};
-
-const MANIFEST_ATTEST_CTX: &[u8] = b"rta-presig-manifest-v3";
 
 /// Computes a replica's 32-byte commitment root across all slots of one bundle.
 pub fn compute_node_bundle_commit_root(
@@ -144,16 +140,6 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
         return Err("AEAD_OFFLINE_REQUIRES_2F_PLUS_1_PARTICIPANTS".into());
     }
 
-    let mut session_id = [0u8; 32];
-    {
-        let mut h = Sha3_256::new();
-        h.update(b"RTA-AEAD-OFFLINE-SESSION-V3|");
-        h.update(chain_id.as_bytes());
-        h.update(exec_epoch.to_be_bytes());
-        h.update(bundle_id.to_be_bytes());
-        session_id.copy_from_slice(&h.finalize());
-    }
-
     // Provision isolated per-actor private identities (`T04`: fresh OS-CSPRNG when not supplied).
     let mut privs = BTreeMap::new();
     let mut pubs = BTreeMap::new();
@@ -180,24 +166,12 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
         }
     }
 
-    let mut hs_txs = BTreeMap::new();
-    let mut hs_rxs = BTreeMap::new();
     let mut inbox_txs = BTreeMap::new();
     let mut inbox_rxs = BTreeMap::new();
     for &b in participants {
-        let (itx, irx) = mpsc::channel::<AeadRoundFrame>();
+        let (itx, irx) = mpsc::channel::<(NodeId, Vec<u8>)>();
         inbox_txs.insert(b, itx);
         inbox_rxs.insert(b, irx);
-    }
-    for &a in participants {
-        for &b in participants {
-            if a == b {
-                continue;
-            }
-            let (htx, hrx) = mpsc::channel::<MpcAeadHandshakeMsg>();
-            hs_txs.insert((a, b), htx);
-            hs_rxs.insert((a, b), hrx);
-        }
     }
 
     let pubs_shared: BTreeMap<NodeId, MpcPeerPublicIdentity> = pubs;
@@ -205,404 +179,99 @@ pub fn run_aead_presig_bundle_ceremony_with_identities(
 
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(m);
-        for (my_idx, &my_id) in participants.iter().enumerate() {
+        for &my_id in participants {
             let local_ident = privs.remove(&my_id).unwrap();
-            let pubs_map = &pubs_shared;
-            let roster = &roster_vec;
-            let mut my_hs_tx = BTreeMap::new();
-            let mut my_hs_rx = BTreeMap::new();
-            let my_ftx: Vec<Option<mpsc::Sender<AeadRoundFrame>>> = participants
-                .iter()
-                .map(|&peer| {
-                    if peer == my_id {
-                        None
-                    } else {
-                        Some(inbox_txs[&peer].clone())
-                    }
-                })
-                .collect();
+            let pubs_map = pubs_shared.clone();
+            let roster = roster_vec.clone();
+            let peer_txs = inbox_txs.clone();
             let my_inbox_rx = inbox_rxs.remove(&my_id).unwrap();
-            for &peer in participants {
-                if peer == my_id {
-                    continue;
-                }
-                my_hs_tx.insert(peer, hs_txs.remove(&(my_id, peer)).unwrap());
-                my_hs_rx.insert(peer, hs_rxs.remove(&(peer, my_id)).unwrap());
-            }
+            let tx_transcript = transcript.clone();
 
             handles.push(scope.spawn(move || -> Result<AeadParticipantBundleOut, String> {
                 let _hw = rta_ct::hw::HardwareCtGuard::enter();
                 rta_ct::wiped!(65536, {
-                let mut aead_rounds = 0u64;
-                let sleep_rtt = |rounds: &mut u64| {
-                    *rounds += 1;
-                    if !simulated_wan_rtt.is_zero() {
-                        std::thread::sleep(simulated_wan_rtt);
-                    }
-                };
-
-                // --- Round 1: 1-RTT Mutual `ML-KEM-768` + `ML-DSA-65` Handshake ---
-                let mut pendings = BTreeMap::new();
-                for &peer in roster {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let (msg, pend) = initiate_handshake_half(
+                    let mut actor_rng = os_seeded_rng();
+                    let mut next_entropy = || -> [u8; 32] {
+                        let mut e = [0u8; 32];
+                        actor_rng.fill(&mut e);
+                        e
+                    };
+                    let mut sm = OfflinePresigStateMachine::new(
                         chain_id,
                         exec_epoch,
-                        session_id,
-                        &local_ident,
-                        &pubs_map[&peer],
+                        bundle_id,
+                        PRESIG_BUNDLE_SLOTS_V3,
+                        tx_transcript,
+                        roster,
+                        local_ident,
+                        pubs_map,
                     )?;
-                    my_hs_tx[&peer].send(msg).map_err(|_| "HS_SEND_ERR")?;
-                    pendings.insert(peer, pend);
-                }
-                sleep_rtt(&mut aead_rounds);
-                let mut links: Vec<Option<crate::aead_channel::MpcAeadLink>> =
-                    Vec::with_capacity(m);
-                for &peer in roster {
-                    if peer == my_id {
-                        links.push(None);
-                        continue;
-                    }
-                    let incoming = my_hs_rx[&peer].recv().map_err(|_| "HS_RECV_ERR")?;
-                    let link = finalize_handshake_half(
-                        pendings.remove(&peer).unwrap(),
-                        &local_ident,
-                        &pubs_map[&peer],
-                        &incoming,
-                    )?;
-                    links.push(Some(link));
-                }
 
-                let mut seq_round_no = 0u64;
-                let mut early_frames: Vec<AeadRoundFrame> = Vec::new();
-                // Pre-reserve exact 128-way bit-sliced Replicated-PRSS Beaver capacity (`~22.0M`
-                // gates for 9-of-13 via `8191*H` Mersenne fold + Parallel 3-way Sklansky) so
-                // the 16-slot HighBits circuit executes with 0 mid-circuit refills!
-                let k_dealers = f + 1;
-                let mut csa_triples = 0usize;
-                let mut rem_ops = k_dealers;
-                while rem_ops > 2 {
-                    let tr = rem_ops / 3;
-                    csa_triples += tr;
-                    rem_ops = 2 * tr + (rem_ops % 3);
-                }
-                let y_total_est = PRESIG_BUNDLE_SLOTS_V3 * L * 256;
-                let w_total_est = PRESIG_BUNDLE_SLOTS_V3 * K * 256;
-                let est_gates = (csa_triples * 25 + 109) * (y_total_est + w_total_est)
-                    + 489 * w_total_est
-                    + if k_dealers >= 8 { w_total_est } else { 0 }
-                    + 4_096;
-                let rotated_roster =
-                    rta_core::bitsliced_mpc::rotate_mpc_roster_for_session(roster, &session_id);
-                let mut engine = AeadActorMpcEngine::bootstrap_with_max_words(
-                    my_id,
-                    &rotated_roster,
-                    f,
-                    est_gates,
-                    65_536,
-                    |phase, mut per_peer| {
-                        seq_round_no += 1;
-                        let rno = seq_round_no;
-                        let mut out_map = BTreeMap::new();
-                        if let Some(self_bytes) = per_peer.remove(&my_id) {
-                            out_map.insert(my_id, Zeroizing::new(self_bytes));
-                        }
-                        // Cyclic Latin-square dispatch `(my_idx + step) % m` wakes all `m` actors
-                        // simultaneously on step 1 with zero receiver starvation:
-                        for step in 1..m {
-                            let p_idx = (my_idx + step) % m;
-                            let target = roster[p_idx];
-                            let bytes = per_peer.remove(&target).unwrap_or_default();
-                            let frame = links[p_idx]
-                                .as_mut()
-                                .unwrap()
-                                .seal_round_frame_owned(rno, 21, phase, bytes)?;
-                            my_ftx[p_idx]
-                                .as_ref()
-                                .unwrap()
-                                .send(frame)
-                                .map_err(|_| "AEAD_SEND_ERR")?;
-                        }
-                        sleep_rtt(&mut aead_rounds);
-                        // First-arrived, first-decrypted multiplexed MPSC receive eliminates
-                        // head-of-line blocking across heterogeneous P/E cores:
-                        let mut got = 0usize;
-                        let mut idx_e = 0usize;
-                        while idx_e < early_frames.len() {
-                            if early_frames[idx_e].round == rno {
-                                let frame = early_frames.swap_remove(idx_e);
-                                let sender = frame.sender;
-                                let p_idx = roster
-                                    .binary_search(&sender)
-                                    .map_err(|_| "UNKNOWN_FRAME_SENDER")?;
-                                if out_map.contains_key(&sender) {
-                                    return Err("DUPLICATE_PEER_ROUND_FRAME".into());
-                                }
-                                let pt = links[p_idx]
-                                    .as_mut()
-                                    .unwrap()
-                                    .open_round_frame_owned(rno, 21, phase, frame)?;
-                                out_map.insert(sender, pt);
-                                got += 1;
+                    let dispatch_effects =
+                        |sm_ref: &mut OfflinePresigStateMachine,
+                         eff: StepEffects|
+                         -> Result<Option<AeadParticipantBundleOut>, String> {
+                            let actions = if let Some(barrier) = eff.pre_send_wal_barrier().cloned()
+                            {
+                                let rec = WalFsyncReceipt::attest_durable(&barrier);
+                                sm_ref.notify_wal_persisted(&barrier);
+                                eff.release_after_wal_fsync(rec)?
                             } else {
-                                idx_e += 1;
-                            }
-                        }
-                        while got < m - 1 {
-                            let frame = my_inbox_rx.recv().map_err(|_| "AEAD_RECV_ERR")?;
-                            if frame.round > rno {
-                                early_frames.push(frame);
-                                continue;
-                            }
-                            let sender = frame.sender;
-                            let p_idx = roster
-                                .binary_search(&sender)
-                                .map_err(|_| "UNKNOWN_FRAME_SENDER")?;
-                            if p_idx == my_idx || out_map.contains_key(&sender) {
-                                return Err("INVALID_OR_DUPLICATE_PEER_ROUND_FRAME".into());
-                            }
-                            let pt = links[p_idx]
-                                .as_mut()
-                                .unwrap()
-                                .open_round_frame_owned(rno, 21, phase, frame)?;
-                            out_map.insert(sender, pt);
-                            got += 1;
-                        }
-                        Ok(out_map)
-                    },
-                )?;
-
-                // 1. Sample exact 20-bit uniform `y` (`PRESIG_BUNDLE_SLOTS_V3 = 16` slots, zero
-                //    `w_0` pre-filtering `T03`) + uniform mod-Q `R_w` masks (`T05`).
-                let y_total = PRESIG_BUNDLE_SLOTS_V3 * L * 256;
-                let w_total = PRESIG_BUNDLE_SLOTS_V3 * K * 256;
-                let (y_deg_f, y_deg_target, rw_fq, s_w_bits_26) =
-                    engine.sample_offline_20bit_y_and_w_masks(y_total, w_total, t - 1)?;
-
-                // 2. Local NTT `[w]_f = A * [y]_f (mod Q)` (`0` network rounds) + local Poseidon2
-                //    nonce commitments `Y_i^{(b,s)}` over `y_deg_target` with OS-CSPRNG salts (`T04`).
-                let mut y_shares = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                let mut y_salts = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                let mut my_slot_comms = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                let mut w_minus_rw_bytes = Vec::with_capacity(3 * w_total + PRESIG_BUNDLE_SLOTS_V3 * 32);
-
-                for slot in 0..PRESIG_BUNDLE_SLOTS_V3 {
-                    let y_base = slot * L * 256;
-                    let w_base = slot * K * 256;
-                    let mut yf_polys: [Poly; L] = core::array::from_fn(|j| {
-                        Poly(core::array::from_fn(|n| y_deg_f[y_base + j * 256 + n]))
-                    });
-                    let mut wf_polys = mat_vec_mul(&transcript.a_hat, &yf_polys);
-                    yf_polys.iter_mut().for_each(Zeroize::zeroize);
-
-                    for k_idx in 0..K {
-                        for n in 0..256 {
-                            let idx = w_base + k_idx * 256 + n;
-                            let diff = mod_q(wf_polys[k_idx].0[n] as i64 - rw_fq[idx] as i64) as u32;
-                            w_minus_rw_bytes.extend_from_slice(&diff.to_le_bytes()[..3]);
-                        }
-                    }
-                    wf_polys.iter_mut().for_each(Zeroize::zeroize);
-
-                    let yt_polys: [Poly; L] = core::array::from_fn(|j| {
-                        Poly(core::array::from_fn(|n| y_deg_target[y_base + j * 256 + n]))
-                    });
-                    let mut salt = [0u8; 32];
-                    engine.rng.fill(&mut salt);
-                    let comm = compute_slot_nonce_poseidon_commitment(
-                        transcript.key_slot_tag,
-                        bundle_id,
-                        my_id,
-                        slot as u32,
-                        &yt_polys,
-                        &salt,
-                    )?;
-                    y_shares.push(yt_polys);
-                    y_salts.push(salt);
-                    my_slot_comms.push(comm);
-                }
-                for c in &my_slot_comms {
-                    w_minus_rw_bytes.extend_from_slice(c);
-                }
-                drop(y_deg_f);
-                drop(y_deg_target);
-                drop(rw_fq);
-
-                // 3. Zero-`w_0`-leakage Sklansky `HighBits((S_w + \Delta_w) mod Q)` (`T05`),
-                //    piggybacking Reed-Solomon degree-`f` verified `\Delta_w = (w - R_w) mod Q`
-                //    + per-slot `Poseidon2KoalaBear` nonce commitments onto the 1-RTT `8191*H`
-                //    Mersenne fold + Cross-Party Hardware `GF(2^128)` Pre-Open `dZK` Gate (`T06`)!
-                let mut nonce_poseidon_commitments: Vec<BTreeMap<NodeId, [u8; 32]>> =
-                    (0..PRESIG_BUNDLE_SLOTS_V3)
-                        .map(|_| BTreeMap::new())
-                        .collect();
-                let mut per_node_commit_roots_map: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
-                let num_dealers = engine.num_dealers;
-                let is_core = engine.is_core();
-                let expected_row_len = 3 * w_total + PRESIG_BUNDLE_SLOTS_V3 * 32;
-                let w1_bit_planes = engine.reconstruct_sum_high_bits_mod_q_with_delta_bcast(
-                    &s_w_bits_26,
-                    num_dealers,
-                    w_total,
-                    &w_minus_rw_bytes,
-                    |fq_ctx, delta_and_comm_rows| {
-                        let mut delta_shares_d: Vec<Vec<i32>> = Vec::with_capacity(m);
-                        for (p_idx, row) in delta_and_comm_rows.iter().enumerate() {
-                            if row.len() != expected_row_len {
-                                return Err("INVALID_DELTA_AND_COMM_ROW_LEN".into());
-                            }
-                            let peer = rotated_roster[p_idx];
-                            let mut d_vec = Vec::with_capacity(w_total);
-                            for chunk in row[..3 * w_total].chunks_exact(3) {
-                                let v = (chunk[0] as i32)
-                                    | ((chunk[1] as i32) << 8)
-                                    | ((chunk[2] as i32) << 16);
-                                if v >= Q {
-                                    return Err("NON_CANONICAL_DELTA_W_SHARE".into());
-                                }
-                                d_vec.push(v);
-                            }
-                            delta_shares_d.push(d_vec);
-
-                            let comm_slice = &row[3 * w_total..];
-                            let mut peer_comms = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                            for s in 0..PRESIG_BUNDLE_SLOTS_V3 {
-                                let c: [u8; 32] =
-                                    comm_slice[s * 32..(s + 1) * 32].try_into().unwrap();
-                                nonce_poseidon_commitments[s].insert(peer, c);
-                                peer_comms.push(c);
-                            }
-                            per_node_commit_roots_map.insert(
-                                peer,
-                                ByteArray::new(compute_node_bundle_commit_root(
-                                    transcript.key_slot_tag,
-                                    exec_epoch,
-                                    bundle_id,
-                                    peer,
-                                    &peer_comms,
-                                )),
-                            );
-                        }
-                        let delta_w_i32 = fq_ctx.open_degree_d(&delta_shares_d)?;
-                        Ok(delta_w_i32
-                            .into_iter()
-                            .map(|v| mod_q(v as i64) as u32)
-                            .collect())
-                    },
-                )?;
-                let per_node_commit_roots: Vec<ByteArray<32>> = roster
-                    .iter()
-                    .map(|id| {
-                        per_node_commit_roots_map
-                            .remove(id)
-                            .expect("rotated roster covers every canonical roster member")
-                    })
-                    .collect();
-                w_minus_rw_bytes.zeroize();
-                drop(s_w_bits_26);
-
-                let w1_refs: [&PackedShareBits; 4] = [
-                    &w1_bit_planes[0],
-                    &w1_bit_planes[1],
-                    &w1_bit_planes[2],
-                    &w1_bit_planes[3],
-                ];
-                let w1_packed = PackedShareBits::concat(&w1_refs, is_core);
-                let mut slots_w1_encoded = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                let mut slots_w1_polys = Vec::with_capacity(PRESIG_BUNDLE_SLOTS_V3);
-                let mut manifest = PreSigBundleManifestV3 {
-                    key_slot: transcript.key_slot_tag,
-                    exec_epoch,
-                    bundle_id,
-                    participants: roster.clone(),
-                    slot_w1_packed: Vec::new(),
-                    per_node_commit_roots,
-                    quorum_attestation_sigs: Vec::new(),
-                };
-                let mut freeze_digest = [0u8; 32];
-
-                let (_opened_w1_bits, in_sigs) = engine
-                    .authenticate_and_open_bits_with_spdz_mac_and_piggyback(
-                        session_id,
-                        bundle_id,
-                        &w1_packed,
-                        false,
-                        |cand_bits| {
-                            for slot in 0..PRESIG_BUNDLE_SLOTS_V3 {
-                                let w_base = slot * K * 256;
-                                let w1_p: [Poly; K] = core::array::from_fn(|k_idx| {
-                                    Poly(core::array::from_fn(|n| {
-                                        let idx = w_base + k_idx * 256 + n;
-                                        let mut val = 0i32;
-                                        for b in 0..4 {
-                                            val |= (cand_bits[b * w_total + idx] as i32) << b;
+                                eff.release_immediate()?
+                            };
+                            let mut sent_any = false;
+                            let mut finished = None;
+                            for act in actions {
+                                match act {
+                                    ProtocolAction::PersistWalBarrier(_) => {}
+                                    ProtocolAction::SendDirect { to, payload, .. } => {
+                                        peer_txs[&to]
+                                            .send((my_id, payload))
+                                            .map_err(|_| "AEAD_OFFLINE_SEND_ERR".to_string())?;
+                                        sent_any = true;
+                                    }
+                                    ProtocolAction::BroadcastSigned { payload, .. } => {
+                                        for (&to, tx) in &peer_txs {
+                                            if to != my_id {
+                                                tx.send((my_id, payload.clone())).map_err(|_| {
+                                                    "AEAD_OFFLINE_BCAST_ERR".to_string()
+                                                })?;
+                                                sent_any = true;
+                                            }
                                         }
-                                        val
-                                    }))
-                                });
-                                slots_w1_encoded.push(w1_encode(&w1_p));
-                                slots_w1_polys.push(w1_p);
+                                    }
+                                    ProtocolAction::EmitDisputeEvidence(_) => {}
+                                    ProtocolAction::Completed(ProtocolOutput::OfflineBundle(
+                                        out,
+                                    )) => {
+                                        finished = Some(*out);
+                                    }
+                                    ProtocolAction::Completed(_) => {
+                                        return Err("UNEXPECTED_OFFLINE_PROTOCOL_OUTPUT".into());
+                                    }
+                                }
                             }
-                            manifest.slot_w1_packed = slots_w1_encoded
-                                .iter()
-                                .map(|w| ByteBuf::from(w.to_vec()))
-                                .collect();
-                            freeze_digest = presig_manifest_v3_signing_digest(&manifest);
-                            Ok(local_ident
-                                .sign_context(MANIFEST_ATTEST_CTX, &freeze_digest)?
-                                .to_vec())
-                        },
-                    )?;
+                            if sent_any && !simulated_wan_rtt.is_zero() {
+                                std::thread::sleep(simulated_wan_rtt);
+                            }
+                            Ok(finished)
+                        };
 
-                let mut sigs_by_peer: BTreeMap<NodeId, ByteBuf> = BTreeMap::new();
-                for (p_idx, sig_bytes) in in_sigs.iter().enumerate() {
-                    let peer = rotated_roster[p_idx];
-                    if peer != my_id {
-                        let raw_sig: [u8; rta_core::ring::SIG_BYTES] = sig_bytes
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "INVALID_MANIFEST_SIG_LEN".to_string())?;
-                        let pk = fips204::ml_dsa_65::PublicKey::try_from_bytes(
-                            *pubs_map[&peer].auth_pk,
-                        )
-                        .map_err(|_| "INVALID_PEER_PK".to_string())?;
-                        use fips204::traits::{SerDes, Verifier};
-                        if !pk.verify(&freeze_digest, &raw_sig, MANIFEST_ATTEST_CTX) {
-                            return Err(format!("MANIFEST_ATTESTATION_VERIFY_FAILED:{peer}"));
+                    let init_eff = sm.step(StepInput::start(next_entropy()))?;
+                    if let Some(out) = dispatch_effects(&mut sm, init_eff)? {
+                        return Ok(out);
+                    }
+                    loop {
+                        let (from_peer, wire) = my_inbox_rx
+                            .recv()
+                            .map_err(|_| "AEAD_OFFLINE_RECV_ERR".to_string())?;
+                        let eff =
+                            sm.step(StepInput::inbound(from_peer, &wire, Some(next_entropy())))?;
+                        if let Some(out) = dispatch_effects(&mut sm, eff)? {
+                            return Ok(out);
                         }
                     }
-                    sigs_by_peer.insert(peer, ByteBuf::from(sig_bytes.clone()));
-                }
-                for id in roster {
-                    manifest.quorum_attestation_sigs.push(
-                        sigs_by_peer
-                            .remove(id)
-                            .expect("rotated roster covers every canonical roster member"),
-                    );
-                }
-                manifest.validate_shape(t)?;
-                debug_assert_eq!(w1_decode(&slots_w1_encoded[0]), slots_w1_polys[0]);
-
-                Ok(AeadParticipantBundleOut {
-                    node_id: my_id,
-                    manifest,
-                    public_bundle: PreSignatureBundlePublic {
-                        bundle_id,
-                        bundle_width: PRESIG_BUNDLE_SLOTS_V3,
-                        slots_w1_encoded,
-                        slots_w1_polys,
-                        nonce_poseidon_commitments,
-                    },
-                    local_share: ReplicaNonceBundleShare {
-                        bundle_id,
-                        y_shares,
-                        y_salts,
-                    },
-                    aead_rounds,
                 })
-                });
             }));
         }
 

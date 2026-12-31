@@ -1,15 +1,12 @@
 use super::*;
 
-impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
-where
-    FExchange:
-        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>, {
+impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
     /// Distributes `DN07` `GF(2^128)` PRSS subset seeds across all size-`(f + 1)` subsets of
     /// `0..2f+1` and verifies unanimous SHA3-256 subset-seed commitments (`TS-01`).
-    pub(super) fn init_committed_dn07_gf128_prss_seeds(&mut self) -> Result<(), String> {
+    pub(super) async fn init_committed_dn07_gf128_prss_seeds_async(&mut self) -> Result<(), String> {
         let outbound = self.prepare_committed_dn07_gf128_prss_outbound();
         let phase = self.next_phase();
-        let inbound = (self.exchange_fn)(phase, outbound)?;
+        let inbound = self.exchange_fn.exchange_round(phase, outbound).await?;
         self.finalize_committed_dn07_gf128_prss_inbound(&inbound)
     }
 
@@ -62,7 +59,7 @@ where
             com_hdr.extend_from_slice(&s_idx.to_le_bytes());
             com_hdr.extend_from_slice(&com);
         }
-        for &tid in self.roster {
+        for &tid in self.roster.iter() {
             let mut full = Vec::with_capacity(com_hdr.len() + outbound[&tid].len() + 16);
             full.extend_from_slice(&com_hdr);
             full.extend_from_slice(&outbound[&tid]);
@@ -199,12 +196,14 @@ where
 
     /// Generates `>= min_words` correlated `GF(2^4)` double-sharings `([R]_f, [R]_{2f})` via
     /// `DN07` Vandermonde randomness extraction (`64 B`/word, single-RTT seed+eval fusion when unchunked).
-    fn refill_dn07_gf16_pool(&mut self, min_words: usize) -> Result<(), String> {
-        let _ = self.refill_dn07_gf16_pool_with_piggyback(min_words, None)?;
+    async fn refill_dn07_gf16_pool_async(&mut self, min_words: usize) -> Result<(), String> {
+        let _ = self
+            .refill_dn07_gf16_pool_with_piggyback_async(min_words, None)
+            .await?;
         Ok(())
     }
 
-    pub(super) fn refill_dn07_gf16_pool_with_piggyback(
+    pub(super) async fn refill_dn07_gf16_pool_with_piggyback_async(
         &mut self,
         min_words: usize,
         mut piggyback_out: Option<BTreeMap<NodeId, Vec<u8>>>,
@@ -219,7 +218,7 @@ where
         let mut piggyback_in = if !fuse_single_rtt {
             if let Some(pb_out) = piggyback_out.take() {
                 let phase_pb = self.next_phase();
-                Some((self.exchange_fn)(phase_pb, pb_out)?)
+                Some(self.exchange_fn.exchange_round(phase_pb, pb_out).await?)
             } else {
                 None
             }
@@ -359,7 +358,7 @@ where
         }
 
         if let Some(mut pb_out) = piggyback_out {
-            for &tid in self.roster {
+            for &tid in self.roster.iter() {
                 let mut pb = pb_out.remove(&tid).unwrap_or_default();
                 let seed_part = out_seeds.remove(&tid).unwrap_or_default();
                 let mut combined = Vec::with_capacity(4 + pb.len() + seed_part.len());
@@ -370,7 +369,7 @@ where
                 out_seeds.insert(tid, combined);
             }
             let phase_s = self.next_phase();
-            let raw_in = (self.exchange_fn)(phase_s, out_seeds)?;
+            let raw_in = self.exchange_fn.exchange_round(phase_s, out_seeds).await?;
             let mut pb_map = BTreeMap::new();
             let mut seed_map = BTreeMap::new();
             for (&pid, full) in &raw_in {
@@ -386,7 +385,7 @@ where
             }
             piggyback_in = Some(pb_map);
             let in_seeds = seed_map;
-            self.finish_refill_dn07_gf16_pool(
+            self.finish_refill_dn07_gf16_pool_async(
                 deal_chunk,
                 produced,
                 fuse_single_rtt,
@@ -394,13 +393,14 @@ where
                 my_self_d2f,
                 my_rest_df_bytes,
                 &in_seeds,
-            )?;
+            )
+            .await?;
             return Ok(piggyback_in);
         }
 
         let phase_s = self.next_phase();
-        let in_seeds = (self.exchange_fn)(phase_s, out_seeds)?;
-        self.finish_refill_dn07_gf16_pool(
+        let in_seeds = self.exchange_fn.exchange_round(phase_s, out_seeds).await?;
+        self.finish_refill_dn07_gf16_pool_async(
             deal_chunk,
             produced,
             fuse_single_rtt,
@@ -408,12 +408,13 @@ where
             my_self_d2f,
             my_rest_df_bytes,
             &in_seeds,
-        )?;
+        )
+        .await?;
         Ok(piggyback_in)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_refill_dn07_gf16_pool(
+    async fn finish_refill_dn07_gf16_pool_async(
         &mut self,
         deal_chunk: usize,
         produced: usize,
@@ -510,7 +511,7 @@ where
                     }
                 }
                 let phase_e = self.next_phase();
-                let in_eval = (self.exchange_fn)(phase_e, out_eval)?;
+                let in_eval = self.exchange_fn.exchange_round(phase_e, out_eval).await?;
 
                 if is_core {
                     for d in 0..m_core {
@@ -593,16 +594,16 @@ where
 
     /// Ensures at least `min_gates` correlated `GF(2^4)` `DN07` double-sharings are pre-buffered
     /// in a single bulk 1-RTT refill so subsequent circuit evaluation incurs zero mid-circuit refills.
-    pub fn ensure_gate_capacity(&mut self, min_gates: usize) -> Result<(), String> {
+    pub async fn ensure_gate_capacity_async(&mut self, min_gates: usize) -> Result<(), String> {
         let min_words = min_gates.div_ceil(128);
         if self.dn07_gf16_avail < min_words {
             let need = min_words - self.dn07_gf16_avail;
-            self.refill_dn07_gf16_pool(need)?;
+            self.refill_dn07_gf16_pool_async(need).await?;
         }
         Ok(())
     }
 
-    pub(super) fn take_dn07_double_gf16(
+    pub(super) async fn take_dn07_double_gf16_async(
         &mut self,
         words: usize,
     ) -> Result<
@@ -617,7 +618,7 @@ where
         }
         if self.dn07_gf16_avail < words {
             let need = (words - self.dn07_gf16_avail).max(1_024);
-            self.refill_dn07_gf16_pool(need)?;
+            self.refill_dn07_gf16_pool_async(need).await?;
         }
         self.dn07_gf16_avail -= words;
         if !self.is_core() {
@@ -658,5 +659,15 @@ where
             }
         }
         (r_f, r_2f)
+    }
+}
+
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
+where
+    FExchange:
+        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    pub fn ensure_gate_capacity(&mut self, min_gates: usize) -> Result<(), String> {
+        poll_ready_mpc_future(self.ensure_gate_capacity_async(min_gates))
     }
 }

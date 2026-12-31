@@ -5,98 +5,102 @@
 //!
 //! - **Bytes in, Bytes out + Explicit Entropy**: Every state transition executes exclusively via
 //!   [`SansIoParty::step`] consuming a [`StepInput`] (`from_peer`, `wire_frame`, `step_entropy`).
+//! - **Single Unified Production & Audit Implementation**: [`OfflinePresigStateMachine`],
+//!   [`OnlineSignStateMachine`], [`TrapdoorDkgStateMachine`], and [`BeaconWorkerStateMachine`]
+//!   execute the exact 128-way bit-sliced `GF(2^4) ⊂ GF(2^128)` `MaliciousBitslicedMpcEngine`
+//!   and dealerless Module-MP12 trapdoor DKG / zero-norm-growth reshare protocols via zero-thread
+//!   stackless coroutines (`core::future::Future` + `core::task::Waker::noop()`). Production
+//!   ceremonies (`offline.rs`, `online.rs`, `tkd_trapdoor_dkg.rs`, `signer_beacon.rs`),
+//!   single-threaded `ProtocolMeter` benchmarks, one-rule-dropped exploit proofs
+//!   (`dropped_rules_audit.rs`), critical security mutants (`critical_mutants.tsv`), and
+//!   altered-message taint sweeps (`ct_altered_runner.py`) all exercise this single state-machine core.
 //! - A gated [`StepEffects`] requires a matching [`WalFsyncReceipt`] before
 //!   [`StepEffects::release_after_wal_fsync`] returns its outbound messages.
 //!   The driver is responsible for persisting the record before issuing the receipt.
 //! - Production constructors use [`RuleMask::ALL_ENABLED`]. The `RuleMask::without`
 //!   helper is available only to unit tests and explicit audit builds.
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use crate::aead_bitsliced_circuit::{AeadActorMpcEngine, BitslicedMpcExchange, PackedShareBits};
 use crate::aead_channel::{
     finalize_handshake_half, initiate_handshake_half_seeded,
     verify_broadcast_equivocation_evidence, AeadRoundFrame, EchoDisputeTrigger, EchoPermitVote,
-    EchoTranscriptHasher, MpcAeadHandshakeMsg, MpcAeadLink, MpcPeerPublicIdentity,
-    PendingHandshakeHalf, SignedDisputeBroadcastFrame,
+    EchoTranscriptHasher, MpcAeadHandshakeMsg, MpcAeadLink, MpcPeerPrivateIdentity,
+    MpcPeerPublicIdentity, PendingHandshakeHalf, SignedDisputeBroadcastFrame,
 };
-use crate::aead_channel::MpcPeerPrivateIdentity;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-use crate::gf2_128_hw::gf2_128_mul;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-use crate::offline::{compute_node_bundle_commit_root, presig_manifest_v3_signing_digest};
-use crate::offline::AeadParticipantBundleOut;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-use crate::online::MpcPrivateRejectionReport;
-use crate::online::{SignAttemptOutcome, ThresholdDisputeEvidence};
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use crate::offline::{
+    compute_node_bundle_commit_root, presig_manifest_v3_signing_digest, AeadParticipantBundleOut,
+};
+use crate::online::{MpcPrivateRejectionReport, SignAttemptOutcome, ThresholdDisputeEvidence};
+use crate::tkd_trapdoor_dkg::{
+    finalize_epoch_async, mp12_offline_privacy, participant_dkg_async,
+    seal_reshare_dealer_packages, verify_and_decrypt_reshare_package, AsyncTrapdoorMpcChannel,
+    Custody, SealedTrapdoorResharePackage,
+};
 use crate::MpcMetrics;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use cbor2::Cbor;
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use fips204::ml_dsa_65;
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use fips204::traits::{SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rand::{RngExt, SeedableRng};
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rand_chacha::ChaCha20Rng;
 use rta_core::beacon_pke::{
     beacon_binding_challenge, beacon_member_check, beacon_member_image, image_digest,
-    reconstruct_beacon_round_secret, sign_beacon_batch_manifest, verify_and_sign_packed_round_reveal,
-    verify_beacon_member_checks, BeaconBatchParams, BeaconMemberBatchVault, BeaconMerkleProof,
-    BeaconPkBatchManifest, BeaconPkeCiphertext, BeaconRevealShare, BeaconRoundPublicKey,
-    PreparedBeaconRoundDecryptor,
+    reconstruct_beacon_round_secret, sign_beacon_batch_manifest,
+    verify_and_sign_packed_round_reveal, verify_beacon_member_checks, BeaconBatchParams,
+    BeaconMemberBatchVault, BeaconMerkleProof, BeaconPkBatchManifest, BeaconPkeCiphertext,
+    BeaconRevealShare, BeaconRoundPublicKey, PreparedBeaconRoundDecryptor,
 };
+use rta_core::bitsliced_mpc::{identify_dispute_attribution, rotate_mpc_roster_for_session};
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::committee::RTA_COMMONWARE_MLDSA65_CTX;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::dkg::{PqKeyTranscript, ReplicaState};
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::pq_tkd::{
-    add_mp12_fast, compute_mpk_digest, expand_mp12_public_matrices, lagrange_mp12_at_zero,
-    mul_fast_mp12, pack_poly_slice_mp12_30, signed_to_mp12, sub_mp12_fast, NttPolyMp12, PolyMp12,
-    TkdIbeMasterPublicKeyV3, MP12_N, Q_MP12, TKD_GADGET_DIGITS,
+    add_mp12_fast, lagrange_mp12_at_zero, mul_fast_mp12, unpack_poly_vec_mp12_30, NttPolyMp12,
+    ReplicaTkdShare, TkdIbeMasterPublicKeyV3, MAX_TKD_THRESHOLD, MP12_N,
 };
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::ring::{
-    compute_c_tilde, compute_mu, decompose, high_bits_adjacent_count, high_bits_vec,
-    low_bits_centered_vec, make_hint_vec, mat_vec_mul, mod_q, poly_mul, sample_in_ball,
-    sig_encode, sig_within_sample_in_ball_limit, vec_inf_norm, w1_encode, Poly, BETA, GAMMA1,
-    GAMMA2, K, L, OMEGA, Q,
+    decompose, high_bits_vec, sig_within_sample_in_ball_limit,
 };
-use rta_core::ring::{PK_BYTES, SIG_BYTES};
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-use rta_core::shamir::{lagrange_coefficients, validate_signer_set};
-use rta_core::shamir::NodeId;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use rta_core::ring::{
+    compute_c_tilde, compute_mu, make_hint_vec, mat_vec_mul, mod_q, poly_mul, sample_in_ball,
+    sig_encode, vec_inf_norm, w1_decode, w1_encode, Poly, BETA, GAMMA1, GAMMA2, K, L, OMEGA,
+    PK_BYTES, Q, SIG_BYTES,
+};
+use rta_core::shamir::{validate_signer_set, NodeId, PairwisePrfBook};
 use rta_core::signer::{
     release_gate_accepts, replica_create_single_slot_share, CombinedThresholdSignature,
     SingleSlotSigShare,
 };
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::stash::{
     compute_slot_nonce_poseidon_commitment, PreSigBundleManifestV3, PreSignatureBundlePublic,
     ReplicaNonceBundleShare,
 };
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-use rta_zk::{
-    compute_mp12_full_trapdoor_commitment, TKD_K_MP12, TKD_M0_MP12, TKD_M1_MP12,
-};
+use rta_zk::{TKD_K_MP12, TKD_M0_MP12, TKD_M1_MP12};
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
-use std::collections::BTreeMap;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-const CH_SANS_IO_MPC: u64 = 7;
-const CH_SANS_IO_BEACON: u64 = 8;
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+pub const CH_SANS_IO_MPC: u64 = 7;
+pub const CH_SANS_IO_BEACON: u64 = 8;
 const MANIFEST_ATTEST_CTX: &[u8] = b"rta-presig-manifest-v3";
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 const TKD_MPK_ATTEST_CTX: &[u8] = b"rta-tkd-mpk-attest-v1";
 const BEACON_ACCEPT_CTX: &[u8] = b"RTA-BEACON-ACCEPT-SIG-V1";
 const BEACON_CHECK_CTX: &[u8] = b"RTA-BEACON-CHECK-RECEIPT-V1";
+
+const WIRE_TAG_HANDSHAKE: u8 = 0x00;
+const WIRE_TAG_AEAD: u8 = 0x01;
+const DOMAIN_ONLINE_OPEN_WINNER: u8 = 1;
+const DOMAIN_OFFLINE_MPC: u8 = 21;
+const DOMAIN_ONLINE_MPC: u8 = 22;
+const DOMAIN_TKD_DKG_MPC: u8 = 23;
+const DOMAIN_ONLINE_PERMIT_DISPUTE: u8 = 24;
 
 // ============================================================================
 // 1. Security Rule Mask (`RuleId` / `RuleMask`)
@@ -336,12 +340,12 @@ impl WalFsyncReceipt {
 pub enum ProtocolOutput {
     OfflineBundle(Box<AeadParticipantBundleOut>),
     OnlineSign(SignAttemptOutcome),
-    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
     TrapdoorDkg {
         node_id: NodeId,
         mpk: TkdIbeMasterPublicKeyV3,
         share_commitment: [u8; 32],
-        r_share_polys: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]>,
+        replica_share: Box<ReplicaTkdShare>,
+        all_member_commitments: BTreeMap<NodeId, [u8; 32]>,
     },
     BeaconRound {
         node_id: NodeId,
@@ -454,7 +458,6 @@ pub trait SansIoParty {
     fn step(&mut self, input: StepInput<'_>) -> Result<StepEffects, String>;
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn derive_step_rng(
     domain: &[u8],
     session_id: &[u8; 32],
@@ -476,153 +479,488 @@ fn derive_step_rng(
     Ok(rng)
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-fn shamir_eval_mod_q(secret: i32, coeffs: &[i32], x: NodeId) -> i32 {
-    let x_q = mod_q(x as i64) as i64;
-    let mut acc = 0i64;
-    for &c in coeffs.iter().rev() {
-        acc = mod_q(acc * x_q + c as i64) as i64;
-    }
-    mod_q(acc * x_q + secret as i64)
-}
-
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-fn lagrange_interpolate_zero_mod_q(points: &[(NodeId, i32)]) -> Result<i32, String> {
-    let ids: Vec<NodeId> = points.iter().map(|&(id, _)| id).collect();
-    validate_signer_set(&ids, ids.len())?;
-    let weights = lagrange_coefficients(&ids);
-    let mut acc = 0i64;
-    for &(id, y) in points {
-        acc = mod_q(acc + (weights[&id] as i64) * (y as i64)) as i64;
-    }
-    Ok(acc as i32)
-}
-
-/// Checks that all `(NodeId, y)` points lie on a single polynomial of degree `<= max_deg` over `F_Q`
-/// and returns its value at `x = 0`.
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-fn reed_solomon_open_degree_checked_mod_q(
-    points: &[(NodeId, i32)],
-    max_deg: usize,
-) -> Result<i32, String> {
-    let min_pts = max_deg + 1;
-    if points.len() < min_pts {
-        return Err("INSUFFICIENT_SHAMIR_POINTS".into());
-    }
-    let basis = &points[..min_pts];
-    let val0 = lagrange_interpolate_zero_mod_q(basis)?;
-    // Verify every extra point agrees with Lagrange interpolation at `x_k`:
-    for &(xk, yk) in &points[min_pts..] {
-        let mut interp = 0i64;
-        for (i, &(xi, yi)) in basis.iter().enumerate() {
-            let mut num = 1i64;
-            let mut den = 1i64;
-            for (j, &(xj, _)) in basis.iter().enumerate() {
-                if i == j {
-                    continue;
-                }
-                num = mod_q(num * ((xk as i64) - (xj as i64))) as i64;
-                den = mod_q(den * ((xi as i64) - (xj as i64))) as i64;
-            }
-            let den_inv = pow_mod_q(den, (Q - 2) as u32);
-            let lam = mod_q(num * den_inv) as i64;
-            interp = mod_q(interp + lam * (yi as i64)) as i64;
-        }
-        if mod_q(interp - yk as i64) != 0 {
-            return Err("REED_SOLOMON_DEGREE_CHECK_FAILED".into());
-        }
-    }
-    Ok(val0)
-}
-
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-fn pow_mod_q(mut base: i64, mut exp: u32) -> i64 {
-    base = mod_q(base) as i64;
-    let mut acc = 1i64;
-    while exp > 0 {
-        if (exp & 1) == 1 {
-            acc = (acc * base) % (Q as i64);
-        }
-        base = (base * base) % (Q as i64);
-        exp >>= 1;
-    }
-    acc
-}
-
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-fn compute_gf128_mac_digest(session_id: &[u8; 32], round: u64, bits: &[u8]) -> u128 {
+fn remix_rng_with_step_entropy(
+    rng: &mut ChaCha20Rng,
+    session_id: &[u8; 32],
+    node_id: NodeId,
+    step_counter: u64,
+    entropy: Option<[u8; 32]>,
+) {
+    let Some(ent) = entropy else {
+        return;
+    };
+    let mut prior = Zeroizing::new([0u8; 32]);
+    rng.fill(&mut *prior);
     let mut h = Sha3_256::new();
-    h.update(b"RTA-SANS-IO-SPDZ-MAC-VAL-V1|");
+    h.update(b"RTA-SANS-IO-STEP-REMIX-V1|");
+    h.update(&*prior);
     h.update(session_id);
-    h.update(round.to_be_bytes());
-    h.update((bits.len() as u32).to_be_bytes());
-    h.update(bits);
-    let d: [u8; 32] = h.finalize().into();
-    u128::from_le_bytes(d[..16].try_into().unwrap()) | 1
+    h.update(node_id.to_be_bytes());
+    h.update(step_counter.to_be_bytes());
+    h.update(ent);
+    let mut seed: [u8; 32] = h.finalize().into();
+    *rng = ChaCha20Rng::from_seed(seed);
+    seed.zeroize();
 }
 
 // ============================================================================
-// 3. Sans-I/O Offline Pre-Signature State Machine (`OfflinePresigStateMachine`)
+// Compact Single-Pass Wire Framing & Zero-Thread Stackless AEAD Coroutine Driver
 // ============================================================================
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-enum OfflineWireEnvelope {
+fn encode_handshake_wire(hs: &MpcAeadHandshakeMsg) -> Result<Vec<u8>, String> {
+    let cbor = cbor2::to_canonical_vec(hs).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(1 + cbor.len());
+    out.push(WIRE_TAG_HANDSHAKE);
+    out.extend_from_slice(&cbor);
+    Ok(out)
+}
+
+fn encode_aead_wire(frame: &AeadRoundFrame) -> Result<Vec<u8>, String> {
+    let cbor = cbor2::to_canonical_vec(frame).map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(2 + cbor.len());
+    out.push(WIRE_TAG_AEAD);
+    out.push(frame.domain);
+    out.extend_from_slice(&cbor);
+    Ok(out)
+}
+
+enum DecodedMpcWire {
     Handshake(MpcAeadHandshakeMsg),
     Aead(AeadRoundFrame),
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, Cbor)]
-struct OfflineDealerSharePayload {
-    #[cbor(key = 1)]
-    y_bits_packed_3b: ByteBuf,
-    #[cbor(key = 2)]
-    rw_deg_2f: Vec<i32>,
-    #[cbor(key = 3)]
-    rw_clear_for_core: Vec<i32>,
-    #[cbor(key = 4)]
-    mac_alpha_share_hi: u64,
-    #[cbor(key = 5)]
-    mac_alpha_share_lo: u64,
+fn decode_mpc_wire(wire: &[u8]) -> Result<DecodedMpcWire, String> {
+    let (&tag, rest) = wire.split_first().ok_or("EMPTY_SANS_IO_MPC_WIRE_FRAME")?;
+    match tag {
+        WIRE_TAG_HANDSHAKE => {
+            let hs: MpcAeadHandshakeMsg =
+                cbor2::from_slice(rest).map_err(|e| format!("BAD_SANS_IO_HS_CBOR:{e}"))?;
+            Ok(DecodedMpcWire::Handshake(hs))
+        }
+        WIRE_TAG_AEAD => {
+            let (&domain_tag, body) = rest
+                .split_first()
+                .ok_or("TRUNCATED_SANS_IO_AEAD_WIRE_FRAME")?;
+            let frame: AeadRoundFrame =
+                cbor2::from_slice(body).map_err(|e| format!("BAD_SANS_IO_AEAD_CBOR:{e}"))?;
+            if frame.domain != domain_tag {
+                return Err("WIRE_ENVELOPE_DOMAIN_TAG_MISMATCH".into());
+            }
+            Ok(DecodedMpcWire::Aead(frame))
+        }
+        other => Err(format!("UNKNOWN_SANS_IO_MPC_WIRE_TAG:{other}")),
+    }
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, Cbor)]
-struct OfflineDeltaAndCommPayload {
-    #[cbor(key = 1)]
-    delta_w_shares: Vec<i32>,
-    #[cbor(key = 2)]
-    slot_commitments: Vec<ByteArray<32>>,
+/// O(1) non-allocating inspection of the inner `AeadRoundFrame.domain` on a serialized
+/// Sans-I/O MPC packet (`None` on `Handshake` or non-MPC frames; `Some(1)` on `OpenWinner`,
+/// `Some(21)` on Offline MPC, `Some(22)` on Online MPC, `Some(23)` on Trapdoor DKG/Reshare,
+/// `Some(24)` on Pre-`OpenWinner` Echo Permit & Dispute History).
+#[inline]
+pub fn inspect_wire_aead_domain(wire_bytes: &[u8]) -> Option<u8> {
+    if wire_bytes.len() >= 2 && wire_bytes[0] == WIRE_TAG_AEAD {
+        Some(wire_bytes[1])
+    } else {
+        None
+    }
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, Cbor)]
-struct OfflineMacAndManifestSigPayload {
-    #[cbor(key = 1)]
-    w1_encoded: Vec<ByteBuf>,
-    #[cbor(key = 2)]
-    mac_sigma_hi: u64,
-    #[cbor(key = 3)]
-    mac_sigma_lo: u64,
-    #[cbor(key = 4)]
-    manifest_sig: ByteBuf,
+/// Decodes the `(sender, round, domain)` header of a Sans-I/O MPC wire frame.
+pub fn inspect_online_round4_wire_tag(wire_bytes: &[u8]) -> Result<(NodeId, u64, u8), String> {
+    match decode_mpc_wire(wire_bytes)? {
+        DecodedMpcWire::Handshake(h) => Ok((h.sender, 0, 0)),
+        DecodedMpcWire::Aead(f) => Ok((f.sender, f.round, f.domain)),
+    }
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+type CoroutineFinish = (Option<WalBarrierKind>, Vec<ProtocolAction>);
+type BoxedCeremonyFuture = Pin<Box<dyn Future<Output = Result<CoroutineFinish, String>> + Send>>;
+
+struct PendingAeadRoundRequest {
+    round_no: u64,
+    domain: u8,
+    phase: u8,
+    pre_send_wal_barrier: Option<WalBarrierKind>,
+    outbound_plaintexts: BTreeMap<NodeId, Vec<u8>>,
+    self_plaintext: Option<Zeroizing<Vec<u8>>>,
+}
+
+struct AeadRoundSharedState {
+    my_id: NodeId,
+    rng: ChaCha20Rng,
+    next_round_no: u64,
+    transcript_hash: [u8; 32],
+    pending_request: Option<PendingAeadRoundRequest>,
+    completed_response: Option<Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>>,
+}
+
+struct AeadRoundExchangeFuture {
+    shared: Arc<Mutex<AeadRoundSharedState>>,
+    request: Option<PendingAeadRoundRequest>,
+}
+
+impl Future for AeadRoundExchangeFuture {
+    type Output = Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let req_opt = this.request.take();
+        let mut st = this.shared.lock().unwrap();
+        if let Some(req) = req_opt {
+            st.pending_request = Some(req);
+            return Poll::Pending;
+        }
+        if let Some(res) = st.completed_response.take() {
+            return Poll::Ready(res);
+        }
+        Poll::Pending
+    }
+}
+
+#[derive(Clone)]
+struct SansIoRoundHandle {
+    shared: Arc<Mutex<AeadRoundSharedState>>,
+    default_domain: u8,
+}
+
+impl SansIoRoundHandle {
+    fn next_round_peek(&self) -> u64 {
+        self.shared.lock().unwrap().next_round_no + 1
+    }
+
+    fn fill_random_bytes(&self, dst: &mut [u8]) {
+        self.shared.lock().unwrap().rng.fill(dst);
+    }
+
+    fn exchange_custom_round(
+        &self,
+        domain: u8,
+        phase: u8,
+        pre_send_wal_barrier: Option<WalBarrierKind>,
+        mut per_peer: BTreeMap<NodeId, Vec<u8>>,
+    ) -> AeadRoundExchangeFuture {
+        let (round_no, my_id) = {
+            let mut st = self.shared.lock().unwrap();
+            st.next_round_no = st
+                .next_round_no
+                .checked_add(1)
+                .expect("AEAD round counter overflow");
+            (st.next_round_no, st.my_id)
+        };
+        let self_plaintext = per_peer.remove(&my_id).map(Zeroizing::new);
+        AeadRoundExchangeFuture {
+            shared: Arc::clone(&self.shared),
+            request: Some(PendingAeadRoundRequest {
+                round_no,
+                domain,
+                phase,
+                pre_send_wal_barrier,
+                outbound_plaintexts: per_peer,
+                self_plaintext,
+            }),
+        }
+    }
+}
+
+impl BitslicedMpcExchange for SansIoRoundHandle {
+    fn exchange_round(
+        &mut self,
+        phase: u8,
+        outbound: BTreeMap<NodeId, Vec<u8>>,
+    ) -> impl Future<Output = Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>> {
+        self.exchange_custom_round(self.default_domain, phase, None, outbound)
+    }
+}
+
+struct ActiveAeadRoundCollector {
+    round_no: u64,
+    domain: u8,
+    phase: u8,
+    received: BTreeMap<NodeId, Zeroizing<Vec<u8>>>,
+    seen_peers: BTreeSet<NodeId>,
+}
+
+/// Reusable Sans-I/O stackless coroutine driver managing `MpcAeadLink` encryption/decryption,
+/// cyclic Latin-square outbound dispatch, bounded out-of-order `early_aead_frames` buffering
+/// for asynchronous multi-threaded drivers, and causal [`WalBarrierKind`] gating.
+struct SansIoAeadCoroutineDriver {
+    my_id: NodeId,
+    my_pos: usize,
+    roster: Vec<NodeId>,
+    links: BTreeMap<NodeId, MpcAeadLink>,
+    shared: Arc<Mutex<AeadRoundSharedState>>,
+    future: Option<BoxedCeremonyFuture>,
+    active_round: Option<ActiveAeadRoundCollector>,
+    early_aead_frames: Vec<(NodeId, AeadRoundFrame)>,
+    done: bool,
+}
+
+impl Drop for SansIoAeadCoroutineDriver {
+    fn drop(&mut self) {
+        self.future = None;
+        self.links.clear();
+        self.early_aead_frames.clear();
+    }
+}
+
+impl SansIoAeadCoroutineDriver {
+    fn new(
+        my_id: NodeId,
+        roster: Vec<NodeId>,
+        links: BTreeMap<NodeId, MpcAeadLink>,
+        shared: Arc<Mutex<AeadRoundSharedState>>,
+        early_aead_frames: Vec<(NodeId, AeadRoundFrame)>,
+        future: BoxedCeremonyFuture,
+    ) -> Self {
+        let my_pos = roster
+            .binary_search(&my_id)
+            .expect("local_id verified in sorted roster");
+        Self {
+            my_id,
+            my_pos,
+            roster,
+            links,
+            shared,
+            future: Some(future),
+            active_round: None,
+            early_aead_frames,
+            done: false,
+        }
+    }
+
+    fn missing_peers(&self) -> BTreeSet<NodeId> {
+        let Some(ref col) = self.active_round else {
+            return BTreeSet::new();
+        };
+        self.roster
+            .iter()
+            .copied()
+            .filter(|&p| p != self.my_id && !col.seen_peers.contains(&p))
+            .collect()
+    }
+
+    fn decrypt_into_collector(
+        links: &mut BTreeMap<NodeId, MpcAeadLink>,
+        roster: &[NodeId],
+        my_id: NodeId,
+        col: &mut ActiveAeadRoundCollector,
+        peer: NodeId,
+        frame: AeadRoundFrame,
+    ) -> Result<bool, String> {
+        if peer == my_id || !roster.contains(&peer) || frame.sender != peer || frame.receiver != my_id
+        {
+            return Err("INVALID_SANS_IO_AEAD_FRAME_ENDPOINT".into());
+        }
+        if col.seen_peers.contains(&peer) {
+            return Err("DUPLICATE_SANS_IO_AEAD_ROUND_FRAME".into());
+        }
+        let link = links
+            .get_mut(&peer)
+            .ok_or("MISSING_SANS_IO_PEER_AEAD_LINK")?;
+        let pt = link.open_round_frame_owned(col.round_no, col.domain, col.phase, frame)?;
+        col.seen_peers.insert(peer);
+        col.received.insert(peer, pt);
+        Ok(col.seen_peers.len() == roster.len() - 1)
+    }
+
+    fn ingest_inbound_aead(
+        &mut self,
+        session_id: &[u8; 32],
+        step_no: u64,
+        entropy: Option<[u8; 32]>,
+        peer: NodeId,
+        frame: AeadRoundFrame,
+        rules: RuleMask,
+    ) -> Result<StepEffects, String> {
+        if self.done {
+            return Err("SANS_IO_COROUTINE_ALREADY_DONE".into());
+        }
+        if peer == self.my_id
+            || !self.roster.contains(&peer)
+            || frame.sender != peer
+            || frame.receiver != self.my_id
+        {
+            return Err("INVALID_SANS_IO_AEAD_PEER".into());
+        }
+        {
+            let mut st = self.shared.lock().unwrap();
+            remix_rng_with_step_entropy(&mut st.rng, session_id, self.my_id, step_no, entropy);
+        }
+
+        let cur_round = self
+            .active_round
+            .as_ref()
+            .map(|c| c.round_no)
+            .ok_or("NO_ACTIVE_SANS_IO_AEAD_ROUND")?;
+        if frame.round > cur_round {
+            let max_buffered = 16 * self.roster.len();
+            if self.early_aead_frames.len() >= max_buffered {
+                return Err("SANS_IO_EARLY_FRAME_BUFFER_OVERFLOW".into());
+            }
+            self.early_aead_frames.push((peer, frame));
+            return Ok(StepEffects::none());
+        }
+
+        let round_complete = {
+            let col = self.active_round.as_mut().unwrap();
+            Self::decrypt_into_collector(
+                &mut self.links,
+                &self.roster,
+                self.my_id,
+                col,
+                peer,
+                frame,
+            )?
+        };
+        if !round_complete {
+            return Ok(StepEffects::none());
+        }
+        let finished = self.active_round.take().unwrap();
+        self.shared.lock().unwrap().completed_response = Some(Ok(finished.received));
+        self.poll_and_progress(rules)
+    }
+
+    fn poll_and_progress(&mut self, rules: RuleMask) -> Result<StepEffects, String> {
+        let m = self.roster.len();
+        let mut accumulated_actions: Vec<ProtocolAction> = Vec::new();
+        let mut accumulated_wal: Option<WalBarrierKind> = None;
+
+        loop {
+            let poll_res = {
+                let Some(fut) = self.future.as_mut() else {
+                    return Err("SANS_IO_COROUTINE_MISSING".into());
+                };
+                let waker = Waker::noop();
+                let mut cx = Context::from_waker(waker);
+                fut.as_mut().poll(&mut cx)
+            };
+
+            match poll_res {
+                Poll::Ready(Ok((final_wal, mut final_actions))) => {
+                    self.done = true;
+                    self.future = None;
+                    self.links.clear();
+                    self.early_aead_frames.clear();
+                    if let Some(w) = final_wal {
+                        debug_assert!(accumulated_wal.is_none());
+                        accumulated_wal = Some(w);
+                    }
+                    accumulated_actions.append(&mut final_actions);
+                    return Ok(match accumulated_wal {
+                        Some(barrier) => {
+                            StepEffects::gated_by_wal(barrier, accumulated_actions, rules)
+                        }
+                        None => StepEffects::immediate(accumulated_actions),
+                    });
+                }
+                Poll::Ready(Err(e)) => {
+                    self.done = true;
+                    self.future = None;
+                    self.links.clear();
+                    self.early_aead_frames.clear();
+                    return Err(e);
+                }
+                Poll::Pending => {
+                    let mut req = self
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .pending_request
+                        .take()
+                        .ok_or("INTERNAL_COROUTINE_PENDING_WITHOUT_ROUND_REQUEST")?;
+                    if let Some(w) = req.pre_send_wal_barrier.take() {
+                        debug_assert!(accumulated_wal.is_none());
+                        accumulated_wal = Some(w);
+                    }
+                    // Seal outbound frames in cyclic Latin-square order `(my_pos + step) % m`:
+                    for step in 1..m {
+                        let p_idx = (self.my_pos + step) % m;
+                        let peer = self.roster[p_idx];
+                        let pt = req.outbound_plaintexts.remove(&peer).unwrap_or_default();
+                        let aead = self.links.get_mut(&peer).unwrap().seal_round_frame_owned(
+                            req.round_no,
+                            req.domain,
+                            req.phase,
+                            pt,
+                        )?;
+                        let wire = encode_aead_wire(&aead)?;
+                        accumulated_actions.push(ProtocolAction::SendDirect {
+                            to: peer,
+                            channel: CH_SANS_IO_MPC,
+                            payload: wire,
+                        });
+                    }
+
+                    let mut received = BTreeMap::new();
+                    if let Some(self_pt) = req.self_plaintext.take() {
+                        received.insert(self.my_id, self_pt);
+                    }
+                    let mut col = ActiveAeadRoundCollector {
+                        round_no: req.round_no,
+                        domain: req.domain,
+                        phase: req.phase,
+                        received,
+                        seen_peers: BTreeSet::new(),
+                    };
+
+                    // Drain any early frames that already arrived for `req.round_no`:
+                    let mut idx = 0usize;
+                    let mut complete = false;
+                    while idx < self.early_aead_frames.len() {
+                        if self.early_aead_frames[idx].1.round == req.round_no {
+                            let (e_peer, e_frame) = self.early_aead_frames.swap_remove(idx);
+                            if Self::decrypt_into_collector(
+                                &mut self.links,
+                                &self.roster,
+                                self.my_id,
+                                &mut col,
+                                e_peer,
+                                e_frame,
+                            )? {
+                                complete = true;
+                            }
+                        } else {
+                            idx += 1;
+                        }
+                    }
+
+                    if complete {
+                        self.shared.lock().unwrap().completed_response = Some(Ok(col.received));
+                        continue;
+                    }
+
+                    self.active_round = Some(col);
+                    return Ok(match accumulated_wal {
+                        Some(barrier) => {
+                            StepEffects::gated_by_wal(barrier, accumulated_actions, rules)
+                        }
+                        None => StepEffects::immediate(accumulated_actions),
+                    });
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Unified Production Sans-I/O Offline Pre-Signature State Machine
+// ============================================================================
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OfflineStage {
+enum HandshakeDriverStage {
     Init,
     WaitHandshakes,
-    WaitDealerShares,
-    WaitDeltaBroadcast,
-    WaitMacAndSigs,
+    Running,
     Done,
 }
 
-/// Simplified Sans-I/O rule-drop & meter audit harness for pre-signature bundle transport
-/// (NOT bit-sliced and NOT for production signing; production uses [`crate::offline::run_aead_presig_bundle_ceremony`]).
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+/// Production Sans-I/O 128-way bit-sliced pre-signature bundle state machine
+/// (`RTA-REFACTOR-TSS-V3` §4.1 & `RTA-CN-UPGRADE` §3.1).
+///
+/// Executes the exact dealerless 20-bit uniform `y` sampling (`0` offline `w_0` filtering),
+/// zero-`w_0`-leakage Sklansky `HighBits((S_w + \Delta_w) mod Q)`, hardware `GF(2^128)` Pre-Open
+/// `BGIN19 dZK` / SPDZ MAC sacrifice, and `PreSigBundleManifestV3` quorum attestation over
+/// mutually authenticated `ML-KEM-768` + `ML-DSA-65` -> `ChaCha20-Poly1305` links.
 pub struct OfflinePresigStateMachine {
     chain_id: String,
     exec_epoch: u64,
@@ -631,29 +969,17 @@ pub struct OfflinePresigStateMachine {
     session_id: [u8; 32],
     transcript: PqKeyTranscript,
     roster: Vec<NodeId>,
-    local_ident: MpcPeerPrivateIdentity,
+    local_ident: Arc<MpcPeerPrivateIdentity>,
     peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
     rules: RuleMask,
-    stage: OfflineStage,
+    stage: HandshakeDriverStage,
     step_no: u64,
     pendings: BTreeMap<NodeId, PendingHandshakeHalf>,
-    links: BTreeMap<NodeId, MpcAeadLink>,
     in_hs: BTreeMap<NodeId, MpcAeadHandshakeMsg>,
-    in_r1: BTreeMap<NodeId, OfflineDealerSharePayload>,
-    in_r2: BTreeMap<NodeId, OfflineDeltaAndCommPayload>,
-    in_r3: BTreeMap<NodeId, OfflineMacAndManifestSigPayload>,
-    y_shares: Vec<[Poly; L]>,
-    y_salts: Vec<[u8; 32]>,
-    rw_sum_local: Vec<i32>,
-    mac_alpha_share: u128,
-    mac_key_sum_share: u128,
-    slots_w1_encoded: Vec<[u8; rta_core::ring::W1_BYTES]>,
-    slots_w1_polys: Vec<[Poly; K]>,
-    nonce_poseidon_commitments: Vec<BTreeMap<NodeId, [u8; 32]>>,
-    per_node_commit_roots: Vec<ByteArray<32>>,
+    early_aead_frames: Vec<(NodeId, AeadRoundFrame)>,
+    driver: Option<SansIoAeadCoroutineDriver>,
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl OfflinePresigStateMachine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -666,19 +992,20 @@ impl OfflinePresigStateMachine {
         local_ident: MpcPeerPrivateIdentity,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
     ) -> Result<Self, String> {
-        Self::with_rule_mask(
+        Self::build_internal(
             chain_id,
             exec_epoch,
             bundle_id,
             bundle_slots,
             transcript,
             roster,
-            local_ident,
+            Arc::new(local_ident),
             peer_pubs,
             RuleMask::ALL_ENABLED,
         )
     }
 
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
     #[allow(clippy::too_many_arguments)]
     pub fn with_rule_mask(
         chain_id: &str,
@@ -691,20 +1018,48 @@ impl OfflinePresigStateMachine {
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
         rules: RuleMask,
     ) -> Result<Self, String> {
+        Self::build_internal(
+            chain_id,
+            exec_epoch,
+            bundle_id,
+            bundle_slots,
+            transcript,
+            roster,
+            Arc::new(local_ident),
+            peer_pubs,
+            rules,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_internal(
+        chain_id: &str,
+        exec_epoch: u64,
+        bundle_id: u64,
+        bundle_slots: usize,
+        transcript: PqKeyTranscript,
+        roster: Vec<NodeId>,
+        local_ident: Arc<MpcPeerPrivateIdentity>,
+        peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        rules: RuleMask,
+    ) -> Result<Self, String> {
         let m = roster.len();
         let t = transcript.threshold;
+        let f = ((t.saturating_sub(1)) / 2).max(1);
         if bundle_slots == 0
             || bundle_slots > rta_zk::threshold::SLOTS
             || t < 2
             || m < t
+            || m < 2 * f + 1
             || roster[0] == 0
             || roster.windows(2).any(|w| w[0] >= w[1])
             || !roster.contains(&local_ident.node_id)
+            || !roster.iter().all(|id| peer_pubs.contains_key(id))
         {
             return Err("INVALID_SANS_IO_OFFLINE_CONFIG".into());
         }
         let mut h = Sha3_256::new();
-        h.update(b"RTA-SANS-IO-OFFLINE-V1|");
+        h.update(b"RTA-AEAD-OFFLINE-SESSION-V3|");
         h.update(chain_id.as_bytes());
         h.update(exec_epoch.to_be_bytes());
         h.update(bundle_id.to_be_bytes());
@@ -722,28 +1077,296 @@ impl OfflinePresigStateMachine {
             local_ident,
             peer_pubs,
             rules,
-            stage: OfflineStage::Init,
+            stage: HandshakeDriverStage::Init,
             step_no: 0,
             pendings: BTreeMap::new(),
-            links: BTreeMap::new(),
             in_hs: BTreeMap::new(),
-            in_r1: BTreeMap::new(),
-            in_r2: BTreeMap::new(),
-            in_r3: BTreeMap::new(),
-            y_shares: Vec::new(),
-            y_salts: Vec::new(),
-            rw_sum_local: Vec::new(),
-            mac_alpha_share: 0,
-            mac_key_sum_share: 0,
-            slots_w1_encoded: Vec::new(),
-            slots_w1_polys: Vec::new(),
-            nonce_poseidon_commitments: Vec::new(),
-            per_node_commit_roots: Vec::new(),
+            early_aead_frames: Vec::new(),
+            driver: None,
         })
     }
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+#[allow(clippy::too_many_arguments)]
+async fn run_offline_presig_coroutine(
+    exec_epoch: u64,
+    bundle_id: u64,
+    bundle_slots: usize,
+    session_id: [u8; 32],
+    transcript: PqKeyTranscript,
+    roster: Vec<NodeId>,
+    local_ident: Arc<MpcPeerPrivateIdentity>,
+    peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+    rules: RuleMask,
+    engine_rng: ChaCha20Rng,
+    handle: SansIoRoundHandle,
+) -> Result<CoroutineFinish, String> {
+    let my_id = local_ident.node_id;
+    let m = roster.len();
+    let t = transcript.threshold;
+    let f = ((t - 1) / 2).max(1);
+
+    let k_dealers = f + 1;
+    let mut csa_triples = 0usize;
+    let mut rem_ops = k_dealers;
+    while rem_ops > 2 {
+        let tr = rem_ops / 3;
+        csa_triples += tr;
+        rem_ops = 2 * tr + (rem_ops % 3);
+    }
+    let y_total = bundle_slots * L * 256;
+    let w_total = bundle_slots * K * 256;
+    let est_gates = (csa_triples * 25 + 109) * (y_total + w_total)
+        + 489 * w_total
+        + if k_dealers >= 8 { w_total } else { 0 }
+        + 4_096;
+    let rotated_roster = rotate_mpc_roster_for_session(&roster, &session_id);
+    let mut engine = AeadActorMpcEngine::bootstrap_async_with_rng(
+        my_id,
+        rotated_roster.clone().into(),
+        f,
+        est_gates,
+        65_536,
+        engine_rng,
+        handle.clone(),
+    )
+    .await?;
+
+    // 1. Exact 20-bit uniform `y` (`bundle_slots` slots, zero offline `w_0` pre-filtering `T03`)
+    //    + uniform mod-Q `R_w` masks (`T05`).
+    let (y_deg_f, y_deg_target, rw_fq, s_w_bits_26) = engine
+        .sample_offline_20bit_y_and_w_masks_async(y_total, w_total, t - 1)
+        .await?;
+
+    // 2. Local NTT `[w]_f = A * [y]_f (mod Q)` + Poseidon2 nonce commitments `Y_i^{(b,s)}`.
+    let mut y_shares = Vec::with_capacity(bundle_slots);
+    let mut y_salts = Vec::with_capacity(bundle_slots);
+    let mut my_slot_comms = Vec::with_capacity(bundle_slots);
+    let mut w_minus_rw_bytes = Vec::with_capacity(3 * w_total + bundle_slots * 32);
+
+    for slot in 0..bundle_slots {
+        let y_base = slot * L * 256;
+        let w_base = slot * K * 256;
+        let mut yf_polys: [Poly; L] = core::array::from_fn(|j| {
+            Poly(core::array::from_fn(|n| y_deg_f[y_base + j * 256 + n]))
+        });
+        let mut wf_polys = mat_vec_mul(&transcript.a_hat, &yf_polys);
+        yf_polys.iter_mut().for_each(Zeroize::zeroize);
+
+        for k_idx in 0..K {
+            for n in 0..256 {
+                let idx = w_base + k_idx * 256 + n;
+                let diff = mod_q(wf_polys[k_idx].0[n] as i64 - rw_fq[idx] as i64) as u32;
+                w_minus_rw_bytes.extend_from_slice(&diff.to_le_bytes()[..3]);
+            }
+        }
+        wf_polys.iter_mut().for_each(Zeroize::zeroize);
+
+        let yt_polys: [Poly; L] = core::array::from_fn(|j| {
+            Poly(core::array::from_fn(|n| y_deg_target[y_base + j * 256 + n]))
+        });
+        let mut salt = [0u8; 32];
+        handle.fill_random_bytes(&mut salt);
+        let comm = compute_slot_nonce_poseidon_commitment(
+            transcript.key_slot_tag,
+            bundle_id,
+            my_id,
+            slot as u32,
+            &yt_polys,
+            &salt,
+        )?;
+        y_shares.push(yt_polys);
+        y_salts.push(salt);
+        my_slot_comms.push(comm);
+    }
+    for c in &my_slot_comms {
+        w_minus_rw_bytes.extend_from_slice(c);
+    }
+    drop(y_deg_f);
+    drop(y_deg_target);
+    drop(rw_fq);
+
+    // 3. Zero-`w_0`-leakage Sklansky `HighBits((S_w + \Delta_w) mod Q)` (`T05`) + Pre-Open `dZK` Gate (`T06`).
+    let mut nonce_poseidon_commitments: Vec<BTreeMap<NodeId, [u8; 32]>> =
+        (0..bundle_slots).map(|_| BTreeMap::new()).collect();
+    let mut per_node_commit_roots_map: BTreeMap<NodeId, ByteArray<32>> = BTreeMap::new();
+    let num_dealers = engine.num_dealers;
+    let is_core = engine.is_core();
+    let expected_row_len = 3 * w_total + bundle_slots * 32;
+    let w1_bit_planes = engine
+        .reconstruct_sum_high_bits_mod_q_with_delta_bcast_async(
+            &s_w_bits_26,
+            num_dealers,
+            w_total,
+            &w_minus_rw_bytes,
+            |fq_ctx, delta_and_comm_rows| {
+                let mut delta_shares_d: Vec<Vec<i32>> = Vec::with_capacity(m);
+                for (p_idx, row) in delta_and_comm_rows.iter().enumerate() {
+                    if row.len() != expected_row_len {
+                        return Err("INVALID_DELTA_AND_COMM_ROW_LEN".into());
+                    }
+                    let peer = rotated_roster[p_idx];
+                    let mut d_vec = Vec::with_capacity(w_total);
+                    for chunk in row[..3 * w_total].chunks_exact(3) {
+                        let v = (chunk[0] as i32)
+                            | ((chunk[1] as i32) << 8)
+                            | ((chunk[2] as i32) << 16);
+                        if v >= Q {
+                            return Err("NON_CANONICAL_DELTA_W_SHARE".into());
+                        }
+                        d_vec.push(v);
+                    }
+                    delta_shares_d.push(d_vec);
+
+                    let comm_slice = &row[3 * w_total..];
+                    let mut peer_comms = Vec::with_capacity(bundle_slots);
+                    for s in 0..bundle_slots {
+                        let c: [u8; 32] = comm_slice[s * 32..(s + 1) * 32].try_into().unwrap();
+                        nonce_poseidon_commitments[s].insert(peer, c);
+                        peer_comms.push(c);
+                    }
+                    per_node_commit_roots_map.insert(
+                        peer,
+                        ByteArray::new(compute_node_bundle_commit_root(
+                            transcript.key_slot_tag,
+                            exec_epoch,
+                            bundle_id,
+                            peer,
+                            &peer_comms,
+                        )),
+                    );
+                }
+                let delta_w_i32 = fq_ctx.open_degree_d(&delta_shares_d)?;
+                Ok(delta_w_i32
+                    .into_iter()
+                    .map(|v| mod_q(v as i64) as u32)
+                    .collect())
+            },
+        )
+        .await?;
+    let per_node_commit_roots: Vec<ByteArray<32>> = roster
+        .iter()
+        .map(|id| {
+            per_node_commit_roots_map
+                .remove(id)
+                .expect("rotated roster covers every canonical roster member")
+        })
+        .collect();
+    w_minus_rw_bytes.zeroize();
+    drop(s_w_bits_26);
+
+    let w1_refs: [&PackedShareBits; 4] = [
+        &w1_bit_planes[0],
+        &w1_bit_planes[1],
+        &w1_bit_planes[2],
+        &w1_bit_planes[3],
+    ];
+    let w1_packed = PackedShareBits::concat(&w1_refs, is_core);
+    let mut slots_w1_encoded = Vec::with_capacity(bundle_slots);
+    let mut slots_w1_polys = Vec::with_capacity(bundle_slots);
+    let mut manifest = PreSigBundleManifestV3 {
+        key_slot: transcript.key_slot_tag,
+        exec_epoch,
+        bundle_id,
+        participants: roster.clone(),
+        slot_w1_packed: Vec::new(),
+        per_node_commit_roots,
+        quorum_attestation_sigs: Vec::new(),
+    };
+    let mut freeze_digest = [0u8; 32];
+    let _ = rules;
+
+    let (_opened_w1_bits, in_sigs) = engine
+        .authenticate_and_open_bits_with_spdz_mac_and_piggyback_async(
+            session_id,
+            bundle_id,
+            &w1_packed,
+            false,
+            |cand_bits| {
+                for slot in 0..bundle_slots {
+                    let w_base = slot * K * 256;
+                    let w1_p: [Poly; K] = core::array::from_fn(|k_idx| {
+                        Poly(core::array::from_fn(|n| {
+                            let idx = w_base + k_idx * 256 + n;
+                            let mut val = 0i32;
+                            for b in 0..4 {
+                                val |= (cand_bits[b * w_total + idx] as i32) << b;
+                            }
+                            val
+                        }))
+                    });
+                    slots_w1_encoded.push(w1_encode(&w1_p));
+                    slots_w1_polys.push(w1_p);
+                }
+                manifest.slot_w1_packed = slots_w1_encoded
+                    .iter()
+                    .map(|w| ByteBuf::from(w.to_vec()))
+                    .collect();
+                freeze_digest = presig_manifest_v3_signing_digest(&manifest);
+                let mut sig_seed = Zeroizing::new([0u8; 32]);
+                handle.fill_random_bytes(&mut *sig_seed);
+                Ok(local_ident
+                    .sign_context_with_seed(&sig_seed, MANIFEST_ATTEST_CTX, &freeze_digest)?
+                    .to_vec())
+            },
+        )
+        .await?;
+
+    let mut sigs_by_peer: BTreeMap<NodeId, ByteBuf> = BTreeMap::new();
+    for (p_idx, sig_bytes) in in_sigs.iter().enumerate() {
+        let peer = rotated_roster[p_idx];
+        if peer != my_id {
+            let raw_sig: [u8; SIG_BYTES] = sig_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "INVALID_MANIFEST_SIG_LEN".to_string())?;
+            let pk = rta_core::fast_mldsa::cached_ml_dsa_65_pk(&*peer_pubs[&peer].auth_pk)
+                .map_err(|_| "INVALID_PEER_PK".to_string())?;
+            if !pk.verify(&freeze_digest, &raw_sig, MANIFEST_ATTEST_CTX) {
+                return Err(format!("MANIFEST_ATTESTATION_VERIFY_FAILED:{peer}"));
+            }
+        }
+        sigs_by_peer.insert(peer, ByteBuf::from(sig_bytes.clone()));
+    }
+    for id in &roster {
+        manifest.quorum_attestation_sigs.push(
+            sigs_by_peer
+                .remove(id)
+                .expect("rotated roster covers every canonical roster member"),
+        );
+    }
+    manifest.validate_shape_for_slots(t, bundle_slots)?;
+    debug_assert_eq!(w1_decode(&slots_w1_encoded[0]), slots_w1_polys[0]);
+    for enc in &slots_w1_encoded {
+        rta_ct::open_slice(enc);
+    }
+
+    let total_aead_rounds = 1 + handle.shared.lock().unwrap().next_round_no;
+    let out = AeadParticipantBundleOut {
+        node_id: my_id,
+        manifest,
+        public_bundle: PreSignatureBundlePublic {
+            bundle_id,
+            bundle_width: bundle_slots,
+            slots_w1_encoded,
+            slots_w1_polys,
+            nonce_poseidon_commitments,
+        },
+        local_share: ReplicaNonceBundleShare {
+            bundle_id,
+            y_shares,
+            y_salts,
+        },
+        aead_rounds: total_aead_rounds,
+    };
+    Ok((
+        None,
+        vec![ProtocolAction::Completed(ProtocolOutput::OfflineBundle(
+            Box::new(out),
+        ))],
+    ))
+}
+
 impl SansIoParty for OfflinePresigStateMachine {
     fn local_id(&self) -> NodeId {
         self.local_ident.node_id
@@ -754,708 +1377,287 @@ impl SansIoParty for OfflinePresigStateMachine {
     }
 
     fn is_complete(&self) -> bool {
-        self.stage == OfflineStage::Done
+        self.stage == HandshakeDriverStage::Done
     }
 
     fn step(&mut self, input: StepInput<'_>) -> Result<StepEffects, String> {
         let _hw = rta_ct::hw::HardwareCtGuard::enter();
-        self.step_no += 1;
-        let my_id = self.local_ident.node_id;
-        let m = self.roster.len();
-        let _t = self.transcript.threshold;
-        let f = ((self.transcript.threshold - 1) / 2).max(1);
-        let num_dealers = f + 1;
+        rta_ct::wiped!(65536, {
+            self.step_no += 1;
+            let my_id = self.local_ident.node_id;
+            let m = self.roster.len();
+            let my_pos = self.roster.binary_search(&my_id).unwrap();
 
-        match self.stage {
-            OfflineStage::Init => {
-                if input.from_peer.is_some() {
-                    return Err("UNEXPECTED_PEER_FRAME_BEFORE_INIT".into());
-                }
-                let mut rng = derive_step_rng(
-                    b"offline-hs",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let mut actions = Vec::with_capacity(m - 1);
-                for &peer in &self.roster {
-                    if peer == my_id {
-                        continue;
+            match self.stage {
+                HandshakeDriverStage::Init => {
+                    if input.from_peer.is_some() {
+                        return Err("UNEXPECTED_PEER_FRAME_BEFORE_INIT".into());
                     }
-                    let mut kem_seed = [0u8; 32];
-                    let mut sig_seed = [0u8; 32];
-                    rng.fill(&mut kem_seed);
-                    rng.fill(&mut sig_seed);
-                    let (msg, pend) = initiate_handshake_half_seeded(
-                        &self.chain_id,
-                        self.exec_epoch,
-                        self.session_id,
-                        &self.local_ident,
-                        &self.peer_pubs[&peer],
-                        &kem_seed,
-                        &sig_seed,
-                    )?;
-                    kem_seed.zeroize();
-                    sig_seed.zeroize();
-                    let bytes =
-                        cbor2::to_canonical_vec(&OfflineWireEnvelope::Handshake(msg))
-                            .map_err(|e| e.to_string())?;
-                    self.pendings.insert(peer, pend);
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: bytes,
-                    });
-                }
-                self.stage = OfflineStage::WaitHandshakes;
-                Ok(StepEffects::immediate(actions))
-            }
-            OfflineStage::WaitHandshakes => {
-                let peer = input.from_peer.ok_or("EXPECTED_PEER_HANDSHAKE_FRAME")?;
-                if peer == my_id || !self.roster.contains(&peer) || self.in_hs.contains_key(&peer) {
-                    return Err("INVALID_OR_DUPLICATE_OFFLINE_HANDSHAKE_PEER".into());
-                }
-                let OfflineWireEnvelope::Handshake(hs) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_OFFLINE_HS_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_HANDSHAKE_ENVELOPE".into());
-                };
-                self.in_hs.insert(peer, hs);
-                if self.in_hs.len() < m - 1 {
-                    return Ok(StepEffects::none());
-                }
-
-                for &p in &self.roster {
-                    if p == my_id {
-                        continue;
-                    }
-                    let pend = self.pendings.remove(&p).unwrap();
-                    let inc = self.in_hs.remove(&p).unwrap();
-                    let link = finalize_handshake_half(
-                        pend,
-                        &self.local_ident,
-                        &self.peer_pubs[&p],
-                        &inc,
-                    )?;
-                    self.links.insert(p, link);
-                }
-
-                // Round 1: Dealers (`idx < f + 1`) sample exact 20-bit uniform `y` + mod-Q `R_w`
-                // + `GF(2^128)` SPDZ MAC key shares over AEAD links.
-                let mut rng = derive_step_rng(
-                    b"offline-deal",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let my_idx = self.roster.binary_search(&my_id).unwrap();
-                let y_len = self.bundle_slots * L * 256;
-                let w_len = self.bundle_slots * K * 256;
-                let is_bit_dealer = my_idx < 2;
-                let is_rw_dealer = my_idx < num_dealers;
-
-                let mut per_peer_payloads: BTreeMap<NodeId, OfflineDealerSharePayload> = self
-                    .roster
-                    .iter()
-                    .map(|&id| {
-                        (
-                            id,
-                            OfflineDealerSharePayload {
-                                y_bits_packed_3b: ByteBuf::from(Vec::with_capacity(
-                                    if is_bit_dealer { y_len * 20 * 3 } else { 0 },
-                                )),
-                                rw_deg_2f: Vec::with_capacity(if is_rw_dealer { w_len } else { 0 }),
-                                rw_clear_for_core: Vec::new(),
-                                mac_alpha_share_hi: 0,
-                                mac_alpha_share_lo: 0,
-                            },
-                        )
-                    })
-                    .collect();
-
-                // Every party contributes additive `GF(2^128)` SPDZ MAC global key share `alpha_i`:
-                let my_alpha_part: u128 = rng.random();
-                let mut alpha_shares_acc: u128 = 0;
-                for &id in &self.roster {
-                    let s: u128 = if id == *self.roster.last().unwrap() {
-                        my_alpha_part ^ alpha_shares_acc
-                    } else {
-                        let r: u128 = rng.random();
-                        alpha_shares_acc ^= r;
-                        r
-                    };
-                    let entry = per_peer_payloads.get_mut(&id).unwrap();
-                    entry.mac_alpha_share_hi = (s >> 64) as u64;
-                    entry.mac_alpha_share_lo = s as u64;
-                }
-                self.mac_alpha_share = my_alpha_part;
-
-                // Exact 20-bit uniform `y` via 2-dealer degree-`f` bit XOR (`a + b - 2*a*b` has
-                // degree `2f <= t - 1`, giving exact `U[-(GAMMA1 - 1), GAMMA1]` with 0 extra rounds!):
-                if is_bit_dealer {
-                    let mut poly_f = vec![0i32; f];
-                    let mut raw_vecs: BTreeMap<NodeId, Vec<u8>> = self
-                        .roster
-                        .iter()
-                        .map(|&id| (id, Vec::with_capacity(y_len * 20 * 3)))
-                        .collect();
-                    for _ in 0..y_len {
-                        let u20: u32 = rng.random_range(0..(1u32 << 20));
-                        for bit in 0..20 {
-                            let b_val = ((u20 >> bit) & 1) as i32;
-                            for c in &mut poly_f {
-                                *c = rng.random_range(0..Q);
-                            }
-                            for &id in &self.roster {
-                                let sh = shamir_eval_mod_q(b_val, &poly_f, id) as u32;
-                                raw_vecs
-                                    .get_mut(&id)
-                                    .unwrap()
-                                    .extend_from_slice(&sh.to_le_bytes()[..3]);
-                            }
-                        }
-                    }
-                    for (id, vec_b) in raw_vecs {
-                        per_peer_payloads.get_mut(&id).unwrap().y_bits_packed_3b =
-                            ByteBuf::from(vec_b);
-                    }
-                    poly_f.zeroize();
-                }
-
-                if is_rw_dealer {
-                    let mut poly_2f = vec![0i32; 2 * f];
-                    let mut rw_vec = Vec::with_capacity(w_len);
-                    for _ in 0..w_len {
-                        let rw = rng.random_range(0..Q);
-                        rw_vec.push(rw);
-                        for c in &mut poly_2f {
-                            *c = rng.random_range(0..Q);
-                        }
-                        for &id in &self.roster {
-                            per_peer_payloads
-                                .get_mut(&id)
-                                .unwrap()
-                                .rw_deg_2f
-                                .push(shamir_eval_mod_q(rw, &poly_2f, id));
-                        }
-                    }
-                    for &id in &self.roster {
-                        per_peer_payloads.get_mut(&id).unwrap().rw_clear_for_core = rw_vec.clone();
-                    }
-                    poly_2f.zeroize();
-                    rw_vec.zeroize();
-                }
-
-                self.in_r1.insert(my_id, per_peer_payloads.remove(&my_id).unwrap());
-                let mut actions = Vec::with_capacity(m - 1);
-                for &peer in &self.roster {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let raw = cbor2::to_canonical_vec(&per_peer_payloads.remove(&peer).unwrap())
-                        .map_err(|e| e.to_string())?;
-                    let aead = self
-                        .links
-                        .get_mut(&peer)
-                        .unwrap()
-                        .seal_round_frame_owned(1, 21, 1, raw)?;
-                    let wire = cbor2::to_canonical_vec(&OfflineWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = OfflineStage::WaitDealerShares;
-                Ok(StepEffects::immediate(actions))
-            }
-            OfflineStage::WaitDealerShares => {
-                let peer = input.from_peer.ok_or("EXPECTED_OFFLINE_R1_FRAME")?;
-                if peer == my_id || !self.roster.contains(&peer) || self.in_r1.contains_key(&peer) {
-                    return Err("INVALID_OR_DUPLICATE_OFFLINE_R1_PEER".into());
-                }
-                let OfflineWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_OFFLINE_R1_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_AEAD_R1_ENVELOPE".into());
-                };
-                let pt = self
-                    .links
-                    .get_mut(&peer)
-                    .unwrap()
-                    .open_round_frame_owned(1, 21, 1, frame)?;
-                let decoded: OfflineDealerSharePayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_DEALER_PAYLOAD:{e}"))?;
-                self.in_r1.insert(peer, decoded);
-                if self.in_r1.len() < m {
-                    return Ok(StepEffects::none());
-                }
-
-                let mut rng = derive_step_rng(
-                    b"offline-salts",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let y_len = self.bundle_slots * L * 256;
-                let w_len = self.bundle_slots * K * 256;
-                let mut bit_shares_d0 = Vec::with_capacity(y_len * 20);
-                let mut bit_shares_d1 = Vec::with_capacity(y_len * 20);
-                let mut rw_2f_acc = vec![0i32; w_len];
-                let mut rw_clear_acc = vec![0i32; w_len];
-                let mut mac_key_share = 0u128;
-
-                for (idx, &id) in self.roster.iter().enumerate() {
-                    let row = self.in_r1.remove(&id).unwrap();
-                    mac_key_share ^=
-                        ((row.mac_alpha_share_hi as u128) << 64) | (row.mac_alpha_share_lo as u128);
-                    if idx < 2 {
-                        if row.y_bits_packed_3b.len() != y_len * 20 * 3 {
-                            return Err("INVALID_OFFLINE_Y_BITS_PACKED_LEN".into());
-                        }
-                        let dst = if idx == 0 {
-                            &mut bit_shares_d0
-                        } else {
-                            &mut bit_shares_d1
-                        };
-                        for chunk in row.y_bits_packed_3b.chunks_exact(3) {
-                            let v = (chunk[0] as i32)
-                                | ((chunk[1] as i32) << 8)
-                                | ((chunk[2] as i32) << 16);
-                            if v >= Q {
-                                return Err("NON_CANONICAL_OFFLINE_Y_BIT_SHARE".into());
-                            }
-                            dst.push(v);
-                        }
-                    }
-                    if idx < num_dealers {
-                        if row.rw_deg_2f.len() != w_len || row.rw_clear_for_core.len() != w_len {
-                            return Err("INVALID_OFFLINE_DEALER_VECTOR_LEN".into());
-                        }
-                        for i in 0..w_len {
-                            if row.rw_deg_2f[i] < 0
-                                || row.rw_deg_2f[i] >= Q
-                                || row.rw_clear_for_core[i] < 0
-                                || row.rw_clear_for_core[i] >= Q
-                            {
-                                return Err("NON_CANONICAL_OFFLINE_RW_SHARE".into());
-                            }
-                            rw_2f_acc[i] = mod_q(rw_2f_acc[i] as i64 + row.rw_deg_2f[i] as i64);
-                            rw_clear_acc[i] =
-                                mod_q(rw_clear_acc[i] as i64 + row.rw_clear_for_core[i] as i64);
-                        }
-                    }
-                }
-                let mut y_2f_acc = vec![0i32; y_len];
-                for coord in 0..y_len {
-                    let mut u_acc = 0i64;
-                    for bit in 0..20 {
-                        let a = bit_shares_d0[20 * coord + bit] as i64;
-                        let b = bit_shares_d1[20 * coord + bit] as i64;
-                        let ab = mod_q(a * b) as i64;
-                        let xor_sh = mod_q(a + b - 2 * ab) as i64;
-                        u_acc = mod_q(u_acc + (xor_sh << bit)) as i64;
-                    }
-                    y_2f_acc[coord] = mod_q(u_acc - (GAMMA1 - 1) as i64);
-                }
-                bit_shares_d0.zeroize();
-                bit_shares_d1.zeroize();
-                self.mac_key_sum_share = mac_key_share;
-                self.rw_sum_local = rw_clear_acc;
-
-                let mut delta_w_shares = Vec::with_capacity(w_len);
-                let mut slot_comms = Vec::with_capacity(self.bundle_slots);
-                for slot in 0..self.bundle_slots {
-                    let y_base = slot * L * 256;
-                    let w_base = slot * K * 256;
-                    let y2f_polys: [Poly; L] = core::array::from_fn(|j| {
-                        Poly(core::array::from_fn(|n| y_2f_acc[y_base + j * 256 + n]))
-                    });
-                    let w2f_polys = mat_vec_mul(&self.transcript.a_hat, &y2f_polys);
-                    for k_idx in 0..K {
-                        for n in 0..256 {
-                            let idx = w_base + k_idx * 256 + n;
-                            delta_w_shares
-                                .push(mod_q(w2f_polys[k_idx].0[n] as i64 - rw_2f_acc[idx] as i64));
-                        }
-                    }
-
-                    let mut salt = [0u8; 32];
-                    rng.fill(&mut salt);
-                    let comm = compute_slot_nonce_poseidon_commitment(
-                        self.transcript.key_slot_tag,
-                        self.bundle_id,
+                    let mut rng = derive_step_rng(
+                        b"offline-hs",
+                        &self.session_id,
                         my_id,
-                        slot as u32,
-                        &y2f_polys,
-                        &salt,
+                        self.step_no,
+                        input.step_entropy,
                     )?;
-                    self.y_shares.push(y2f_polys);
-                    self.y_salts.push(salt);
-                    slot_comms.push(ByteArray::new(comm));
-                }
-
-                let my_r2 = OfflineDeltaAndCommPayload {
-                    delta_w_shares,
-                    slot_commitments: slot_comms,
-                };
-                let raw_r2 = cbor2::to_canonical_vec(&my_r2).map_err(|e| e.to_string())?;
-                self.in_r2.insert(my_id, my_r2);
-
-                let mut actions = Vec::with_capacity(m - 1);
-                for &peer in &self.roster {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let aead = self.links.get_mut(&peer).unwrap().seal_round_frame(
-                        2,
-                        21,
-                        2,
-                        &raw_r2,
-                    )?;
-                    let wire = cbor2::to_canonical_vec(&OfflineWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = OfflineStage::WaitDeltaBroadcast;
-                Ok(StepEffects::immediate(actions))
-            }
-            OfflineStage::WaitDeltaBroadcast => {
-                let peer = input.from_peer.ok_or("EXPECTED_OFFLINE_R2_FRAME")?;
-                if peer == my_id || !self.roster.contains(&peer) || self.in_r2.contains_key(&peer) {
-                    return Err("INVALID_OR_DUPLICATE_OFFLINE_R2_PEER".into());
-                }
-                let OfflineWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_OFFLINE_R2_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_AEAD_R2_ENVELOPE".into());
-                };
-                let pt = self
-                    .links
-                    .get_mut(&peer)
-                    .unwrap()
-                    .open_round_frame_owned(2, 21, 2, frame)?;
-                let decoded: OfflineDeltaAndCommPayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_R2_PAYLOAD:{e}"))?;
-                self.in_r2.insert(peer, decoded);
-                if self.in_r2.len() < m {
-                    return Ok(StepEffects::none());
-                }
-
-                let mut rng = derive_step_rng(
-                    b"offline-manifest-sig",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let w_len = self.bundle_slots * K * 256;
-                for &id in &self.roster {
-                    let row = &self.in_r2[&id];
-                    if row.delta_w_shares.len() != w_len
-                        || row.slot_commitments.len() != self.bundle_slots
-                    {
-                        return Err("INVALID_OFFLINE_R2_VECTOR_LEN".into());
-                    }
-                }
-
-                let mut delta_w = Vec::with_capacity(w_len);
-                for idx in 0..w_len {
-                    let pts: Vec<(NodeId, i32)> = self
-                        .roster
-                        .iter()
-                        .map(|&id| (id, self.in_r2[&id].delta_w_shares[idx]))
-                        .collect();
-                    delta_w.push(reed_solomon_open_degree_checked_mod_q(&pts, 2 * f)?);
-                }
-
-                self.nonce_poseidon_commitments =
-                    (0..self.bundle_slots).map(|_| BTreeMap::new()).collect();
-                self.per_node_commit_roots.clear();
-                for &id in &self.roster {
-                    let mut peer_comms = Vec::with_capacity(self.bundle_slots);
-                    for s in 0..self.bundle_slots {
-                        let c = *self.in_r2[&id].slot_commitments[s];
-                        self.nonce_poseidon_commitments[s].insert(id, c);
-                        peer_comms.push(c);
-                    }
-                    self.per_node_commit_roots.push(ByteArray::new(
-                        compute_node_bundle_commit_root(
-                            self.transcript.key_slot_tag,
+                    let mut actions = Vec::with_capacity(m - 1);
+                    for s in 1..m {
+                        let peer = self.roster[(my_pos + s) % m];
+                        let mut kem_seed = [0u8; 32];
+                        let mut sig_seed = [0u8; 32];
+                        rng.fill(&mut kem_seed);
+                        rng.fill(&mut sig_seed);
+                        let (msg, pend) = initiate_handshake_half_seeded(
+                            &self.chain_id,
                             self.exec_epoch,
-                            self.bundle_id,
-                            id,
-                            &peer_comms,
-                        ),
-                    ));
-                }
-                self.in_r2.clear();
-
-                let mut w1_flat_bytes = Vec::with_capacity(self.bundle_slots * rta_core::ring::W1_BYTES);
-                for slot in 0..self.bundle_slots {
-                    let w_base = slot * K * 256;
-                    let w_polys: [Poly; K] = core::array::from_fn(|k_idx| {
-                        Poly(core::array::from_fn(|n| {
-                            let idx = w_base + k_idx * 256 + n;
-                            mod_q(self.rw_sum_local[idx] as i64 + delta_w[idx] as i64)
-                        }))
-                    });
-                    let w1_p = high_bits_vec(&w_polys);
-                    let enc = w1_encode(&w1_p);
-                    w1_flat_bytes.extend_from_slice(&enc);
-                    self.slots_w1_encoded.push(enc);
-                    self.slots_w1_polys.push(w1_p);
-                }
-                self.rw_sum_local.zeroize();
-
-                // Hardware `GF(2^128)` SPDZ MAC sacrifice share `sigma_i = (alpha_i XOR key_share_i) * H(w1)`:
-                // Notice `XOR_i (alpha_i XOR key_share_i) == 0` across all `m` honest parties!
-                let mac_val = compute_gf128_mac_digest(&self.session_id, 3, &w1_flat_bytes);
-                let sigma_i = gf2_128_mul(self.mac_alpha_share ^ self.mac_key_sum_share, mac_val);
-
-                let draft_manifest = PreSigBundleManifestV3 {
-                    key_slot: self.transcript.key_slot_tag,
-                    exec_epoch: self.exec_epoch,
-                    bundle_id: self.bundle_id,
-                    participants: self.roster.clone(),
-                    slot_w1_packed: self
-                        .slots_w1_encoded
-                        .iter()
-                        .map(|w| ByteBuf::from(w.to_vec()))
-                        .collect(),
-                    per_node_commit_roots: self.per_node_commit_roots.clone(),
-                    quorum_attestation_sigs: Vec::new(),
-                };
-                let freeze_digest = presig_manifest_v3_signing_digest(&draft_manifest);
-                let mut sig_seed = [0u8; 32];
-                rng.fill(&mut sig_seed);
-                let sig = self.local_ident.sign_context_with_seed(
-                    &sig_seed,
-                    MANIFEST_ATTEST_CTX,
-                    &freeze_digest,
-                )?;
-                sig_seed.zeroize();
-
-                let my_r3 = OfflineMacAndManifestSigPayload {
-                    w1_encoded: draft_manifest.slot_w1_packed,
-                    mac_sigma_hi: (sigma_i >> 64) as u64,
-                    mac_sigma_lo: sigma_i as u64,
-                    manifest_sig: ByteBuf::from(sig.to_vec()),
-                };
-                let raw_r3 = cbor2::to_canonical_vec(&my_r3).map_err(|e| e.to_string())?;
-                self.in_r3.insert(my_id, my_r3);
-
-                let mut actions = Vec::with_capacity(m - 1);
-                for &peer in &self.roster {
-                    if peer == my_id {
-                        continue;
+                            self.session_id,
+                            &self.local_ident,
+                            &self.peer_pubs[&peer],
+                            &kem_seed,
+                            &sig_seed,
+                        )?;
+                        kem_seed.zeroize();
+                        sig_seed.zeroize();
+                        let bytes = encode_handshake_wire(&msg)?;
+                        self.pendings.insert(peer, pend);
+                        actions.push(ProtocolAction::SendDirect {
+                            to: peer,
+                            channel: CH_SANS_IO_MPC,
+                            payload: bytes,
+                        });
                     }
-                    let aead = self.links.get_mut(&peer).unwrap().seal_round_frame(
-                        3,
-                        21,
-                        3,
-                        &raw_r3,
-                    )?;
-                    let wire = cbor2::to_canonical_vec(&OfflineWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
+                    self.stage = HandshakeDriverStage::WaitHandshakes;
+                    Ok(StepEffects::immediate(actions))
                 }
-                self.stage = OfflineStage::WaitMacAndSigs;
-                Ok(StepEffects::immediate(actions))
-            }
-            OfflineStage::WaitMacAndSigs => {
-                let peer = input.from_peer.ok_or("EXPECTED_OFFLINE_R3_FRAME")?;
-                if peer == my_id || !self.roster.contains(&peer) || self.in_r3.contains_key(&peer) {
-                    return Err("INVALID_OR_DUPLICATE_OFFLINE_R3_PEER".into());
-                }
-                let OfflineWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_OFFLINE_R3_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_AEAD_R3_ENVELOPE".into());
-                };
-                let pt = self
-                    .links
-                    .get_mut(&peer)
-                    .unwrap()
-                    .open_round_frame_owned(3, 21, 3, frame)?;
-                let decoded: OfflineMacAndManifestSigPayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_R3_PAYLOAD:{e}"))?;
-                self.in_r3.insert(peer, decoded);
-                if self.in_r3.len() < m {
-                    return Ok(StepEffects::none());
-                }
-
-                let mut manifest = PreSigBundleManifestV3 {
-                    key_slot: self.transcript.key_slot_tag,
-                    exec_epoch: self.exec_epoch,
-                    bundle_id: self.bundle_id,
-                    participants: self.roster.clone(),
-                    slot_w1_packed: self
-                        .slots_w1_encoded
-                        .iter()
-                        .map(|w| ByteBuf::from(w.to_vec()))
-                        .collect(),
-                    per_node_commit_roots: std::mem::take(&mut self.per_node_commit_roots),
-                    quorum_attestation_sigs: Vec::with_capacity(m),
-                };
-                let freeze_digest = presig_manifest_v3_signing_digest(&manifest);
-
-                let mut sigma_xor = 0u128;
-                for &id in &self.roster {
-                    let row = self.in_r3.remove(&id).unwrap();
-                    if row.w1_encoded != manifest.slot_w1_packed {
-                        return Err("OFFLINE_W1_CONSENSUS_MISMATCH".into());
+                HandshakeDriverStage::WaitHandshakes => {
+                    let peer = input.from_peer.ok_or("EXPECTED_PEER_HANDSHAKE_FRAME")?;
+                    if peer == my_id || !self.roster.contains(&peer) {
+                        return Err("INVALID_OFFLINE_HANDSHAKE_PEER".into());
                     }
-                    sigma_xor ^= ((row.mac_sigma_hi as u128) << 64) | (row.mac_sigma_lo as u128);
-                    if id != my_id {
-                        let raw_sig: [u8; SIG_BYTES] = row
-                            .manifest_sig
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "INVALID_MANIFEST_SIG_LEN".to_string())?;
-                        let pk = ml_dsa_65::PublicKey::try_from_bytes(*self.peer_pubs[&id].auth_pk)
-                            .map_err(|_| "INVALID_PEER_AUTH_PK".to_string())?;
-                        if !pk.verify(&freeze_digest, &raw_sig, MANIFEST_ATTEST_CTX) {
-                            return Err(format!("OFFLINE_MANIFEST_SIG_VERIFY_FAILED:{id}"));
+                    match decode_mpc_wire(input.wire_frame)? {
+                        DecodedMpcWire::Aead(early) => {
+                            if early.sender != peer
+                                || early.receiver != my_id
+                                || early.round == 0
+                                || self.early_aead_frames.len() >= 16 * m
+                            {
+                                return Err("INVALID_EARLY_OFFLINE_AEAD_FRAME".into());
+                            }
+                            self.early_aead_frames.push((peer, early));
+                            return Ok(StepEffects::none());
+                        }
+                        DecodedMpcWire::Handshake(hs) => {
+                            if self.in_hs.contains_key(&peer) {
+                                return Err("DUPLICATE_OFFLINE_HANDSHAKE_PEER".into());
+                            }
+                            self.in_hs.insert(peer, hs);
                         }
                     }
-                    manifest.quorum_attestation_sigs.push(row.manifest_sig);
-                }
+                    if self.in_hs.len() < m - 1 {
+                        return Ok(StepEffects::none());
+                    }
 
-                if self.rules.has(RuleId::SpdzMacBeforeZRelease) && sigma_xor != 0 {
-                    return Err("OFFLINE_SPDZ_GF128_MAC_SACRIFICE_FAILED".into());
-                }
+                    let mut links = BTreeMap::new();
+                    for &p in &self.roster {
+                        if p == my_id {
+                            continue;
+                        }
+                        let pend = self.pendings.remove(&p).unwrap();
+                        let inc = self.in_hs.remove(&p).unwrap();
+                        let link = finalize_handshake_half(
+                            pend,
+                            &self.local_ident,
+                            &self.peer_pubs[&p],
+                            &inc,
+                        )?;
+                        links.insert(p, link);
+                    }
 
-                for enc in &self.slots_w1_encoded {
-                    rta_ct::open_slice(enc);
+                    let mut base_rng = derive_step_rng(
+                        b"offline-mpc-core",
+                        &self.session_id,
+                        my_id,
+                        self.step_no,
+                        input.step_entropy,
+                    )?;
+                    let mut eng_seed = Zeroizing::new([0u8; 32]);
+                    base_rng.fill(&mut *eng_seed);
+                    let engine_rng = ChaCha20Rng::from_seed(*eng_seed);
+                    let shared = Arc::new(Mutex::new(AeadRoundSharedState {
+                        my_id,
+                        rng: base_rng,
+                        next_round_no: 0,
+                        transcript_hash: [0u8; 32],
+                        pending_request: None,
+                        completed_response: None,
+                    }));
+                    let handle = SansIoRoundHandle {
+                        shared: Arc::clone(&shared),
+                        default_domain: DOMAIN_OFFLINE_MPC,
+                    };
+                    let fut = Box::pin(run_offline_presig_coroutine(
+                        self.exec_epoch,
+                        self.bundle_id,
+                        self.bundle_slots,
+                        self.session_id,
+                        self.transcript.clone(),
+                        self.roster.clone(),
+                        Arc::clone(&self.local_ident),
+                        self.peer_pubs.clone(),
+                        self.rules,
+                        engine_rng,
+                        handle,
+                    ));
+                    let mut drv = SansIoAeadCoroutineDriver::new(
+                        my_id,
+                        self.roster.clone(),
+                        links,
+                        shared,
+                        std::mem::take(&mut self.early_aead_frames),
+                        fut,
+                    );
+                    let eff = drv.poll_and_progress(self.rules)?;
+                    self.stage = if drv.done {
+                        HandshakeDriverStage::Done
+                    } else {
+                        self.driver = Some(drv);
+                        HandshakeDriverStage::Running
+                    };
+                    Ok(eff)
                 }
-
-                let out = AeadParticipantBundleOut {
-                    node_id: my_id,
-                    manifest,
-                    public_bundle: PreSignatureBundlePublic {
-                        bundle_id: self.bundle_id,
-                        bundle_width: self.bundle_slots,
-                        slots_w1_encoded: std::mem::take(&mut self.slots_w1_encoded),
-                        slots_w1_polys: std::mem::take(&mut self.slots_w1_polys),
-                        nonce_poseidon_commitments: std::mem::take(
-                            &mut self.nonce_poseidon_commitments,
-                        ),
-                    },
-                    local_share: ReplicaNonceBundleShare {
-                        bundle_id: self.bundle_id,
-                        y_shares: std::mem::take(&mut self.y_shares),
-                        y_salts: std::mem::take(&mut self.y_salts),
-                    },
-                    aead_rounds: 4,
-                };
-                self.stage = OfflineStage::Done;
-                Ok(StepEffects::immediate(vec![ProtocolAction::Completed(
-                    ProtocolOutput::OfflineBundle(Box::new(out)),
-                )]))
+                HandshakeDriverStage::Running => {
+                    let peer = input.from_peer.ok_or("EXPECTED_OFFLINE_AEAD_FRAME")?;
+                    let DecodedMpcWire::Aead(frame) = decode_mpc_wire(input.wire_frame)? else {
+                        return Err("UNEXPECTED_HANDSHAKE_IN_RUNNING_OFFLINE".into());
+                    };
+                    let drv = self.driver.as_mut().ok_or("MISSING_OFFLINE_DRIVER")?;
+                    let eff = drv.ingest_inbound_aead(
+                        &self.session_id,
+                        self.step_no,
+                        input.step_entropy,
+                        peer,
+                        frame,
+                        self.rules,
+                    )?;
+                    if drv.done {
+                        self.driver = None;
+                        self.stage = HandshakeDriverStage::Done;
+                    }
+                    Ok(eff)
+                }
+                HandshakeDriverStage::Done => Err("OFFLINE_STATE_MACHINE_ALREADY_DONE".into()),
             }
-            OfflineStage::Done => Err("OFFLINE_STATE_MACHINE_ALREADY_DONE".into()),
-        }
+        })
     }
 }
 
 // ============================================================================
-// 4. Sans-I/O Online Private Signing State Machine (`OnlineSignStateMachine`)
+// 4. Unified Production Sans-I/O Online Private Signing State Machine
 // ============================================================================
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-enum OnlineWireEnvelope {
-    Handshake(MpcAeadHandshakeMsg),
-    Aead(AeadRoundFrame),
-}
-
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+/// Wire envelope carrying a peer's `ML-DSA-65`-signed broadcast frame together with its masked
+/// slot contribution bytes (`T07`: genuine wire-captured equivocation evidence).
 #[derive(Clone, Debug, Cbor)]
-struct OnlineMaskDealPayload {
-    #[cbor(key = 1)]
-    mz_share: Vec<i32>,
-    #[cbor(key = 2)]
-    mv_share: Vec<i32>,
-    #[cbor(key = 3)]
-    mac_alpha_hi: u64,
-    #[cbor(key = 4)]
-    mac_alpha_lo: u64,
-}
-
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, Cbor)]
-struct OnlineMaskedSlotBroadcast {
+struct WireSignedMaskedBroadcast {
     #[cbor(key = 1)]
     signed_header: SignedDisputeBroadcastFrame,
     #[cbor(key = 2)]
-    delta_z: Vec<i32>,
-    #[cbor(key = 3)]
-    delta_v: Vec<i32>,
+    payload: ByteBuf,
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
-struct OnlineGateAndPermitPayload {
+struct OnlinePermitAndHistoryPayload {
     #[cbor(key = 1)]
-    decisions: Vec<u8>, // 2 bytes `[env_ok, accept_ok]` per slot
-    #[cbor(key = 2)]
-    mac_sigma_hi: u64,
-    #[cbor(key = 3)]
-    mac_sigma_lo: u64,
-    #[cbor(key = 4)]
     permit: Option<EchoPermitVote>,
-    #[cbor(key = 5)]
+    #[cbor(key = 2)]
     signed_history: Vec<SignedDisputeBroadcastFrame>,
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, Cbor)]
-struct OnlineOpenWinnerPayload {
-    #[cbor(key = 1)]
-    winning_slot: u8,
-    #[cbor(key = 2)]
-    z_share: Vec<i32>,
-}
-
-/// Optional Byzantine behavior hooks for deterministic testing in `ProtocolMeter` & `dropped_rules_audit`.
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+/// Optional Byzantine fault hooks for deterministic testing in `online.rs`, `ProtocolMeter`,
+/// `profile_p2_and_aead.rs`, and `dropped_rules_audit.rs` (all fields default to inert/`false`).
 #[derive(Clone, Debug, Default)]
 pub struct SansIoOnlineFaultConfig {
     pub poison_slot0_delta: Option<i32>,
     pub corrupt_mac_tag: bool,
     pub equivocate_to_highest_peer: bool,
     pub force_accept_bit_override: Option<u8>,
+    pub corrupt_gate_output: bool,
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OnlineStage {
-    Init,
-    WaitHandshakes,
-    WaitMaskDeals,
-    WaitMaskedBroadcast,
-    WaitGateAndPermits,
-    WaitOpenWinner,
-    Done,
+fn build_bucket_shifts_and_limits(expected_w1: &[Poly; K]) -> (Vec<i32>, Vec<u32>) {
+    let two_g2 = 2 * GAMMA2;
+    let mut shifts = Vec::with_capacity(K * 256);
+    let mut limits = Vec::with_capacity(K * 256);
+    for k_idx in 0..K {
+        for &w1 in &expected_w1[k_idx].0 {
+            let (s, lim) = if w1 == 0 {
+                (GAMMA2, (two_g2 + 1) as u32)
+            } else {
+                (GAMMA2 - 1, two_g2 as u32)
+            };
+            shifts.push(mod_q(-(w1 as i64) * (two_g2 as i64) + s as i64));
+            limits.push(lim);
+        }
+    }
+    (shifts, limits)
 }
 
-/// Simplified Sans-I/O rule-drop & meter audit harness for online threshold `ML-DSA-65` flow
-/// (NOT bit-sliced and NOT for production signing; production uses [`crate::online::run_aead_online_sign_with_fault_isolation_and_wal`]).
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone)]
+fn build_envelope_shifts_and_limits(expected_w1: &[Poly; K]) -> (Vec<i32>, Vec<u32>) {
+    let two_g2 = 2 * GAMMA2;
+    let mut shifts = Vec::with_capacity(K * 256);
+    let mut limits = Vec::with_capacity(K * 256);
+    for k_idx in 0..K {
+        for &w1 in &expected_w1[k_idx].0 {
+            let low_b = (w1 - 1).rem_euclid(16);
+            let start = if low_b == 0 {
+                Q - GAMMA2
+            } else {
+                low_b * two_g2 - GAMMA2 + 1
+            };
+            let includes_zero_bucket = matches!(w1, 15 | 0 | 1);
+            let extra = u32::from(includes_zero_bucket);
+            shifts.push(mod_q(-(start as i64)));
+            limits.push((3 * two_g2) as u32 + extra);
+        }
+    }
+    (shifts, limits)
+}
+
+fn scan_broadcast_equivocation(
+    frames: &[SignedDisputeBroadcastFrame],
+    roster_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+) -> Option<ThresholdDisputeEvidence> {
+    for i in 0..frames.len() {
+        for j in (i + 1)..frames.len() {
+            if let Some(culprit) =
+                verify_broadcast_equivocation_evidence(&frames[i], &frames[j], roster_pks)
+            {
+                return Some(ThresholdDisputeEvidence::Equivocation {
+                    culprit,
+                    frame_a: frames[i].clone(),
+                    frame_b: frames[j].clone(),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct OnlineTelemetryShared {
+    wire_signed_history: Vec<SignedDisputeBroadcastFrame>,
+    rejected_slots: Vec<u8>,
+}
+
+/// Production Sans-I/O 128-way bit-sliced online private rejection-sampling state machine
+/// (`RTA-REFACTOR-TSS-V3` §4.2–4.3 & `RTA-CN-UPGRADE` §3.1).
+///
+/// Evaluates all four FIPS 204 rejection bounds and carry-envelope checks privately inside
+/// `[4, remaining]` two-wave bit-sliced `GF(2^4) ⊂ GF(2^128)` MPC, gates bit opening on hardware
+/// `GF(2^128)` SPDZ MAC / `BGIN19 dZK` sacrifice, gates `OpenWinner` on unanimous
+/// `EchoTranscriptHasher` `ML-DSA-65` permits and durable [`WalBarrierKind::OpenWinnerSlot`],
+/// and emits zero-`z`-leakage Plonky3 `ZkSignDisputeProofV4` or wire-signed `Equivocation`
+/// dispute evidence on active Byzantine faults.
 pub struct OnlineSignStateMachine {
     chain_id: String,
     exec_epoch: u64,
@@ -1466,7 +1668,7 @@ pub struct OnlineSignStateMachine {
     pub_bundle: PreSignatureBundlePublic,
     nonce_share: ReplicaNonceBundleShare,
     signer_set: Vec<NodeId>,
-    local_ident: std::sync::Arc<MpcPeerPrivateIdentity>,
+    local_ident: Arc<MpcPeerPrivateIdentity>,
     peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
     roster_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     msg: Vec<u8>,
@@ -1474,28 +1676,51 @@ pub struct OnlineSignStateMachine {
     rules: RuleMask,
     fault_cfg: SansIoOnlineFaultConfig,
     durable_consumed_bundles: BTreeSet<u64>,
-    stage: OnlineStage,
+    stage: HandshakeDriverStage,
     step_no: u64,
     pendings: BTreeMap<NodeId, PendingHandshakeHalf>,
-    links: BTreeMap<NodeId, std::sync::Arc<std::sync::Mutex<MpcAeadLink>>>,
     in_hs: BTreeMap<NodeId, MpcAeadHandshakeMsg>,
-    in_r1: BTreeMap<NodeId, OnlineMaskDealPayload>,
-    in_r2: BTreeMap<NodeId, OnlineMaskedSlotBroadcast>,
-    in_r3: BTreeMap<NodeId, OnlineGateAndPermitPayload>,
-    in_r4: BTreeMap<NodeId, OnlineOpenWinnerPayload>,
-    echo: EchoTranscriptHasher,
-    wire_signed_history: Vec<SignedDisputeBroadcastFrame>,
-    mac_cancel_share: u128,
-    singles: Vec<SingleSlotSigShare>,
-    c_tildes: Vec<[u8; rta_core::ring::CTILDE_BYTES]>,
-    ct_fulls: Vec<[Poly; K]>,
-    ct0s: Vec<[Poly; K]>,
-    local_decisions: Vec<u8>,
-    winning_slot: Option<usize>,
-    rejected_count: usize,
+    early_aead_frames: Vec<(NodeId, AeadRoundFrame)>,
+    telemetry: Arc<Mutex<OnlineTelemetryShared>>,
+    driver: Option<SansIoAeadCoroutineDriver>,
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+impl Clone for OnlineSignStateMachine {
+    fn clone(&self) -> Self {
+        assert_eq!(
+            self.stage,
+            HandshakeDriverStage::Init,
+            "OnlineSignStateMachine::clone is only valid on unstarted Init snapshots"
+        );
+        Self {
+            chain_id: self.chain_id.clone(),
+            exec_epoch: self.exec_epoch,
+            attempt_no: self.attempt_no,
+            session_id: self.session_id,
+            transcript: self.transcript.clone(),
+            replica: self.replica.clone(),
+            pub_bundle: self.pub_bundle.clone(),
+            nonce_share: self.nonce_share.clone(),
+            signer_set: self.signer_set.clone(),
+            local_ident: Arc::clone(&self.local_ident),
+            peer_pubs: self.peer_pubs.clone(),
+            roster_pks: self.roster_pks.clone(),
+            msg: self.msg.clone(),
+            ctx: self.ctx.clone(),
+            rules: self.rules,
+            fault_cfg: self.fault_cfg.clone(),
+            durable_consumed_bundles: self.durable_consumed_bundles.clone(),
+            stage: HandshakeDriverStage::Init,
+            step_no: 0,
+            pendings: BTreeMap::new(),
+            in_hs: BTreeMap::new(),
+            early_aead_frames: Vec::new(),
+            telemetry: Arc::new(Mutex::new(OnlineTelemetryShared::default())),
+            driver: None,
+        }
+    }
+}
+
 impl OnlineSignStateMachine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1507,12 +1732,12 @@ impl OnlineSignStateMachine {
         pub_bundle: PreSignatureBundlePublic,
         nonce_share: ReplicaNonceBundleShare,
         signer_set: Vec<NodeId>,
-        local_ident: std::sync::Arc<MpcPeerPrivateIdentity>,
+        local_ident: Arc<MpcPeerPrivateIdentity>,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
         msg: Vec<u8>,
         ctx: Vec<u8>,
     ) -> Result<Self, String> {
-        Self::with_rules_and_faults(
+        Self::build_internal(
             chain_id,
             exec_epoch,
             attempt_no,
@@ -1532,6 +1757,43 @@ impl OnlineSignStateMachine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn with_faults_and_wal(
+        chain_id: &str,
+        exec_epoch: u64,
+        attempt_no: u8,
+        transcript: PqKeyTranscript,
+        replica: ReplicaState,
+        pub_bundle: PreSignatureBundlePublic,
+        nonce_share: ReplicaNonceBundleShare,
+        signer_set: Vec<NodeId>,
+        local_ident: Arc<MpcPeerPrivateIdentity>,
+        peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        msg: Vec<u8>,
+        ctx: Vec<u8>,
+        fault_cfg: SansIoOnlineFaultConfig,
+        durable_consumed_bundles: BTreeSet<u64>,
+    ) -> Result<Self, String> {
+        Self::build_internal(
+            chain_id,
+            exec_epoch,
+            attempt_no,
+            transcript,
+            replica,
+            pub_bundle,
+            nonce_share,
+            signer_set,
+            local_ident,
+            peer_pubs,
+            msg,
+            ctx,
+            RuleMask::ALL_ENABLED,
+            fault_cfg,
+            durable_consumed_bundles,
+        )
+    }
+
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+    #[allow(clippy::too_many_arguments)]
     pub fn with_rules_and_faults(
         chain_id: &str,
         exec_epoch: u64,
@@ -1541,7 +1803,44 @@ impl OnlineSignStateMachine {
         pub_bundle: PreSignatureBundlePublic,
         nonce_share: ReplicaNonceBundleShare,
         signer_set: Vec<NodeId>,
-        local_ident: std::sync::Arc<MpcPeerPrivateIdentity>,
+        local_ident: Arc<MpcPeerPrivateIdentity>,
+        peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        msg: Vec<u8>,
+        ctx: Vec<u8>,
+        rules: RuleMask,
+        fault_cfg: SansIoOnlineFaultConfig,
+        durable_consumed_bundles: BTreeSet<u64>,
+    ) -> Result<Self, String> {
+        Self::build_internal(
+            chain_id,
+            exec_epoch,
+            attempt_no,
+            transcript,
+            replica,
+            pub_bundle,
+            nonce_share,
+            signer_set,
+            local_ident,
+            peer_pubs,
+            msg,
+            ctx,
+            rules,
+            fault_cfg,
+            durable_consumed_bundles,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_internal(
+        chain_id: &str,
+        exec_epoch: u64,
+        attempt_no: u8,
+        transcript: PqKeyTranscript,
+        replica: ReplicaState,
+        pub_bundle: PreSignatureBundlePublic,
+        nonce_share: ReplicaNonceBundleShare,
+        signer_set: Vec<NodeId>,
+        local_ident: Arc<MpcPeerPrivateIdentity>,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
         msg: Vec<u8>,
         ctx: Vec<u8>,
@@ -1550,8 +1849,12 @@ impl OnlineSignStateMachine {
         durable_consumed_bundles: BTreeSet<u64>,
     ) -> Result<Self, String> {
         validate_signer_set(&signer_set, transcript.threshold)?;
-        if signer_set.windows(2).any(|w| w[0] >= w[1])
+        let t = signer_set.len();
+        let f = ((t - 1) / 2).max(1);
+        if t < 2 * f + 1
+            || signer_set.windows(2).any(|w| w[0] >= w[1])
             || !signer_set.contains(&local_ident.node_id)
+            || !signer_set.iter().all(|id| peer_pubs.contains_key(id))
             || pub_bundle.bundle_width == 0
             || pub_bundle.bundle_width > rta_zk::threshold::SLOTS
         {
@@ -1584,7 +1887,6 @@ impl OnlineSignStateMachine {
             .iter()
             .map(|(&id, p)| (id, *p.auth_pk))
             .collect();
-        let echo = EchoTranscriptHasher::new(chain_id, session_id, &signer_set);
 
         Ok(Self {
             chain_id: chain_id.to_string(),
@@ -1604,25 +1906,13 @@ impl OnlineSignStateMachine {
             rules,
             fault_cfg,
             durable_consumed_bundles,
-            stage: OnlineStage::Init,
+            stage: HandshakeDriverStage::Init,
             step_no: 0,
             pendings: BTreeMap::new(),
-            links: BTreeMap::new(),
             in_hs: BTreeMap::new(),
-            in_r1: BTreeMap::new(),
-            in_r2: BTreeMap::new(),
-            in_r3: BTreeMap::new(),
-            in_r4: BTreeMap::new(),
-            echo,
-            wire_signed_history: Vec::new(),
-            mac_cancel_share: 0,
-            singles: Vec::new(),
-            c_tildes: Vec::new(),
-            ct_fulls: Vec::new(),
-            ct0s: Vec::new(),
-            local_decisions: Vec::new(),
-            winning_slot: None,
-            rejected_count: 0,
+            early_aead_frames: Vec::new(),
+            telemetry: Arc::new(Mutex::new(OnlineTelemetryShared::default())),
+            driver: None,
         })
     }
 
@@ -1633,9 +1923,800 @@ impl OnlineSignStateMachine {
     pub fn attempt_no(&self) -> u8 {
         self.attempt_no
     }
+
+    /// Returns all wire-signed [`SignedDisputeBroadcastFrame`]s recorded by this signer so far.
+    pub fn wire_signed_history(&self) -> Vec<SignedDisputeBroadcastFrame> {
+        self.telemetry.lock().unwrap().wire_signed_history.clone()
+    }
+
+    /// Returns the ordered slot indices rejected privately before `OpenWinner` / `AllSlotsRejected`.
+    pub fn rejected_slots_consumed(&self) -> Vec<u8> {
+        self.telemetry.lock().unwrap().rejected_slots.clone()
+    }
+
+    /// Returns the set of peers in `signer_set` that have not yet delivered their frame for the
+    /// currently awaited handshake or MPC round (used by `ExcludeSilent` timeout classification).
+    pub fn missing_peers_in_current_round(&self) -> BTreeSet<NodeId> {
+        let my_id = self.local_ident.node_id;
+        match self.stage {
+            HandshakeDriverStage::Init | HandshakeDriverStage::WaitHandshakes => self
+                .signer_set
+                .iter()
+                .copied()
+                .filter(|&p| p != my_id && !self.in_hs.contains_key(&p))
+                .collect(),
+            HandshakeDriverStage::Running => self
+                .driver
+                .as_ref()
+                .map(|d| d.missing_peers())
+                .unwrap_or_default(),
+            HandshakeDriverStage::Done => BTreeSet::new(),
+        }
+    }
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+#[allow(clippy::too_many_arguments)]
+async fn run_online_sign_coroutine(
+    chain_id: String,
+    session_id: [u8; 32],
+    transcript: PqKeyTranscript,
+    replica: ReplicaState,
+    pub_bundle: PreSignatureBundlePublic,
+    nonce_share: ReplicaNonceBundleShare,
+    signer_set: Vec<NodeId>,
+    local_ident: Arc<MpcPeerPrivateIdentity>,
+    roster_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+    msg: Vec<u8>,
+    ctx: Vec<u8>,
+    rules: RuleMask,
+    fault_cfg: SansIoOnlineFaultConfig,
+    telemetry: Arc<Mutex<OnlineTelemetryShared>>,
+    engine_rng: ChaCha20Rng,
+    handle: SansIoRoundHandle,
+) -> Result<CoroutineFinish, String> {
+    let my_id = local_ident.node_id;
+    let t = signer_set.len();
+    let f = ((t - 1) / 2).max(1);
+    let n_slots = pub_bundle.bundle_width;
+    let mut echo = EchoTranscriptHasher::new(&chain_id, session_id, &signer_set);
+
+    let online_gates_for_slots = |slots_cnt: usize| -> usize {
+        let k_d = (f + 1).min(7);
+        let mut csa_tr = 0usize;
+        let mut rem = k_d;
+        while rem > 2 {
+            let tr = rem / 3;
+            csa_tr += tr;
+            rem = 2 * tr + (rem % 3);
+        }
+        let mask_w = slots_cnt * (L + K) * 256;
+        let chk_w = slots_cnt * (3 * K + L) * 256;
+        (csa_tr * 25 + 436) * mask_w + 87 * chk_w + 32_768 * slots_cnt + 8_192
+    };
+    let first_wave_slots = n_slots.min(4);
+
+    let mut engine = AeadActorMpcEngine::bootstrap_async_with_rng(
+        my_id,
+        signer_set.clone().into(),
+        f,
+        online_gates_for_slots(first_wave_slots),
+        65_536,
+        engine_rng,
+        handle.clone(),
+    )
+    .await?;
+    if fault_cfg.corrupt_gate_output {
+        engine.test_corrupt_gate_mask = Some(1);
+    }
+
+    let mu = compute_mu(&transcript.tr, &msg, &ctx);
+    let mut report = MpcPrivateRejectionReport::default();
+    let num_dealers = engine.num_dealers;
+    let my_idx = engine.my_idx;
+
+    let exchange_dispute_history_and_check_equivocation =
+        |h: SansIoRoundHandle,
+         telem: Arc<Mutex<OnlineTelemetryShared>>,
+         peers: Vec<NodeId>,
+         pks: BTreeMap<NodeId, [u8; PK_BYTES]>| async move {
+            let my_hist = telem.lock().unwrap().wire_signed_history.clone();
+            let raw = cbor2::to_canonical_vec(&my_hist).map_err(|e| e.to_string())?;
+            let fanout: BTreeMap<NodeId, Vec<u8>> =
+                peers.iter().map(|&id| (id, raw.clone())).collect();
+            let recv = h
+                .exchange_custom_round(DOMAIN_ONLINE_PERMIT_DISPUTE, 2, None, fanout)
+                .await?;
+            let mut all_frames = Vec::new();
+            for &id in &peers {
+                let peer_hist: Vec<SignedDisputeBroadcastFrame> =
+                    cbor2::from_slice(&recv[&id]).map_err(|e| format!("BAD_DISPUTE_HIST:{e}"))?;
+                all_frames.extend(peer_hist);
+            }
+            Ok::<Option<ThresholdDisputeEvidence>, String>(scan_broadcast_equivocation(
+                &all_frames,
+                &pks,
+            ))
+        };
+
+    let mut batch_start = 0usize;
+    while batch_start < n_slots {
+        let batch_end = if batch_start == 0 {
+            first_wave_slots
+        } else {
+            n_slots
+        };
+        let batch_slots = batch_end - batch_start;
+        if batch_start > 0 {
+            engine
+                .ensure_gate_capacity_async(online_gates_for_slots(batch_slots))
+                .await?;
+        }
+        let z_wires = batch_slots * L * 256;
+        let v_wires = batch_slots * K * 256;
+        let mask_wires = z_wires + v_wires;
+
+        // 1. Multi-dealer secret-shared 23-bit mod-Q masks `(m_z, m_v)` (`T05`).
+        let (my_m_u32, dealer_23bit_shares) =
+            engine.deal_online_23bit_masks_async(mask_wires).await?;
+        let dealer_mz_fq_shares_by_dealer = engine
+            .deal_per_dealer_mz_fq_shares_async(&my_m_u32, z_wires)
+            .await?;
+
+        // 2. Compute private slot shares for `batch_start..batch_end` and signed masked offsets.
+        let mut batch_singles: Vec<SingleSlotSigShare> = Vec::with_capacity(batch_slots);
+        let mut batch_c_tildes = Vec::with_capacity(batch_slots);
+        let mut batch_c_polys = Vec::with_capacity(batch_slots);
+        let mut batch_ct_fulls = Vec::with_capacity(batch_slots);
+        let mut batch_ct0s = Vec::with_capacity(batch_slots);
+        let mut blind_payload = vec![0u8; 3 * mask_wires];
+
+        for rel in 0..batch_slots {
+            let slot = batch_start + rel;
+            let mut single = replica_create_single_slot_share(
+                &transcript,
+                &replica,
+                &pub_bundle,
+                &nonce_share,
+                &signer_set,
+                slot,
+                &msg,
+                &ctx,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            if let Some(poison) = fault_cfg.poison_slot0_delta {
+                if slot == 0 {
+                    single.masked_z[0].0[0] = mod_q(single.masked_z[0].0[0] as i64 + poison as i64);
+                }
+            }
+
+            let c_tilde = compute_c_tilde(&mu, &pub_bundle.slots_w1_encoded[slot]);
+            let c_poly = sample_in_ball(&c_tilde);
+            let ct_full: [Poly; K] =
+                core::array::from_fn(|k_idx| poly_mul(&c_poly, &transcript.t_full[k_idx]));
+            let ct0: [Poly; K] =
+                core::array::from_fn(|k_idx| poly_mul(&c_poly, &transcript.t0[k_idx]));
+            let az_part = mat_vec_mul(&transcript.a_hat, &single.masked_z);
+
+            for j in 0..L {
+                for n in 0..256 {
+                    let z_idx = rel * (L * 256) + j * 256 + n;
+                    let mut val = single.masked_z[j].0[n] as i64;
+                    if my_idx < num_dealers {
+                        val -= my_m_u32[z_idx] as i64;
+                    }
+                    let c = mod_q(val) as u32;
+                    blind_payload[3 * z_idx..3 * z_idx + 3].copy_from_slice(&c.to_le_bytes()[..3]);
+                }
+            }
+            for k_idx in 0..K {
+                for n in 0..256 {
+                    let v_idx = z_wires + rel * (K * 256) + k_idx * 256 + n;
+                    let mut val = az_part[k_idx].0[n] as i64;
+                    if my_id == signer_set[0] {
+                        val -= ct_full[k_idx].0[n] as i64;
+                    }
+                    if my_idx < num_dealers {
+                        val -= my_m_u32[v_idx] as i64;
+                    }
+                    let c = mod_q(val) as u32;
+                    blind_payload[3 * v_idx..3 * v_idx + 3].copy_from_slice(&c.to_le_bytes()[..3]);
+                }
+            }
+
+            batch_singles.push(single);
+            batch_c_tildes.push(c_tilde);
+            batch_c_polys.push(c_poly);
+            batch_ct_fulls.push(ct_full);
+            batch_ct0s.push(ct0);
+        }
+        drop(my_m_u32);
+
+        let bcast_round = handle.next_round_peek();
+        let highest_peer = *signer_set.last().unwrap();
+        let mut bcast_sig_seed = Zeroizing::new([0u8; 32]);
+        handle.fill_random_bytes(&mut *bcast_sig_seed);
+        let my_normal_signed = SignedDisputeBroadcastFrame::sign_seeded(
+            session_id,
+            bcast_round,
+            &blind_payload,
+            &local_ident,
+            &bcast_sig_seed,
+        )?;
+        telemetry
+            .lock()
+            .unwrap()
+            .wire_signed_history
+            .push(my_normal_signed.clone());
+        let normal_raw = cbor2::to_canonical_vec(&WireSignedMaskedBroadcast {
+            signed_header: my_normal_signed,
+            payload: ByteBuf::from(blind_payload.clone()),
+        })
+        .map_err(|e| e.to_string())?;
+
+        let mut bcast_out: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
+        for &peer in &signer_set {
+            if peer == my_id {
+                bcast_out.insert(my_id, normal_raw.clone());
+                continue;
+            }
+            if fault_cfg.equivocate_to_highest_peer && peer == highest_peer {
+                let mut alt = blind_payload.clone();
+                alt[0] ^= 0x01;
+                let mut alt_seed = Zeroizing::new([0u8; 32]);
+                handle.fill_random_bytes(&mut *alt_seed);
+                let alt_hdr = SignedDisputeBroadcastFrame::sign_seeded(
+                    session_id,
+                    bcast_round,
+                    &alt,
+                    &local_ident,
+                    &alt_seed,
+                )?;
+                let alt_raw = cbor2::to_canonical_vec(&WireSignedMaskedBroadcast {
+                    signed_header: alt_hdr,
+                    payload: ByteBuf::from(alt),
+                })
+                .map_err(|e| e.to_string())?;
+                bcast_out.insert(peer, alt_raw);
+            } else {
+                bcast_out.insert(peer, normal_raw.clone());
+            }
+        }
+
+        let bcast_in = engine.exchange_fn.exchange_round(0x03, bcast_out).await?;
+        let mut round_payloads: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
+        round_payloads.insert(my_id, blind_payload);
+        for &peer in &signer_set {
+            if peer == my_id {
+                continue;
+            }
+            let pt = &bcast_in[&peer];
+            let decoded: WireSignedMaskedBroadcast = cbor2::from_slice(pt)
+                .map_err(|e| format!("INVALID_SIGNED_BCAST_CBOR:{e}"))?;
+            if decoded.signed_header.sender != peer
+                || *decoded.signed_header.session_id != session_id
+                || decoded.signed_header.round != bcast_round
+                || decoded.payload.len() != 3 * mask_wires
+            {
+                return Err("SIGNED_BCAST_HEADER_MISMATCH".into());
+            }
+            let actual_sha3: [u8; 32] = Sha3_256::digest(&decoded.payload).into();
+            if *decoded.signed_header.payload_sha3 != actual_sha3
+                || !decoded.signed_header.verify(&roster_pks[&peer])
+            {
+                return Err("SIGNED_BCAST_SIGNATURE_INVALID".into());
+            }
+            telemetry
+                .lock()
+                .unwrap()
+                .wire_signed_history
+                .push(decoded.signed_header);
+            round_payloads.insert(peer, decoded.payload.into_vec());
+        }
+
+        let ordered_refs: Vec<(NodeId, &[u8])> = signer_set
+            .iter()
+            .map(|&id| (id, round_payloads[&id].as_slice()))
+            .collect();
+        echo.absorb_broadcast_round(bcast_round, 3, &ordered_refs);
+
+        let mut delta_all = vec![0u32; mask_wires];
+        for &id in &signer_set {
+            let buf = &round_payloads[&id];
+            for (dst, chunk) in delta_all.iter_mut().zip(buf.chunks_exact(3)) {
+                let v =
+                    (chunk[0] as i32) | ((chunk[1] as i32) << 8) | ((chunk[2] as i32) << 16);
+                if v >= Q {
+                    return Err("NON_CANONICAL_MASKED_BCAST_COEFF".into());
+                }
+                *dst = mod_q(*dst as i64 + v as i64) as u32;
+            }
+        }
+
+        // 3. Reconstruct secret-shared 24-bit `(z_bits, v_bits)` and evaluate FIPS 204 bounds privately.
+        let zv_bits_24 = match engine
+            .reconstruct_masked_mod_q_bits_async(dealer_23bit_shares, &delta_all)
+            .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                drop(batch_singles);
+                if let Some(ev) = exchange_dispute_history_and_check_equivocation(
+                    handle.clone(),
+                    Arc::clone(&telemetry),
+                    signer_set.clone(),
+                    roster_pks.clone(),
+                )
+                .await?
+                {
+                    return Ok((
+                        None,
+                        vec![
+                            ProtocolAction::EmitDisputeEvidence(ev.clone()),
+                            ProtocolAction::Completed(ProtocolOutput::OnlineSign(
+                                SignAttemptOutcome::Dispute(ev),
+                            )),
+                        ],
+                    ));
+                }
+                return Err(e);
+            }
+        };
+
+        let is_core = engine.is_core();
+        let total_checks = batch_slots * (K * 256 + L * 256 + K * 256 + K * 256);
+        let mut chk_parts: Vec<Vec<PackedShareBits>> =
+            (0..24).map(|_| Vec::with_capacity(4 * batch_slots)).collect();
+        let mut chk_shifts = Vec::with_capacity(total_checks);
+        let mut chk_bounds = Vec::with_capacity(total_checks);
+
+        let z_shift_u32 = (GAMMA1 - BETA - 1) as u32;
+        let z_lim_u32 = (2 * (GAMMA1 - BETA) - 1) as u32;
+        let r0_lim_u32 = (2 * (GAMMA2 - BETA) - 1) as u32;
+        let two_g2 = 2 * GAMMA2;
+
+        for rel in 0..batch_slots {
+            let slot = batch_start + rel;
+            let expected_w1 = &pub_bundle.slots_w1_polys[slot];
+            let (env_shifts, env_limits) = build_envelope_shifts_and_limits(expected_w1);
+            let (bucket_shifts, bucket_limits) = build_bucket_shifts_and_limits(expected_w1);
+            let ct0 = &batch_ct0s[rel];
+
+            let z_off = rel * (L * 256);
+            let v_off = z_wires + rel * (K * 256);
+
+            for b in 0..24 {
+                let v_sl = zv_bits_24[b].slice(v_off, K * 256);
+                let z_sl = zv_bits_24[b].slice(z_off, L * 256);
+                chk_parts[b].push(v_sl.clone());
+                chk_parts[b].push(z_sl);
+                chk_parts[b].push(v_sl.clone());
+                chk_parts[b].push(v_sl);
+            }
+            for &s in &env_shifts {
+                chk_shifts.push(mod_q(s as i64) as u32);
+            }
+            chk_bounds.extend_from_slice(&env_limits);
+
+            chk_shifts.resize(chk_shifts.len() + L * 256, z_shift_u32);
+            chk_bounds.resize(chk_bounds.len() + L * 256, z_lim_u32);
+
+            for k_idx in 0..K {
+                for &w1 in &expected_w1[k_idx].0 {
+                    chk_shifts.push(
+                        mod_q(-(w1 as i64) * (two_g2 as i64) + (GAMMA2 - BETA - 1) as i64) as u32,
+                    );
+                }
+            }
+            chk_bounds.resize(chk_bounds.len() + K * 256, r0_lim_u32);
+
+            for k_idx in 0..K {
+                for n in 0..256 {
+                    let idx = k_idx * 256 + n;
+                    chk_shifts
+                        .push(mod_q(ct0[k_idx].0[n] as i64 + bucket_shifts[idx] as i64) as u32);
+                }
+            }
+            chk_bounds.extend_from_slice(&bucket_limits);
+        }
+        let chk_planes: Vec<PackedShareBits> = chk_parts
+            .iter()
+            .map(|parts| {
+                let refs: Vec<&PackedShareBits> = parts.iter().collect();
+                PackedShareBits::concat(&refs, is_core)
+            })
+            .collect();
+        drop(chk_parts);
+
+        let all_lt = engine
+            .secret_shared_modular_interval_lt_async(&chk_planes, &chk_shifts, &chk_bounds)
+            .await?;
+        let per_slot_stride = K * 256 + L * 256 + K * 256 + K * 256;
+
+        let mut tree_vecs: Vec<PackedShareBits> = Vec::with_capacity(2 * batch_slots);
+        let mut diff_vecs: Vec<PackedShareBits> = Vec::with_capacity(batch_slots);
+        let mut ct0_oks: Vec<bool> = Vec::with_capacity(batch_slots);
+        for rel in 0..batch_slots {
+            let base = rel * per_slot_stride;
+            let env_slice = all_lt.slice(base, K * 256);
+            let zr0_slice = all_lt.slice(base + K * 256, L * 256 + K * 256);
+            let h_same_slice = all_lt.slice(base + K * 256 + L * 256 + K * 256, K * 256);
+
+            tree_vecs.push(env_slice);
+            tree_vecs.push(zr0_slice);
+            diff_vecs.push(engine.not_packed(&h_same_slice));
+            ct0_oks.push(vec_inf_norm(&batch_ct0s[rel]) < GAMMA2);
+        }
+        let tree_outs = engine.and_reduce_tree_multi_async(&tree_vecs).await?;
+        let hint_outs = engine
+            .popcount_le_public_multi_async(&diff_vecs, OMEGA as u32)
+            .await?;
+
+        let zr0_parts: Vec<PackedShareBits> =
+            (0..batch_slots).map(|rel| tree_outs.slice(2 * rel + 1, 1)).collect();
+        let zr0_refs: Vec<&PackedShareBits> = zr0_parts.iter().collect();
+        let zr0_lhs = PackedShareBits::concat(&zr0_refs, is_core);
+        let accept_raw = engine.and_batch_packed_async(&zr0_lhs, &hint_outs).await?;
+
+        let zero_1 = PackedShareBits::zeros(1, is_core);
+        let mut dec_parts: Vec<PackedShareBits> = Vec::with_capacity(2 * batch_slots);
+        for rel in 0..batch_slots {
+            dec_parts.push(tree_outs.slice(2 * rel, 1));
+            dec_parts.push(if ct0_oks[rel] {
+                accept_raw.slice(rel, 1)
+            } else {
+                zero_1.clone()
+            });
+        }
+        let dec_refs: Vec<&PackedShareBits> = dec_parts.iter().collect();
+        #[allow(unused_mut)]
+        let mut decision_bits = PackedShareBits::concat(&dec_refs, is_core);
+
+        #[cfg(feature = "__internal_rule_drop_audit")]
+        if batch_start == 0 && fault_cfg.force_accept_bit_override == Some(1) && is_core {
+            let inv_w = engine.__audit_my_gf16_deg2f_inv_weight();
+            for plane in 0..4 {
+                if ((inv_w >> plane) & 1) == 1 {
+                    decision_bits.planes[0][plane] ^= 1u128 << 1;
+                }
+            }
+        }
+        #[cfg(not(feature = "__internal_rule_drop_audit"))]
+        let _ = fault_cfg.force_accept_bit_override;
+
+        // 4. Cross-Party Hardware `GF(2^128)` SPDZ MAC / `BGIN19 dZK` Sacrifice Gate (`T06` & `RULE_SPDZ_MAC_BEFORE_Z_RELEASE`)!
+        let enforce_spdz_mac = rules.has(RuleId::SpdzMacBeforeZRelease);
+        let opened_decisions_res = if enforce_spdz_mac {
+            engine
+                .authenticate_and_open_bits_with_spdz_mac_async(
+                    session_id,
+                    bcast_round,
+                    &decision_bits,
+                    fault_cfg.corrupt_mac_tag,
+                )
+                .await
+                .map_err(|e| {
+                    format!(
+                        "SECURITY_ABORT: PRE_OPEN_GF128_SPDZ_MAC_SACRIFICE_FAILED (PRE_OPEN_GF128_MAC_SACRIFICE_FAILED: {e})"
+                    )
+                })
+        } else {
+            #[cfg(feature = "__internal_rule_drop_audit")]
+            {
+                engine
+                    .__audit_open_degree_2f_boolean_unchecked_async(&decision_bits)
+                    .await
+            }
+            #[cfg(not(feature = "__internal_rule_drop_audit"))]
+            {
+                Err("UNREACHABLE_SPDZ_MAC_RULE_DISABLED_IN_PRODUCTION".to_string())
+            }
+        };
+
+        let opened_decisions = match opened_decisions_res {
+            Ok(bits) => bits,
+            Err(abort_err) => {
+                drop(batch_singles);
+                if let Some(ev) = exchange_dispute_history_and_check_equivocation(
+                    handle.clone(),
+                    Arc::clone(&telemetry),
+                    signer_set.clone(),
+                    roster_pks.clone(),
+                )
+                .await?
+                {
+                    return Ok((
+                        None,
+                        vec![
+                            ProtocolAction::EmitDisputeEvidence(ev.clone()),
+                            ProtocolAction::Completed(ProtocolOutput::OnlineSign(
+                                SignAttemptOutcome::Dispute(ev),
+                            )),
+                        ],
+                    ));
+                }
+                return Err(abort_err);
+            }
+        };
+
+        // 5. Carry-envelope integrity gate BEFORE opening any `z` (`TS-02`: ZERO `masked_z` released!).
+        if rules.has(RuleId::SpdzMacBeforeZRelease) {
+            if let Some(poison_rel) = (0..batch_slots).find(|&rel| opened_decisions[2 * rel] == 0) {
+                let disputed_slot = batch_start + poison_rel;
+                drop(batch_singles);
+
+                let slot_z_byte_s = 3 * poison_rel * (L * 256);
+                let slot_z_byte_e = slot_z_byte_s + 3 * (L * 256);
+                let mut slot_blind_z_by_signer = BTreeMap::new();
+                for &sid in &signer_set {
+                    let row = &round_payloads[&sid];
+                    let mut vec_z = Vec::with_capacity(L * 256);
+                    for chunk in row[slot_z_byte_s..slot_z_byte_e].chunks_exact(3) {
+                        let v = (chunk[0] as i32)
+                            | ((chunk[1] as i32) << 8)
+                            | ((chunk[2] as i32) << 16);
+                        vec_z.push(v);
+                    }
+                    slot_blind_z_by_signer.insert(sid, vec_z);
+                }
+                let mut slot_dealer_mz = Zeroizing::new(vec![0i32; num_dealers * L * 256]);
+                for d in 0..num_dealers {
+                    let src_base = d * z_wires + poison_rel * (L * 256);
+                    slot_dealer_mz[d * (L * 256)..(d + 1) * (L * 256)].copy_from_slice(
+                        &dealer_mz_fq_shares_by_dealer[src_base..src_base + L * 256],
+                    );
+                }
+
+                let (_, dispute_packets) = engine
+                    .run_zero_z_online_dispute_ceremony_async(
+                        session_id,
+                        &transcript,
+                        &replica,
+                        &pub_bundle,
+                        &nonce_share,
+                        local_ident.auth_sk_bytes(),
+                        &signer_set,
+                        disputed_slot,
+                        &batch_c_polys[poison_rel],
+                        &msg,
+                        &ctx,
+                        &slot_blind_z_by_signer,
+                        &slot_dealer_mz,
+                    )
+                    .await?;
+                let attr = identify_dispute_attribution(
+                    &transcript,
+                    &pub_bundle,
+                    &signer_set,
+                    disputed_slot,
+                    &msg,
+                    &ctx,
+                    &roster_pks,
+                    &dispute_packets,
+                );
+                let Some(&culprit) = attr.confirmed_culprits.first() else {
+                    return Err("DISPUTE_INVALID_SHARE_MISSING_CULPRIT".into());
+                };
+                let expected_s1_com = *transcript
+                    .s1_poseidon_commitments
+                    .get(&culprit)
+                    .ok_or("MISSING_CULPRIT_PUBLIC_S1_COMMITMENT")?;
+                let observed_share_digest = dispute_packets
+                    .get(&culprit)
+                    .map(|pkt| pkt.attestation.signing_digest())
+                    .unwrap_or([0u8; 32]);
+                let ev = ThresholdDisputeEvidence::InvalidShare {
+                    culprit,
+                    bundle_id: pub_bundle.bundle_id,
+                    slot_idx: disputed_slot as u32,
+                    expected_poseidon_commitment: expected_s1_com,
+                    observed_share_digest,
+                    dispute_packets,
+                };
+                return Ok((
+                    None,
+                    vec![
+                        ProtocolAction::EmitDisputeEvidence(ev.clone()),
+                        ProtocolAction::Completed(ProtocolOutput::OnlineSign(
+                            SignAttemptOutcome::Dispute(ev),
+                        )),
+                    ],
+                ));
+            }
+        }
+
+        // 6. Select first winning slot (recording durable rejected-slot tombstones for all prior slots).
+        let mut winner_rel = None;
+        for rel in 0..batch_slots {
+            let slot = batch_start + rel;
+            if opened_decisions[2 * rel + 1] == 1 {
+                winner_rel = Some(rel);
+                break;
+            } else {
+                telemetry.lock().unwrap().rejected_slots.push(slot as u8);
+                report.rejected_slots_zeroized += 1;
+                report.metrics.logical_rounds += 1;
+            }
+        }
+
+        let Some(win_rel) = winner_rel else {
+            drop(batch_singles);
+            batch_start = batch_end;
+            continue;
+        };
+
+        let win_slot = batch_start + win_rel;
+        let win_single = batch_singles[win_rel].clone();
+        drop(batch_singles);
+        drop(engine);
+
+        // 7. Pre-`OpenWinner` Echo-Broadcast Transcript Permit & Equivocation Gate (`1` `ML-DSA-65` sig/party).
+        let mut permit_seed = Zeroizing::new([0u8; 32]);
+        handle.fill_random_bytes(&mut *permit_seed);
+        let my_permit =
+            echo.sign_open_winner_permit_seeded(win_slot as u8, &local_ident, &permit_seed)?;
+        let my_permit_msg = OnlinePermitAndHistoryPayload {
+            permit: Some(my_permit),
+            signed_history: telemetry.lock().unwrap().wire_signed_history.clone(),
+        };
+        let raw_permit = cbor2::to_canonical_vec(&my_permit_msg).map_err(|e| e.to_string())?;
+        let permit_fanout: BTreeMap<NodeId, Vec<u8>> = signer_set
+            .iter()
+            .map(|&id| (id, raw_permit.clone()))
+            .collect();
+        let permit_in = handle
+            .exchange_custom_round(DOMAIN_ONLINE_PERMIT_DISPUTE, 1, None, permit_fanout)
+            .await?;
+
+        let mut ordered_permits = Vec::with_capacity(t);
+        let mut all_signed_frames = Vec::new();
+        for &id in &signer_set {
+            let decoded: OnlinePermitAndHistoryPayload = cbor2::from_slice(&permit_in[&id])
+                .map_err(|e| format!("BAD_ONLINE_PERMIT_CBOR:{e}"))?;
+            all_signed_frames.extend(decoded.signed_history);
+            if let Some(p) = decoded.permit {
+                ordered_permits.push(p);
+            }
+        }
+        if let Some(ev) = scan_broadcast_equivocation(&all_signed_frames, &roster_pks) {
+            drop(win_single);
+            return Ok((
+                None,
+                vec![
+                    ProtocolAction::EmitDisputeEvidence(ev.clone()),
+                    ProtocolAction::Completed(ProtocolOutput::OnlineSign(
+                        SignAttemptOutcome::Dispute(ev),
+                    )),
+                ],
+            ));
+        }
+
+        if rules.has(RuleId::EchoBindsKeySlotAndCtx) {
+            if ordered_permits.len() != t {
+                drop(win_single);
+                return Err("MISSING_ECHO_PERMIT_BEFORE_OPEN_WINNER".into());
+            }
+            if let Err(trig) =
+                echo.verify_echo_quorum_before_open(win_slot as u8, &ordered_permits, &roster_pks)
+            {
+                drop(win_single);
+                return match trig {
+                    EchoDisputeTrigger::TranscriptDivergence { diverging_peer, .. } => {
+                        Err(format!("ECHO_TRANSCRIPT_DIVERGENCE:{diverging_peer}"))
+                    }
+                    other => Err(format!("ECHO_PERMIT_REJECTED:{other:?}")),
+                };
+            }
+        }
+
+        // 8. Causal WAL Barrier (`OpenWinnerSlot`) strictly gating outbound `OpenWinner` (`domain = 1`) shares!
+        let open_barrier = WalBarrierKind::OpenWinnerSlot {
+            bundle_id: pub_bundle.bundle_id,
+            slot_idx: win_slot as u8,
+            echo_digest: echo.current_digest(),
+        };
+        let mut z_bytes = Vec::with_capacity(L * 256 * 4);
+        for poly in &win_single.masked_z {
+            for &c in &poly.0 {
+                z_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let open_fanout: BTreeMap<NodeId, Vec<u8>> = signer_set
+            .iter()
+            .map(|&id| (id, z_bytes.clone()))
+            .collect();
+        z_bytes.zeroize();
+        let open_in = handle
+            .exchange_custom_round(
+                DOMAIN_ONLINE_OPEN_WINNER,
+                0,
+                Some(open_barrier),
+                open_fanout,
+            )
+            .await?;
+
+        let mut z_cand = [Poly::ZERO; L];
+        for &id in &signer_set {
+            let pt = &open_in[&id];
+            if pt.len() != L * 256 * 4 {
+                return Err("OPEN_WINNER_SLOT_OR_LEN_MISMATCH".into());
+            }
+            let mut off = 0usize;
+            for poly in &mut z_cand {
+                for dst in &mut poly.0 {
+                    let v = i32::from_le_bytes(pt[off..off + 4].try_into().unwrap());
+                    *dst = mod_q(*dst as i64 + v as i64);
+                    off += 4;
+                }
+            }
+        }
+        drop(win_single);
+
+        let z_ok = vec_inf_norm(&z_cand) < (GAMMA1 - BETA);
+        if !z_ok {
+            z_cand.iter_mut().for_each(Zeroize::zeroize);
+            return Err("SECURITY_ABORT: OPENED_Z_EXCEEDED_GAMMA1_MINUS_BETA".into());
+        }
+
+        let ct_full = &batch_ct_fulls[win_rel];
+        let ct0 = &batch_ct0s[win_rel];
+        let c_tilde = &batch_c_tildes[win_rel];
+        let lhs_a = mat_vec_mul(&transcript.a_hat, &z_cand);
+        let v_final: [Poly; K] =
+            core::array::from_fn(|k_idx| lhs_a[k_idx].sub(&ct_full[k_idx]));
+        let neg_ct0: [Poly; K] = core::array::from_fn(|k_idx| Poly::ZERO.sub(&ct0[k_idx]));
+        let v_plus_ct0: [Poly; K] =
+            core::array::from_fn(|k_idx| v_final[k_idx].add(&ct0[k_idx]));
+        let (hint, weight) = make_hint_vec(&neg_ct0, &v_plus_ct0);
+        if weight > OMEGA {
+            z_cand.iter_mut().for_each(Zeroize::zeroize);
+            return Err("WINNING_HINT_WEIGHT_OVERFLOW".into());
+        }
+        let mut sig = sig_encode(c_tilde, &z_cand, &hint);
+        z_cand.iter_mut().for_each(Zeroize::zeroize);
+        if rules.has(RuleId::EchoBindsKeySlotAndCtx)
+            && !release_gate_accepts(&transcript, &msg, &ctx, &sig)
+        {
+            sig.zeroize();
+            return Err("FIPS204_RELEASE_GATE_FAILED".into());
+        }
+        rta_ct::open_slice(&sig);
+
+        report.opened_z_slots = 1;
+        report.winning_slot = Some(win_slot);
+        report.metrics = MpcMetrics {
+            logical_rounds: handle.shared.lock().unwrap().next_round_no,
+            ..MpcMetrics::default()
+        };
+        return Ok((
+            None,
+            vec![ProtocolAction::Completed(ProtocolOutput::OnlineSign(
+                SignAttemptOutcome::Signed(
+                    CombinedThresholdSignature {
+                        signature: sig,
+                        winning_slot: win_slot,
+                        evaluated_slots: win_slot + 1,
+                    },
+                    report,
+                ),
+            ))],
+        ));
+    }
+
+    let reject_barrier = WalBarrierKind::ConsumeRejectedSlot {
+        bundle_id: pub_bundle.bundle_id,
+        slot_idx: (n_slots - 1) as u8,
+    };
+    Ok((
+        Some(reject_barrier),
+        vec![ProtocolAction::Completed(ProtocolOutput::OnlineSign(
+            SignAttemptOutcome::AllSlotsRejected {
+                bundle_id: pub_bundle.bundle_id,
+                evaluated_slots: n_slots,
+            },
+        ))],
+    ))
+}
+
 impl SansIoParty for OnlineSignStateMachine {
     fn local_id(&self) -> NodeId {
         self.local_ident.node_id
@@ -1646,7 +2727,7 @@ impl SansIoParty for OnlineSignStateMachine {
     }
 
     fn is_complete(&self) -> bool {
-        self.stage == OnlineStage::Done
+        self.stage == HandshakeDriverStage::Done
     }
 
     fn notify_wal_persisted(&mut self, barrier: &WalBarrierKind) {
@@ -1660,919 +2741,225 @@ impl SansIoParty for OnlineSignStateMachine {
 
     fn step(&mut self, input: StepInput<'_>) -> Result<StepEffects, String> {
         let _hw = rta_ct::hw::HardwareCtGuard::enter();
-        self.step_no += 1;
-        let my_id = self.local_ident.node_id;
-        let t = self.signer_set.len();
-        let n_slots = self.pub_bundle.bundle_width;
+        rta_ct::wiped!(65536, {
+            self.step_no += 1;
+            let my_id = self.local_ident.node_id;
+            let t = self.signer_set.len();
+            let my_pos = self.signer_set.binary_search(&my_id).unwrap();
+            let n_slots = self.pub_bundle.bundle_width;
 
-        match self.stage {
-            OnlineStage::Init => {
-                if input.from_peer.is_some() {
-                    return Err("UNEXPECTED_ONLINE_FRAME_BEFORE_INIT".into());
-                }
-                if self.rules.has(RuleId::ConsumeWalBeforeOpen)
-                    && self
-                        .durable_consumed_bundles
-                        .contains(&self.pub_bundle.bundle_id)
-                {
-                    return Err(format!(
-                        "WAL_NONCE_REUSE_BLOCKED: bundle {} already consumed in durable WAL",
-                        self.pub_bundle.bundle_id
-                    ));
-                }
-                if self.rules.has(RuleId::EchoBindsKeySlotAndCtx) {
-                    for s in 0..n_slots {
-                        let expected_comm = compute_slot_nonce_poseidon_commitment(
-                            self.transcript.key_slot_tag,
-                            self.pub_bundle.bundle_id,
-                            my_id,
-                            s as u32,
-                            &self.nonce_share.y_shares[s],
-                            &self.nonce_share.y_salts[s],
-                        )?;
-                        if self
-                            .pub_bundle
-                            .nonce_poseidon_commitments
-                            .get(s)
-                            .and_then(|m| m.get(&my_id))
-                            != Some(&expected_comm)
-                        {
-                            return Err(
-                                "CROSS_KEY_SLOT_BUNDLE_CONFUSION_BLOCKED: bundle key_slot_tag mismatch"
-                                    .into(),
-                            );
-                        }
+            match self.stage {
+                HandshakeDriverStage::Init => {
+                    if input.from_peer.is_some() {
+                        return Err("UNEXPECTED_ONLINE_FRAME_BEFORE_INIT".into());
                     }
-                }
-
-                let mut rng = derive_step_rng(
-                    b"online-hs",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let mut actions = Vec::with_capacity(t - 1);
-                for &peer in &self.signer_set {
-                    if peer == my_id {
-                        continue;
+                    if self.rules.has(RuleId::ConsumeWalBeforeOpen)
+                        && self
+                            .durable_consumed_bundles
+                            .contains(&self.pub_bundle.bundle_id)
+                    {
+                        return Err(format!(
+                            "WAL_NONCE_REUSE_BLOCKED: bundle {} already consumed in durable WAL",
+                            self.pub_bundle.bundle_id
+                        ));
                     }
-                    let mut kem_seed = [0u8; 32];
-                    let mut sig_seed = [0u8; 32];
-                    rng.fill(&mut kem_seed);
-                    rng.fill(&mut sig_seed);
-                    let (msg, pend) = initiate_handshake_half_seeded(
-                        &self.chain_id,
-                        self.exec_epoch,
-                        self.session_id,
-                        &self.local_ident,
-                        &self.peer_pubs[&peer],
-                        &kem_seed,
-                        &sig_seed,
-                    )?;
-                    kem_seed.zeroize();
-                    sig_seed.zeroize();
-                    let wire = cbor2::to_canonical_vec(&OnlineWireEnvelope::Handshake(msg))
-                        .map_err(|e| e.to_string())?;
-                    self.pendings.insert(peer, pend);
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = OnlineStage::WaitHandshakes;
-                let barrier = WalBarrierKind::ReservePresigBundle {
-                    key_slot: self.transcript.key_slot_tag,
-                    exec_epoch: self.exec_epoch,
-                    bundle_id: self.pub_bundle.bundle_id,
-                };
-                Ok(StepEffects::gated_by_wal(barrier, actions, self.rules))
-            }
-            OnlineStage::WaitHandshakes => {
-                let peer = input.from_peer.ok_or("EXPECTED_ONLINE_HS_FRAME")?;
-                if peer == my_id
-                    || !self.signer_set.contains(&peer)
-                    || self.in_hs.contains_key(&peer)
-                {
-                    return Err("INVALID_OR_DUPLICATE_ONLINE_HS_PEER".into());
-                }
-                let OnlineWireEnvelope::Handshake(hs) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_ONLINE_HS_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_ONLINE_HS_ENVELOPE".into());
-                };
-                self.in_hs.insert(peer, hs);
-                if self.in_hs.len() < t - 1 {
-                    return Ok(StepEffects::none());
-                }
-
-                for &p in &self.signer_set {
-                    if p == my_id {
-                        continue;
-                    }
-                    let pend = self.pendings.remove(&p).unwrap();
-                    let inc = self.in_hs.remove(&p).unwrap();
-                    let link = finalize_handshake_half(
-                        pend,
-                        &self.local_ident,
-                        &self.peer_pubs[&p],
-                        &inc,
-                    )?;
-                    self.links
-                        .insert(p, std::sync::Arc::new(std::sync::Mutex::new(link)));
-                }
-
-                // Round 1: Deal zero-sum additive mod-Q masks `(mz, mv)` + `GF(2^128)` SPDZ MAC cancel shares.
-                let mut rng = derive_step_rng(
-                    b"online-masks",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let z_len = n_slots * L * 256;
-                let v_len = n_slots * K * 256;
-                let last_peer = *self.signer_set.last().unwrap();
-
-                let mut mz_by_peer: BTreeMap<NodeId, Vec<i32>> = self
-                    .signer_set
-                    .iter()
-                    .map(|&id| (id, vec![0i32; z_len]))
-                    .collect();
-                let mut mv_by_peer: BTreeMap<NodeId, Vec<i32>> = self
-                    .signer_set
-                    .iter()
-                    .map(|&id| (id, vec![0i32; v_len]))
-                    .collect();
-
-                for idx in 0..z_len {
-                    let mut sum = 0i64;
-                    for &id in &self.signer_set {
-                        if id == last_peer {
-                            mz_by_peer.get_mut(&id).unwrap()[idx] = mod_q(-sum);
-                        } else {
-                            let r = rng.random_range(0..Q);
-                            mz_by_peer.get_mut(&id).unwrap()[idx] = r;
-                            sum = mod_q(sum + r as i64) as i64;
-                        }
-                    }
-                }
-                for idx in 0..v_len {
-                    let mut sum = 0i64;
-                    for &id in &self.signer_set {
-                        if id == last_peer {
-                            mv_by_peer.get_mut(&id).unwrap()[idx] = mod_q(-sum);
-                        } else {
-                            let r = rng.random_range(0..Q);
-                            mv_by_peer.get_mut(&id).unwrap()[idx] = r;
-                            sum = mod_q(sum + r as i64) as i64;
-                        }
-                    }
-                }
-
-                let mut mac_xor_acc = 0u128;
-                let mut mac_by_peer = BTreeMap::new();
-                for &id in &self.signer_set {
-                    let s = if id == last_peer {
-                        mac_xor_acc
-                    } else {
-                        let r: u128 = rng.random();
-                        mac_xor_acc ^= r;
-                        r
-                    };
-                    mac_by_peer.insert(id, s);
-                }
-
-                self.in_r1.insert(
-                    my_id,
-                    OnlineMaskDealPayload {
-                        mz_share: mz_by_peer.remove(&my_id).unwrap(),
-                        mv_share: mv_by_peer.remove(&my_id).unwrap(),
-                        mac_alpha_hi: (mac_by_peer[&my_id] >> 64) as u64,
-                        mac_alpha_lo: mac_by_peer[&my_id] as u64,
-                    },
-                );
-
-                let mut actions = Vec::with_capacity(t - 1);
-                for &peer in &self.signer_set {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let payload = OnlineMaskDealPayload {
-                        mz_share: mz_by_peer.remove(&peer).unwrap(),
-                        mv_share: mv_by_peer.remove(&peer).unwrap(),
-                        mac_alpha_hi: (mac_by_peer[&peer] >> 64) as u64,
-                        mac_alpha_lo: mac_by_peer[&peer] as u64,
-                    };
-                    let raw = cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())?;
-                    let aead = self
-                        .links[&peer]
-                        .lock()
-                        .unwrap()
-                        .seal_round_frame_owned(1, 22, 1, raw)?;
-                    let wire = cbor2::to_canonical_vec(&OnlineWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = OnlineStage::WaitMaskDeals;
-                Ok(StepEffects::immediate(actions))
-            }
-            OnlineStage::WaitMaskDeals => {
-                let peer = input.from_peer.ok_or("EXPECTED_ONLINE_R1_FRAME")?;
-                if peer == my_id
-                    || !self.signer_set.contains(&peer)
-                    || self.in_r1.contains_key(&peer)
-                {
-                    return Err("INVALID_OR_DUPLICATE_ONLINE_R1_PEER".into());
-                }
-                let OnlineWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_ONLINE_R1_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_ONLINE_AEAD_R1".into());
-                };
-                let pt = self
-                    .links[&peer]
-                    .lock()
-                    .unwrap()
-                    .open_round_frame_owned(1, 22, 1, frame)?;
-                let decoded: OnlineMaskDealPayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_ONLINE_MASK_DEAL:{e}"))?;
-                self.in_r1.insert(peer, decoded);
-                if self.in_r1.len() < t {
-                    return Ok(StepEffects::none());
-                }
-
-                let mut rng = derive_step_rng(
-                    b"online-bcast",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let z_len = n_slots * L * 256;
-                let v_len = n_slots * K * 256;
-                let mut mz_local = vec![0i32; z_len];
-                let mut mv_local = vec![0i32; v_len];
-                let mut mac_cancel = 0u128;
-                for &id in &self.signer_set {
-                    let row = self.in_r1.remove(&id).unwrap();
-                    if row.mz_share.len() != z_len || row.mv_share.len() != v_len {
-                        return Err("INVALID_ONLINE_MASK_VECTOR_LEN".into());
-                    }
-                    mac_cancel ^= ((row.mac_alpha_hi as u128) << 64) | (row.mac_alpha_lo as u128);
-                    for i in 0..z_len {
-                        mz_local[i] = mod_q(mz_local[i] as i64 + row.mz_share[i] as i64);
-                    }
-                    for i in 0..v_len {
-                        mv_local[i] = mod_q(mv_local[i] as i64 + row.mv_share[i] as i64);
-                    }
-                }
-                self.mac_cancel_share = mac_cancel;
-
-                let mu = compute_mu(&self.transcript.tr, &self.msg, &self.ctx);
-                let mut delta_z = vec![0i32; z_len];
-                let mut delta_v = vec![0i32; v_len];
-
-                for slot in 0..n_slots {
-                    let mut single = replica_create_single_slot_share(
-                        &self.transcript,
-                        &self.replica,
-                        &self.pub_bundle,
-                        &self.nonce_share,
-                        &self.signer_set,
-                        slot,
-                        &self.msg,
-                        &self.ctx,
-                    )
-                    .map_err(|e| format!("{e:?}"))?;
-                    if let Some(poison) = self.fault_cfg.poison_slot0_delta {
-                        if slot == 0 {
-                            single.masked_z[0].0[0] =
-                                mod_q(single.masked_z[0].0[0] as i64 + poison as i64);
-                        }
-                    }
-
-                    let c_tilde = compute_c_tilde(&mu, &self.pub_bundle.slots_w1_encoded[slot]);
-                    let c_poly = sample_in_ball(&c_tilde);
-                    let ct_full: [Poly; K] = core::array::from_fn(|k_idx| {
-                        poly_mul(&c_poly, &self.transcript.t_full[k_idx])
-                    });
-                    let ct0: [Poly; K] =
-                        core::array::from_fn(|k_idx| poly_mul(&c_poly, &self.transcript.t0[k_idx]));
-                    let az_part = mat_vec_mul(&self.transcript.a_hat, &single.masked_z);
-
-                    for j in 0..L {
-                        for n in 0..256 {
-                            let idx = slot * L * 256 + j * 256 + n;
-                            // Zero-sum mask `mz_local` cancels across all `t` signers when summed!
-                            delta_z[idx] =
-                                mod_q(single.masked_z[j].0[n] as i64 + mz_local[idx] as i64);
-                        }
-                    }
-                    for k_idx in 0..K {
-                        for n in 0..256 {
-                            let idx = slot * K * 256 + k_idx * 256 + n;
-                            let mut val = az_part[k_idx].0[n] as i64 + mv_local[idx] as i64;
-                            if my_id == self.signer_set[0] {
-                                val -= ct_full[k_idx].0[n] as i64;
-                            }
-                            delta_v[idx] = mod_q(val);
-                        }
-                    }
-
-                    self.singles.push(single);
-                    self.c_tildes.push(c_tilde);
-                    self.ct_fulls.push(ct_full);
-                    self.ct0s.push(ct0);
-                }
-                mz_local.zeroize();
-                mv_local.zeroize();
-
-                let serialize_dv = |dz: &[i32], dv: &[i32]| -> Vec<u8> {
-                    let mut bytes = Vec::with_capacity((dz.len() + dv.len()) * 4);
-                    for &x in dz.iter().chain(dv.iter()) {
-                        bytes.extend_from_slice(&x.to_le_bytes());
-                    }
-                    bytes
-                };
-                let canonical_bytes = serialize_dv(&delta_z, &delta_v);
-                let mut sig_seed = [0u8; 32];
-                rng.fill(&mut sig_seed);
-                let normal_hdr = SignedDisputeBroadcastFrame::sign_seeded(
-                    self.session_id,
-                    2,
-                    &canonical_bytes,
-                    &self.local_ident,
-                    &sig_seed,
-                )?;
-                self.wire_signed_history.push(normal_hdr.clone());
-
-                let my_bcast = OnlineMaskedSlotBroadcast {
-                    signed_header: normal_hdr,
-                    delta_z: delta_z.clone(),
-                    delta_v: delta_v.clone(),
-                };
-                let normal_raw = cbor2::to_canonical_vec(&my_bcast).map_err(|e| e.to_string())?;
-                self.in_r2.insert(my_id, my_bcast);
-
-                let highest_peer = *self.signer_set.last().unwrap();
-                let mut actions = Vec::with_capacity(t - 1);
-                for &peer in &self.signer_set {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let raw_for_peer =
-                        if self.fault_cfg.equivocate_to_highest_peer && peer == highest_peer {
-                            let mut alt_dz = delta_z.clone();
-                            alt_dz[0] = mod_q(alt_dz[0] as i64 + 1);
-                            let alt_bytes = serialize_dv(&alt_dz, &delta_v);
-                            let mut alt_seed = [0u8; 32];
-                            rng.fill(&mut alt_seed);
-                            let alt_hdr = SignedDisputeBroadcastFrame::sign_seeded(
-                                self.session_id,
-                                2,
-                                &alt_bytes,
-                                &self.local_ident,
-                                &alt_seed,
+                    if self.rules.has(RuleId::EchoBindsKeySlotAndCtx) {
+                        for s in 0..n_slots {
+                            let expected_comm = compute_slot_nonce_poseidon_commitment(
+                                self.transcript.key_slot_tag,
+                                self.pub_bundle.bundle_id,
+                                my_id,
+                                s as u32,
+                                &self.nonce_share.y_shares[s],
+                                &self.nonce_share.y_salts[s],
                             )?;
-                            alt_seed.zeroize();
-                            cbor2::to_canonical_vec(&OnlineMaskedSlotBroadcast {
-                                signed_header: alt_hdr,
-                                delta_z: alt_dz,
-                                delta_v: delta_v.clone(),
-                            })
-                            .map_err(|e| e.to_string())?
-                        } else {
-                            normal_raw.clone()
-                        };
-                    let aead = self
-                        .links[&peer]
-                        .lock()
-                        .unwrap()
-                        .seal_round_frame_owned(2, 22, 2, raw_for_peer)?;
-                    let wire = cbor2::to_canonical_vec(&OnlineWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                sig_seed.zeroize();
-                self.stage = OnlineStage::WaitMaskedBroadcast;
-                Ok(StepEffects::immediate(actions))
-            }
-            OnlineStage::WaitMaskedBroadcast => {
-                let peer = input.from_peer.ok_or("EXPECTED_ONLINE_R2_FRAME")?;
-                if peer == my_id
-                    || !self.signer_set.contains(&peer)
-                    || self.in_r2.contains_key(&peer)
-                {
-                    return Err("INVALID_OR_DUPLICATE_ONLINE_R2_PEER".into());
-                }
-                let OnlineWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_ONLINE_R2_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_ONLINE_AEAD_R2".into());
-                };
-                let pt = self
-                    .links[&peer]
-                    .lock()
-                    .unwrap()
-                    .open_round_frame_owned(2, 22, 2, frame)?;
-                let decoded: OnlineMaskedSlotBroadcast =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_ONLINE_BCAST:{e}"))?;
-
-                let z_len = n_slots * L * 256;
-                let v_len = n_slots * K * 256;
-                if decoded.delta_z.len() != z_len
-                    || decoded.delta_v.len() != v_len
-                    || decoded.signed_header.sender != peer
-                    || *decoded.signed_header.session_id != self.session_id
-                    || decoded.signed_header.round != 2
-                {
-                    return Err("ONLINE_SIGNED_BCAST_HEADER_MISMATCH".into());
-                }
-                let mut flat = Vec::with_capacity((z_len + v_len) * 4);
-                for &x in decoded.delta_z.iter().chain(decoded.delta_v.iter()) {
-                    if !(0..Q).contains(&x) {
-                        return Err("NON_CANONICAL_ONLINE_BCAST_COEFF".into());
-                    }
-                    flat.extend_from_slice(&x.to_le_bytes());
-                }
-                let actual_sha3: [u8; 32] = Sha3_256::digest(&flat).into();
-                if *decoded.signed_header.payload_sha3 != actual_sha3
-                    || !decoded.signed_header.verify(&self.roster_pks[&peer])
-                {
-                    return Err("ONLINE_SIGNED_BCAST_SIG_INVALID".into());
-                }
-                self.wire_signed_history.push(decoded.signed_header.clone());
-                self.in_r2.insert(peer, decoded);
-                if self.in_r2.len() < t {
-                    return Ok(StepEffects::none());
-                }
-
-                let mut rng = derive_step_rng(
-                    b"online-permit",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                // Absorb ordered broadcast digests into `EchoTranscriptHasher`:
-                let ordered_digests: Vec<(NodeId, [u8; 32])> = self
-                    .signer_set
-                    .iter()
-                    .map(|&id| (id, *self.in_r2[&id].signed_header.payload_sha3))
-                    .collect();
-                let ordered_refs: Vec<(NodeId, &[u8])> = ordered_digests
-                    .iter()
-                    .map(|(id, dig)| (*id, dig.as_slice()))
-                    .collect();
-                self.echo.absorb_broadcast_round(2, 3, &ordered_refs);
-
-                // Reconstruct candidate `(z_cand, v_cand)` inside the private evaluation circuit
-                // and compute `[env_ok, accept_ok]` per slot (NEVER transmitting `z^{(i)}` yet!):
-                let mut decisions = Vec::with_capacity(2 * n_slots);
-                let mut first_win = None;
-                for slot in 0..n_slots {
-                    let mut z_cand: [Poly; L] = [Poly::ZERO; L];
-                    let mut v_cand: [Poly; K] = [Poly::ZERO; K];
-                    for &id in &self.signer_set {
-                        let row = &self.in_r2[&id];
-                        for j in 0..L {
-                            for n in 0..256 {
-                                let idx = slot * L * 256 + j * 256 + n;
-                                z_cand[j].0[n] =
-                                    mod_q(z_cand[j].0[n] as i64 + row.delta_z[idx] as i64);
-                            }
-                        }
-                        for k_idx in 0..K {
-                            for n in 0..256 {
-                                let idx = slot * K * 256 + k_idx * 256 + n;
-                                v_cand[k_idx].0[n] =
-                                    mod_q(v_cand[k_idx].0[n] as i64 + row.delta_v[idx] as i64);
+                            if self
+                                .pub_bundle
+                                .nonce_poseidon_commitments
+                                .get(s)
+                                .and_then(|m| m.get(&my_id))
+                                != Some(&expected_comm)
+                            {
+                                return Err(
+                                    "CROSS_KEY_SLOT_BUNDLE_CONFUSION_BLOCKED: bundle key_slot_tag mismatch"
+                                        .into(),
+                                );
                             }
                         }
                     }
 
-                    let expected_w1 = &self.pub_bundle.slots_w1_polys[slot];
-                    let r1_actual = high_bits_vec(&v_cand);
-                    let env_ok =
-                        u8::from(high_bits_adjacent_count(&r1_actual, expected_w1) == K * 256);
-
-                    let z_ok = vec_inf_norm(&z_cand) < (GAMMA1 - BETA);
-                    let r0_ok = vec_inf_norm(&low_bits_centered_vec(&v_cand)) < (GAMMA2 - BETA);
-                    let w1_match = r1_actual == *expected_w1;
-                    let ct0_ok = vec_inf_norm(&self.ct0s[slot]) < GAMMA2;
-                    let v_plus_ct0: [Poly; K] =
-                        core::array::from_fn(|k_idx| v_cand[k_idx].add(&self.ct0s[slot][k_idx]));
-                    let neg_ct0: [Poly; K] =
-                        core::array::from_fn(|k_idx| Poly::ZERO.sub(&self.ct0s[slot][k_idx]));
-                    let (_, weight) = make_hint_vec(&neg_ct0, &v_plus_ct0);
-                    let mut accept_ok =
-                        u8::from(env_ok == 1 && z_ok && r0_ok && w1_match && ct0_ok && weight <= OMEGA);
-                    if let Some(forced) = self.fault_cfg.force_accept_bit_override {
-                        if slot == 0 {
-                            accept_ok = forced;
-                        }
-                    }
-
-                    z_cand.iter_mut().for_each(Zeroize::zeroize);
-                    v_cand.iter_mut().for_each(Zeroize::zeroize);
-
-                    decisions.push(env_ok);
-                    decisions.push(accept_ok);
-                    if first_win.is_none() && accept_ok == 1 {
-                        first_win = Some(slot);
-                    }
-                }
-                self.in_r2.clear();
-                self.local_decisions = decisions.clone();
-                self.winning_slot = first_win;
-
-                let mac_val = compute_gf128_mac_digest(&self.session_id, 3, &decisions);
-                let mut sigma_i = gf2_128_mul(self.mac_cancel_share, mac_val);
-                if self.fault_cfg.corrupt_mac_tag {
-                    sigma_i ^= 0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF1u128;
-                }
-
-                let permit = {
-                    let mut sig_seed = [0u8; 32];
-                    rng.fill(&mut sig_seed);
-                    let p = self.echo.sign_open_winner_permit_seeded(
-                        first_win.unwrap_or(0) as u8,
-                        &self.local_ident,
-                        &sig_seed,
+                    let mut rng = derive_step_rng(
+                        b"online-hs",
+                        &self.session_id,
+                        my_id,
+                        self.step_no,
+                        input.step_entropy,
                     )?;
-                    sig_seed.zeroize();
-                    Some(p)
-                };
-
-                let my_r3 = OnlineGateAndPermitPayload {
-                    decisions,
-                    mac_sigma_hi: (sigma_i >> 64) as u64,
-                    mac_sigma_lo: sigma_i as u64,
-                    permit,
-                    signed_history: self.wire_signed_history.clone(),
-                };
-                let raw_r3 = cbor2::to_canonical_vec(&my_r3).map_err(|e| e.to_string())?;
-                self.in_r3.insert(my_id, my_r3);
-
-                let mut actions = Vec::with_capacity(t - 1);
-                for &peer in &self.signer_set {
-                    if peer == my_id {
-                        continue;
+                    let mut actions = Vec::with_capacity(t - 1);
+                    for s in 1..t {
+                        let peer = self.signer_set[(my_pos + s) % t];
+                        let mut kem_seed = [0u8; 32];
+                        let mut sig_seed = [0u8; 32];
+                        rng.fill(&mut kem_seed);
+                        rng.fill(&mut sig_seed);
+                        let (msg, pend) = initiate_handshake_half_seeded(
+                            &self.chain_id,
+                            self.exec_epoch,
+                            self.session_id,
+                            &self.local_ident,
+                            &self.peer_pubs[&peer],
+                            &kem_seed,
+                            &sig_seed,
+                        )?;
+                        kem_seed.zeroize();
+                        sig_seed.zeroize();
+                        let wire = encode_handshake_wire(&msg)?;
+                        self.pendings.insert(peer, pend);
+                        actions.push(ProtocolAction::SendDirect {
+                            to: peer,
+                            channel: CH_SANS_IO_MPC,
+                            payload: wire,
+                        });
                     }
-                    let aead = self.links[&peer].lock().unwrap().seal_round_frame(
-                        3,
-                        22,
-                        3,
-                        &raw_r3,
-                    )?;
-                    let wire = cbor2::to_canonical_vec(&OnlineWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = OnlineStage::WaitGateAndPermits;
-                Ok(StepEffects::immediate(actions))
-            }
-            OnlineStage::WaitGateAndPermits => {
-                let peer = input.from_peer.ok_or("EXPECTED_ONLINE_R3_FRAME")?;
-                if peer == my_id
-                    || !self.signer_set.contains(&peer)
-                    || self.in_r3.contains_key(&peer)
-                {
-                    return Err("INVALID_OR_DUPLICATE_ONLINE_R3_PEER".into());
-                }
-                let OnlineWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_ONLINE_R3_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_ONLINE_AEAD_R3".into());
-                };
-                let pt = self
-                    .links[&peer]
-                    .lock()
-                    .unwrap()
-                    .open_round_frame_owned(3, 22, 3, frame)?;
-                let decoded: OnlineGateAndPermitPayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_ONLINE_GATE_PAYLOAD:{e}"))?;
-                self.in_r3.insert(peer, decoded);
-                if self.in_r3.len() < t {
-                    return Ok(StepEffects::none());
-                }
-
-                // Collect all wire-signed broadcast frames across peers to detect equivocation (`T07`):
-                let mut all_signed_frames = Vec::new();
-                let mut sigma_xor = 0u128;
-                let mut decision_mismatch = false;
-                for &id in &self.signer_set {
-                    let row = &self.in_r3[&id];
-                    if row.decisions != self.local_decisions {
-                        decision_mismatch = true;
-                    }
-                    sigma_xor ^= ((row.mac_sigma_hi as u128) << 64) | (row.mac_sigma_lo as u128);
-                    all_signed_frames.extend(row.signed_history.iter().cloned());
-                }
-
-                // Check for cryptographic broadcast equivocation first:
-                for i in 0..all_signed_frames.len() {
-                    for j in (i + 1)..all_signed_frames.len() {
-                        if let Some(culprit) = verify_broadcast_equivocation_evidence(
-                            &all_signed_frames[i],
-                            &all_signed_frames[j],
-                            &self.roster_pks,
-                        ) {
-                            self.singles.clear();
-                            self.stage = OnlineStage::Done;
-                            let ev = ThresholdDisputeEvidence::Equivocation {
-                                culprit,
-                                frame_a: all_signed_frames[i].clone(),
-                                frame_b: all_signed_frames[j].clone(),
-                            };
-                            return Ok(StepEffects::immediate(vec![
-                                ProtocolAction::EmitDisputeEvidence(ev.clone()),
-                                ProtocolAction::Completed(ProtocolOutput::OnlineSign(
-                                    SignAttemptOutcome::Dispute(ev),
-                                )),
-                            ]));
-                        }
-                    }
-                }
-
-                // Gate 1: Hardware `GF(2^128)` SPDZ MAC sacrifice & Carry-Envelope check (`RULE_SPDZ_MAC_BEFORE_Z_RELEASE`):
-                let poison_slot = (0..n_slots).find(|&s| self.local_decisions[2 * s] == 0);
-                if self.rules.has(RuleId::SpdzMacBeforeZRelease) {
-                    if sigma_xor != 0 || decision_mismatch {
-                        self.singles.clear();
-                        return Err("SECURITY_ABORT: PRE_OPEN_GF128_SPDZ_MAC_SACRIFICE_FAILED".into());
-                    }
-                    if let Some(bad_slot) = poison_slot {
-                        self.singles.clear();
-                        self.stage = OnlineStage::Done;
-                        let ev = ThresholdDisputeEvidence::InvalidShare {
-                            culprit: 0,
-                            bundle_id: self.pub_bundle.bundle_id,
-                            slot_idx: bad_slot as u32,
-                            expected_poseidon_commitment: [0u8; 32],
-                            observed_share_digest: [0u8; 32],
-                            dispute_packets: BTreeMap::new(),
-                        };
-                        return Ok(StepEffects::immediate(vec![
-                            ProtocolAction::EmitDisputeEvidence(ev.clone()),
-                            ProtocolAction::Completed(ProtocolOutput::OnlineSign(
-                                SignAttemptOutcome::Dispute(ev),
-                            )),
-                        ]));
-                    }
-                }
-
-                // Determine winning slot:
-                let effective_win = if self.rules.has(RuleId::SpdzMacBeforeZRelease) {
-                    self.winning_slot
-                } else {
-                    // When `SpdzMacBeforeZRelease` is dropped in the adversarial rule-drop audit,
-                    // any peer claiming `accept == 1` tricks the unguarded party into opening slot 0's `z`!
-                    self.winning_slot.or_else(|| {
-                        self.in_r3
-                            .values()
-                            .find_map(|r| (0..n_slots).find(|&s| r.decisions.get(2 * s + 1) == Some(&1)))
-                    })
-                };
-
-                let Some(win_slot) = effective_win else {
-                    self.singles.clear();
-                    self.stage = OnlineStage::Done;
-                    let barrier = WalBarrierKind::ConsumeRejectedSlot {
+                    self.stage = HandshakeDriverStage::WaitHandshakes;
+                    let barrier = WalBarrierKind::ReservePresigBundle {
+                        key_slot: self.transcript.key_slot_tag,
+                        exec_epoch: self.exec_epoch,
                         bundle_id: self.pub_bundle.bundle_id,
-                        slot_idx: (n_slots - 1) as u8,
                     };
-                    return Ok(StepEffects::gated_by_wal(
-                        barrier,
-                        vec![ProtocolAction::Completed(ProtocolOutput::OnlineSign(
-                            SignAttemptOutcome::AllSlotsRejected {
-                                bundle_id: self.pub_bundle.bundle_id,
-                                evaluated_slots: n_slots,
-                            },
-                        ))],
-                        self.rules,
-                    ));
-                };
-
-                // Gate 2: `EchoTranscriptHasher` unanimous `ML-DSA-65` permit check (`RULE_ECHO_BINDS_KEY_SLOT_AND_CTX`):
-                if self.rules.has(RuleId::EchoBindsKeySlotAndCtx) {
-                    let mut permits = Vec::with_capacity(t);
-                    for &id in &self.signer_set {
-                        let Some(ref p) = self.in_r3[&id].permit else {
-                            self.singles.clear();
-                            return Err("MISSING_ECHO_PERMIT_BEFORE_OPEN_WINNER".into());
-                        };
-                        permits.push(p.clone());
+                    Ok(StepEffects::gated_by_wal(barrier, actions, self.rules))
+                }
+                HandshakeDriverStage::WaitHandshakes => {
+                    let peer = input.from_peer.ok_or("EXPECTED_ONLINE_HS_FRAME")?;
+                    if peer == my_id || !self.signer_set.contains(&peer) {
+                        return Err("INVALID_ONLINE_HS_PEER".into());
                     }
-                    if let Err(trig) = self.echo.verify_echo_quorum_before_open(
-                        win_slot as u8,
-                        &permits,
-                        &self.roster_pks,
-                    ) {
-                        self.singles.clear();
-                        return match trig {
-                            EchoDisputeTrigger::TranscriptDivergence { diverging_peer, .. } => {
-                                Err(format!("ECHO_TRANSCRIPT_DIVERGENCE:{diverging_peer}"))
+                    match decode_mpc_wire(input.wire_frame)? {
+                        DecodedMpcWire::Aead(early) => {
+                            if early.sender != peer
+                                || early.receiver != my_id
+                                || early.round == 0
+                                || self.early_aead_frames.len() >= 16 * t
+                            {
+                                return Err("INVALID_EARLY_ONLINE_AEAD_FRAME".into());
                             }
-                            other => Err(format!("ECHO_PERMIT_REJECTED:{other:?}")),
-                        };
-                    }
-                }
-                self.in_r3.clear();
-                self.winning_slot = Some(win_slot);
-                self.rejected_count = win_slot;
-
-                // Zeroize all non-winning slots BEFORE emitting `OpenWinner`!
-                let win_single = self.singles[win_slot].clone();
-                self.singles.clear();
-                self.singles.push(win_single);
-
-                let mut z_flat = Vec::with_capacity(L * 256);
-                for poly in &self.singles[0].masked_z {
-                    z_flat.extend_from_slice(&poly.0);
-                }
-                let my_open = OnlineOpenWinnerPayload {
-                    winning_slot: win_slot as u8,
-                    z_share: z_flat,
-                };
-                let raw_open = cbor2::to_canonical_vec(&my_open).map_err(|e| e.to_string())?;
-                self.in_r4.insert(my_id, my_open);
-
-                let mut actions = Vec::with_capacity(t - 1);
-                for &peer in &self.signer_set {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let aead = self.links[&peer].lock().unwrap().seal_round_frame(
-                        4,
-                        1,
-                        0,
-                        &raw_open,
-                    )?;
-                    let wire = cbor2::to_canonical_vec(&OnlineWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = OnlineStage::WaitOpenWinner;
-                let barrier = WalBarrierKind::OpenWinnerSlot {
-                    bundle_id: self.pub_bundle.bundle_id,
-                    slot_idx: win_slot as u8,
-                    echo_digest: self.echo.current_digest(),
-                };
-                Ok(StepEffects::gated_by_wal(barrier, actions, self.rules))
-            }
-            OnlineStage::WaitOpenWinner => {
-                let peer = input.from_peer.ok_or("EXPECTED_ONLINE_R4_FRAME")?;
-                if peer == my_id
-                    || !self.signer_set.contains(&peer)
-                    || self.in_r4.contains_key(&peer)
-                {
-                    return Err("INVALID_OR_DUPLICATE_ONLINE_R4_PEER".into());
-                }
-                let OnlineWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_ONLINE_R4_CBOR:{e}"))?
-                else {
-                    return Err("EXPECTED_ONLINE_AEAD_R4".into());
-                };
-                let pt = self
-                    .links[&peer]
-                    .lock()
-                    .unwrap()
-                    .open_round_frame_owned(4, 1, 0, frame)?;
-                let decoded: OnlineOpenWinnerPayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_OPEN_WINNER_PAYLOAD:{e}"))?;
-                self.in_r4.insert(peer, decoded);
-                if self.in_r4.len() < t {
-                    return Ok(StepEffects::none());
-                }
-
-                let win_slot = self.winning_slot.ok_or("MISSING_WINNING_SLOT")?;
-                let mut z_sum = [Poly::ZERO; L];
-                for &id in &self.signer_set {
-                    let row = self.in_r4.remove(&id).unwrap();
-                    if row.winning_slot as usize != win_slot || row.z_share.len() != L * 256 {
-                        return Err("OPEN_WINNER_SLOT_OR_LEN_MISMATCH".into());
-                    }
-                    for j in 0..L {
-                        for n in 0..256 {
-                            z_sum[j].0[n] =
-                                mod_q(z_sum[j].0[n] as i64 + row.z_share[j * 256 + n] as i64);
+                            self.early_aead_frames.push((peer, early));
+                            return Ok(StepEffects::none());
+                        }
+                        DecodedMpcWire::Handshake(hs) => {
+                            if self.in_hs.contains_key(&peer) {
+                                return Err("DUPLICATE_ONLINE_HS_PEER".into());
+                            }
+                            self.in_hs.insert(peer, hs);
                         }
                     }
-                }
-                self.singles.clear();
-
-                let ct_full = &self.ct_fulls[win_slot];
-                let ct0 = &self.ct0s[win_slot];
-                let c_tilde = &self.c_tildes[win_slot];
-                let lhs_a = mat_vec_mul(&self.transcript.a_hat, &z_sum);
-                let v_final: [Poly; K] =
-                    core::array::from_fn(|k_idx| lhs_a[k_idx].sub(&ct_full[k_idx]));
-                let neg_ct0: [Poly; K] = core::array::from_fn(|k_idx| Poly::ZERO.sub(&ct0[k_idx]));
-                let v_plus_ct0: [Poly; K] =
-                    core::array::from_fn(|k_idx| v_final[k_idx].add(&ct0[k_idx]));
-                let (hint, weight) = make_hint_vec(&neg_ct0, &v_plus_ct0);
-
-                // When `SpdzMacBeforeZRelease` was dropped in the rule-drop audit, `z_sum` on a
-                // rejected/poisoned slot was ALREADY transmitted over the wire in Round 4 (leaking
-                // the rejected `z_sum` to the adversary!), even if `sig_encode` / `release_gate`
-                // subsequently rejects it!
-                if weight > OMEGA {
-                    z_sum.iter_mut().for_each(Zeroize::zeroize);
-                    return Err("WINNING_HINT_WEIGHT_OVERFLOW".into());
-                }
-                for poly in &z_sum {
-                    if poly.inf_norm() >= GAMMA1 - BETA {
-                        z_sum.iter_mut().for_each(Zeroize::zeroize);
-                        return Err("OPENED_Z_EXCEEDED_GAMMA1_MINUS_BETA".into());
+                    if self.in_hs.len() < t - 1 {
+                        return Ok(StepEffects::none());
                     }
-                }
-                let mut sig = sig_encode(c_tilde, &z_sum, &hint);
-                z_sum.iter_mut().for_each(Zeroize::zeroize);
-                if self.rules.has(RuleId::EchoBindsKeySlotAndCtx)
-                    && !release_gate_accepts(&self.transcript, &self.msg, &self.ctx, &sig)
-                {
-                    sig.zeroize();
-                    return Err("FIPS204_RELEASE_GATE_FAILED".into());
-                }
-                rta_ct::open_slice(&sig);
 
-                let report = MpcPrivateRejectionReport {
-                    rejected_slots_zeroized: self.rejected_count,
-                    opened_z_slots: 1,
-                    winning_slot: Some(win_slot),
-                    metrics: MpcMetrics {
-                        logical_rounds: 5,
-                        ..MpcMetrics::default()
-                    },
-                };
-                self.stage = OnlineStage::Done;
-                Ok(StepEffects::immediate(vec![ProtocolAction::Completed(
-                    ProtocolOutput::OnlineSign(SignAttemptOutcome::Signed(
-                        CombinedThresholdSignature {
-                            signature: sig,
-                            winning_slot: win_slot,
-                            evaluated_slots: win_slot + 1,
-                        },
-                        report,
-                    )),
-                )]))
+                    let mut links = BTreeMap::new();
+                    for &p in &self.signer_set {
+                        if p == my_id {
+                            continue;
+                        }
+                        let pend = self.pendings.remove(&p).unwrap();
+                        let inc = self.in_hs.remove(&p).unwrap();
+                        let link = finalize_handshake_half(
+                            pend,
+                            &self.local_ident,
+                            &self.peer_pubs[&p],
+                            &inc,
+                        )?;
+                        links.insert(p, link);
+                    }
+
+                    let mut base_rng = derive_step_rng(
+                        b"online-mpc-core",
+                        &self.session_id,
+                        my_id,
+                        self.step_no,
+                        input.step_entropy,
+                    )?;
+                    let mut eng_seed = Zeroizing::new([0u8; 32]);
+                    base_rng.fill(&mut *eng_seed);
+                    let engine_rng = ChaCha20Rng::from_seed(*eng_seed);
+                    let shared = Arc::new(Mutex::new(AeadRoundSharedState {
+                        my_id,
+                        rng: base_rng,
+                        next_round_no: 0,
+                        transcript_hash: [0u8; 32],
+                        pending_request: None,
+                        completed_response: None,
+                    }));
+                    let handle = SansIoRoundHandle {
+                        shared: Arc::clone(&shared),
+                        default_domain: DOMAIN_ONLINE_MPC,
+                    };
+                    let fut = Box::pin(run_online_sign_coroutine(
+                        self.chain_id.clone(),
+                        self.session_id,
+                        self.transcript.clone(),
+                        self.replica.clone(),
+                        self.pub_bundle.clone(),
+                        self.nonce_share.clone(),
+                        self.signer_set.clone(),
+                        Arc::clone(&self.local_ident),
+                        self.roster_pks.clone(),
+                        self.msg.clone(),
+                        self.ctx.clone(),
+                        self.rules,
+                        self.fault_cfg.clone(),
+                        Arc::clone(&self.telemetry),
+                        engine_rng,
+                        handle,
+                    ));
+                    let mut drv = SansIoAeadCoroutineDriver::new(
+                        my_id,
+                        self.signer_set.clone(),
+                        links,
+                        shared,
+                        std::mem::take(&mut self.early_aead_frames),
+                        fut,
+                    );
+                    let eff = drv.poll_and_progress(self.rules)?;
+                    self.stage = if drv.done {
+                        HandshakeDriverStage::Done
+                    } else {
+                        self.driver = Some(drv);
+                        HandshakeDriverStage::Running
+                    };
+                    Ok(eff)
+                }
+                HandshakeDriverStage::Running => {
+                    let peer = input.from_peer.ok_or("EXPECTED_ONLINE_AEAD_FRAME")?;
+                    let DecodedMpcWire::Aead(frame) = decode_mpc_wire(input.wire_frame)? else {
+                        return Err("UNEXPECTED_HANDSHAKE_IN_RUNNING_ONLINE".into());
+                    };
+                    let drv = self.driver.as_mut().ok_or("MISSING_ONLINE_DRIVER")?;
+                    let eff = drv.ingest_inbound_aead(
+                        &self.session_id,
+                        self.step_no,
+                        input.step_entropy,
+                        peer,
+                        frame,
+                        self.rules,
+                    )?;
+                    if drv.done {
+                        self.driver = None;
+                        self.stage = HandshakeDriverStage::Done;
+                    }
+                    Ok(eff)
+                }
+                HandshakeDriverStage::Done => Err("ONLINE_STATE_MACHINE_ALREADY_DONE".into()),
             }
-            OnlineStage::Done => Err("ONLINE_STATE_MACHINE_ALREADY_DONE".into()),
-        }
-    }
-}
-
-/// Decodes a raw `OnlineOpenWinnerPayload` out of an unencrypted/captured or peer-observed Round 4
-/// payload when auditing `RULE_SPDZ_MAC_BEFORE_Z_RELEASE`.
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-pub fn inspect_online_round4_wire_tag(wire_bytes: &[u8]) -> Result<(NodeId, u64, u8), String> {
-    let env: OnlineWireEnvelope = cbor2::from_slice(wire_bytes).map_err(|e| e.to_string())?;
-    match env {
-        OnlineWireEnvelope::Handshake(h) => Ok((h.sender, 0, 0)),
-        OnlineWireEnvelope::Aead(f) => Ok((f.sender, f.round, f.domain)),
+        })
     }
 }
 
 // ============================================================================
-// 5. Sans-I/O Module-MP12 Trapdoor DKG & Reshare (`TrapdoorDkgStateMachine`)
+// 5. Unified Production Sans-I/O Module-MP12 Trapdoor DKG & Reshare
 // ============================================================================
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-enum TrapdoorWireEnvelope {
-    Handshake(MpcAeadHandshakeMsg),
-    Aead(AeadRoundFrame),
-}
-
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Debug, Cbor)]
-struct TrapdoorDealerPayload {
-    #[cbor(key = 1)]
-    r_share_flat: Vec<u32>, // 12 * 30 * 256 = 92,160 u32s
-    #[cbor(key = 2)]
-    b_contrib_packed: ByteBuf,
-}
-
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct TrapdoorAttestPayload {
     #[cbor(key = 1)]
@@ -2583,105 +2970,217 @@ struct TrapdoorAttestPayload {
     signature: ByteBuf,
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrapdoorStage {
-    Init,
-    WaitHandshakes,
-    WaitDealerShares,
-    WaitAttestations,
-    Done,
+enum TrapdoorCeremonyMode {
+    FreshDkg,
+    ReshareInteractive {
+        expected_mpk: TkdIbeMasterPublicKeyV3,
+        old_quorum: Vec<NodeId>,
+        old_replica_if_dealer: Option<Box<ReplicaTkdShare>>,
+        finalized_anchors: BTreeMap<NodeId, ByteArray<32>>,
+    },
+    ReshareFromPackages {
+        expected_mpk: TkdIbeMasterPublicKeyV3,
+        old_quorum: Vec<NodeId>,
+        old_pub_ids: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        packages: BTreeMap<NodeId, SealedTrapdoorResharePackage>,
+    },
 }
 
-/// Simplified Sans-I/O rule-drop & meter audit harness for dynamic `t-of-n` (`NodeId > 20`)
-/// Module-MP12 `PQ-TKD` trapdoor DKG and MPK-invariant resharing (NOT for production keygen;
-/// production uses [`crate::tkd_trapdoor_dkg::run_distributed_mp12_trapdoor_dkg_aead`] and
-/// [`crate::tkd_trapdoor_dkg::run_distributed_mp12_trapdoor_reshare_aead`] enforcing exact
-/// `[-2, 2]` mod-5 bit-rejection bounds).
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+struct SansIoTrapdoorChannel {
+    local_id: NodeId,
+    member_ids: Vec<NodeId>,
+    rng: ChaCha20Rng,
+    handle: SansIoRoundHandle,
+}
+
+impl AsyncTrapdoorMpcChannel for SansIoTrapdoorChannel {
+    fn local_id(&self) -> NodeId {
+        self.local_id
+    }
+
+    fn member_ids(&self) -> &[NodeId] {
+        &self.member_ids
+    }
+
+    fn rng_mut(&mut self) -> &mut ChaCha20Rng {
+        &mut self.rng
+    }
+
+    fn transcript_binding(&self) -> ([u8; 32], u64) {
+        let st = self.handle.shared.lock().unwrap();
+        (st.transcript_hash, st.next_round_no)
+    }
+
+    async fn exchange_private(
+        &mut self,
+        phase: u8,
+        out: Vec<Zeroizing<Vec<u8>>>,
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+        if out.len() != self.member_ids.len() {
+            return Err("AEAD_EXCHANGE_OUT_LEN_MISMATCH".into());
+        }
+        let mut map = BTreeMap::new();
+        for (&peer, mut payload) in self.member_ids.iter().zip(out.into_iter()) {
+            map.insert(peer, core::mem::take(&mut *payload));
+        }
+        let mut recv_map = self
+            .handle
+            .exchange_custom_round(DOMAIN_TKD_DKG_MPC, phase, None, map)
+            .await?;
+        let mut ordered = Vec::with_capacity(self.member_ids.len());
+        for &peer in &self.member_ids {
+            ordered.push(
+                recv_map
+                    .remove(&peer)
+                    .ok_or("MISSING_TKD_PRIVATE_ROUND_PEER")?,
+            );
+        }
+        Ok(ordered)
+    }
+
+    async fn broadcast_public(&mut self, phase: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+        let fanout = vec![Zeroizing::new(payload.to_vec()); self.member_ids.len()];
+        let recv = self.exchange_private(phase, fanout).await?;
+        let rows: Vec<Vec<u8>> = recv.into_iter().map(|z| z.to_vec()).collect();
+        let mut st = self.handle.shared.lock().unwrap();
+        let mut h = Sha3_256::new();
+        h.update(b"RTA-TKD-MP12-ECHO-V3|");
+        h.update(st.transcript_hash);
+        h.update(st.next_round_no.to_be_bytes());
+        h.update([phase]);
+        for item in &rows {
+            h.update((item.len() as u64).to_be_bytes());
+            h.update(item);
+        }
+        st.transcript_hash = h.finalize().into();
+        Ok(rows)
+    }
+}
+
+/// Production Sans-I/O dealerless Module-MP12 lattice trapdoor DKG & MPK-invariant cross-epoch
+/// reshare state machine (`RTA-REFACTOR-TKD-V3` & `RTA-CN-UPGRADE` §3.1).
+///
+/// Executes the exact dealerless `U[-2, 2]` (`mod 5`) random-square bit-rejection sampler,
+/// `12 x 12` `F_{P_2}` Schur-complement factor `[L_R]` CRT MPC, active-secure bounded Gaussian
+/// perturbation pool generation, `Y_R == G - B` consistency checks, `ML-KEM-768` + `ML-DSA-65`
+/// zero-norm-growth cross-epoch reshare verification, and [`WalBarrierKind::CommitDkgShareRoot`]-gated
+/// committee anchor attestations.
 pub struct TrapdoorDkgStateMachine {
     chain_id: String,
     ceremony_id: u64,
     epoch: u64,
     threshold: usize,
-    rho_a: [u8; 32],
+    pool_slots: usize,
     session_id: [u8; 32],
     roster: Vec<NodeId>,
-    local_ident: MpcPeerPrivateIdentity,
+    local_ident: Arc<MpcPeerPrivateIdentity>,
     peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
-    expected_reshare_mpk: Option<TkdIbeMasterPublicKeyV3>,
-    existing_old_share: Option<(Vec<NodeId>, Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]>)>,
+    prf_book: PairwisePrfBook,
+    independent_stark_openings: bool,
+    mode: Option<TrapdoorCeremonyMode>,
+    is_reshare_phase: bool,
     rules: RuleMask,
-    stage: TrapdoorStage,
+    stage: HandshakeDriverStage,
     step_no: u64,
     pendings: BTreeMap<NodeId, PendingHandshakeHalf>,
-    links: BTreeMap<NodeId, MpcAeadLink>,
     in_hs: BTreeMap<NodeId, MpcAeadHandshakeMsg>,
-    in_r1: BTreeMap<NodeId, TrapdoorDealerPayload>,
-    in_r2: BTreeMap<NodeId, TrapdoorAttestPayload>,
-    built_mpk: Option<TkdIbeMasterPublicKeyV3>,
-    built_r_share: Option<Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]>>,
-    built_comm: [u8; 32],
+    early_aead_frames: Vec<(NodeId, AeadRoundFrame)>,
+    driver: Option<SansIoAeadCoroutineDriver>,
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl TrapdoorDkgStateMachine {
+    /// Creates a fresh dealerless Module-MP12 Genesis Trapdoor DKG state machine (`pool_slots = 1`).
     #[allow(clippy::too_many_arguments)]
     pub fn new_dkg(
         chain_id: &str,
         ceremony_id: u64,
         epoch: u64,
         threshold: usize,
-        rho_a: [u8; 32],
+        rho_a_context: [u8; 32],
         roster: Vec<NodeId>,
         local_ident: MpcPeerPrivateIdentity,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
     ) -> Result<Self, String> {
-        if threshold < 2
-            || roster.len() < threshold
-            || roster[0] == 0
-            || roster.windows(2).any(|w| w[0] >= w[1])
-            || !roster.contains(&local_ident.node_id)
-            || !roster.iter().all(|id| peer_pubs.contains_key(id))
-        {
-            return Err("INVALID_SANS_IO_TRAPDOOR_DKG_CONFIG".into());
-        }
         let mut h = Sha3_256::new();
         h.update(b"RTA-SANS-IO-TKD-DKG-V1|");
         h.update(chain_id.as_bytes());
         h.update(ceremony_id.to_be_bytes());
         h.update(epoch.to_be_bytes());
-        h.update(rho_a);
+        h.update(rho_a_context);
         let session_id: [u8; 32] = h.finalize().into();
+        Self::new_dkg_with_options(
+            chain_id,
+            ceremony_id,
+            epoch,
+            threshold,
+            1,
+            session_id,
+            roster,
+            local_ident,
+            peer_pubs,
+            PairwisePrfBook {
+                peer_seeds: BTreeMap::new(),
+            },
+            false,
+        )
+    }
+
+    /// Creates a fresh dealerless Module-MP12 Genesis Trapdoor DKG state machine with explicit
+    /// `pool_slots`, `session_id`, pre-seeded `PairwisePrfBook`, and optional per-member
+    /// `TkdAnchorBatchAir` STARK opening verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_dkg_with_options(
+        chain_id: &str,
+        ceremony_id: u64,
+        epoch: u64,
+        threshold: usize,
+        pool_slots: usize,
+        session_id: [u8; 32],
+        roster: Vec<NodeId>,
+        local_ident: MpcPeerPrivateIdentity,
+        peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        prf_book: PairwisePrfBook,
+        independent_stark_openings: bool,
+    ) -> Result<Self, String> {
+        if !(2..roster.len()).contains(&threshold)
+            || pool_slots == 0
+            || roster[0] == 0
+            || roster.windows(2).any(|w| w[0] >= w[1])
+            || !roster.contains(&local_ident.node_id)
+            || !roster.iter().all(|id| peer_pubs.contains_key(id))
+            || session_id == [0u8; 32]
+        {
+            return Err("INVALID_SANS_IO_TRAPDOOR_DKG_CONFIG".into());
+        }
+        mp12_offline_privacy(roster.len(), threshold)?;
 
         Ok(Self {
             chain_id: chain_id.to_string(),
             ceremony_id,
             epoch,
             threshold,
-            rho_a,
+            pool_slots,
             session_id,
             roster,
-            local_ident,
+            local_ident: Arc::new(local_ident),
             peer_pubs,
-            expected_reshare_mpk: None,
-            existing_old_share: None,
+            prf_book,
+            independent_stark_openings,
+            mode: Some(TrapdoorCeremonyMode::FreshDkg),
+            is_reshare_phase: false,
             rules: RuleMask::ALL_ENABLED,
-            stage: TrapdoorStage::Init,
+            stage: HandshakeDriverStage::Init,
             step_no: 0,
             pendings: BTreeMap::new(),
-            links: BTreeMap::new(),
             in_hs: BTreeMap::new(),
-            in_r1: BTreeMap::new(),
-            in_r2: BTreeMap::new(),
-            built_mpk: None,
-            built_r_share: None,
-            built_comm: [0u8; 32],
+            early_aead_frames: Vec::new(),
+            driver: None,
         })
     }
 
-    /// Configures MPK-invariant cross-epoch resharing from `old_quorum` (`[R_new] = \sum \lambda_i R_{i->j}`),
-    /// verifying `G - A_0 [R_new] == B` bit-for-bit against `expected_mpk` with zero norm growth!
+    /// Configures interactive MPK-invariant cross-epoch resharing when `old_quorum ⊆ roster`,
+    /// exchanging `ML-KEM-768` + `ML-DSA-65` [`SealedTrapdoorResharePackage`]s over Round 1 AEAD
+    /// links before running the new epoch's `[L_R]` + Gaussian perturbation pool ceremony.
     #[allow(clippy::too_many_arguments)]
     pub fn new_reshare(
         chain_id: &str,
@@ -2691,64 +3190,441 @@ impl TrapdoorDkgStateMachine {
         expected_mpk: TkdIbeMasterPublicKeyV3,
         roster: Vec<NodeId>,
         old_quorum: Vec<NodeId>,
-        old_r_share_if_dealer: Option<Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]>>,
+        old_replica_if_dealer: Option<Box<ReplicaTkdShare>>,
+        finalized_anchors: BTreeMap<NodeId, ByteArray<32>>,
         local_ident: MpcPeerPrivateIdentity,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
     ) -> Result<Self, String> {
         let my_id = local_ident.node_id;
-        let mut sm = Self::new_dkg(
+        let mut h = Sha3_256::new();
+        h.update(b"RTA-SANS-IO-TKD-RESHARE-V1|");
+        h.update(chain_id.as_bytes());
+        h.update(ceremony_id.to_be_bytes());
+        h.update(new_epoch.to_be_bytes());
+        h.update(&*expected_mpk.mpk_digest);
+        let session_id: [u8; 32] = h.finalize().into();
+
+        if new_threshold < 2
+            || new_threshold > MAX_TKD_THRESHOLD
+            || new_threshold >= roster.len()
+            || roster.len() > 31
+            || old_quorum.len() < expected_mpk.threshold
+            || old_quorum[0] == 0
+            || old_quorum.windows(2).any(|w| w[0] >= w[1])
+            || !old_quorum.iter().all(|id| roster.contains(id))
+        {
+            return Err("INVALID_SANS_IO_TRAPDOOR_OLD_QUORUM".into());
+        }
+        if old_quorum.contains(&my_id) && old_replica_if_dealer.is_none() {
+            return Err("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER".into());
+        }
+        let mut sm = Self::new_dkg_with_options(
             chain_id,
             ceremony_id,
             new_epoch,
             new_threshold,
-            *expected_mpk.rho_a,
+            1,
+            session_id,
             roster,
             local_ident,
             peer_pubs,
+            PairwisePrfBook {
+                peer_seeds: BTreeMap::new(),
+            },
+            false,
         )?;
-        if old_quorum.is_empty()
+        sm.mode = Some(TrapdoorCeremonyMode::ReshareInteractive {
+            expected_mpk,
+            old_quorum: old_quorum.into_iter().take(sm.threshold.max(1)).collect::<Vec<_>>(),
+            old_replica_if_dealer,
+            finalized_anchors,
+        });
+        // Preserve exact `expected_mpk.threshold` outgoing dealers:
+        if let Some(TrapdoorCeremonyMode::ReshareInteractive {
+            ref expected_mpk,
+            ref mut old_quorum,
+            ..
+        }) = sm.mode
+        {
+            old_quorum.truncate(expected_mpk.threshold);
+        }
+        sm.is_reshare_phase = true;
+        Ok(sm)
+    }
+
+    /// Configures cross-epoch MPK-invariant resharing for an arbitrary (potentially disjoint)
+    /// incoming committee from pre-sealed outgoing quorum [`SealedTrapdoorResharePackage`]s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_reshare_from_packages(
+        chain_id: &str,
+        ceremony_id: u64,
+        new_epoch: u64,
+        new_threshold: usize,
+        pool_slots: usize,
+        session_id: [u8; 32],
+        expected_mpk: TkdIbeMasterPublicKeyV3,
+        roster: Vec<NodeId>,
+        old_quorum: Vec<NodeId>,
+        old_pub_ids: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        packages: BTreeMap<NodeId, SealedTrapdoorResharePackage>,
+        local_ident: MpcPeerPrivateIdentity,
+        peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+        prf_book: PairwisePrfBook,
+        independent_stark_openings: bool,
+    ) -> Result<Self, String> {
+        if new_threshold < 2
+            || new_threshold > MAX_TKD_THRESHOLD
+            || new_threshold >= roster.len()
+            || roster.len() > 31
+            || old_quorum.len() != expected_mpk.threshold
             || old_quorum[0] == 0
             || old_quorum.windows(2).any(|w| w[0] >= w[1])
-            || !old_quorum.iter().all(|id| sm.roster.contains(id))
+            || !old_quorum
+                .iter()
+                .all(|id| old_pub_ids.contains_key(id) && packages.contains_key(id))
         {
-            return Err("INVALID_SANS_IO_TRAPDOOR_OLD_QUORUM".into());
+            return Err("INVALID_SANS_IO_TRAPDOOR_RESHARE_PACKAGES".into());
         }
-        if let Some(old_r) = old_r_share_if_dealer {
-            sm.existing_old_share = Some((old_quorum, old_r));
-        } else {
-            if old_quorum.contains(&my_id) {
-                return Err("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER".into());
-            }
-            let zero_box: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
-                vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
-                    .into_boxed_slice()
-                    .try_into()
-                    .unwrap();
-            sm.existing_old_share = Some((old_quorum, zero_box));
-        }
-        sm.expected_reshare_mpk = Some(expected_mpk);
+        let mut sm = Self::new_dkg_with_options(
+            chain_id,
+            ceremony_id,
+            new_epoch,
+            new_threshold,
+            pool_slots,
+            session_id,
+            roster,
+            local_ident,
+            peer_pubs,
+            prf_book,
+            independent_stark_openings,
+        )?;
+        sm.mode = Some(TrapdoorCeremonyMode::ReshareFromPackages {
+            expected_mpk,
+            old_quorum,
+            old_pub_ids,
+            packages,
+        });
+        sm.is_reshare_phase = true;
         Ok(sm)
     }
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
-fn eval_mp12_shamir(secret: u32, higher: &[u32], x_id: NodeId) -> u32 {
-    let x = ((x_id as u64) % (Q_MP12 as u64)) as u32;
-    let mut acc = 0u32;
-    for &c in higher.iter().rev() {
-        acc = add_mp12_fast(mul_fast_mp12(acc, x), c);
+#[allow(clippy::too_many_arguments)]
+async fn run_trapdoor_dkg_coroutine(
+    chain_id: String,
+    ceremony_id: u64,
+    epoch: u64,
+    threshold: usize,
+    pool_slots: usize,
+    session_id: [u8; 32],
+    roster: Vec<NodeId>,
+    local_ident: Arc<MpcPeerPrivateIdentity>,
+    peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
+    prf_book: PairwisePrfBook,
+    custody: Custody,
+    mode: TrapdoorCeremonyMode,
+    mut ch: SansIoTrapdoorChannel,
+) -> Result<CoroutineFinish, String> {
+    let my_id = local_ident.node_id;
+    let n = roster.len();
+
+    let (expected_reshare_mpk, epoch_out) = match mode {
+        TrapdoorCeremonyMode::FreshDkg => {
+            let out = participant_dkg_async(
+                &mut ch,
+                epoch,
+                threshold,
+                pool_slots,
+                prf_book,
+                None,
+                custody,
+            )
+            .await?;
+            (None, out)
+        }
+        TrapdoorCeremonyMode::ReshareInteractive {
+            expected_mpk,
+            old_quorum,
+            old_replica_if_dealer,
+            finalized_anchors,
+        } => {
+            let mut wire_out: Vec<Zeroizing<Vec<u8>>> = Vec::with_capacity(n);
+            if old_quorum.contains(&my_id) {
+                let old_rep = old_replica_if_dealer
+                    .as_deref()
+                    .ok_or("MISSING_OLD_DEALER_REPLICA")?;
+                let (mut pkgs, _) = seal_reshare_dealer_packages(
+                    &chain_id,
+                    session_id,
+                    &expected_mpk,
+                    my_id,
+                    old_rep,
+                    &finalized_anchors,
+                    !finalized_anchors.is_empty(),
+                    &local_ident,
+                    epoch,
+                    threshold,
+                    &roster,
+                    &peer_pubs,
+                    ch.rng_mut(),
+                )?;
+                for &peer in &roster {
+                    let pkg = pkgs.remove(&peer).unwrap();
+                    let raw = cbor2::to_canonical_vec(&Some(pkg)).map_err(|e| e.to_string())?;
+                    wire_out.push(Zeroizing::new(raw));
+                }
+            } else {
+                let none_raw =
+                    cbor2::to_canonical_vec(&Option::<SealedTrapdoorResharePackage>::None)
+                        .map_err(|e| e.to_string())?;
+                for _ in &roster {
+                    wire_out.push(Zeroizing::new(none_raw.clone()));
+                }
+            }
+            let incoming = ch.exchange_private(90, wire_out).await?;
+            let mut pkgs_for_me = BTreeMap::new();
+            for (&sender, raw) in roster.iter().zip(incoming.iter()) {
+                let opt: Option<SealedTrapdoorResharePackage> = cbor2::from_slice(raw)
+                    .map_err(|e| format!("BAD_RESHARE_PKG_CBOR_FROM_{sender}:{e}"))?;
+                if old_quorum.contains(&sender) {
+                    let pkg = opt.ok_or_else(|| format!("MISSING_RESHARE_PKG_FROM_{sender}"))?;
+                    pkgs_for_me.insert(sender, pkg);
+                } else if opt.is_some() {
+                    return Err(format!("UNEXPECTED_RESHARE_PKG_FROM_NON_DEALER_{sender}"));
+                }
+            }
+            let old_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity> = old_quorum
+                .iter()
+                .map(|&id| (id, peer_pubs[&id].clone()))
+                .collect();
+            let out = combine_packages_and_finalize_reshare_async(
+                &mut ch,
+                &chain_id,
+                &session_id,
+                &expected_mpk,
+                &old_quorum,
+                &old_pubs,
+                &pkgs_for_me,
+                &local_ident,
+                epoch,
+                threshold,
+                pool_slots,
+                &roster,
+                prf_book,
+                custody,
+            )
+            .await?;
+            (Some(expected_mpk), out)
+        }
+        TrapdoorCeremonyMode::ReshareFromPackages {
+            expected_mpk,
+            old_quorum,
+            old_pub_ids,
+            packages,
+        } => {
+            let out = combine_packages_and_finalize_reshare_async(
+                &mut ch,
+                &chain_id,
+                &session_id,
+                &expected_mpk,
+                &old_quorum,
+                &old_pub_ids,
+                &packages,
+                &local_ident,
+                epoch,
+                threshold,
+                pool_slots,
+                &roster,
+                prf_book,
+                custody,
+            )
+            .await?;
+            (Some(expected_mpk), out)
+        }
+    };
+
+    let mpk = epoch_out.mpk;
+    if let Some(ref expected) = expected_reshare_mpk {
+        if expected.b_packed != mpk.b_packed || expected.rho_a != mpk.rho_a {
+            return Err("TKD_RESHARE_MPK_INVARIANCE_VIOLATED".into());
+        }
     }
-    add_mp12_fast(mul_fast_mp12(acc, x), secret)
+
+    let share_comm = *epoch_out
+        .all_member_commitments
+        .get(&my_id)
+        .ok_or("MISSING_LOCAL_TKD_ANCHOR_COMMITMENT")?;
+    let mut sig_seed = Zeroizing::new([0u8; 32]);
+    ch.rng_mut().fill(&mut *sig_seed);
+    let mut attest_msg = [0u8; 64];
+    attest_msg[..32].copy_from_slice(&*mpk.mpk_digest);
+    attest_msg[32..].copy_from_slice(&share_comm);
+    let sig = local_ident.sign_context_with_seed(&sig_seed, TKD_MPK_ATTEST_CTX, &attest_msg)?;
+    let my_attest = TrapdoorAttestPayload {
+        mpk_digest: mpk.mpk_digest,
+        share_commitment: ByteArray::new(share_comm),
+        signature: ByteBuf::from(sig.to_vec()),
+    };
+    let raw_attest = cbor2::to_canonical_vec(&my_attest).map_err(|e| e.to_string())?;
+    let attest_fanout: BTreeMap<NodeId, Vec<u8>> =
+        roster.iter().map(|&id| (id, raw_attest.clone())).collect();
+    let commit_barrier = WalBarrierKind::CommitDkgShareRoot {
+        ceremony_id,
+        key_slot: 3,
+        epoch,
+        share_commitment: share_comm,
+    };
+    let attest_in = ch
+        .handle
+        .exchange_custom_round(
+            DOMAIN_TKD_DKG_MPC,
+            99,
+            Some(commit_barrier),
+            attest_fanout,
+        )
+        .await?;
+
+    for &id in &roster {
+        let row: TrapdoorAttestPayload = cbor2::from_slice(&attest_in[&id])
+            .map_err(|e| format!("BAD_TKD_ATTEST_CBOR:{e}"))?;
+        if row.mpk_digest != mpk.mpk_digest
+            || *row.share_commitment != epoch_out.all_member_commitments[&id]
+        {
+            return Err(format!("TKD_MPK_OR_COMMITMENT_DIVERGENCE:{id}"));
+        }
+        if id != my_id {
+            let raw_sig: [u8; SIG_BYTES] = row
+                .signature
+                .as_slice()
+                .try_into()
+                .map_err(|_| "INVALID_TKD_ATTEST_SIG_LEN".to_string())?;
+            let pk = rta_core::fast_mldsa::cached_ml_dsa_65_pk(&*peer_pubs[&id].auth_pk)
+                .map_err(|_| "INVALID_PEER_AUTH_PK".to_string())?;
+            let mut peer_msg = [0u8; 64];
+            peer_msg[..32].copy_from_slice(&*row.mpk_digest);
+            peer_msg[32..].copy_from_slice(&*row.share_commitment);
+            if !pk.verify(&peer_msg, &raw_sig, TKD_MPK_ATTEST_CTX) {
+                return Err(format!("TKD_ATTEST_SIG_VERIFY_FAILED:{id}"));
+            }
+        }
+    }
+
+    Ok((
+        None,
+        vec![ProtocolAction::Completed(ProtocolOutput::TrapdoorDkg {
+            node_id: my_id,
+            mpk,
+            share_commitment: share_comm,
+            replica_share: Box::new(epoch_out.replica_share),
+            all_member_commitments: epoch_out.all_member_commitments,
+        })],
+    ))
 }
 
-#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+#[allow(clippy::too_many_arguments)]
+async fn combine_packages_and_finalize_reshare_async(
+    ch: &mut SansIoTrapdoorChannel,
+    chain_id: &str,
+    session_id: &[u8; 32],
+    expected_mpk: &TkdIbeMasterPublicKeyV3,
+    old_quorum: &[NodeId],
+    old_pub_ids: &BTreeMap<NodeId, MpcPeerPublicIdentity>,
+    packages: &BTreeMap<NodeId, SealedTrapdoorResharePackage>,
+    local_ident: &MpcPeerPrivateIdentity,
+    new_epoch: u64,
+    new_threshold: usize,
+    pool_slots: usize,
+    roster: &[NodeId],
+    prf_book: PairwisePrfBook,
+    custody: Custody,
+) -> Result<crate::tkd_trapdoor_dkg::DistributedMp12EpochMemberOut, String> {
+    let my_id = local_ident.node_id;
+    let old_lams = lagrange_mp12_at_zero(old_quorum)?;
+    let mut r_j: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
+        vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+    let mut roots_concat = Vec::with_capacity(old_quorum.len() * 32);
+
+    for &old_id in old_quorum {
+        let pkg = packages
+            .get(&old_id)
+            .ok_or_else(|| format!("MISSING_RESHARE_PACKAGE_FROM_{old_id}"))?;
+        let old_pub = old_pub_ids
+            .get(&old_id)
+            .ok_or_else(|| format!("MISSING_OLD_PUB_IDENTITY_{old_id}"))?;
+        let (mut sub_polys, dealer_root, _) = verify_and_decrypt_reshare_package(
+            chain_id,
+            session_id,
+            expected_mpk,
+            new_epoch,
+            new_threshold,
+            old_id,
+            old_pub,
+            my_id,
+            local_ident,
+            pkg,
+        )?;
+        roots_concat.extend_from_slice(&dealer_root);
+        let lam = old_lams[&old_id];
+        for l in 0..TKD_M0_MP12 {
+            for c in 0..TKD_M1_MP12 {
+                let p = &sub_polys[l * TKD_M1_MP12 + c];
+                for m in 0..MP12_N {
+                    r_j[l][c][m] = add_mp12_fast(r_j[l][c][m], mul_fast_mp12(lam, p.0[m]));
+                }
+            }
+        }
+        sub_polys.zeroize();
+    }
+
+    // Confirm unanimous dealer polynomial commitments across all incoming committee members:
+    let all_roots = ch.broadcast_public(91, &roots_concat).await?;
+    if all_roots.len() != roster.len()
+        || all_roots
+            .iter()
+            .any(|peer_r| peer_r.as_slice() != roots_concat.as_slice())
+    {
+        return Err("RESHARE_DEALER_COMMITMENT_EQUIVOCATION_DETECTED".into());
+    }
+
+    let mut target_mpk = expected_mpk.clone();
+    target_mpk.threshold = new_threshold;
+    target_mpk.num_parties = roster.len();
+    target_mpk.dealer_count = old_quorum.len();
+
+    let b_polys = unpack_poly_vec_mp12_30(&expected_mpk.b_packed, TKD_K_MP12 * TKD_M1_MP12)?;
+    let mut b_ntt_vec = vec![[NttPolyMp12::ZERO; TKD_M1_MP12]; TKD_K_MP12];
+    for r in 0..TKD_K_MP12 {
+        for c in 0..TKD_M1_MP12 {
+            b_ntt_vec[r][c] = b_polys[r * TKD_M1_MP12 + c].ntt();
+        }
+    }
+    let b_ntt_arr: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_K_MP12]> =
+        b_ntt_vec.into_boxed_slice().try_into().unwrap();
+
+    finalize_epoch_async(
+        ch,
+        new_epoch,
+        new_threshold,
+        pool_slots,
+        target_mpk,
+        &b_ntt_arr,
+        r_j,
+        prf_book,
+        custody,
+    )
+    .await
+}
+
 impl SansIoParty for TrapdoorDkgStateMachine {
     fn local_id(&self) -> NodeId {
         self.local_ident.node_id
     }
 
     fn phase(&self) -> ProtocolPhase {
-        if self.expected_reshare_mpk.is_some() {
+        if self.is_reshare_phase {
             ProtocolPhase::Reshare
         } else {
             ProtocolPhase::Keygen
@@ -2756,478 +3632,207 @@ impl SansIoParty for TrapdoorDkgStateMachine {
     }
 
     fn is_complete(&self) -> bool {
-        self.stage == TrapdoorStage::Done
+        self.stage == HandshakeDriverStage::Done
     }
 
     fn step(&mut self, input: StepInput<'_>) -> Result<StepEffects, String> {
         let _hw = rta_ct::hw::HardwareCtGuard::enter();
-        self.step_no += 1;
-        let my_id = self.local_ident.node_id;
-        let n = self.roster.len();
-        let deg = self.threshold - 1;
+        rta_ct::wiped!(65536, {
+            self.step_no += 1;
+            let my_id = self.local_ident.node_id;
+            let n = self.roster.len();
+            let my_pos = self.roster.binary_search(&my_id).unwrap();
 
-        match self.stage {
-            TrapdoorStage::Init => {
-                let mut rng = derive_step_rng(
-                    b"tkd-dkg-hs",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let mut actions = Vec::with_capacity(n - 1);
-                for &peer in &self.roster {
-                    if peer == my_id {
-                        continue;
+            match self.stage {
+                HandshakeDriverStage::Init => {
+                    if input.from_peer.is_some() {
+                        return Err("UNEXPECTED_TKD_FRAME_BEFORE_INIT".into());
                     }
-                    let mut kem_seed = [0u8; 32];
-                    let mut sig_seed = [0u8; 32];
-                    rng.fill(&mut kem_seed);
-                    rng.fill(&mut sig_seed);
-                    let (msg, pend) = initiate_handshake_half_seeded(
-                        &self.chain_id,
+                    let mut rng = derive_step_rng(
+                        b"tkd-dkg-hs",
+                        &self.session_id,
+                        my_id,
+                        self.step_no,
+                        input.step_entropy,
+                    )?;
+                    let mut actions = Vec::with_capacity(n - 1);
+                    for s in 1..n {
+                        let peer = self.roster[(my_pos + s) % n];
+                        let mut kem_seed = [0u8; 32];
+                        let mut sig_seed = [0u8; 32];
+                        rng.fill(&mut kem_seed);
+                        rng.fill(&mut sig_seed);
+                        let (msg, pend) = initiate_handshake_half_seeded(
+                            &self.chain_id,
+                            self.epoch,
+                            self.session_id,
+                            &self.local_ident,
+                            &self.peer_pubs[&peer],
+                            &kem_seed,
+                            &sig_seed,
+                        )?;
+                        kem_seed.zeroize();
+                        sig_seed.zeroize();
+                        let wire = encode_handshake_wire(&msg)?;
+                        self.pendings.insert(peer, pend);
+                        actions.push(ProtocolAction::SendDirect {
+                            to: peer,
+                            channel: CH_SANS_IO_MPC,
+                            payload: wire,
+                        });
+                    }
+                    self.stage = HandshakeDriverStage::WaitHandshakes;
+                    Ok(StepEffects::immediate(actions))
+                }
+                HandshakeDriverStage::WaitHandshakes => {
+                    let peer = input.from_peer.ok_or("EXPECTED_TKD_HS_FRAME")?;
+                    if peer == my_id || !self.roster.contains(&peer) {
+                        return Err("INVALID_TKD_HS_PEER".into());
+                    }
+                    match decode_mpc_wire(input.wire_frame)? {
+                        DecodedMpcWire::Aead(early) => {
+                            if early.sender != peer
+                                || early.receiver != my_id
+                                || early.round == 0
+                                || self.early_aead_frames.len() >= 16 * n
+                            {
+                                return Err("INVALID_EARLY_TKD_AEAD_FRAME".into());
+                            }
+                            self.early_aead_frames.push((peer, early));
+                            return Ok(StepEffects::none());
+                        }
+                        DecodedMpcWire::Handshake(hs) => {
+                            if self.in_hs.contains_key(&peer) {
+                                return Err("DUPLICATE_TKD_HS_PEER".into());
+                            }
+                            self.in_hs.insert(peer, hs);
+                        }
+                    }
+                    if self.in_hs.len() < n - 1 {
+                        return Ok(StepEffects::none());
+                    }
+
+                    let mut links = BTreeMap::new();
+                    for &p in &self.roster {
+                        if p == my_id {
+                            continue;
+                        }
+                        let pend = self.pendings.remove(&p).unwrap();
+                        let inc = self.in_hs.remove(&p).unwrap();
+                        let link = finalize_handshake_half(
+                            pend,
+                            &self.local_ident,
+                            &self.peer_pubs[&p],
+                            &inc,
+                        )?;
+                        links.insert(p, link);
+                    }
+
+                    let mut h0 = Sha3_256::new();
+                    h0.update(b"RTA-TKD-MP12-DKG-START-V3|");
+                    h0.update((self.chain_id.len() as u32).to_be_bytes());
+                    h0.update(self.chain_id.as_bytes());
+                    h0.update(self.epoch.to_be_bytes());
+                    h0.update(self.session_id);
+                    for &id in &self.roster {
+                        h0.update(id.to_be_bytes());
+                    }
+                    let init_transcript: [u8; 32] = h0.finalize().into();
+
+                    let mut base_rng = derive_step_rng(
+                        b"tkd-dkg-core",
+                        &self.session_id,
+                        my_id,
+                        self.step_no,
+                        input.step_entropy,
+                    )?;
+                    let mut ch_seed = Zeroizing::new([0u8; 32]);
+                    base_rng.fill(&mut *ch_seed);
+                    let ch_rng = ChaCha20Rng::from_seed(*ch_seed);
+                    let shared = Arc::new(Mutex::new(AeadRoundSharedState {
+                        my_id,
+                        rng: base_rng,
+                        next_round_no: 0,
+                        transcript_hash: init_transcript,
+                        pending_request: None,
+                        completed_response: None,
+                    }));
+                    let handle = SansIoRoundHandle {
+                        shared: Arc::clone(&shared),
+                        default_domain: DOMAIN_TKD_DKG_MPC,
+                    };
+                    let channel = SansIoTrapdoorChannel {
+                        local_id: my_id,
+                        member_ids: self.roster.clone(),
+                        rng: ch_rng,
+                        handle,
+                    };
+                    let custody = if self.independent_stark_openings {
+                        Custody::Independent
+                    } else {
+                        Custody::Joint
+                    };
+                    let mode = self.mode.take().ok_or("MISSING_TKD_CEREMONY_MODE")?;
+                    let fut = Box::pin(run_trapdoor_dkg_coroutine(
+                        self.chain_id.clone(),
+                        self.ceremony_id,
                         self.epoch,
+                        self.threshold,
+                        self.pool_slots,
                         self.session_id,
-                        &self.local_ident,
-                        &self.peer_pubs[&peer],
-                        &kem_seed,
-                        &sig_seed,
-                    )?;
-                    kem_seed.zeroize();
-                    sig_seed.zeroize();
-                    let wire = cbor2::to_canonical_vec(&TrapdoorWireEnvelope::Handshake(msg))
-                        .map_err(|e| e.to_string())?;
-                    self.pendings.insert(peer, pend);
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = TrapdoorStage::WaitHandshakes;
-                Ok(StepEffects::immediate(actions))
-            }
-            TrapdoorStage::WaitHandshakes => {
-                let peer = input.from_peer.ok_or("EXPECTED_TKD_HS_FRAME")?;
-                if peer == my_id || !self.roster.contains(&peer) || self.in_hs.contains_key(&peer) {
-                    return Err("INVALID_OR_DUPLICATE_TKD_HS_PEER".into());
-                }
-                let TrapdoorWireEnvelope::Handshake(hs) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_TKD_HS:{e}"))?
-                else {
-                    return Err("EXPECTED_TKD_HS_ENVELOPE".into());
-                };
-                self.in_hs.insert(peer, hs);
-                if self.in_hs.len() < n - 1 {
-                    return Ok(StepEffects::none());
-                }
-
-                for &p in &self.roster {
-                    if p == my_id {
-                        continue;
-                    }
-                    let pend = self.pendings.remove(&p).unwrap();
-                    let inc = self.in_hs.remove(&p).unwrap();
-                    let link = finalize_handshake_half(
-                        pend,
-                        &self.local_ident,
-                        &self.peer_pubs[&p],
-                        &inc,
-                    )?;
-                    self.links.insert(p, link);
-                }
-
-                let mut rng = derive_step_rng(
-                    b"tkd-dkg-deal",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let pub_mats = expand_mp12_public_matrices(&self.rho_a);
-                let total_r = TKD_M0_MP12 * TKD_M1_MP12 * MP12_N;
-
-                // Determine this dealer's secret constant term `R^{(my_id)}`:
-                // - Fresh DKG: first `f + 1` (or all `n` up to `<= 5`, scaled or 1-dealer-per-coord;
-                //   in MP12 `U[-2,2]` dealer sum or weighted reshare). For clean exact `U[-2,2]`
-                //   trapdoor norm in fresh DKG, we deal short `[-1, 1]` / `[-2, 2]` shares across active
-                //   dealers; in Reshare, each `old_quorum` member deals `lam_i * R_old^{(i)} mod Q_MP12`!
-                let (is_active_dealer, my_r_const): (
-                    bool,
-                    Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]>,
-                ) = if let Some((ref old_q, ref old_r)) = self.existing_old_share {
-                    if old_q.contains(&my_id) {
-                        let lams = lagrange_mp12_at_zero(old_q)?;
-                        let lam = lams[&my_id];
-                        let mut scaled: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
-                            vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
-                                .into_boxed_slice()
-                                .try_into()
-                                .unwrap();
-                        for l in 0..TKD_M0_MP12 {
-                            for col in 0..TKD_M1_MP12 {
-                                for m_idx in 0..MP12_N {
-                                    scaled[l][col][m_idx] =
-                                        mul_fast_mp12(lam, old_r[l][col][m_idx]);
-                                }
-                            }
-                        }
-                        (true, scaled)
+                        self.roster.clone(),
+                        Arc::clone(&self.local_ident),
+                        self.peer_pubs.clone(),
+                        std::mem::replace(
+                            &mut self.prf_book,
+                            PairwisePrfBook {
+                                peer_seeds: BTreeMap::new(),
+                            },
+                        ),
+                        custody,
+                        mode,
+                        channel,
+                    ));
+                    let mut drv = SansIoAeadCoroutineDriver::new(
+                        my_id,
+                        self.roster.clone(),
+                        links,
+                        shared,
+                        std::mem::take(&mut self.early_aead_frames),
+                        fut,
+                    );
+                    let eff = drv.poll_and_progress(self.rules)?;
+                    self.stage = if drv.done {
+                        HandshakeDriverStage::Done
                     } else {
-                        let z: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
-                            vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
-                                .into_boxed_slice()
-                                .try_into()
-                                .unwrap();
-                        (false, z)
-                    }
-                } else {
-                    // Fresh DKG: use `f + 1 = (n - t + 1).max(2).min(n)` independent dealers so no
-                    // `f`-corrupt coalition knows the combined trapdoor `R`.
-                    // (Production fresh DKG uses `tkd_trapdoor_dkg::run_distributed_mp12_trapdoor_dkg_aead`
-                    // with mod-5 bit-rejection and Ring Beaver triples.)
-                    let fresh_dealer_count = (n - self.threshold + 1).max(2).min(n);
-                    let my_pos = self.roster.binary_search(&my_id).unwrap();
-                    let mut sampled: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
-                        vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
-                            .into_boxed_slice()
-                            .try_into()
-                            .unwrap();
-                    if my_pos < fresh_dealer_count {
-                        for l in 0..TKD_M0_MP12 {
-                            for col in 0..TKD_M1_MP12 {
-                                for m_idx in 0..MP12_N {
-                                    let v = rng.random_range(-1i32..=1i32);
-                                    sampled[l][col][m_idx] = signed_to_mp12(v as i64);
-                                }
-                            }
-                        }
-                        (true, sampled)
-                    } else {
-                        (false, sampled)
-                    }
-                };
-
-                // Compute public `-A_0 * R^{(my_id)} mod Q_MP12` contribution:
-                let mut b_contrib_polys = vec![PolyMp12::ZERO; TKD_K_MP12 * TKD_M1_MP12];
-                if is_active_dealer {
-                    let r_ntt: Vec<Vec<NttPolyMp12>> = (0..TKD_M0_MP12)
-                        .map(|l| {
-                            (0..TKD_M1_MP12)
-                                .map(|c| PolyMp12(my_r_const[l][c]).ntt())
-                                .collect()
-                        })
-                        .collect();
-                    for row in 0..TKD_K_MP12 {
-                        for col in 0..TKD_M1_MP12 {
-                            let mut acc = NttPolyMp12::ZERO;
-                            for l in 0..TKD_M0_MP12 {
-                                acc.add_assign(&pub_mats.a0_ntt[row][l].pointwise_mul(&r_ntt[l][col]));
-                            }
-                            let prod = acc.inv_ntt();
-                            b_contrib_polys[row * TKD_M1_MP12 + col] = PolyMp12(core::array::from_fn(
-                                |m_idx| sub_mp12_fast(0, prod.0[m_idx]),
-                            ));
-                        }
-                    }
-                }
-                let b_contrib_packed = ByteBuf::from(pack_poly_slice_mp12_30(&b_contrib_polys));
-
-                let mut shares_by_peer: BTreeMap<NodeId, Vec<u32>> = self
-                    .roster
-                    .iter()
-                    .map(|&id| (id, Vec::with_capacity(if is_active_dealer { total_r } else { 0 })))
-                    .collect();
-                if is_active_dealer {
-                    let mut higher = vec![0u32; deg];
-                    for l in 0..TKD_M0_MP12 {
-                        for col in 0..TKD_M1_MP12 {
-                            for m_idx in 0..MP12_N {
-                                let s0 = my_r_const[l][col][m_idx];
-                                for c in &mut higher {
-                                    *c = rng.random_range(0..Q_MP12);
-                                }
-                                for &id in &self.roster {
-                                    shares_by_peer
-                                        .get_mut(&id)
-                                        .unwrap()
-                                        .push(eval_mp12_shamir(s0, &higher, id));
-                                }
-                            }
-                        }
-                    }
-                    higher.zeroize();
-                }
-
-                self.in_r1.insert(
-                    my_id,
-                    TrapdoorDealerPayload {
-                        r_share_flat: shares_by_peer.remove(&my_id).unwrap(),
-                        b_contrib_packed: b_contrib_packed.clone(),
-                    },
-                );
-
-                let mut actions = Vec::with_capacity(n - 1);
-                for &peer in &self.roster {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let payload = TrapdoorDealerPayload {
-                        r_share_flat: shares_by_peer.remove(&peer).unwrap(),
-                        b_contrib_packed: b_contrib_packed.clone(),
+                        self.driver = Some(drv);
+                        HandshakeDriverStage::Running
                     };
-                    let raw = cbor2::to_canonical_vec(&payload).map_err(|e| e.to_string())?;
-                    let aead = self
-                        .links
-                        .get_mut(&peer)
-                        .unwrap()
-                        .seal_round_frame_owned(1, 23, 1, raw)?;
-                    let wire = cbor2::to_canonical_vec(&TrapdoorWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
+                    Ok(eff)
                 }
-                self.stage = TrapdoorStage::WaitDealerShares;
-                Ok(StepEffects::immediate(actions))
-            }
-            TrapdoorStage::WaitDealerShares => {
-                let peer = input.from_peer.ok_or("EXPECTED_TKD_R1_FRAME")?;
-                if peer == my_id || !self.roster.contains(&peer) || self.in_r1.contains_key(&peer) {
-                    return Err("INVALID_OR_DUPLICATE_TKD_R1_PEER".into());
-                }
-                let TrapdoorWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_TKD_R1:{e}"))?
-                else {
-                    return Err("EXPECTED_TKD_AEAD_R1".into());
-                };
-                let pt = self
-                    .links
-                    .get_mut(&peer)
-                    .unwrap()
-                    .open_round_frame_owned(1, 23, 1, frame)?;
-                let decoded: TrapdoorDealerPayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_TKD_DEALER_PAYLOAD:{e}"))?;
-                self.in_r1.insert(peer, decoded);
-                if self.in_r1.len() < n {
-                    return Ok(StepEffects::none());
-                }
-
-                let mut rng = derive_step_rng(
-                    b"tkd-dkg-attest",
-                    &self.session_id,
-                    my_id,
-                    self.step_no,
-                    input.step_entropy,
-                )?;
-                let total_r = TKD_M0_MP12 * TKD_M1_MP12 * MP12_N;
-                let mut r_acc: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
-                    vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
-                        .into_boxed_slice()
-                        .try_into()
-                        .unwrap();
-
-                // Initialize `B = G` (`G = I_6 \otimes [1, 64, 4096, 262144, 16777216]`):
-                let mut b_polys = vec![PolyMp12::ZERO; TKD_K_MP12 * TKD_M1_MP12];
-                for row in 0..TKD_K_MP12 {
-                    for d in 0..TKD_GADGET_DIGITS {
-                        let col = row * TKD_GADGET_DIGITS + d;
-                        b_polys[row * TKD_M1_MP12 + col].0[0] = 1u32 << (6 * d);
-                    }
-                }
-
-                let fresh_dealer_count = (n - self.threshold + 1).max(2).min(n);
-                for (pos, &id) in self.roster.iter().enumerate() {
-                    let row = self.in_r1.remove(&id).unwrap();
-                    let contrib = rta_core::pq_tkd::unpack_poly_vec_mp12_30(
-                        &row.b_contrib_packed,
-                        TKD_K_MP12 * TKD_M1_MP12,
-                    )?;
-                    let expected_dealer = match self.existing_old_share {
-                        Some((ref old_q, _)) => old_q.contains(&id),
-                        None => pos < fresh_dealer_count,
+                HandshakeDriverStage::Running => {
+                    let peer = input.from_peer.ok_or("EXPECTED_TKD_AEAD_FRAME")?;
+                    let DecodedMpcWire::Aead(frame) = decode_mpc_wire(input.wire_frame)? else {
+                        return Err("UNEXPECTED_HANDSHAKE_IN_RUNNING_TKD".into());
                     };
-                    if expected_dealer {
-                        if row.r_share_flat.len() != total_r {
-                            return Err("INVALID_TKD_R_SHARE_LEN".into());
-                        }
-                        for (dst, src) in b_polys.iter_mut().zip(contrib.iter()) {
-                            for m_idx in 0..MP12_N {
-                                dst.0[m_idx] = add_mp12_fast(dst.0[m_idx], src.0[m_idx]);
-                            }
-                        }
-                        let mut cursor = 0usize;
-                        for l in 0..TKD_M0_MP12 {
-                            for col in 0..TKD_M1_MP12 {
-                                for m_idx in 0..MP12_N {
-                                    let v = row.r_share_flat[cursor];
-                                    if v >= Q_MP12 {
-                                        return Err("NON_CANONICAL_TKD_R_SCALAR".into());
-                                    }
-                                    r_acc[l][col][m_idx] =
-                                        add_mp12_fast(r_acc[l][col][m_idx], v);
-                                    cursor += 1;
-                                }
-                            }
-                        }
-                    } else if !row.r_share_flat.is_empty()
-                        || contrib.iter().any(|p| p.0.iter().any(|&c| c != 0))
-                    {
-                        return Err("UNEXPECTED_NON_DEALER_TKD_CONTRIBUTION".into());
-                    }
-                }
-
-                let b_packed = pack_poly_slice_mp12_30(&b_polys);
-                let mpk_digest = compute_mpk_digest(&self.rho_a, &b_packed);
-                let dealer_count = self
-                    .existing_old_share
-                    .as_ref()
-                    .map(|(q, _)| q.len())
-                    .unwrap_or(fresh_dealer_count);
-                let mpk = TkdIbeMasterPublicKeyV3 {
-                    version: 3,
-                    threshold: self.threshold,
-                    num_parties: n,
-                    dealer_count,
-                    rho_a: ByteArray::new(self.rho_a),
-                    b_packed: std::sync::Arc::new(ByteBuf::from(b_packed)),
-                    mpk_digest: ByteArray::new(mpk_digest),
-                };
-
-                if let Some(ref expected) = self.expected_reshare_mpk {
-                    if expected.b_packed != mpk.b_packed || expected.rho_a != mpk.rho_a {
-                        return Err("TKD_RESHARE_MPK_INVARIANCE_VIOLATED".into());
-                    }
-                }
-
-                let mut salt = [0u8; 32];
-                rng.fill(&mut salt);
-                let mut r_flat = Vec::with_capacity(TKD_M0_MP12 * TKD_M1_MP12 * MP12_N);
-                for l in 0..TKD_M0_MP12 {
-                    for col in 0..TKD_M1_MP12 {
-                        r_flat.extend_from_slice(&r_acc[l][col]);
-                    }
-                }
-                let share_comm = compute_mp12_full_trapdoor_commitment(
-                    self.epoch,
-                    my_id,
-                    &r_flat,
-                    &salt,
-                )?;
-                r_flat.zeroize();
-                salt.zeroize();
-
-                let mut sig_seed = [0u8; 32];
-                rng.fill(&mut sig_seed);
-                let mut attest_msg = [0u8; 64];
-                attest_msg[..32].copy_from_slice(&mpk_digest);
-                attest_msg[32..].copy_from_slice(&share_comm);
-                let sig = self.local_ident.sign_context_with_seed(
-                    &sig_seed,
-                    TKD_MPK_ATTEST_CTX,
-                    &attest_msg,
-                )?;
-                sig_seed.zeroize();
-
-                self.built_mpk = Some(mpk);
-                self.built_r_share = Some(r_acc);
-                self.built_comm = share_comm;
-
-                let my_r2 = TrapdoorAttestPayload {
-                    mpk_digest: ByteArray::new(mpk_digest),
-                    share_commitment: ByteArray::new(share_comm),
-                    signature: ByteBuf::from(sig.to_vec()),
-                };
-                let raw_r2 = cbor2::to_canonical_vec(&my_r2).map_err(|e| e.to_string())?;
-                self.in_r2.insert(my_id, my_r2);
-
-                let mut actions = Vec::with_capacity(n - 1);
-                for &peer in &self.roster {
-                    if peer == my_id {
-                        continue;
-                    }
-                    let aead = self.links.get_mut(&peer).unwrap().seal_round_frame(
-                        2,
-                        23,
-                        2,
-                        &raw_r2,
+                    let drv = self.driver.as_mut().ok_or("MISSING_TKD_DRIVER")?;
+                    let eff = drv.ingest_inbound_aead(
+                        &self.session_id,
+                        self.step_no,
+                        input.step_entropy,
+                        peer,
+                        frame,
+                        self.rules,
                     )?;
-                    let wire = cbor2::to_canonical_vec(&TrapdoorWireEnvelope::Aead(aead))
-                        .map_err(|e| e.to_string())?;
-                    actions.push(ProtocolAction::SendDirect {
-                        to: peer,
-                        channel: CH_SANS_IO_MPC,
-                        payload: wire,
-                    });
-                }
-                self.stage = TrapdoorStage::WaitAttestations;
-                let barrier = WalBarrierKind::CommitDkgShareRoot {
-                    ceremony_id: self.ceremony_id,
-                    key_slot: 3,
-                    epoch: self.epoch,
-                    share_commitment: share_comm,
-                };
-                Ok(StepEffects::gated_by_wal(barrier, actions, self.rules))
-            }
-            TrapdoorStage::WaitAttestations => {
-                let peer = input.from_peer.ok_or("EXPECTED_TKD_R2_FRAME")?;
-                if peer == my_id || !self.roster.contains(&peer) || self.in_r2.contains_key(&peer) {
-                    return Err("INVALID_OR_DUPLICATE_TKD_R2_PEER".into());
-                }
-                let TrapdoorWireEnvelope::Aead(frame) =
-                    cbor2::from_slice(input.wire_frame).map_err(|e| format!("BAD_TKD_R2:{e}"))?
-                else {
-                    return Err("EXPECTED_TKD_AEAD_R2".into());
-                };
-                let pt = self
-                    .links
-                    .get_mut(&peer)
-                    .unwrap()
-                    .open_round_frame_owned(2, 23, 2, frame)?;
-                let decoded: TrapdoorAttestPayload =
-                    cbor2::from_slice(&pt).map_err(|e| format!("BAD_TKD_ATTEST:{e}"))?;
-                self.in_r2.insert(peer, decoded);
-                if self.in_r2.len() < n {
-                    return Ok(StepEffects::none());
-                }
-
-                let mpk = self.built_mpk.take().unwrap();
-                for &id in &self.roster {
-                    let row = self.in_r2.remove(&id).unwrap();
-                    if row.mpk_digest != mpk.mpk_digest {
-                        return Err(format!("TKD_MPK_DIGEST_DIVERGENCE:{id}"));
+                    if drv.done {
+                        self.driver = None;
+                        self.stage = HandshakeDriverStage::Done;
                     }
-                    if id != my_id {
-                        let raw_sig: [u8; SIG_BYTES] = row
-                            .signature
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "INVALID_TKD_ATTEST_SIG_LEN".to_string())?;
-                        let pk = ml_dsa_65::PublicKey::try_from_bytes(*self.peer_pubs[&id].auth_pk)
-                            .map_err(|_| "INVALID_PEER_AUTH_PK".to_string())?;
-                        let mut attest_msg = [0u8; 64];
-                        attest_msg[..32].copy_from_slice(&*row.mpk_digest);
-                        attest_msg[32..].copy_from_slice(&*row.share_commitment);
-                        if !pk.verify(&attest_msg, &raw_sig, TKD_MPK_ATTEST_CTX) {
-                            return Err(format!("TKD_ATTEST_SIG_VERIFY_FAILED:{id}"));
-                        }
-                    }
+                    Ok(eff)
                 }
-
-                self.stage = TrapdoorStage::Done;
-                Ok(StepEffects::immediate(vec![ProtocolAction::Completed(
-                    ProtocolOutput::TrapdoorDkg {
-                        node_id: my_id,
-                        mpk,
-                        share_commitment: self.built_comm,
-                        r_share_polys: self.built_r_share.take().unwrap(),
-                    },
-                )]))
+                HandshakeDriverStage::Done => Err("TKD_STATE_MACHINE_ALREADY_DONE".into()),
             }
-            TrapdoorStage::Done => Err("TKD_STATE_MACHINE_ALREADY_DONE".into()),
-        }
+        })
     }
 }
 

@@ -1,10 +1,7 @@
 use super::*;
 
-impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
-where
-    FExchange:
-        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>, {
-    pub fn sample_offline_20bit_y_and_w_masks(
+impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
+    pub async fn sample_offline_20bit_y_and_w_masks_async(
         &mut self,
         y_count: usize,
         w_count: usize,
@@ -158,12 +155,14 @@ where
             .copied()
             .zip(out_pkts)
             .collect();
-        let (mut joint_ops, in_deal_opt) = self.deal_core_bit_planes_with_piggyback(
-            my_joint_planes.as_deref(),
-            25,
-            total_wires,
-            Some(out_deal),
-        )?;
+        let (mut joint_ops, in_deal_opt) = self
+            .deal_core_bit_planes_with_piggyback_async(
+                my_joint_planes.as_deref(),
+                25,
+                total_wires,
+                Some(out_deal),
+            )
+            .await?;
         let in_deal = in_deal_opt.expect("piggyback inbound present");
 
         let read_u24_vec = |src: &[u8], off: &mut usize, len: usize| -> Result<Vec<i32>, String> {
@@ -403,11 +402,13 @@ where
             let lhs_refs: Vec<&PackedShareBits> = ac_vec.iter().collect();
             let rhs_refs: Vec<&PackedShareBits> = bc_vec.iter().collect();
             let (fq_muls, fq_bcast) = prep_fq_bcast(&uc_fq_streams, dn_fq_cursor);
-            let (flat_prod, fq_rows_raw) = self.and_batch_packed_with_bcast(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-                &fq_bcast,
-            )?;
+            let (flat_prod, fq_rows_raw) = self
+                .and_batch_packed_with_bcast_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                    &fq_bcast,
+                )
+                .await?;
             finish_fq_bcast(
                 &self.fq_ctx,
                 &mut uc_fq_streams,
@@ -501,11 +502,13 @@ where
                 b_refs.push(&b_bits[i]);
             }
             let (fq_muls, fq_bcast) = prep_fq_bcast(&uc_fq_streams, dn_fq_cursor);
-            let (flat_g, fq_rows_raw) = self.and_batch_packed_with_bcast(
-                &PackedShareBits::concat(&a_refs, is_core),
-                &PackedShareBits::concat(&b_refs, is_core),
-                &fq_bcast,
-            )?;
+            let (flat_g, fq_rows_raw) = self
+                .and_batch_packed_with_bcast_async(
+                    &PackedShareBits::concat(&a_refs, is_core),
+                    &PackedShareBits::concat(&b_refs, is_core),
+                    &fq_bcast,
+                )
+                .await?;
             finish_fq_bcast(
                 &self.fq_ctx,
                 &mut uc_fq_streams,
@@ -516,7 +519,7 @@ where
             let g: Vec<PackedShareBits> = (0..w_sk)
                 .map(|i| flat_g.slice(i * total_wires, total_wires))
                 .collect();
-            self.sklansky_finish_prefix_sum(&p_init, g)?
+            self.sklansky_finish_prefix_sum_async(&p_init, g).await?
         } else {
             let mut single = joint_ops.pop().unwrap();
             while single.len() < 26 {
@@ -527,7 +530,7 @@ where
 
         while uc_fq_streams.len() > 1 {
             let (fq_muls, fq_bcast) = prep_fq_bcast(&uc_fq_streams, dn_fq_cursor);
-            let rows = self.broadcast_vec(&fq_bcast)?;
+            let rows = self.broadcast_vec_async(&fq_bcast).await?;
             finish_fq_bcast(
                 &self.fq_ctx,
                 &mut uc_fq_streams,
@@ -567,19 +570,22 @@ where
             let h0 = &s_w_bits_26[23];
             let h1 = &s_w_bits_26[24];
             let h2 = &s_w_bits_26[25];
-            let (hp, core_rows_vec) = self.and_batch_packed_with_core_bcast(
-                &PackedShareBits::concat(&[h0, h0, h1], is_core),
-                &PackedShareBits::concat(&[h1, h2, h2], is_core),
-                &my_e_bytes,
-                expected_core_len,
-            )?;
+            let (hp, core_rows_vec) = self
+                .and_batch_packed_with_core_bcast_async(
+                    &PackedShareBits::concat(&[h0, h0, h1], is_core),
+                    &PackedShareBits::concat(&[h1, h2, h2], is_core),
+                    &my_e_bytes,
+                    expected_core_len,
+                )
+                .await?;
             let core_rows: Vec<&[u8]> = core_rows_vec.iter().map(|v| v.as_slice()).collect();
             let e_bits =
                 self.decode_rs_boolean_core_rows(&core_rows, e_words, e_share_packed.bit_len)?;
             (e_bits, Some((w_count, hp)))
         } else {
             (
-                self.open_one_time_padded_bits_deferred_dzk(&e_share_packed)?,
+                self.open_one_time_padded_bits_deferred_dzk_async(&e_share_packed)
+                    .await?,
                 None,
             )
         };
@@ -611,13 +617,13 @@ where
         Ok((y_deg_f, y_deg_target, rw_fq_sum, s_w_bits_26))
     }
 
-    pub fn reconstruct_sum_high_bits_mod_q(
+    pub async fn reconstruct_sum_high_bits_mod_q_async(
         &mut self,
         s_w_bits_26: &[PackedShareBits],
         max_wrap_k: usize,
         delta_mod_q: &[u32],
     ) -> Result<[PackedShareBits; 4], String> {
-        self.reconstruct_sum_high_bits_mod_q_inner(
+        self.reconstruct_sum_high_bits_mod_q_inner_async(
             s_w_bits_26,
             max_wrap_k,
             delta_mod_q.len(),
@@ -625,9 +631,10 @@ where
             false,
             |_, _| Ok(delta_mod_q.to_vec()),
         )
+        .await
     }
 
-    pub fn reconstruct_sum_high_bits_mod_q_with_delta_bcast<FDecode>(
+    pub async fn reconstruct_sum_high_bits_mod_q_with_delta_bcast_async<FDecode>(
         &mut self,
         s_w_bits_26: &[PackedShareBits],
         max_wrap_k: usize,
@@ -638,7 +645,7 @@ where
     where
         FDecode: FnOnce(&FqShamirContext, Vec<Vec<u8>>) -> Result<Vec<u32>, String>,
     {
-        self.reconstruct_sum_high_bits_mod_q_inner(
+        self.reconstruct_sum_high_bits_mod_q_inner_async(
             s_w_bits_26,
             max_wrap_k,
             n,
@@ -646,9 +653,10 @@ where
             true,
             decode_delta_fn,
         )
+        .await
     }
 
-    fn reconstruct_sum_high_bits_mod_q_inner<FDecode>(
+    async fn reconstruct_sum_high_bits_mod_q_inner_async<FDecode>(
         &mut self,
         s_w_bits_26: &[PackedShareBits],
         max_wrap_k: usize,
@@ -677,11 +685,13 @@ where
         let (h_pairs, early_extra_rows) = if let Some(hp) = pre_h_pairs {
             (hp, None)
         } else {
-            let (hp, rows) = self.and_batch_packed_with_bcast(
-                &PackedShareBits::concat(&[h0, h0, h1], is_core),
-                &PackedShareBits::concat(&[h1, h2, h2], is_core),
-                extra_bcast,
-            )?;
+            let (hp, rows) = self
+                .and_batch_packed_with_bcast_async(
+                    &PackedShareBits::concat(&[h0, h0, h1], is_core),
+                    &PackedShareBits::concat(&[h1, h2, h2], is_core),
+                    extra_bcast,
+                )
+                .await?;
             (hp, Some(rows))
         };
 
@@ -689,7 +699,7 @@ where
         let h02 = h_pairs.slice(n, n);
         let h12 = h_pairs.slice(2 * n, n);
         let h012 = if max_wrap_k >= 8 {
-            Some(self.and_batch_packed(&h01, h2)?)
+            Some(self.and_batch_packed_async(&h01, h2).await?)
         } else {
             None
         };
@@ -738,17 +748,21 @@ where
         let m_rhs_refs: Vec<&PackedShareBits> = m_bits_16.iter().collect();
         let (ab_prod, delta_mod_q) = if let Some(rows) = early_extra_rows {
             let dm = decode_delta_fn(&self.fq_ctx, rows)?;
-            let prod = self.and_batch_packed(
-                &PackedShareBits::concat(&sw_lhs_refs, is_core),
-                &PackedShareBits::concat(&m_rhs_refs, is_core),
-            )?;
+            let prod = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&sw_lhs_refs, is_core),
+                    &PackedShareBits::concat(&m_rhs_refs, is_core),
+                )
+                .await?;
             (prod, dm)
         } else {
-            let (prod, rows) = self.and_batch_packed_with_bcast(
-                &PackedShareBits::concat(&sw_lhs_refs, is_core),
-                &PackedShareBits::concat(&m_rhs_refs, is_core),
-                extra_bcast,
-            )?;
+            let (prod, rows) = self
+                .and_batch_packed_with_bcast_async(
+                    &PackedShareBits::concat(&sw_lhs_refs, is_core),
+                    &PackedShareBits::concat(&m_rhs_refs, is_core),
+                    extra_bcast,
+                )
+                .await?;
             let dm = decode_delta_fn(&self.fq_ctx, rows)?;
             (prod, dm)
         };
@@ -778,7 +792,7 @@ where
                 carry_b[bit + 1] = self.and_public_packed(&s_w_bits_26[bit], &pub_delta_planes[bit]);
             }
         }
-        let z_25 = self.kogge_stone_add(&sum_a, &carry_b)?;
+        let z_25 = self.kogge_stone_add_async(&sum_a, &carry_b).await?;
 
         // Fuse 5-round `lt_2q = (z_25 >= Q, z_25 >= 2Q)` tree with 5-round 3-way public-constant
         // Sklansky addition `u^{(0,1,2)} = z_25[..24] + (k0, k1, k2)` (`0` initial `flat_g` gates
@@ -885,10 +899,12 @@ where
                 lhs_refs.push(&p_sk[i]);
                 rhs_refs.push(&p_sk[src]);
             }
-            let prod = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-            )?;
+            let prod = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                )
+                .await?;
 
             if segs.len() > 1 {
                 let mut next_segs = Vec::with_capacity(pairs + (segs.len() % 2));
@@ -949,10 +965,12 @@ where
             mux_lhs.push(&d02_vec[b]);
             mux_rhs.push(&e2);
         }
-        let mux_prod = self.and_batch_packed(
-            &PackedShareBits::concat(&mux_lhs, is_core),
-            &PackedShareBits::concat(&mux_rhs, is_core),
-        )?;
+        let mux_prod = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&mux_lhs, is_core),
+                &PackedShareBits::concat(&mux_rhs, is_core),
+            )
+            .await?;
         let u_hi: Vec<PackedShareBits> = (0..15)
             .map(|b| {
                 let t1 = mux_prod.slice(b * n, n);
@@ -982,10 +1000,12 @@ where
         b_parts.push(u_hi[11].clone());
         let a_refs: Vec<&PackedShareBits> = a_parts.iter().collect();
         let b_refs: Vec<&PackedShareBits> = b_parts.iter().collect();
-        let flat_g0 = self.and_batch_packed(
-            &PackedShareBits::concat(&a_refs, is_core),
-            &PackedShareBits::concat(&b_refs, is_core),
-        )?;
+        let flat_g0 = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&a_refs, is_core),
+                &PackedShareBits::concat(&b_refs, is_core),
+            )
+            .await?;
         let mut g: Vec<PackedShareBits> = (0..10)
             .map(|bit| {
                 let s = flat_g0.slice(bit * n, n);
@@ -1029,10 +1049,12 @@ where
                 lhs_refs.push(&h01);
                 rhs_refs.push(&u_hi[12]);
             }
-            let prod = self.and_batch_packed(
-                &PackedShareBits::concat(&lhs_refs, is_core),
-                &PackedShareBits::concat(&rhs_refs, is_core),
-            )?;
+            let prod = self
+                .and_batch_packed_async(
+                    &PackedShareBits::concat(&lhs_refs, is_core),
+                    &PackedShareBits::concat(&rhs_refs, is_core),
+                )
+                .await?;
             let mut off = 0usize;
             for &(i, _) in &g_ops {
                 let pg = prod.slice(off, n);
@@ -1056,10 +1078,12 @@ where
         // `dzk_coin0_seed` is revealed strictly AFTER `c_prod` finishes inside
         // `authenticate_and_open_bits_with_spdz_mac_and_piggyback`.
         let _ = piggyback_final_dzk_coin0;
-        let c_prod = self.and_batch_packed(
-            &PackedShareBits::concat(&[&u_hi[10], &h01, &h012], is_core),
-            &PackedShareBits::concat(&[carry, carry, carry], is_core),
-        )?;
+        let c_prod = self
+            .and_batch_packed_async(
+                &PackedShareBits::concat(&[&u_hi[10], &h01, &h012], is_core),
+                &PackedShareBits::concat(&[carry, carry, carry], is_core),
+            )
+            .await?;
 
         Ok([
             Self::xor_packed(&u_hi[10], carry),
@@ -1067,5 +1091,61 @@ where
             Self::xor_packed(&u_hi[12], &c_prod.slice(n, n)),
             Self::xor_packed(&u_hi[13], &c_prod.slice(2 * n, n)),
         ])
+    }
+}
+
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
+where
+    FExchange:
+        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    pub fn sample_offline_20bit_y_and_w_masks(
+        &mut self,
+        y_count: usize,
+        w_count: usize,
+        target_y_degree: usize,
+    ) -> Result<
+        (
+            Zeroizing<Vec<i32>>,
+            Zeroizing<Vec<i32>>,
+            Zeroizing<Vec<i32>>,
+            Vec<PackedShareBits>,
+        ),
+        String,
+    > {
+        poll_ready_mpc_future(
+            self.sample_offline_20bit_y_and_w_masks_async(y_count, w_count, target_y_degree),
+        )
+    }
+
+    pub fn reconstruct_sum_high_bits_mod_q(
+        &mut self,
+        s_w_bits_26: &[PackedShareBits],
+        max_wrap_k: usize,
+        delta_mod_q: &[u32],
+    ) -> Result<[PackedShareBits; 4], String> {
+        poll_ready_mpc_future(
+            self.reconstruct_sum_high_bits_mod_q_async(s_w_bits_26, max_wrap_k, delta_mod_q),
+        )
+    }
+
+    pub fn reconstruct_sum_high_bits_mod_q_with_delta_bcast<FDecode>(
+        &mut self,
+        s_w_bits_26: &[PackedShareBits],
+        max_wrap_k: usize,
+        n: usize,
+        extra_bcast: &[u8],
+        decode_delta_fn: FDecode,
+    ) -> Result<[PackedShareBits; 4], String>
+    where
+        FDecode: FnOnce(&FqShamirContext, Vec<Vec<u8>>) -> Result<Vec<u32>, String>,
+    {
+        poll_ready_mpc_future(self.reconstruct_sum_high_bits_mod_q_with_delta_bcast_async(
+            s_w_bits_26,
+            max_wrap_k,
+            n,
+            extra_bcast,
+            decode_delta_fn,
+        ))
     }
 }

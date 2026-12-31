@@ -1,45 +1,44 @@
 use super::*;
 
-impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
-where
-    FExchange:
-        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>, {
-    pub fn and_batch_packed(
+impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
+    pub async fn and_batch_packed_async(
         &mut self,
         lhs: &PackedShareBits,
         rhs: &PackedShareBits,
     ) -> Result<PackedShareBits, String> {
-        Ok(self.and_batch_packed_with_bcast(lhs, rhs, &[])?.0)
+        Ok(self.and_batch_packed_with_bcast_async(lhs, rhs, &[]).await?.0)
     }
 
     /// 1-RTT All-to-All `DN07` 128-way bit-sliced multiplication over `GF(2^8)` across `2f + 1`
     /// core parties, recorded onto `self.mul_tape` + `self.base_sharings` for Pre-Open `BGIN19`
     /// `dZK` verification (`TS-01`).
-    pub fn and_batch_packed_with_bcast(
+    pub async fn and_batch_packed_with_bcast_async(
         &mut self,
         lhs: &PackedShareBits,
         rhs: &PackedShareBits,
         extra_bcast: &[u8],
     ) -> Result<(PackedShareBits, Vec<Vec<u8>>), String> {
-        self.and_batch_packed_with_bcast_inner(lhs, rhs, extra_bcast, None)
+        self.and_batch_packed_with_bcast_inner_async(lhs, rhs, extra_bcast, None)
+            .await
     }
 
-    pub(super) fn and_batch_packed_with_core_bcast(
+    pub(super) async fn and_batch_packed_with_core_bcast_async(
         &mut self,
         lhs: &PackedShareBits,
         rhs: &PackedShareBits,
         core_extra_bcast: &[u8],
         core_extra_len: usize,
     ) -> Result<(PackedShareBits, Vec<Vec<u8>>), String> {
-        self.and_batch_packed_with_bcast_inner(
+        self.and_batch_packed_with_bcast_inner_async(
             lhs,
             rhs,
             core_extra_bcast,
             Some(core_extra_len),
         )
+        .await
     }
 
-    fn and_batch_packed_with_bcast_inner(
+    async fn and_batch_packed_with_bcast_inner_async(
         &mut self,
         lhs: &PackedShareBits,
         rhs: &PackedShareBits,
@@ -53,19 +52,19 @@ where
                 if core_len == 0 {
                     Vec::new()
                 } else {
-                    self.broadcast_core_to_all(core_len, extra_bcast)?
+                    self.broadcast_core_to_all_async(core_len, extra_bcast).await?
                 }
             } else if extra_bcast.is_empty() {
                 Vec::new()
             } else {
-                self.broadcast_vec(extra_bcast)?
+                self.broadcast_vec_async(extra_bcast).await?
             };
             return Ok((PackedShareBits::default(), b));
         }
 
         let is_core = self.is_core();
         let total_words = bit_len.div_ceil(128);
-        let (r_f_all, r_2f_all) = self.take_dn07_double_gf16(total_words)?;
+        let (r_f_all, r_2f_all) = self.take_dn07_double_gf16_async(total_words).await?;
 
         let mut out_planes = Vec::with_capacity(if is_core { total_words } else { 0 });
         let mut extra_rows = Vec::new();
@@ -122,7 +121,7 @@ where
                 my_m2f_planes.zeroize();
 
                 let phase1 = self.next_phase();
-                let in_r1 = (self.exchange_fn)(phase1, out_r1)?;
+                let in_r1 = self.exchange_fn.exchange_round(phase1, out_r1).await?;
 
                 if attach_extra {
                     extra_rows.reserve(self.roster.len());
@@ -213,7 +212,7 @@ where
                 my_king_bytes.zeroize();
 
                 let phase2 = self.next_phase();
-                let in_r2 = (self.exchange_fn)(phase2, out_r2)?;
+                let in_r2 = self.exchange_fn.exchange_round(phase2, out_r2).await?;
 
                 if is_core {
                     let mut rel_w = 0usize;
@@ -270,7 +269,7 @@ where
                 my_m2f_bytes.zeroize();
 
                 let phase = self.next_phase();
-                let in_round = (self.exchange_fn)(phase, out_round)?;
+                let in_round = self.exchange_fn.exchange_round(phase, out_round).await?;
 
                 if attach_extra {
                     extra_rows.reserve(self.roster.len());
@@ -432,18 +431,19 @@ where
     /// PRSS-compressed degree-`f` `GF(2^4)` Shamir dealing of Boolean bit-planes across all
     /// `m_core = 2f + 1` parties, automatically recording every dealt wire for Pre-Open `dZK`
     /// degree-`<= f` AND Booleanity (`U^2 == U`) verification (`TS-01`).
-    pub fn deal_core_bit_planes(
+    pub async fn deal_core_bit_planes_async(
         &mut self,
         my_planes: Option<&[PackedShareBits]>,
         num_planes: usize,
         bit_len: usize,
     ) -> Result<Vec<Vec<PackedShareBits>>, String> {
         Ok(self
-            .deal_core_bit_planes_with_piggyback(my_planes, num_planes, bit_len, None)?
+            .deal_core_bit_planes_with_piggyback_async(my_planes, num_planes, bit_len, None)
+            .await?
             .0)
     }
 
-    pub fn deal_core_bit_planes_with_piggyback(
+    pub async fn deal_core_bit_planes_with_piggyback_async(
         &mut self,
         my_planes: Option<&[PackedShareBits]>,
         num_planes: usize,
@@ -465,7 +465,7 @@ where
         if bit_len == 0 || num_planes == 0 {
             let pb_in = if let Some(pb_out) = piggyback_out.take() {
                 let ph = self.next_phase();
-                Some((self.exchange_fn)(ph, pb_out)?)
+                Some(self.exchange_fn.exchange_round(ph, pb_out).await?)
             } else {
                 None
             };
@@ -597,7 +597,7 @@ where
         let mut piggyback_in = if !fuse_single_rtt {
             if let Some(pb_out) = piggyback_out.take() {
                 let phase_pb = self.next_phase();
-                Some((self.exchange_fn)(phase_pb, pb_out)?)
+                Some(self.exchange_fn.exchange_round(phase_pb, pb_out).await?)
             } else {
                 None
             }
@@ -605,7 +605,7 @@ where
             None
         };
         let in_seeds = if let Some(mut pb_out) = piggyback_out {
-            for &tid in self.roster {
+            for &tid in self.roster.iter() {
                 let mut pb = pb_out.remove(&tid).unwrap_or_default();
                 let seed_part = out_seeds.remove(&tid).unwrap_or_default();
                 let mut combined = Vec::with_capacity(4 + pb.len() + seed_part.len());
@@ -616,7 +616,7 @@ where
                 out_seeds.insert(tid, combined);
             }
             let phase_s = self.next_phase();
-            let raw_in = (self.exchange_fn)(phase_s, out_seeds)?;
+            let raw_in = self.exchange_fn.exchange_round(phase_s, out_seeds).await?;
             let mut pb_map = BTreeMap::new();
             let mut seed_map = BTreeMap::new();
             for (&pid, full) in &raw_in {
@@ -634,7 +634,7 @@ where
             seed_map
         } else {
             let phase_s = self.next_phase();
-            (self.exchange_fn)(phase_s, out_seeds)?
+            self.exchange_fn.exchange_round(phase_s, out_seeds).await?
         };
 
         let mut dealer_flat_shares: Vec<Vec<[u128; SHAMIR_SUBFIELD_PLANES]>> =
@@ -689,7 +689,7 @@ where
                     }
                 }
                 let phase_e = self.next_phase();
-                let in_eval = (self.exchange_fn)(phase_e, out_eval)?;
+                let in_eval = self.exchange_fn.exchange_round(phase_e, out_eval).await?;
 
                 if is_core {
                     for d in 0..k {
@@ -747,18 +747,20 @@ where
         Ok((out_dealers, piggyback_in))
     }
 
-    pub fn deal_online_23bit_masks(
+    pub async fn deal_online_23bit_masks_async(
         &mut self,
         mask_wires: usize,
     ) -> Result<(Zeroizing<Vec<u32>>, Vec<Vec<PackedShareBits>>), String> {
-        let (my_m_u32, _fq_sum, dealt) = self.deal_online_23bit_masks_with_fq_shares(mask_wires, false)?;
+        let (my_m_u32, _fq_sum, dealt) = self
+            .deal_online_23bit_masks_with_fq_shares_async(mask_wires, false)
+            .await?;
         Ok((my_m_u32, dealt))
     }
 
     /// Deals 23-bit random masks `M_d in [0, Q)^mask_wires` from `k = f + 1` dealers as verified
     /// Boolean bit-planes `[M_d^(0..22)]_f` AND optionally deals degree-`f` `F_Q` Shamir shares
     /// `[M_d]_{F_Q}` (used both for zero-`z`-leakage dispute attribution and `deal_fq_shares_to_bit_planes`).
-    pub fn deal_online_23bit_masks_with_fq_shares(
+    pub async fn deal_online_23bit_masks_with_fq_shares_async(
         &mut self,
         mask_wires: usize,
         deal_fq_shares: bool,
@@ -780,7 +782,9 @@ where
         } else {
             None
         };
-        let dealt = self.deal_core_bit_planes(my_planes.as_deref(), 23, mask_wires)?;
+        let dealt = self
+            .deal_core_bit_planes_async(my_planes.as_deref(), 23, mask_wires)
+            .await?;
 
         let mut fq_sum = Zeroizing::new(vec![0i32; if deal_fq_shares { mask_wires } else { 0 }]);
         if deal_fq_shares && mask_wires > 0 {
@@ -807,7 +811,7 @@ where
                     }
                 }
                 let phase = self.next_phase();
-                let in_fq = (self.exchange_fn)(phase, out_fq)?;
+                let in_fq = self.exchange_fn.exchange_round(phase, out_fq).await?;
                 for d in 0..self.num_dealers {
                     let pkt = &in_fq[&self.roster[d]];
                     if pkt.len() != 3 * clen {
@@ -833,7 +837,7 @@ where
     /// Deals per-dealer degree-`f` `F_Q` Shamir shares `[M_{z, d}]_f` (`num_dealers * z_wires`
     /// elements) so zero-`z`-leakage Dispute Mode can verify `blind_z_i` in `F_{q^6}` without
     /// opening `M_{z, d}` (`TS-02`).
-    pub fn deal_per_dealer_mz_fq_shares(
+    pub async fn deal_per_dealer_mz_fq_shares_async(
         &mut self,
         my_m_u32: &[u32],
         z_wires: usize,
@@ -862,7 +866,7 @@ where
                 }
             }
             let phase = self.next_phase();
-            let in_mz = (self.exchange_fn)(phase, out_mz)?;
+            let in_mz = self.exchange_fn.exchange_round(phase, out_mz).await?;
             for d in 0..self.num_dealers {
                 let pkt = &in_mz[&self.roster[d]];
                 if pkt.len() != 3 * clen {
@@ -885,13 +889,14 @@ where
 
     /// Converts existing degree-`<= f` `F_Q` Shamir shares `my_fq_shares` (`in [0, Q)^n`) into
     /// verified 24-bit `GF(2^8)` Boolean bit-planes (`TS-03` bridge for `rta_mpc::active::signing`).
-    pub fn deal_fq_shares_to_bit_planes(
+    pub async fn deal_fq_shares_to_bit_planes_async(
         &mut self,
         my_fq_shares: &[i32],
     ) -> Result<Vec<PackedShareBits>, String> {
         let n = my_fq_shares.len();
-        let (_my_m, m_fq_sum, dealer_23bit) =
-            self.deal_online_23bit_masks_with_fq_shares(n, true)?;
+        let (_my_m, m_fq_sum, dealer_23bit) = self
+            .deal_online_23bit_masks_with_fq_shares_async(n, true)
+            .await?;
 
         let mut delta_u32 = Vec::with_capacity(n);
         const OPEN_CHUNK: usize = 60_000;
@@ -903,7 +908,7 @@ where
                 let d = mod_q(my_fq_shares[i] as i64 - m_fq_sum[i] as i64) as u32;
                 my_diff.extend_from_slice(&d.to_le_bytes()[..3]);
             }
-            let rows = self.broadcast_vec(&my_diff)?;
+            let rows = self.broadcast_vec_async(&my_diff).await?;
             my_diff.zeroize();
             let mut shares_d = Vec::with_capacity(self.roster.len());
             for r in &rows {
@@ -925,6 +930,92 @@ where
             }
             off += clen;
         }
-        self.reconstruct_masked_mod_q_bits(dealer_23bit, &delta_u32)
+        self.reconstruct_masked_mod_q_bits_async(dealer_23bit, &delta_u32)
+            .await
+    }
+}
+
+impl<'a, FExchange> MaliciousBitslicedMpcEngine<'a, FExchange>
+where
+    FExchange:
+        FnMut(u8, BTreeMap<NodeId, Vec<u8>>) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>,
+{
+    pub fn and_batch_packed(
+        &mut self,
+        lhs: &PackedShareBits,
+        rhs: &PackedShareBits,
+    ) -> Result<PackedShareBits, String> {
+        poll_ready_mpc_future(self.and_batch_packed_async(lhs, rhs))
+    }
+
+    pub fn and_batch_packed_with_bcast(
+        &mut self,
+        lhs: &PackedShareBits,
+        rhs: &PackedShareBits,
+        extra_bcast: &[u8],
+    ) -> Result<(PackedShareBits, Vec<Vec<u8>>), String> {
+        poll_ready_mpc_future(self.and_batch_packed_with_bcast_async(lhs, rhs, extra_bcast))
+    }
+
+    pub fn deal_core_bit_planes(
+        &mut self,
+        my_planes: Option<&[PackedShareBits]>,
+        num_planes: usize,
+        bit_len: usize,
+    ) -> Result<Vec<Vec<PackedShareBits>>, String> {
+        poll_ready_mpc_future(self.deal_core_bit_planes_async(my_planes, num_planes, bit_len))
+    }
+
+    pub fn deal_core_bit_planes_with_piggyback(
+        &mut self,
+        my_planes: Option<&[PackedShareBits]>,
+        num_planes: usize,
+        bit_len: usize,
+        piggyback_out: Option<BTreeMap<NodeId, Vec<u8>>>,
+    ) -> Result<
+        (
+            Vec<Vec<PackedShareBits>>,
+            Option<BTreeMap<NodeId, Zeroizing<Vec<u8>>>>,
+        ),
+        String,
+    > {
+        poll_ready_mpc_future(self.deal_core_bit_planes_with_piggyback_async(
+            my_planes,
+            num_planes,
+            bit_len,
+            piggyback_out,
+        ))
+    }
+
+    pub fn deal_online_23bit_masks(
+        &mut self,
+        mask_wires: usize,
+    ) -> Result<(Zeroizing<Vec<u32>>, Vec<Vec<PackedShareBits>>), String> {
+        poll_ready_mpc_future(self.deal_online_23bit_masks_async(mask_wires))
+    }
+
+    pub fn deal_online_23bit_masks_with_fq_shares(
+        &mut self,
+        mask_wires: usize,
+        deal_fq_shares: bool,
+    ) -> Result<(Zeroizing<Vec<u32>>, Zeroizing<Vec<i32>>, Vec<Vec<PackedShareBits>>), String> {
+        poll_ready_mpc_future(
+            self.deal_online_23bit_masks_with_fq_shares_async(mask_wires, deal_fq_shares),
+        )
+    }
+
+    pub fn deal_per_dealer_mz_fq_shares(
+        &mut self,
+        my_m_u32: &[u32],
+        z_wires: usize,
+    ) -> Result<Zeroizing<Vec<i32>>, String> {
+        poll_ready_mpc_future(self.deal_per_dealer_mz_fq_shares_async(my_m_u32, z_wires))
+    }
+
+    pub fn deal_fq_shares_to_bit_planes(
+        &mut self,
+        my_fq_shares: &[i32],
+    ) -> Result<Vec<PackedShareBits>, String> {
+        poll_ready_mpc_future(self.deal_fq_shares_to_bit_planes_async(my_fq_shares))
     }
 }
