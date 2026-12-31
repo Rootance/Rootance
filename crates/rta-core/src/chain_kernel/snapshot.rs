@@ -281,11 +281,13 @@ impl ChainLedgerSnapshot {
     /// (`rta-cli genesis validate-mainnet`):
     /// 1. Exact `100,000,000 RTA` total supply (`MAINNET_GENESIS_SUPPLY_URTA`) matching the sum of
     ///    all account own balances (`liquid + bonds + unbonding`), and zero burned/slashed.
-    /// 2. `INSURANCE_POOL` pre-seeded with `5%` (`5,000,000 RTA`), every other system account at `0`.
+    /// 2. Keyless `TREASURY_POOL` pre-seeded with `30%` (`30,000,000 RTA`) and `INSURANCE_POOL`
+    ///    pre-seeded with `5%` (`5,000,000 RTA`), every other system account at `0`.
     /// 3. Every user account is listed in exactly one allocation, and each allocation sums to its
-    ///    share (`35 / 20 / 18 / 15 / 7%`).
-    /// 4. Team (`1y` cliff + `4y` linear) and supporters (`1y` cliff + `3y` linear) accounts are
-    ///    locked in full from genesis; any other vesting schedule is well formed and funded.
+    ///    share (`22 / 18 / 15 / 10%` across `ecosystem / team / supporters / liquidity`).
+    /// 4. Ecosystem & genesis operators (`6m` cliff + `3.5y` linear), team (`1y` cliff + `4y`
+    ///    linear), and supporters (`1y` cliff + `3y` linear) positive-balance accounts are locked
+    ///    in full from genesis; any other vesting schedule is well formed and funded.
     /// 5. Every user account has `pq_lock == true` and no spendable `Gas`; the only `Gas` in supply
     ///    is the storage bond of the genesis system tables.
     /// 6. Non-empty `beacon_l1_validators` roster bonded with at least
@@ -332,7 +334,14 @@ impl ChainLedgerSnapshot {
             if acct.minted_gas != 0 || acct.received_gas != 0 || acct.locked_governance_gas != 0 {
                 return Err(format!("MAINNET_GENESIS_PREMINTED_GAS: account {id} holds Gas"));
             }
-            if id == AccountId::INSURANCE_POOL {
+            if id == AccountId::TREASURY_POOL {
+                let seed = share(GENESIS_ALLOC_TREASURY_SEED_BPS);
+                if own != seed {
+                    return Err(format!(
+                        "MAINNET_GENESIS_TREASURY_SEED_MISMATCH: TREASURY_POOL has {own} uRTA, expected {seed} uRTA (30%)"
+                    ));
+                }
+            } else if id == AccountId::INSURANCE_POOL {
                 let seed = share(GENESIS_ALLOC_INSURANCE_SEED_BPS);
                 if own != seed {
                     return Err(format!(
@@ -366,6 +375,9 @@ impl ChainLedgerSnapshot {
                 accounted_supply, MAINNET_GENESIS_SUPPLY_URTA
             ));
         }
+        if !by_id.contains_key(&AccountId::TREASURY_POOL) {
+            return Err("MAINNET_GENESIS_TREASURY_SEED_MISMATCH: no TREASURY_POOL account".into());
+        }
         if !by_id.contains_key(&AccountId::INSURANCE_POOL) {
             return Err("MAINNET_GENESIS_INSURANCE_SEED_MISMATCH: no INSURANCE_POOL account".into());
         }
@@ -383,15 +395,35 @@ impl ChainLedgerSnapshot {
             .copied()
             .filter(|id| !id.is_system_reserved())
             .collect();
-        for (name, ids, bps, linear_years) in [
-            ("ecosystem", &alloc.ecosystem, GENESIS_ALLOC_ECOSYSTEM_BPS, None),
-            ("foundation", &alloc.foundation, GENESIS_ALLOC_FOUNDATION_BPS, None),
-            ("team", &alloc.team, GENESIS_ALLOC_TEAM_BPS, Some(GENESIS_TEAM_LINEAR_YEARS)),
+        let one_year_ms = GENESIS_CLIFF_YEARS * GENESIS_VESTING_YEAR_MS;
+        for (name, ids, bps, vesting_terms) in [
+            (
+                "ecosystem",
+                &alloc.ecosystem,
+                GENESIS_ALLOC_ECOSYSTEM_BPS,
+                Some((GENESIS_ECOSYSTEM_CLIFF_MS, GENESIS_ECOSYSTEM_LINEAR_MS, "6m", "3.5y")),
+            ),
+            (
+                "team",
+                &alloc.team,
+                GENESIS_ALLOC_TEAM_BPS,
+                Some((
+                    one_year_ms,
+                    GENESIS_TEAM_LINEAR_YEARS * GENESIS_VESTING_YEAR_MS,
+                    "1y",
+                    "4y",
+                )),
+            ),
             (
                 "supporters",
                 &alloc.supporters,
                 GENESIS_ALLOC_SUPPORTERS_BPS,
-                Some(GENESIS_SUPPORTERS_LINEAR_YEARS),
+                Some((
+                    one_year_ms,
+                    GENESIS_SUPPORTERS_LINEAR_YEARS * GENESIS_VESTING_YEAR_MS,
+                    "1y",
+                    "3y",
+                )),
             ),
             ("liquidity", &alloc.liquidity, GENESIS_ALLOC_LIQUIDITY_BPS, None),
         ] {
@@ -407,23 +439,25 @@ impl ChainLedgerSnapshot {
                 sum = sum
                     .checked_add(own)
                     .ok_or("MAINNET_GENESIS_SUPPLY_SUM_OVERFLOW")?;
-                if let Some(years) = linear_years {
-                    let cliff = self
-                        .genesis_unix_ms
-                        .checked_add(GENESIS_CLIFF_YEARS * GENESIS_VESTING_YEAR_MS)
-                        .ok_or("MAINNET_GENESIS_VESTING_TERMS: cliff overflow")?;
-                    let expected = crate::stake::VestingSchedule {
-                        initial_locked_urta: own,
-                        start_unix_ms: self.genesis_unix_ms,
-                        cliff_unix_ms: cliff,
-                        end_unix_ms: cliff
-                            .checked_add(years * GENESIS_VESTING_YEAR_MS)
-                            .ok_or("MAINNET_GENESIS_VESTING_TERMS: end overflow")?,
-                    };
-                    if acct.vesting.as_deref() != Some(&expected) {
-                        return Err(format!(
-                            "MAINNET_GENESIS_VESTING_TERMS: {name} account {id} must lock all {own} uRTA from genesis with a {GENESIS_CLIFF_YEARS}y cliff and {years}y linear vesting"
-                        ));
+                if let Some((cliff_ms, linear_ms, cliff_desc, linear_desc)) = vesting_terms {
+                    if own > 0 {
+                        let cliff = self
+                            .genesis_unix_ms
+                            .checked_add(cliff_ms)
+                            .ok_or("MAINNET_GENESIS_VESTING_TERMS: cliff overflow")?;
+                        let expected = crate::stake::VestingSchedule {
+                            initial_locked_urta: own,
+                            start_unix_ms: self.genesis_unix_ms,
+                            cliff_unix_ms: cliff,
+                            end_unix_ms: cliff
+                                .checked_add(linear_ms)
+                                .ok_or("MAINNET_GENESIS_VESTING_TERMS: end overflow")?,
+                        };
+                        if acct.vesting.as_deref() != Some(&expected) {
+                            return Err(format!(
+                                "MAINNET_GENESIS_VESTING_TERMS: {name} account {id} must lock all {own} uRTA from genesis with a {cliff_desc} cliff and {linear_desc} linear vesting"
+                            ));
+                        }
                     }
                 }
             }
@@ -544,19 +578,19 @@ impl ChainLedgerSnapshot {
     }
 }
 
-/// Which accounts hold each mainnet genesis allocation. The ledger does not label accounts, so the
-/// genesis ceremony publishes this manifest next to the snapshot. `INSURANCE_POOL` is implied.
+/// Which accounts hold each user-held mainnet genesis allocation (`22 / 18 / 15 / 10%`). The
+/// ledger does not label user accounts, so the genesis ceremony publishes this manifest next to
+/// the snapshot. Keyless system pools `TREASURY_POOL` (`30%`) and `INSURANCE_POOL` (`5%`) are
+/// verified directly by their canonical system `AccountId`s.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Cbor)]
 pub struct MainnetGenesisAllocation {
     #[cbor(key = 1)]
     pub ecosystem: Vec<AccountId>,
     #[cbor(key = 2)]
-    pub foundation: Vec<AccountId>,
-    #[cbor(key = 3)]
     pub team: Vec<AccountId>,
-    #[cbor(key = 4)]
+    #[cbor(key = 3)]
     pub supporters: Vec<AccountId>,
-    #[cbor(key = 5)]
+    #[cbor(key = 4)]
     pub liquidity: Vec<AccountId>,
 }
 

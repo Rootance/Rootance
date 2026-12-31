@@ -31,20 +31,26 @@ pub const MAX_L2_REWARD_BOND_MULTIPLIER: u64 = 5;
 pub const MAX_VALIDATOR_DELEGATION_MULTIPLIER: u64 = 20;
 /// Mainnet genesis reference supply (`100,000,000 RTA`, fully vested/locked on-chain per spec).
 pub const MAINNET_GENESIS_SUPPLY_URTA: u64 = 100_000_000 * MICRO_RTA;
-/// Mainnet genesis allocation shares in basis points (sum == `10_000`).
-pub const GENESIS_ALLOC_ECOSYSTEM_BPS: u64 = 3_500; // 35% community, dev grants, mirror cold-start
-pub const GENESIS_ALLOC_FOUNDATION_BPS: u64 = 2_000; // 20% non-profit Rootance Authority (Track A)
+/// Mainnet genesis allocation shares in basis points (sum == `10_000`: `30 / 22 / 18 / 15 / 10 / 5`).
+pub const GENESIS_ALLOC_TREASURY_SEED_BPS: u64 = 3_000; // 30% keyless on-chain TREASURY_POOL (G2-governed grants, audits, mirror cold-start)
+pub const GENESIS_ALLOC_ECOSYSTEM_BPS: u64 = 2_200; // 22% ecosystem & genesis operators (6m cliff + 3.5y linear)
 pub const GENESIS_ALLOC_TEAM_BPS: u64 = 1_800; // 18% core contributors (1y cliff + 4y linear)
-pub const GENESIS_ALLOC_SUPPORTERS_BPS: u64 = 1_500; // 15% early infra/strategic supporters (1y + 3y)
-pub const GENESIS_ALLOC_LIQUIDITY_BPS: u64 = 700; // 7% initial liquidity
-pub const GENESIS_ALLOC_INSURANCE_SEED_BPS: u64 = 500; // 5% day-one INSURANCE_POOL seed (7% + 5% = 12%)
-/// One genesis vesting year (`365` days).
+pub const GENESIS_ALLOC_SUPPORTERS_BPS: u64 = 1_500; // 15% early infra/strategic supporters (1y cliff + 3y linear)
+pub const GENESIS_ALLOC_LIQUIDITY_BPS: u64 = 1_000; // 10% initial public launch & market liquidity
+pub const GENESIS_ALLOC_INSURANCE_SEED_BPS: u64 = 500; // 5% keyless on-chain INSURANCE_POOL day-one full watermark
+/// One genesis vesting year (`365` days = `31,536,000,000 ms`).
 pub const GENESIS_VESTING_YEAR_MS: u64 = 365 * crate::stake::DAY_MS;
-/// Genesis cliff, in vesting years, for both the team and the supporters allocation.
+/// Half a genesis vesting year (`6 months` = `182.5` days = `15,768,000,000 ms`).
+pub const GENESIS_VESTING_HALF_YEAR_MS: u64 = GENESIS_VESTING_YEAR_MS / 2;
+/// Genesis cliff for the ecosystem & genesis-operators allocation (`6 months`).
+pub const GENESIS_ECOSYSTEM_CLIFF_MS: u64 = GENESIS_VESTING_HALF_YEAR_MS;
+/// Linear vesting duration after the cliff for ecosystem & genesis operators (`3.5 years`; `4 years` total).
+pub const GENESIS_ECOSYSTEM_LINEAR_MS: u64 = 7 * GENESIS_VESTING_HALF_YEAR_MS;
+/// Genesis cliff, in vesting years, for both the team and the supporters allocation (`1 year`).
 pub const GENESIS_CLIFF_YEARS: u64 = 1;
-/// Linear vesting years after the cliff for the team allocation.
+/// Linear vesting years after the cliff for the team allocation (`4 years`; `5 years` total).
 pub const GENESIS_TEAM_LINEAR_YEARS: u64 = 4;
-/// Linear vesting years after the cliff for the supporters allocation.
+/// Linear vesting years after the cliff for the supporters allocation (`3 years`; `4 years` total).
 pub const GENESIS_SUPPORTERS_LINEAR_YEARS: u64 = 3;
 
 /// Canonical PoS epoch length (`24 hours` = `43,200` 2s blocks).
@@ -82,8 +88,9 @@ pub const GOV_VALIDATOR_PROXY_CAP_BPS: u64 = OPERATOR_REWARD_CAP_BPS;
 // E-RoT Smooth Exponential Emission (No Burn Recycling) + Five Pools
 // =============================================================================
 
-/// Initial base block emission at height 0: `1.50 RTA/block` (~21.35M RTA in Year 1 after smooth decay).
-pub const INITIAL_BLOCK_REWARD_URTA: u64 = 1_500_000;
+/// Initial base block emission at slot 0: `1.00 RTA/slot` (`~14.39M RTA` gross / `~10.64M RTA`
+/// actual minted in Year 1 at 81 genesis L2 workload units after smooth 30-day decay).
+pub const INITIAL_BLOCK_REWARD_URTA: u64 = 1_000_000;
 /// Compatibility alias for [`INITIAL_BLOCK_REWARD_URTA`].
 pub const BASE_BLOCK_REWARD_URTA: u64 = INITIAL_BLOCK_REWARD_URTA;
 /// Perpetual tail base block emission floor: `0.25 RTA/block` (`3.942M RTA/year`).
@@ -95,23 +102,26 @@ pub const EMISSION_DECAY_SCALE: u128 = 1_000_000_000;
 /// Exact 30-day decay multiplier `round(10^9 * 2^(-30 / 912.5))` for half-life `T_half = 2.5 years`.
 pub const EMISSION_DECAY_STEP_MUL: u128 = 977_469_294;
 
-/// Default per-slot `SIGNER_POOL` emission cap per active L2 workload unit (`1,268 uRTA/unit/slot`
-/// ≈ `20,002 RTA/unit/year` across `15,768,000` 2s slots/year); excess is never minted.
-pub const DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA: u64 = 1_268;
-/// Minimum governed `max_l2_unit_reward_per_slot_urta` floor (`100 uRTA/unit/slot`).
-pub const MIN_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA: u64 = 100;
-/// Maximum governed `max_l2_unit_reward_per_slot_urta` ceiling (`50,000 uRTA/unit/slot`).
-pub const MAX_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA: u64 = 50_000;
+/// Default full-capacity L2 workload reference (`160` units; genesis 3 committees use `81` units,
+/// leaving non-dilutive capacity for horizontal `RFC-005` `PQ-TKD` sharding; unfilled units are never minted).
+pub const DEFAULT_TARGET_L2_WORKLOAD_UNITS: u64 = 160;
+/// Minimum governed `target_l2_workload_units` floor (`16` units).
+pub const MIN_GOVERNED_TARGET_L2_WORKLOAD_UNITS: u64 = 16;
+/// Maximum governed `target_l2_workload_units` ceiling (`1,600` units).
+pub const MAX_GOVERNED_TARGET_L2_WORKLOAD_UNITS: u64 = 1_600;
 
-/// Five-pool Proof-of-Service distribution shares in basis points (sum == `10_000`).
+/// Five-pool Proof-of-Service distribution shares in basis points (sum == `10_000`):
+/// 2 Active Work Pools (`35%` L1 Validator + max `40%` L2 Signer) + 3 Watermark Reserve Pools (`25%`).
 pub const POOL_SHARE_VALIDATOR_BPS: u64 = 3_500; // 35% L1 PoS validators & multi-vantage dACME
-pub const POOL_SHARE_SIGNER_BPS: u64 = 4_000; // 40% L2 threshold ML-DSA-65 / HSM & PQ-TKD (capped by active workload units)
-pub const POOL_SHARE_ARCHIVE_BPS: u64 = 1_500; // 15% MTC-CT archive & independent mirror cosigners (cap-at-mint <= 2% supply)
-pub const POOL_SHARE_TREASURY_BPS: u64 = 700; // 7% compliance audit treasury (Track A WebTrust/HSM)
-pub const POOL_SHARE_INSURANCE_BPS: u64 = 300; // 3% PKI misissuance insurance reserve (cap-at-mint <= 5% supply)
+pub const POOL_SHARE_SIGNER_BPS: u64 = 4_000; // max 40% L2 threshold ML-DSA-65 / HSM & PQ-TKD (scaled by active_units / target_units)
+pub const POOL_SHARE_ARCHIVE_BPS: u64 = 1_500; // max 15% MTC-CT archive & independent mirror cosigners (cap-at-mint <= 2% supply)
+pub const POOL_SHARE_TREASURY_BPS: u64 = 500; // default max 5% protocol & compliance audit treasury (cap-at-mint <= 10% supply)
+pub const POOL_SHARE_INSURANCE_BPS: u64 = 500; // default max 5% PKI misissuance insurance reserve (cap-at-mint <= 5% supply)
 /// Hard protocol governance ceiling on the compliance audit treasury share (`10%` = combined
 /// `TREASURY_POOL + INSURANCE_POOL` budget so `G2` `treasury_pool_bps` trades off 1-for-1 with insurance).
 pub const TREASURY_POOL_MAX_BPS: u64 = 1_000;
+/// Target replenishment watermark cap for `TREASURY_POOL` (`10%` of total `RTA` supply); excess above cap is not minted.
+pub const TREASURY_POOL_CAP_BPS: u64 = 1_000;
 /// Target reserve cap for `INSURANCE_POOL` (`5%` of total `RTA` supply); excess above cap is not minted.
 pub const INSURANCE_POOL_CAP_BPS: u64 = 500;
 /// Target reserve cap for `ARCHIVE_POOL` (`2%` of total `RTA` supply); excess above cap is not minted.
@@ -489,8 +499,8 @@ fn fixed_pow_1e9(mut base: u128, mut exp: u64) -> u128 {
 
 /// Computes deterministic smooth 30-day exponential base block emission:
 /// `R_tail + (R_init - R_tail) * 2^(-t / 2.5yr)` using pure integer fixed-point math (`zero f64`).
-/// Decays smoothly from `1.50 RTA/block` (`~21.35M RTA` in Year 1) down to perpetual
-/// `0.25 RTA/block` (`3.942M RTA/year`) tail security floor without cliff halving shocks.
+/// Decays smoothly from `1.00 RTA/slot` (`~14.39M RTA` gross in Year 1) down to perpetual
+/// `0.25 RTA/slot` (`3.942M RTA/year`) tail security floor without cliff halving shocks.
 pub fn block_base_emission_urta(height: u64) -> u64 {
     let steps = height / EMISSION_DECAY_STEP_BLOCKS;
     if steps >= 1_000 {
@@ -615,6 +625,12 @@ impl Chain {
         self.current_gas_price_vote_quorum_summary().2
     }
 
+    /// Target treasury replenishment watermark cap (`10%` of current total supply).
+    pub fn treasury_pool_cap_urta(&self) -> u64 {
+        ((self.total_liquid_and_locked_supply_urta as u128 * TREASURY_POOL_CAP_BPS as u128)
+            / 10_000u128) as u64
+    }
+
     /// Target insurance reserve cap (`5%` of current total supply).
     pub fn insurance_pool_cap_urta(&self) -> u64 {
         ((self.total_liquid_and_locked_supply_urta as u128 * INSURANCE_POOL_CAP_BPS as u128)
@@ -628,7 +644,7 @@ impl Chain {
     }
 
     /// Effective compliance audit treasury share in basis points (`0..=TREASURY_POOL_MAX_BPS`),
-    /// defaulting to `POOL_SHARE_TREASURY_BPS` (`700`) unless overridden by `G2` governance.
+    /// defaulting to `POOL_SHARE_TREASURY_BPS` (`500`) unless overridden by `G2` governance.
     pub fn effective_treasury_pool_bps(&self) -> u64 {
         Self::treasury_pool_bps_for_records(self.records)
     }
@@ -685,24 +701,23 @@ impl Chain {
         Self::min_l2_signer_bond_for_records(records).saturating_mul(MAX_L2_REWARD_BOND_MULTIPLIER)
     }
 
-    /// Effective per-slot `SIGNER_POOL` reward cap per active L2 workload unit (`uRTA/unit/slot`),
-    /// defaulting to [`DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA`] (`1,268`) unless governed via `G2`.
-    pub fn effective_max_l2_unit_reward_per_slot_urta(&self) -> u64 {
-        Self::max_l2_unit_reward_per_slot_for_records(self.records)
+    /// Effective full-capacity L2 workload reference (`target_l2_workload_units`), defaulting to
+    /// [`DEFAULT_TARGET_L2_WORKLOAD_UNITS`] (`160`) unless governed via `G2`.
+    pub fn effective_target_l2_workload_units(&self) -> u64 {
+        Self::target_l2_workload_units_for_records(self.records)
     }
 
-    pub(crate) fn max_l2_unit_reward_per_slot_for_records(
+    pub(crate) fn target_l2_workload_units_for_records(
         records: Option<crate::records::RecordsEconomics>,
     ) -> u64 {
         records
             .and_then(|r| r.protocol)
-            .map(|p| p.max_l2_unit_reward_per_slot_urta)
+            .map(|p| p.target_l2_workload_units)
             .filter(|&v| {
-                (MIN_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA
-                    ..=MAX_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA)
+                (MIN_GOVERNED_TARGET_L2_WORKLOAD_UNITS..=MAX_GOVERNED_TARGET_L2_WORKLOAD_UNITS)
                     .contains(&v)
             })
-            .unwrap_or(DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA)
+            .unwrap_or(DEFAULT_TARGET_L2_WORKLOAD_UNITS)
     }
 
     /// Forecast of the unified `RTA -> Gas` burn price (`uRTA` per `1 Gas`) applicable at UNIX
@@ -782,10 +797,12 @@ impl Chain {
         self.next_block_gas_price_urta()
     }
 
-    /// Shared E-RoT five-pool Proof-of-Service distribution (`35 / 40 / 15 / 7 / 3`, with governed
-    /// `treasury_pool_bps` trading off inside the `10%` treasury+insurance envelope), cap-at-mint
-    /// bounds on `SIGNER_POOL` (`active_l2_workload_units * U`), `ARCHIVE_POOL` (`2%` supply), and
-    /// `INSURANCE_POOL` (`5%` supply), half-fee-capped proposer inclusion bonus, and F1 distribution.
+    /// Shared E-RoT five-pool Proof-of-Service distribution (`35 / <=40 / <=15 / <=5 / <=5`, with
+    /// governed `treasury_pool_bps` trading off inside the `10%` treasury+insurance envelope):
+    /// - 2 Active Work Pools: `VALIDATOR_POOL` (`35%`, incl. half-fee-capped proposer bonus) and
+    ///   `SIGNER_POOL` (`raw_40% * min(active_l2_workload_units, target_l2_workload_units) / target_l2_workload_units`);
+    /// - 3 Watermark Reserve Pools (all Cap-at-Mint by `%` of total supply): `ARCHIVE_POOL` (`<= 2%`),
+    ///   `TREASURY_POOL` (`<= 10%`), and `INSURANCE_POOL` (`<= 5%`).
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn settle_five_pools_on<A: MapWrite<AccountId, PasskeyAccountState>>(
         &self,
@@ -802,12 +819,14 @@ impl Chain {
         tx_slash_burned_urta: u64,
     ) -> Result<PoolSettlement, String> {
         let treasury_bps = Self::treasury_pool_bps_for_records(records);
-        let unit_cap_per_slot = Self::max_l2_unit_reward_per_slot_for_records(records);
-        let active_l2_units = staged_rewards.header.active_l2_workload_units;
-        let per_slot_signer_cap = active_l2_units.saturating_mul(unit_cap_per_slot);
+        let target_l2_units = Self::target_l2_workload_units_for_records(records);
+        let active_l2_units = staged_rewards
+            .header
+            .active_l2_workload_units
+            .min(target_l2_units);
 
         // Each paid slot increases the supply used to cap the next slot. Applying
-        // either percentage once to the batch would underpay a full pool.
+        // any watermark percentage once to the batch would underpay a full pool.
         let mut new_total_supply = self
             .total_liquid_and_locked_supply_urta
             .checked_sub(gas_mint_burned_urta)
@@ -820,6 +839,7 @@ impl Chain {
                 .ok_or("reward pool account missing")
         };
         let archive = opening_balance(self.archive_pool_account)?;
+        let treasury = opening_balance(self.treasury_pool_account)?;
         let insurance = opening_balance(self.insurance_pool_account)?;
         let share = |amount: u64, bps: u64| ((amount as u128 * bps as u128) / 10_000) as u64;
         let mut base_emission = 0u64;
@@ -836,11 +856,15 @@ impl Chain {
             let base = block_base_emission_urta(slot);
             let val = share(base, POOL_SHARE_VALIDATOR_BPS);
             let raw_sig = share(base, POOL_SHARE_SIGNER_BPS);
-            let sig = raw_sig.min(per_slot_signer_cap);
+            let sig = if target_l2_units == 0 {
+                0
+            } else {
+                ((raw_sig as u128 * active_l2_units as u128) / (target_l2_units as u128)) as u64
+            };
             let arc = share(base, POOL_SHARE_ARCHIVE_BPS);
             let treas = share(base, treasury_bps);
             let ins = base - val - raw_sig - arc - treas;
-            let fixed = val + sig + treas;
+            let fixed = val + sig;
 
             let accrue = |sum: u64, amount: u64| {
                 amount
@@ -851,7 +875,6 @@ impl Chain {
             base_emission = accrue(base_emission, base)?;
             validator_pool_urta = accrue(validator_pool_urta, val)?;
             signer_pool_urta = accrue(signer_pool_urta, sig)?;
-            treasury_pool_urta = accrue(treasury_pool_urta, treas)?;
             for _ in 0..len {
                 new_total_supply = new_total_supply
                     .checked_add(fixed)
@@ -866,6 +889,12 @@ impl Chain {
                     Ok::<_, &str>(())
                 };
                 credit_capped(archive, &mut archive_pool_urta, ARCHIVE_POOL_CAP_BPS, arc)?;
+                credit_capped(
+                    treasury,
+                    &mut treasury_pool_urta,
+                    TREASURY_POOL_CAP_BPS,
+                    treas,
+                )?;
                 credit_capped(
                     insurance,
                     &mut insurance_pool_urta,

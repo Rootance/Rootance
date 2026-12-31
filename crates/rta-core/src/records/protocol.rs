@@ -82,7 +82,7 @@ pub struct ProtocolRuntime {
     pub min_l2_signer_bond_urta: u64,
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "zero")]
-    pub max_l2_unit_reward_per_slot_urta: u64,
+    pub target_l2_workload_units: u64,
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "zero")]
     pub min_l1_validator_bond_urta: u64,
@@ -144,7 +144,7 @@ pub enum SystemGovAction {
         min_l2_signer_bond_urta: Option<u64>,
         #[cbor(key = 30)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        max_l2_unit_reward_per_slot_urta: Option<u64>,
+        target_l2_workload_units: Option<u64>,
         #[cbor(key = 31)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_l1_validator_bond_urta: Option<u64>,
@@ -343,10 +343,10 @@ impl RecordsEconomics {
                         && !(crate::chain_kernel::MIN_ACTIVE_L1_VALIDATOR_BOND_URTA
                             ..=crate::chain_kernel::MAX_GOVERNED_L1_VALIDATOR_BOND_URTA)
                             .contains(&p.min_l1_validator_bond_urta))
-                    || (p.max_l2_unit_reward_per_slot_urta != 0
-                        && !(crate::chain_kernel::MIN_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA
-                            ..=crate::chain_kernel::MAX_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA)
-                            .contains(&p.max_l2_unit_reward_per_slot_urta))
+                    || (p.target_l2_workload_units != 0
+                        && !(crate::chain_kernel::MIN_GOVERNED_TARGET_L2_WORKLOAD_UNITS
+                            ..=crate::chain_kernel::MAX_GOVERNED_TARGET_L2_WORKLOAD_UNITS)
+                            .contains(&p.target_l2_workload_units))
                 {
                     return Err("invalid G2 schedule".into());
                 }

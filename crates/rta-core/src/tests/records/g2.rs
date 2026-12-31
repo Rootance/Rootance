@@ -235,7 +235,7 @@ fn records_g2_price_pins_each_collection_and_council_is_threshold_only() {
             beacon_window_slots: None,
             treasury_pool_bps: None,
             min_l2_signer_bond_urta: None,
-            max_l2_unit_reward_per_slot_urta: None,
+            target_l2_workload_units: None,
             min_l1_validator_bond_urta: None,
         },
     );
@@ -1522,11 +1522,12 @@ fn records_g2_minimum_reweights_serving_signers_without_rotation() {
         beacon_window_slots: None,
         treasury_pool_bps: None,
         min_l2_signer_bond_urta: Some(200 * MICRO_RTA),
-        max_l2_unit_reward_per_slot_urta: None,
+        target_l2_workload_units: Some(120),
         min_l1_validator_bond_urta: None,
     };
     let p = open(&mut c, &u, 1, change);
     execute(&mut c, &u, &p);
+    assert_eq!(c.effective_target_l2_workload_units(), 120);
     assert_eq!(
         c.accounts[&id].active_signer_weight(),
         2 * 1_000 * MICRO_RTA
@@ -1589,7 +1590,7 @@ fn records_g2_governed_l1_minimum_gates_roster_admission() {
         beacon_window_slots: None,
         treasury_pool_bps: None,
         min_l2_signer_bond_urta: None,
-        max_l2_unit_reward_per_slot_urta: None,
+        target_l2_workload_units: None,
         min_l1_validator_bond_urta: Some(urta),
     };
     let refused = |c: &mut Chain, id, action: Sys| {

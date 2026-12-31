@@ -65,7 +65,9 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
         .unwrap();
     let mut ids = Vec::new();
     let t = chain.genesis_unix_ms;
-    for (i, millions) in [35u64, 20, 18, 15, 7, 0, 0].into_iter().enumerate() {
+    let year = 365 * DAY_MS;
+    let half_year = year / 2;
+    for (i, millions) in [21u64, 1, 18, 15, 10, 0, 0].into_iter().enumerate() {
         let pk = if i == 4 {
             hex::decode(&op.public_key).unwrap()
         } else {
@@ -97,8 +99,14 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
                 pq_lock: true,
             })
             .unwrap();
-        if i == 2 || i == 3 {
-            let year = 365 * DAY_MS;
+        if i <= 1 {
+            chain.accounts.get_mut(&account).unwrap().vesting = Some(Box::new(VestingSchedule {
+                initial_locked_urta: amount,
+                start_unix_ms: t,
+                cliff_unix_ms: t + half_year,
+                end_unix_ms: t + 4 * year,
+            }));
+        } else if i == 2 || i == 3 {
             chain.accounts.get_mut(&account).unwrap().vesting = Some(Box::new(VestingSchedule {
                 initial_locked_urta: amount,
                 start_unix_ms: t,
@@ -108,17 +116,22 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
         }
     }
     let user = ids[4];
+    let tre_seed = 30_000_000 * MICRO_RTA;
     let seed = 5_000_000 * MICRO_RTA;
+    chain
+        .accounts
+        .get_mut(&AccountId::TREASURY_POOL)
+        .unwrap()
+        .liquid_urta = tre_seed;
     chain
         .accounts
         .get_mut(&AccountId::INSURANCE_POOL)
         .unwrap()
         .liquid_urta = seed;
-    chain.total_liquid_and_locked_supply_urta += seed;
+    chain.total_liquid_and_locked_supply_urta += tre_seed + seed;
     chain.clear_genesis_system_ops();
     let alloc = MainnetGenesisAllocation {
-        ecosystem: vec![ids[0]],
-        foundation: vec![ids[1], ids[5], ids[6]],
+        ecosystem: vec![ids[0], ids[1], ids[5], ids[6]],
         team: vec![ids[2]],
         supporters: vec![ids[3]],
         liquidity: vec![user],
@@ -258,21 +271,22 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
             .unwrap();
             acct
         };
-        let mut fnd_accts = Vec::new();
+        let mut val_accts = Vec::new();
         for i in 0..64u8 {
             let sk = MlDsa65PrivateKey::from_seed_bytes([0x41u8.wrapping_add(i); 32]);
             let pk = sk.public_key();
-            let extra = if i == 0 {
-                20_000_000 * MICRO_RTA - 64 * MAINNET_MIN_L1_VALIDATOR_BOND_URTA
-            } else {
-                0
-            };
             let acct = reg_pk(
                 &mut m_chain,
                 pk.as_array(),
                 MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
-                extra,
+                0,
             );
+            m_chain.accounts.get_mut(&acct).unwrap().vesting = Some(Box::new(VestingSchedule {
+                initial_locked_urta: MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
+                start_unix_ms: t,
+                cliff_unix_ms: t + half_year,
+                end_unix_ms: t + 4 * year,
+            }));
             m_chain
                 .accounts
                 .get_mut(&acct)
@@ -282,11 +296,11 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
                     acct,
                     &sk,
                 ));
-            fnd_accts.push(acct);
+            val_accts.push(acct);
         }
-        m_chain.set_beacon_l1_validators(fnd_accts.iter().copied());
+        m_chain.set_beacon_l1_validators(val_accts.iter().copied());
 
-        let mut eco_accts = Vec::new();
+        let mut eco_accts = val_accts.clone();
         let mut transcripts = BTreeMap::new();
         let mut seed_byte = 0x90u8;
         for slot in [Slot::Root, Slot::Ica, Slot::Tkd] {
@@ -298,7 +312,9 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
                 seed_byte = seed_byte.wrapping_add(1);
                 let sk = MlDsa65PrivateKey::from_seed_bytes([seed_byte; 32]);
                 let extra = if slot == Slot::Root && node == 1 {
-                    35_000_000 * MICRO_RTA - 42 * MAINNET_MIN_L2_SIGNER_BOND_URTA
+                    22_000_000 * MICRO_RTA
+                        - 64 * MAINNET_MIN_L1_VALIDATOR_BOND_URTA
+                        - 42 * MAINNET_MIN_L2_SIGNER_BOND_URTA
                 } else {
                     0
                 };
@@ -306,6 +322,13 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
                 m_chain
                     .seed_genesis_l2_signer_bond(acct, MAINNET_MIN_L2_SIGNER_BOND_URTA)
                     .unwrap();
+                m_chain.accounts.get_mut(&acct).unwrap().vesting =
+                    Some(Box::new(VestingSchedule {
+                        initial_locked_urta: MAINNET_MIN_L2_SIGNER_BOND_URTA + extra,
+                        start_unix_ms: t,
+                        cliff_unix_ms: t + half_year,
+                        end_unix_ms: t + 4 * year,
+                    }));
                 let (ek, _) =
                     rta_zk::kem_delivery::ml_kem_768_keygen_from_seed([seed_byte; 32], [seed_byte ^ 0x5a; 32]);
                 m_chain.l2_signers.insert(
@@ -370,21 +393,25 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
         };
         let m_team = mk_role(&mut m_chain, 0xE1, 18, Some(4));
         let m_sup = mk_role(&mut m_chain, 0xE2, 15, Some(3));
-        let m_liq = mk_role(&mut m_chain, 0xE3, 7, None);
+        let m_liq = mk_role(&mut m_chain, 0xE3, 10, None);
         let m_sponsor = mk_role(&mut m_chain, 0xE4, 0, None);
         let m_reviewer = mk_role(&mut m_chain, 0xE5, 0, None);
-        fnd_accts.extend([m_sponsor, m_reviewer]);
+        eco_accts.extend([m_sponsor, m_reviewer]);
+        m_chain
+            .accounts
+            .get_mut(&AccountId::TREASURY_POOL)
+            .unwrap()
+            .liquid_urta = tre_seed;
         m_chain
             .accounts
             .get_mut(&AccountId::INSURANCE_POOL)
             .unwrap()
             .liquid_urta = seed;
-        m_chain.total_liquid_and_locked_supply_urta += seed;
+        m_chain.total_liquid_and_locked_supply_urta += tre_seed + seed;
         m_chain.clear_genesis_system_ops();
 
         let m_alloc = MainnetGenesisAllocation {
             ecosystem: eco_accts,
-            foundation: fnd_accts.clone(),
             team: vec![m_team],
             supporters: vec![m_sup],
             liquidity: vec![m_liq],
@@ -413,7 +440,7 @@ fn operator_commands_pin_genesis_and_finalize_on_live_rpc() {
                 1,
                 m_sponsor,
                 m_reviewer,
-                std::array::from_fn(|i| fnd_accts[i]),
+                std::array::from_fn(|i| val_accts[i]),
                 2_000,
             )
             .unwrap();

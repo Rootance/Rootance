@@ -174,7 +174,7 @@ impl Execution<'_, '_> {
                 beacon_window_slots,
                 treasury_pool_bps,
                 min_l2_signer_bond_urta,
-                max_l2_unit_reward_per_slot_urta,
+                target_l2_workload_units,
                 min_l1_validator_bond_urta,
             } => {
                 if target_gas_per_window.is_none()
@@ -182,7 +182,7 @@ impl Execution<'_, '_> {
                     && beacon_window_slots.is_none()
                     && treasury_pool_bps.is_none()
                     && min_l2_signer_bond_urta.is_none()
-                    && max_l2_unit_reward_per_slot_urta.is_none()
+                    && target_l2_workload_units.is_none()
                     && min_l1_validator_bond_urta.is_none()
                 {
                     return Err("empty parameter change".into());
@@ -232,14 +232,14 @@ impl Execution<'_, '_> {
                     }
                     rt.min_l1_validator_bond_urta = min_bond;
                 }
-                if let Some(unit_cap) = *max_l2_unit_reward_per_slot_urta {
-                    if !(crate::chain_kernel::MIN_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA
-                        ..=crate::chain_kernel::MAX_GOVERNED_L2_UNIT_REWARD_PER_SLOT_URTA)
-                        .contains(&unit_cap)
+                if let Some(target_units) = *target_l2_workload_units {
+                    if !(crate::chain_kernel::MIN_GOVERNED_TARGET_L2_WORKLOAD_UNITS
+                        ..=crate::chain_kernel::MAX_GOVERNED_TARGET_L2_WORKLOAD_UNITS)
+                        .contains(&target_units)
                     {
-                        return Err("invalid governed L2 unit reward cap".into());
+                        return Err("invalid governed target L2 workload units".into());
                     }
-                    rt.max_l2_unit_reward_per_slot_urta = unit_cap;
+                    rt.target_l2_workload_units = target_units;
                 }
             }
             DisburseSystemPool {

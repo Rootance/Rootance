@@ -28,9 +28,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Wave CN-3/CN-4 changes MP12 matrix and FO sampling domains and the
-/// STARK proof envelope. Compact and Fast-LDE proofs share that envelope.
-pub const STORAGE_SCHEMA_VERSION: u32 = 53;
+/// Bumped for 2-work-pool + 3-watermark-reserve-pool economics (`target_l2_workload_units`,
+/// `TREASURY_POOL_CAP_BPS`) and `30/22/18/15/10/5` mainnet genesis allocation validation.
+pub const STORAGE_SCHEMA_VERSION: u32 = 54;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

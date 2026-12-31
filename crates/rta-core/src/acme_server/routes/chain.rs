@@ -94,7 +94,7 @@ pub(in crate::acme_server) fn status(
         "tailBlockRewardUrta": TAIL_BLOCK_REWARD_URTA,
         "decayStepBlocks": EMISSION_DECAY_STEP_BLOCKS,
         "activeL2WorkloadUnits": c.staking_rewards.header.active_l2_workload_units,
-        "maxL2UnitRewardPerSlotUrta": c.effective_max_l2_unit_reward_per_slot_urta(),
+        "targetL2WorkloadUnits": c.effective_target_l2_workload_units(),
         "poolSharesBps": {
             "validator": POOL_SHARE_VALIDATOR_BPS,
             "signer": POOL_SHARE_SIGNER_BPS,
@@ -103,6 +103,7 @@ pub(in crate::acme_server) fn status(
             "insurance": TREASURY_POOL_MAX_BPS.saturating_sub(c.effective_treasury_pool_bps()),
         },
         "treasuryMaxBps": TREASURY_POOL_MAX_BPS,
+        "treasuryCapBps": TREASURY_POOL_CAP_BPS,
         "archiveCapBps": ARCHIVE_POOL_CAP_BPS,
         "insuranceCapBps": INSURANCE_POOL_CAP_BPS,
     });
@@ -124,6 +125,7 @@ pub(in crate::acme_server) fn status(
         "insurancePoolCapUrta": c.insurance_pool_cap_urta(),
         "treasuryPoolAccount": c.treasury_pool_account,
         "treasuryPoolUrta": c.accounts.get(&c.treasury_pool_account).map(|a| a.liquid_urta).unwrap_or(0),
+        "treasuryPoolCapUrta": c.treasury_pool_cap_urta(),
     });
     let beacon_json = json!({
         "fastBeaconHex": hex::encode(c.fast_beacon),

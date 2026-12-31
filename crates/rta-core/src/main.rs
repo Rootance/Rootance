@@ -633,8 +633,9 @@ fn run_v4_simulation() {
         chain.accounts[&chain.archive_pool_account].liquid_urta as f64 / 1e6
     );
     println!(
-        "  WebTrust / Audit Treasury     : {:.2} RTA (7% pool, 10% hard cap)",
-        chain.accounts[&chain.treasury_pool_account].liquid_urta as f64 / 1e6
+        "  Protocol & Audit Treasury     : {:.2} RTA (5% default pool, 10% supply watermark cap {:.2} RTA)",
+        chain.accounts[&chain.treasury_pool_account].liquid_urta as f64 / 1e6,
+        chain.treasury_pool_cap_urta() as f64 / 1e6
     );
     println!(
         "  PKI Insurance Pool (5% cap)   : {:.2} RTA (cap {:.2} RTA)",

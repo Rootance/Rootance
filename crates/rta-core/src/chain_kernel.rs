@@ -3,12 +3,14 @@
 //! ## Equilibrium Root-of-Trust (E-RoT) Tokenomics & Architecture
 //! 1. **Service-Staked PoS-BFT (Five-Pool Proof-of-Service)**: Block production and finality are
 //!    secured by `RTA`-staked L1 validators & L2 threshold-HSM signers performing useful PKI work.
-//!    Block emission `R_base(h)` splits **35% L1 Validators & dACME / 40% L2 Threshold-HSM Signers
-//!    & `PQ-TKD` (capped at `active_l2_workload_units × U` per slot) / 15% MTC-CT Archive &
-//!    Independent Mirrors (cap-at-mint `<= 2%` supply) / 7% Compliance Audit Treasury
-//!    (`TREASURY_POOL`, hard cap `<= 10%`) / 3% PKI Misissuance Insurance Pool
-//!    (`INSURANCE_POOL`, cap-at-mint `<= 5%` supply)**, plus on-chain validator **slashing**
-//!    (50% burned, 50% `INSURANCE_POOL`).
+//!    Block emission `R_base(h)` splits into **2 Active Work Pools + 3 Watermark Reserve Pools**:
+//!    **35% L1 Validators & dACME / max 40% L2 Threshold-HSM Signers & `PQ-TKD` (scaled linearly
+//!    by `min(active_l2_workload_units, target_l2_workload_units) / target_l2_workload_units`,
+//!    default `target = 160`) / max 15% MTC-CT Archive & Independent Mirrors (cap-at-mint `<= 2%`
+//!    supply) / default max 5% Protocol & Audit Treasury (`TREASURY_POOL`, cap-at-mint `<= 10%`
+//!    supply, sharing a `10%` `G2` envelope with Insurance) / default max 5% PKI Misissuance
+//!    Insurance Pool (`INSURANCE_POOL`, cap-at-mint `<= 5%` supply)**, plus on-chain validator
+//!    **slashing** (50% burned, 50% `INSURANCE_POOL`).
 //! 2. **Single-Layer Quorum-Gated One-Hop `Gas` Engine**:
 //!    - **Symmetric Account Balances**: **`minted_gas`** (1-hop transferable, minted via 100%
 //!      permanent `RTA` burn in `BurnRtaForGas`) and **`received_gas`** (0-hop consume-only,
@@ -24,7 +26,7 @@
 //!      threshold X.509, `120` 90d threshold X.509 (with local 1h X.509 surge multiplier `1×..=4×`
 //!      and user `max_gas` protection).
 //! 3. **Smooth Exponential Emission + Cap-at-Mint Pools + Tiered Staking**:
-//!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 RTA/slot`, `T_½ ≈ 2.5 years`, zero
+//!    - Smooth 30-day integer exponential decay (`1.00 -> 0.25 RTA/slot`, `T_½ ≈ 2.5 years`, zero
 //!      halving-day cliffs) with pure 100% Gas-mint & slash burn (`0%` burn recycling).
 //!    - Tiered unbonding cooldowns: **14 days** for L1/delegated stake, **28 days** for L2
 //!      threshold-HSM signer bonds (`l2_signer_bond_urta`). Fiat / USDC billing lives strictly off-chain.

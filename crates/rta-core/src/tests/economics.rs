@@ -165,16 +165,22 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
     assert_eq!(blk_mint.gas_consumed, 2);
     assert_eq!(blk_mint.gas_mint_burned_urta, expected_burn);
     assert_eq!(blk_mint.burned_urta, expected_burn);
-    // E-RoT five-pool PoS split (35 / 40 / 15 / 7 / 3) with cap-at-mint conservation!
-    let expected_signer_mint = (INITIAL_BLOCK_REWARD_URTA * 40 / 100).min(
-        u64::from(chain.staking_rewards.header.active_l2_workload_units)
-            * crate::chain_kernel::DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA,
-    );
+    // E-RoT five-pool PoS split (2 work pools + 3 watermark reserve pools: 35 / <=40 / <=15 / <=5 / <=5)
+    // with cap-at-mint conservation!
+    let active_units = chain
+        .staking_rewards
+        .header
+        .active_l2_workload_units
+        .min(crate::chain_kernel::DEFAULT_TARGET_L2_WORKLOAD_UNITS);
+    let expected_signer_mint = (((INITIAL_BLOCK_REWARD_URTA * 40 / 100) as u128
+        * active_units as u128)
+        / crate::chain_kernel::DEFAULT_TARGET_L2_WORKLOAD_UNITS as u128)
+        as u64;
     assert_eq!(blk_mint.validator_pool_urta, INITIAL_BLOCK_REWARD_URTA * 35 / 100);
     assert_eq!(blk_mint.signer_pool_urta, expected_signer_mint);
     assert_eq!(blk_mint.archive_pool_urta, INITIAL_BLOCK_REWARD_URTA * 15 / 100);
-    assert_eq!(blk_mint.treasury_pool_urta, INITIAL_BLOCK_REWARD_URTA * 7 / 100);
-    assert_eq!(blk_mint.insurance_pool_urta, INITIAL_BLOCK_REWARD_URTA * 3 / 100);
+    assert_eq!(blk_mint.treasury_pool_urta, INITIAL_BLOCK_REWARD_URTA * 5 / 100);
+    assert_eq!(blk_mint.insurance_pool_urta, INITIAL_BLOCK_REWARD_URTA * 5 / 100);
     assert_eq!(
         blk_mint.net_minted_urta(),
         blk_mint.validator_pool_urta
@@ -463,8 +469,8 @@ fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
 
     // Check smooth exponential emission decay (zero cliff halvings) & tail floor
     assert_eq!(block_base_emission_urta(0), INITIAL_BLOCK_REWARD_URTA);
-    assert_eq!(block_base_emission_urta(EMISSION_DECAY_STEP_BLOCKS * 30), 880_962);
-    assert_eq!(block_base_emission_urta(EMISSION_DECAY_STEP_BLOCKS * 61), 561_315);
+    assert_eq!(block_base_emission_urta(EMISSION_DECAY_STEP_BLOCKS * 30), 628_577);
+    assert_eq!(block_base_emission_urta(EMISSION_DECAY_STEP_BLOCKS * 61), 436_789);
     assert_eq!(
         block_base_emission_urta(EMISSION_DECAY_STEP_BLOCKS * 1000),
         TAIL_BLOCK_REWARD_URTA
@@ -766,18 +772,24 @@ fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() 
     );
     assert_eq!(L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, UNBOND_COOLDOWN_BLOCKS * 2);
 
-    // 6. INSURANCE_POOL 5% supply cap-at-mint (0 minted above cap, zero phantom burn inflation!)
-    let cap_fill = 50 * MICRO_RTA; // far above 5% of ~118 RTA supply
+    // 6. INSURANCE_POOL 5% & TREASURY_POOL 10% supply cap-at-mint (0 minted above cap, zero phantom burn inflation!)
+    let cap_fill = 50 * MICRO_RTA; // far above 5% / 10% of ~118 RTA supply
     chain
         .accounts
         .get_mut(&chain.insurance_pool_account)
         .unwrap()
         .liquid_urta += cap_fill;
-    chain.total_liquid_and_locked_supply_urta += cap_fill;
+    chain
+        .accounts
+        .get_mut(&chain.treasury_pool_account)
+        .unwrap()
+        .liquid_urta += cap_fill;
+    chain.total_liquid_and_locked_supply_urta += 2 * cap_fill;
     let supply_before_cap = chain.total_liquid_and_locked_supply_urta;
     let cum_burned_before_cap = chain.cumulative_burned_urta;
     let blk_cap = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
     assert_eq!(blk_cap.insurance_pool_urta, 0);
+    assert_eq!(blk_cap.treasury_pool_urta, 0);
     assert_eq!(blk_cap.gas_mint_burned_urta, 0);
     assert_eq!(blk_cap.burned_urta, 0);
     assert_eq!(chain.cumulative_burned_urta, cum_burned_before_cap);
@@ -1597,10 +1609,12 @@ fn catch_up_matches_individual_slots_at_both_supply_caps() {
     for (pool, pct) in [
         (AccountId::ARCHIVE_POOL, 2),
         (AccountId::INSURANCE_POOL, 5),
-        (AccountId::TREASURY_POOL, 93),
+        (AccountId::TREASURY_POOL, 10),
+        (AccountId::VALIDATOR_POOL, 83),
     ] {
         chain.accounts.get_mut(&pool).unwrap().liquid_urta = supply * pct / 100;
     }
+    chain.staking_rewards.validator_carry_urta = supply * 83 / 100;
     chain.total_liquid_and_locked_supply_urta = supply;
     chain.genesis_unix_ms = 1_800_000_000_000;
     chain.last_block_timestamp_ms = chain.genesis_unix_ms;
@@ -1621,7 +1635,11 @@ fn catch_up_matches_individual_slots_at_both_supply_caps() {
     for slot in 1..=3 {
         advance(&mut slow, slot);
     }
-    for pool in [AccountId::ARCHIVE_POOL, AccountId::INSURANCE_POOL] {
+    for pool in [
+        AccountId::ARCHIVE_POOL,
+        AccountId::TREASURY_POOL,
+        AccountId::INSURANCE_POOL,
+    ] {
         assert_eq!(
             chain.accounts[&pool].liquid_urta,
             slow.accounts[&pool].liquid_urta
@@ -1779,11 +1797,12 @@ fn aborted_complaint_window_only_counts_dealers_past_their_own_deadline() {
 #[test]
 fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     use crate::chain_kernel::{
-        DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA, GENESIS_ALLOC_ECOSYSTEM_BPS,
-        GENESIS_ALLOC_FOUNDATION_BPS, GENESIS_ALLOC_INSURANCE_SEED_BPS,
-        GENESIS_ALLOC_LIQUIDITY_BPS, GENESIS_ALLOC_SUPPORTERS_BPS, GENESIS_ALLOC_TEAM_BPS,
-        MAINNET_GENESIS_SUPPLY_URTA, MAINNET_MIN_L1_VALIDATOR_BOND_URTA,
-        MAINNET_MIN_L2_SIGNER_BOND_URTA,
+        DEFAULT_TARGET_L2_WORKLOAD_UNITS, GENESIS_ALLOC_ECOSYSTEM_BPS,
+        GENESIS_ALLOC_INSURANCE_SEED_BPS, GENESIS_ALLOC_LIQUIDITY_BPS,
+        GENESIS_ALLOC_SUPPORTERS_BPS, GENESIS_ALLOC_TEAM_BPS, GENESIS_ALLOC_TREASURY_SEED_BPS,
+        GENESIS_ECOSYSTEM_CLIFF_MS, GENESIS_ECOSYSTEM_LINEAR_MS, MAINNET_GENESIS_SUPPLY_URTA,
+        MAINNET_MIN_L1_VALIDATOR_BOND_URTA, MAINNET_MIN_L2_SIGNER_BOND_URTA,
+        TREASURY_POOL_CAP_BPS,
     };
     use crate::committee::{
         CommitteeEpochPhase, CommitteeEpochState, L2SignerRegistration, ReshareSession,
@@ -2171,10 +2190,9 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
             )],
         )
         .unwrap();
-    assert_eq!(
-        blk_u50.signer_pool_urta,
-        4 * DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA
-    );
+    let slot0_per_unit =
+        (INITIAL_BLOCK_REWARD_URTA * 40 / 100) / DEFAULT_TARGET_L2_WORKLOAD_UNITS;
+    assert_eq!(blk_u50.signer_pool_urta, 4 * slot0_per_unit);
     let breach_l2 = stake_tx(
         (s1, "s1", &s1_sk),
         2,
@@ -2229,10 +2247,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     }
     assert_eq!(l2_chain.staking_rewards.header.active_l2_workload_units, 2);
     let blk_after_susp = l2_chain.produce_and_finalize_block(gw, vec![]).unwrap();
-    assert_eq!(
-        blk_after_susp.signer_pool_urta,
-        2 * DEFAULT_MAX_L2_UNIT_REWARD_PER_SLOT_URTA
-    );
+    assert_eq!(blk_after_susp.signer_pool_urta, 2 * slot0_per_unit);
     assert_reward_pools_solvent(&l2_chain);
 
     // Proposer anti-self-spam cap at `MIN_GAS_MINT_RATE_URTA = 100 uRTA/Gas`:
@@ -2414,9 +2429,9 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
                 .unwrap();
             (id, sk)
         };
-    let eco_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_ECOSYSTEM_BPS as u128
+    let tre_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_TREASURY_SEED_BPS as u128
         / 10_000) as u64;
-    let fnd_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_FOUNDATION_BPS as u128
+    let eco_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_ECOSYSTEM_BPS as u128
         / 10_000) as u64;
     let team_amt =
         (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_TEAM_BPS as u128 / 10_000) as u64;
@@ -2426,9 +2441,9 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
         / 10_000) as u64;
     let ins_amt = (MAINNET_GENESIS_SUPPLY_URTA as u128 * GENESIS_ALLOC_INSURANCE_SEED_BPS as u128
         / 10_000) as u64;
+    assert_eq!(TREASURY_POOL_CAP_BPS, 1_000);
 
     let (eco, _) = mk_genesis_acct(&mut m_chain, &mut rng, "eco", 0, eco_amt);
-    let (fnd, _) = mk_genesis_acct(&mut m_chain, &mut rng, "fnd", 0, fnd_amt);
     let (team, team_sk) = mk_genesis_acct(
         &mut m_chain,
         &mut rng,
@@ -2445,10 +2460,21 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     let (liq_acct, _) = mk_genesis_acct(&mut m_chain, &mut rng, "liq", 0, liq_amt);
     m_chain
         .accounts
+        .get_mut(&m_chain.treasury_pool_account)
+        .unwrap()
+        .liquid_urta = tre_amt;
+    m_chain
+        .accounts
         .get_mut(&m_chain.insurance_pool_account)
         .unwrap()
         .liquid_urta = ins_amt;
-    m_chain.total_liquid_and_locked_supply_urta += ins_amt;
+    m_chain.total_liquid_and_locked_supply_urta += tre_amt + ins_amt;
+    m_chain.accounts.get_mut(&eco).unwrap().vesting = Some(Box::new(VestingSchedule {
+        initial_locked_urta: eco_amt,
+        start_unix_ms: m_genesis_ms,
+        cliff_unix_ms: m_genesis_ms + GENESIS_ECOSYSTEM_CLIFF_MS,
+        end_unix_ms: m_genesis_ms + GENESIS_ECOSYSTEM_CLIFF_MS + GENESIS_ECOSYSTEM_LINEAR_MS,
+    }));
     m_chain.accounts.get_mut(&team).unwrap().vesting = Some(Box::new(VestingSchedule {
         initial_locked_urta: team_amt,
         start_unix_ms: m_genesis_ms,
@@ -2464,7 +2490,7 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     m_chain.set_beacon_l1_validators([team]);
     m_chain.clear_genesis_system_ops();
 
-    // Governance seats belong to the foundation allocation and hold no RTA of their own.
+    // Governance seats belong to the ecosystem allocation and hold no RTA of their own.
     let seats: Vec<AccountId> = (0..7)
         .map(|i| mk_genesis_acct(&mut m_chain, &mut rng, &format!("seat{i}"), 0, 0).0)
         .collect();
@@ -2492,12 +2518,11 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     let mut m_snap = install(table_bonds);
     let mut alloc = MainnetGenesisAllocation {
         ecosystem: vec![eco],
-        foundation: vec![fnd],
         team: vec![team],
         supporters: vec![sup],
         liquidity: vec![liq_acct],
     };
-    alloc.foundation.extend(&seats);
+    alloc.ecosystem.extend(&seats);
     let refused = |s: &ChainLedgerSnapshot, a: &MainnetGenesisAllocation, code: &str| {
         let e = s.validate_mainnet_genesis_economics(a).unwrap_err();
         assert!(e.contains(code), "{e}");
@@ -2547,28 +2572,42 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     );
     refused(&edit(eco, &|a| a.minted_gas = 1), &alloc, "PREMINTED_GAS");
     refused(&install(table_bonds + 1), &alloc, "PREMINTED_GAS");
+    refused(&edit(eco, &|a| a.vesting = None), &alloc, "VESTING_TERMS");
     refused(&edit(team, &|a| a.vesting = None), &alloc, "VESTING_TERMS");
     refused(
         &edit(sup, &|a| a.vesting.as_mut().unwrap().end_unix_ms -= DAY_MS),
         &alloc,
         "VESTING_TERMS",
     );
-    let mut moved = edit(eco, &|a| a.liquid_urta -= MICRO_RTA);
+    let mut bad_tre = edit(AccountId::TREASURY_POOL, &|a| a.liquid_urta -= MICRO_RTA);
+    bad_tre
+        .accounts
+        .iter_mut()
+        .find(|a| a.account_id == liq_acct)
+        .unwrap()
+        .liquid_urta += MICRO_RTA;
+    refused(&bad_tre, &alloc, "TREASURY_SEED_MISMATCH");
+    let mut moved = edit(eco, &|a| {
+        a.liquid_urta -= MICRO_RTA;
+        a.vesting.as_mut().unwrap().initial_locked_urta -= MICRO_RTA;
+    });
     moved
         .accounts
         .iter_mut()
-        .find(|a| a.account_id == fnd)
+        .find(|a| a.account_id == liq_acct)
         .unwrap()
         .liquid_urta += MICRO_RTA;
     refused(&moved, &alloc, "ALLOCATION_SHARE: ecosystem");
     let mut unlisted = alloc.clone();
-    unlisted.foundation.pop();
+    unlisted.ecosystem.pop();
     refused(&m_snap, &unlisted, "ALLOCATION_ACCOUNT");
     let mut twice = alloc.clone();
     twice.liquidity.push(eco);
     refused(&m_snap, &twice, "ALLOCATION_ACCOUNT");
 
-    // The pinned minimum outlives genesis: only the part above 10,000 RTA can be unbonded.
+    // The pinned minimum outlives genesis: only the part above 10,000 RTA can be unbonded,
+    // and with 30% in TREASURY_POOL + 5% in INSURANCE_POOL both above/at their 10% and 5%
+    // watermarks, block #1 mints 0 uRTA into TREASURY_POOL!
     let mut live = m_chain;
     live.restore_ledger_snapshot(m_snap.clone()).unwrap();
     assert_eq!(
@@ -2587,7 +2626,8 @@ fn simplified_tokenomics_proposals_a_to_e_and_mainnet_genesis_audit() {
     assert!(exec_at(&mut live, m_genesis_ms + 2_000, vec![unbond(1, MICRO_RTA + 1)])
         .unwrap_err()
         .contains("ACTIVE_VALIDATOR_MIN_BOND_LOCKED"));
-    exec_at(&mut live, m_genesis_ms + 2_000, vec![unbond(1, MICRO_RTA)]).unwrap();
+    let blk_live1 = exec_at(&mut live, m_genesis_ms + 2_000, vec![unbond(1, MICRO_RTA)]).unwrap();
+    assert_eq!(blk_live1.treasury_pool_urta, 0);
 
     // Malformed vesting cliff (`cliff < start`) or supply mismatch MUST fail mainnet genesis validation!
     let mut bad_cliff = m_snap.clone();
