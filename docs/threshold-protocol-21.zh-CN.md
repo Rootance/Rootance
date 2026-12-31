@@ -70,7 +70,7 @@
 | --- | --- | --- |
 | A0 故障处理 | 同轮保留各端点错误，局部拒绝后更换材料，超时免罚 | 本地错误会终止尝试 |
 | A1 证明 | 绑定证明、份额证明、成对派生和定向投递重演 | 单次参数检查尚不能给出整个密钥寿命的安全界 |
-| A2 主动 MPC | 工作进程用 `MaliciousBitslicedMpcEngine` 联合采样 16 槽、计算 HighBits 并执行在线检查。内存参考签名器只在测试或启用 `simulation` 时构建。 | 分布式预处理成本和跨主机签发耗时尚待测量。 |
+| A2 主动 MPC | 工作进程用 `MaliciousBitslicedMpcEngine` 联合采样 16 槽、计算 HighBits 并执行在线检查。内存参考签名器位于 `rta-testkit`。 | 分布式预处理成本和跨主机签发耗时尚待测量。 |
 | A3 协议状态 | 订单、执行锁、回执、到期退款、CRL 与历史证据 | 异步签发覆盖服务器、客户端与双用途 TLS。邮箱控制权证明尚未接入 |
 | A4 存储 | 四支柱存储、持久化日志、双轨 PLANTS MTC 瓦片存储与检查点持久化、终局高水位、按条目存储的历史与冷启动 | 已测加密材料重启与过期，仍需逐步断电测试 |
 | A5 多进程 | 联署创世、独立签名进程、同根证明、链上自测、派生交付与重启 | 环回网络覆盖 4 个验证者和 13 名 TKD 成员。未通过跨主机验收 |
@@ -107,7 +107,7 @@
 
 [实验记录与复算](research/threshold-mldsa65/README.md)列出同机基线。绑定、检查和释放的计时包含本机生成全票，不计驱动器转发。四槽记录仅测准备，未测量与链上等待重叠的净收益。
 
-隐藏型 PCS 要求接管矩阵所有权。优化构建为 ML-DSA 和 Poseidon 置换迹只保留总线需要的列，调试构建保留整行做约束诊断。争议证明仍为 58 次查询，商多项式分块数不变。
+隐藏型 PCS 要求接管矩阵所有权。优化构建为 ML-DSA 和 Poseidon 置换迹只保留总线需要的列，调试构建保留整行做约束诊断。ML-DSA 争议证明采用紧凑档 FRI 配置。
 
 本机测试未验证跨主机端到端性能。并行收发可以消除同一轮不同对端的串行等待，仍有依赖前一轮结果的网络往返。离线包的生成耗时、实际网络流量、磁盘写入量以及验证者请求数仍需在目标部署环境下测量。
 
@@ -200,7 +200,7 @@ rta-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 
 ## 证明误差估算
 
-[参数检查](../scripts/verify_lattice_security.py)对 58 次查询的 `SignAndShareAir` 分批宽估算单次证明的 Johnson 界。按当前模型，四槽为 128.71 位，16 槽为 128.45 位。离线 `DkgBind` 和 `NonceBind` 使用 30 次查询，其较高估计依赖 FRI 接近容量猜想。独立的公开终局电路使用 58 次查询。上述计算无法代替对整个密钥使用期内多次证明、临时内存副本及自适应查询的独立审查。
+[FRI 配置](../crates/rta-zk/src/stark_config.rs)对 `SignAndShareAir`、`DkgBind`、`NonceBind`、重分享和公开终局证明使用 47 次查询，对信标和 TKD 的大规模电路使用 58 次查询。[参数检查脚本](../scripts/verify_lattice_security.py)按电路列出估算。整个密钥使用期内多次证明、临时内存副本及自适应查询仍需独立审查。
 
 离线短秘密采样、平方、拒绝标志和公开输出使用 Reed–Solomon 一致性打开。折叠与在线打开另行使用预先认证的数据。折叠系数使用 23 或 52 位打包，按接收方公钥和会话绑定加密。跨域位使用树形异或归约。
 
@@ -208,7 +208,7 @@ rta-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 
 ### 轻量验收
 
-单独构建签名节点时无需单机 ACME 网关。`rta-core` 默认启用 `standalone-gateway`，CLI 也显式启用它。进程内的 `--mpc-self-test` 需要以 `--features simulation` 构建 `rta-signer`。
+单独构建签名节点时无需单机 ACME 网关。`rta-core` 默认启用 `standalone-gateway`，CLI 也显式启用它。默认构建的 `rta-signer` 即可运行进程内自检 `--mpc-self-test`。
 
 在 macOS 或 Linux 开发机的仓库根目录单独执行以下命令。需要 Rust 工具链、Python 3、`ps`、`nice` 和本机环回 TCP。不要同时运行其他构建或压力测试。
 

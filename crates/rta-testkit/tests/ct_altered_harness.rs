@@ -1,15 +1,14 @@
 //! Refusal & Dispute-Path Altered-Message Taint Harness (`RTA-CN-UPGRADE` §2.4).
 //!
 //! Invoked by `scripts/ct_altered_runner.py` with `ALTER=list` or `ALTER=<hop>:<byte>` (and
-//! optionally under Linux Valgrind Memcheck with `--features rta-ct/valgrind-taint` or macOS
-//! native `RTA_VERIFY_STACK_SCRUB=1`).
+//! optionally under Linux Valgrind Memcheck with `--features rta-ct/valgrind-taint`).
 //!
 //! Covers all multi-round threshold & post-quantum refusal/dispute termination paths:
 //! 1. `OfflinePresigStateMachine` (`Offline` phase: handshake sig / AEAD tag / RS degree / SPDZ MAC / manifest sig),
 //! 2. `OnlineSignStateMachine` (`Online` phase: honest pass, all-slots-rejected, equivocation, SPDZ MAC abort, Echo divergence),
 //! 3. `TrapdoorDkgStateMachine` (`Keygen` phase: dynamic `NodeId > 20` Module-MP12 trapdoor DKG),
 //! 4. `BeaconWorkerStateMachine` (`Beacon` phase: receipt sig, bound check sig, manifest sig, reveal share),
-//! 5. `tkd_ibe_decrypt` FO implicit-rejection refusal path + `DeterministicMlDsaFaultGuard` stack scrub.
+//! 5. `tkd_ibe_decrypt` FO implicit-rejection refusal path + `DeterministicMlDsaFaultGuard` signature checks.
 
 use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
@@ -46,48 +45,9 @@ fn classify_meter_end(phase_label: &str, res: &MeterRunResult) {
     }
 }
 
-#[inline(never)]
-fn verify_dead_stack_scrubbed_after_secret_call() {
-    #[inline(never)]
-    fn plant_secret_inside_wiped_frame() -> u64 {
-        rta_ct::run_and_wipe_stack::<8192, _>(|| {
-            let mut secret_words = [0xCAFE_BABE_DEAD_BEEFu64; 128];
-            rta_ct::secret_slice(&secret_words);
-            for (i, w) in secret_words.iter_mut().enumerate() {
-                unsafe { core::ptr::write_volatile(w, 0xA5A5_5A5A_F0F0_0F0Fu64 ^ (i as u64)) };
-            }
-            let out = unsafe { core::ptr::read_volatile(&secret_words[7]) };
-            rta_ct::open(out)
-        })
-    }
-
-    #[inline(never)]
-    fn probe_reused_child_frame() -> usize {
-        let probe = [0u64; 128];
-        core::hint::black_box(&probe);
-        (0..128)
-            .filter(|&i| {
-                let v = unsafe { core::ptr::read_volatile(&probe[i]) };
-                v == (0xA5A5_5A5A_F0F0_0F0Fu64 ^ (i as u64))
-            })
-            .count()
-    }
-
-    let _ = plant_secret_inside_wiped_frame();
-    let survivors = probe_reused_child_frame();
-    assert_eq!(
-        survivors, 0,
-        "dead child stack frame retained secret canary words after `run_and_wipe_stack`!"
-    );
-}
-
 #[test]
 fn ct_altered_protocol_suite() {
     reset_global_alter_counters();
-    let verify_scrub = std::env::var("RTA_VERIFY_STACK_SCRUB").as_deref() == Ok("1");
-    if verify_scrub {
-        verify_dead_stack_scrubbed_after_secret_call();
-    }
 
     let mut rng = ChaCha20Rng::seed_from_u64(0x51A0_0001);
 
@@ -340,8 +300,4 @@ fn ct_altered_protocol_suite() {
     let (mut dsa_sig, _, _) = dsa_guard.try_sign_checked(b"ct-vote", None).unwrap();
     dsa_sig[100] ^= 0x01;
     assert!(!dsa_guard.verify_payload(b"ct-vote", &dsa_sig));
-
-    if verify_scrub {
-        verify_dead_stack_scrubbed_after_secret_call();
-    }
 }

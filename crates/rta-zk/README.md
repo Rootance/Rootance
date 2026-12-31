@@ -20,7 +20,7 @@ Plonky3 (`0.8.0`) 31-bit **`KoalaBear`** quintic-extension (`QuinticTrinomialExt
 - **Dispute-Only Module-MP12 `TkdExtractShareAir` (`tkd_share`, `tkd_air`)**:
   - Exact `112` columns × `4,096` rows proving 1-round Ring-LWE (`Z_Q[Y]/(Y^2048 + 1)`) dense-ternary transport-blinded key-share extraction over `Q = 2^30 - 2^18 + 1` via a 512-point cyclic NTT quotient and `F_{Q^5}` Horner folding across arbitrary dynamic `t-of-n` committees (`0` STARKs on the normal optimistic `PQ-TKD` extraction path; invoked strictly on dispute).
 - **ZK-VSR Delivery & Two-Layer Asymmetric Landmark Finality (`finality_air`, `kem_delivery`)**:
-  - FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305` complaint replay (`replay_subshare_complaint`) and 58-query Proven Johnson-Bound 43-of-64 WOTS-C `FinalityAggregateAir` (11-level `ValidatorWotsEpochTree` `2,048` slots/epoch locked in-circuit via degree-3 `COL_SLOT_REM` shift-register + upper 6-level validator tree, `16,384` trace rows, zero cross-slot forgery).
+  - FIPS 203 `ML-KEM-768.Encaps_internal` + `ChaCha20-Poly1305` complaint replay (`replay_subshare_complaint`) and 47-query Proven Johnson-Bound 43-of-64 WOTS-C `FinalityAggregateAir` (11-level `ValidatorWotsEpochTree` `2,048` slots/epoch locked in-circuit via degree-3 `COL_SLOT_REM` shift-register + upper 6-level validator tree, `16,384` trace rows, zero cross-slot forgery).
 
 ## Build & Test (16 GB RAM Host Guardrail)
 

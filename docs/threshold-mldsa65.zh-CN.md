@@ -161,11 +161,11 @@ Rootance 结合 `crates/rta-zk` 中的 **Plonky3 后量子透明 STARK 零知识
 
 ## 7. 本地动手体验与代码导览
 
-在一台普通笔记本电脑上，只需几秒钟即可完整跑通一次包含“无发牌方 DKG $\rightarrow$ 离线掩码预处理 $\rightarrow$ 密态拒绝采样检查 $\rightarrow$ 独立 `fips204` 标准库验签”的端到端门限签名自检：
+3-of-5 自检使用本地测试密钥，在单进程中运行 AEAD 离线预处理和密态拒绝采样，最后用 `fips204` 独立验签。多机密钥生成与密钥库恢复需要单独验证。
 
 ```bash
-# 1. 运行进程内 3-of-5 主动安全 MPC ML-DSA-65 全流程自检仪式
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-node --features simulation --bin rta-signer -- --mpc-self-test
+# 1. 运行进程内 3-of-5 门限签名自检
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-node --bin rta-signer -- --mpc-self-test
 
 # 2. 运行带内存监测的本地门限与账本验收
 python3 -B scripts/accept_threshold_light.py
@@ -193,5 +193,5 @@ Rootance 坚持如实披露工程成熟度边界（当前项目处于测试网�
 1. **严格区分当前两层运行形态**：
    - **单机开发模拟器（`rta-core --serve --dev-single-host-direct-sign --dev`）**：强制要求同时传入 `--dev` 确认仿真身份，在单进程内从本地 `genesis_seed` 派生测试密钥以方便快速联调 ACME 与 CLI，**绝不可用于生产密钥托管**。
    - **多进程主动安全协议栈（`rta-validator` + `rta-signer`）**：启用独立进程 RFC 9106 `Argon2id`（`64 MiB`）加密密钥库（`--passphrase-file`）、`128 B` 定长 WAL 墓碑以及统一的诚实大多数主动安全 128 路位切片 `GF(2^4) \subset GF(2^{128})` MPC 引擎（`bitsliced_mpc.rs` + `rta-mpc`，在任何公开揭示前执行 `BBCG+19`/`BGIN19` `dZK` 乘法校验，并在争议路径按需生成 `SignAndShareAir` 证明）。
-2. **证明参数。** 工作进程的争议证明使用 58 次 FRI 查询，离线 `DkgBind` 和 `NonceBind` 使用 30 次查询。[参数检查脚本](../scripts/verify_lattice_security.py)列出各电路的可靠性假设。完整协议仍需独立密码学审查。
+2. **证明参数。** ML-DSA 争议证明和离线 `DkgBind`、`NonceBind` 均使用 47 次 FRI 查询。[参数检查脚本](../scripts/verify_lattice_security.py)列出各电路的可靠性假设。完整协议仍需独立密码学审查。
 3. **硬件托管与第三方审计门禁**：在主网创世之前，系统还需完成跨洲广域网分布式 DKG 演练、物理断电故障压测、Track A 信任锚的 FIPS 140-3 Level 3 HSM / 硬件单调计数器集成，以及独立第三方密码学安全审计。

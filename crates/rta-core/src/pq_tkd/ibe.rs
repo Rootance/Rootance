@@ -1096,39 +1096,48 @@ impl ValidatedTkdMpk {
         Ok(ciphertext)
     }
 
+    fn check_identity_master(&self, sk_id: &TkdDerivedIdentityKeyV3) -> Result<(), String> {
+        // Handles from distinct cache generations may still identify the same MPK.
+        if self.cached.key_id != sk_id.cached_mpk.key_id || self.mpk_digest() != &sk_id.mpk_digest {
+            return Err("TKD_MPK_DIGEST_MISMATCH".into());
+        }
+        Ok(())
+    }
+
     pub fn decrypt(
         &self,
         sk_id: &TkdDerivedIdentityKeyV3,
         ciphertext: &TkdIbeCiphertextV3,
     ) -> Result<Vec<u8>, String> {
-        // Handles from distinct cache generations may still identify the same MPK.
-        if self.cached.key_id != sk_id.cached_mpk.key_id || self.mpk_digest() != &sk_id.mpk_digest {
-            return Err("TKD_MPK_DIGEST_MISMATCH".into());
-        }
+        self.check_identity_master(sk_id)?;
         decrypt_cached(self.mpk_digest(), sk_id, ciphertext)
     }
 
-    /// Constant-time multi-identity batch trial decryption (`RTA-CN-UPGRADE` §4.2.5).
+    /// Trial decryption with the same routing rules as [`tkd_ibe_batch_trial_decrypt`].
     pub fn batch_trial_decrypt(
         &self,
         candidates: &[TkdDerivedIdentityKeyV3],
         ciphertext: &TkdIbeCiphertextV3,
     ) -> Result<Option<(usize, Vec<u8>)>, String> {
+        for sk in candidates {
+            self.check_identity_master(sk)?;
+        }
         batch_trial_decrypt_cached(self.mpk_digest(), candidates, ciphertext)
     }
 }
 
-/// Constant-time multi-identity batch trial decryption (`RTA-CN-UPGRADE` §4.2.5, inspired by
-/// `000012/code/delivery/trial-decapsulation`):
+/// Scans all candidates under one master and returns the unique matching index and plaintext.
+/// Scope must match. An ordinary ciphertext can omit the identity for blind delivery.
+/// Registered beacon seeds must retain their public routing fields.
 ///
 /// 1. Unpacks and forward-NTT-transforms the 42 ciphertext polynomials `c` **ONCE** (`42` NTTs
 ///    shared across all `M` candidate identities instead of `42 * M`).
-/// 2. Scans all `M` candidate `NTT(sk_id)` keys in uniform time (without early exit), evaluating
+/// 2. Scans all `M` candidate `NTT(sk_id)` keys without early exit, evaluating
 ///    the `6 × dot7` inner product + `1` `inv_ntt` + lightweight `ChaCha20-Poly1305` session-tag
 ///    authentication check per candidate and selecting the matching slot via `rta_ct::black_box_mask`.
 /// 3. Executes **exactly 1** full Fujisaki-Okamoto deterministic KEM re-encryption check
 ///    (`verify_deterministic_kem_streaming`) on the selected candidate (or dummy candidate `0` on
-///    a full miss), cutting `M = 8` trial decryption cost by `~6–7.5×` with zero FO key-oracle leakage.
+///    a full miss). The selected index is used for this lookup before the final check.
 pub fn tkd_ibe_batch_trial_decrypt(
     mpk: &TkdIbeMasterPublicKeyV3,
     candidates: &[TkdDerivedIdentityKeyV3],
@@ -1177,6 +1186,7 @@ fn batch_trial_decrypt_cached(
         })
         .collect::<Result<Vec<_>, _>>()?;
     if let Some(mk_id) = ciphertext.beacon_master_key_id {
+        ciphertext.validate_structure(&ciphertext.canister_scope, &ciphertext.identity)?;
         if candidates.iter().any(|sk| *mk_id != sk.cached_mpk.key_id) {
             return Err("BEACON_SEED_MASTER_MISMATCH".into());
         }
@@ -1282,10 +1292,15 @@ fn batch_trial_decrypt_cached(
                     .is_ok()
             };
 
-            let first_hit_u8 = (aead_ok as u8) & ((matched_count == 0) as u8);
+            // Only the identity may be omitted. Fold routing into the result
+            // without skipping any candidate's authentication or the final FO check.
+            let route_ok = ct_eq_bytes(ciphertext.canister_scope.as_bytes(), scope_b)
+                & (ciphertext.identity.is_empty() | ct_eq_bytes(ciphertext.identity.as_bytes(), id_b));
+            let hit = (aead_ok & route_ok) as u8;
+            let first_hit_u8 = hit & ((matched_count == 0) as u8);
             let mask_u8 = rta_ct::black_box_mask(0u8.wrapping_sub(first_hit_u8));
             let mask_u32 = rta_ct::black_box_mask(0u32.wrapping_sub(first_hit_u8 as u32));
-            matched_count = matched_count.wrapping_add(aead_ok as u32);
+            matched_count = matched_count.wrapping_add(hit as u32);
             win_idx = rta_ct::ct_select_u32(mask_u32, cand_idx as u32, win_idx as u32) as usize;
             for i in 0..32 {
                 win_seed[i] = (seed_m[i] & mask_u8) | (win_seed[i] & !mask_u8);
@@ -1371,8 +1386,7 @@ mod batch_trial_tests {
         }
     }
 
-    #[test]
-    fn batch_trial_decrypt_8_identities_matches_fo_rejects_tamper_and_beats_5x_speedup() {
+    fn batch_fixture() -> (TkdIbeMasterPublicKeyV3, Vec<TkdDerivedIdentityKeyV3>) {
         let mut rng = ChaCha20Rng::seed_from_u64(0xBA7C_0008);
         let rho_a = [0x44u8; 32];
         let mats = expand_mp12_public_matrices(&rho_a);
@@ -1475,6 +1489,48 @@ mod batch_trial_tests {
         let keys: Vec<TkdDerivedIdentityKeyV3> = (0..8)
             .map(|i| build_key(scope, &format!("recipient-{i}")))
             .collect();
+        (mpk, keys)
+    }
+
+    #[test]
+    fn batch_trial_decrypt_respects_envelope_and_validated_master() {
+        let mut rng = ChaCha20Rng::seed_from_u64(73);
+        let (mpk, keys) = batch_fixture();
+        let handle = ValidatedTkdMpk::try_new(mpk.clone()).unwrap();
+        let mut ct = handle
+            .encrypt("app:mailbox-v1", "recipient-3", b"mail", &mut rng)
+            .unwrap();
+        let hit = Some((3, b"mail".to_vec()));
+        assert_eq!(handle.batch_trial_decrypt(&keys, &ct).unwrap(), hit);
+        ct.identity = "recipient-4".into();
+        assert_eq!(tkd_ibe_batch_trial_decrypt(&mpk, &keys, &ct).unwrap(), None);
+        ct.identity.clear();
+        assert_eq!(handle.batch_trial_decrypt(&keys, &ct).unwrap(), hit);
+        ct.canister_scope = "app:mailbox-v2".into();
+        assert_eq!(handle.batch_trial_decrypt(&keys, &ct).unwrap(), None);
+        ct.canister_scope = "app:mailbox-v1".into();
+        ct.identity = "recipient-3".into();
+        ct.beacon_master_key_id = Some(handle.master_key_id().into());
+        assert_eq!(
+            handle.batch_trial_decrypt(&keys, &ct).unwrap_err(),
+            "UNEXPECTED_BEACON_MASTER"
+        );
+        ct.beacon_master_key_id = None;
+        let mut other = mpk;
+        other.rho_a = [0x11; 32].into();
+        other.mpk_digest = compute_mpk_digest(&other.rho_a, &other.b_packed).into();
+        let other = ValidatedTkdMpk::try_new(other).unwrap();
+        assert_eq!(
+            other.batch_trial_decrypt(&keys, &ct).unwrap_err(),
+            "TKD_MPK_DIGEST_MISMATCH"
+        );
+    }
+
+    #[test]
+    fn batch_trial_decrypt_8_identities_matches_fo_rejects_tamper_and_beats_5x_speedup() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xBA7C_0009);
+        let (mpk, keys) = batch_fixture();
+        let scope = "app:mailbox-v1";
         let outsider_ct = tkd_ibe_encrypt(&mpk, scope, "outsider-99", b"not-for-wallet", &mut rng);
 
         // 1. Hit at every candidate index `0..8` (even when `identity` field is stripped for privacy!):

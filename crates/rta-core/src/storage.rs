@@ -28,9 +28,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for Wave CN-3/CN-4 clean-slate protocol invariants (`RTA-TKD-A0-V3|` domain separation,
-/// unified `version = 1` `log_blowup = 5` / `Q = 47` Plonky3 STARK envelope, and 3-key F_P SPDZ
-/// authenticated compact Moulin bundles).
+/// Wave CN-3/CN-4 changes MP12 matrix and FO sampling domains and the
+/// STARK proof envelope. Compact and Fast-LDE proofs share that envelope.
 pub const STORAGE_SCHEMA_VERSION: u32 = 53;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).

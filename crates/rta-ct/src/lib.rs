@@ -152,6 +152,8 @@ pub fn run_and_wipe_stack<const N: usize, R>(step: impl FnOnce() -> R) -> R {
         fn drop(&mut self) {
             let mut zeros = [0u8; N];
             core::hint::black_box(&mut zeros);
+            #[cfg(test)]
+            tests::record_wipe(&zeros);
             compiler_fence(Ordering::SeqCst);
         }
     }
@@ -354,13 +356,13 @@ pub mod hw {
     /// for `rta-signer` and `rta-validator` daemons.
     pub fn init_process_security_modes(disable_core_dumps: bool) -> ProcessHardeningReport {
         let capabilities = cpu_ct_capabilities();
-        #[allow(unused_mut)]
-        let mut ssbd_enabled = false;
+        #[cfg(not(target_os = "linux"))]
+        let ssbd_enabled = false;
         #[allow(unused_mut)]
         let mut core_dumps_disabled = false;
 
         #[cfg(target_os = "linux")]
-        {
+        let ssbd_enabled = {
             extern "C" {
                 fn prctl(
                     option: core::ffi::c_int,
@@ -385,14 +387,13 @@ pub mod hw {
                     0,
                 )
             };
-            ssbd_enabled = rc_ssbd == 0;
-
             if disable_core_dumps {
                 // SAFETY: `PR_SET_DUMPABLE(0)` prevents ptrace attach & core dump emission.
                 let rc_dump = unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) };
                 core_dumps_disabled = rc_dump == 0;
             }
-        }
+            rc_ssbd == 0
+        };
 
         #[cfg(all(unix, not(target_os = "linux")))]
         if disable_core_dumps {
@@ -571,42 +572,35 @@ mod tests {
         assert_eq!(err, "ABORTED_EARLY");
     }
 
+    std::thread_local! {
+        static LAST_WIPE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    pub(super) fn record_wipe(bytes: &[u8]) {
+        // Inspect the live scratch buffer. Only integer addresses survive either frame.
+        assert!(bytes.iter().all(|&b| b == 0));
+        LAST_WIPE.set((bytes.as_ptr() as usize, bytes.len()));
+    }
+
     #[test]
-    #[allow(unsafe_code)]
     fn child_frame_stack_canary_is_scrubbed_on_return() {
-        const MAGIC: u64 = 0xDEAD_BEEF_CAFE_F00D;
-
         #[inline(never)]
-        fn write_secret_canary_frame() -> usize {
-            let mut secret_words = [MAGIC; 128];
-            core::hint::black_box(&mut secret_words);
-            secret_words.as_ptr() as usize
+        fn canary_address() -> usize {
+            let mut words = [0xDEAD_BEEF_CAFE_F00Du64; 128];
+            core::hint::black_box(&mut words);
+            &words[64] as *const u64 as usize
         }
 
-        #[inline(never)]
-        fn read_dead_frame_matches(expected_addr: usize) -> usize {
-            let probe = [0u64; 1];
-            let base = probe.as_ptr() as usize;
-            // Probe cautiously only when `expected_addr` lies within 16 KiB below `base`.
-            if expected_addr <= base && base - expected_addr <= 16 * 1024 {
-                let mut hits = 0usize;
-                for i in 0..128usize {
-                    // SAFETY: `expected_addr` is an aligned `u64` stack slot inside our current
-                    // thread's contiguous stack allocation, lying strictly within 16 KiB of `base`.
-                    let v = unsafe { core::ptr::read_volatile((expected_addr as *const u64).add(i)) };
-                    if v == MAGIC {
-                        hits += 1;
-                    }
-                }
-                hits
-            } else {
-                0
-            }
-        }
+        let addr = run_and_wipe_stack::<16384, _>(canary_address);
+        let (start, len) = LAST_WIPE.take();
+        assert_eq!(len, 16384);
+        assert!(start <= addr && addr + size_of::<u64>() <= start + len);
 
-        let addr = run_and_wipe_stack::<16384, _>(write_secret_canary_frame);
-        let surviving = read_dead_frame_matches(addr);
-        assert_eq!(surviving, 0, "wiped! must scrub child frame secret canaries");
+        let aborted = std::panic::catch_unwind(|| {
+            run_and_wipe_stack::<8192, _>(|| panic!("test unwind"));
+        });
+        assert!(aborted.is_err());
+        assert_eq!(LAST_WIPE.take().1, 8192);
     }
 
     #[test]

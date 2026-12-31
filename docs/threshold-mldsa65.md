@@ -162,11 +162,11 @@ Bit-sliced shared streams now use AES-256 in counter mode. A failed pipe still a
 
 ## 7. Try It Locally & Explore the Code
 
-You can run an isolated in-process active-MPC `ML-DSA-65` self-test (dealerless DKG $\rightarrow$ offline nonce preprocessing $\rightarrow$ private rejection check $\rightarrow$ independent `fips204` signature verification) on a normal laptop in seconds:
+The 3-of-5 self-test uses local fixture keys. It runs AEAD nonce preprocessing and private rejection sampling, then verifies the signature independently with `fips204`. Multi-host key generation and vault recovery need separate tests.
 
 ```bash
 # 1. Run the standalone 3-of-5 active-MPC ML-DSA-65 ceremony self-test
-CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-node --features simulation --bin rta-signer -- --mpc-self-test
+CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2 cargo run --locked --profile ci -p rta-node --bin rta-signer -- --mpc-self-test
 
 # 2. Run the bounded local threshold and ledger checks
 python3 -B scripts/accept_threshold_light.py
@@ -194,5 +194,5 @@ Rootance documents its engineering maturity transparently (internal wire-protoco
 1. **Two Execution Tiers Today**:
    - **Single-Host Devnet Simulator (`rta-core --serve --dev-single-host-direct-sign --dev`)**: Requires explicit `--dev` acknowledgement and derives deterministic test keys from `genesis_seed` in one process for fast local ACME/CLI integration testing — *never for production custody*.
    - **Multi-Process Active-MPC Stack (`rta-validator` + `rta-signer`)**: Runs isolated RFC 9106 `Argon2id` (`64 MiB`) encrypted vaults (`--passphrase-file`), `128 B` WAL tombstones, and the unified honest-majority active-secure 128-way bit-sliced `GF(2^4) \subset GF(2^{128})` MPC engine (`bitsliced_mpc.rs` + `rta-mpc`, with `BBCG+19`/`BGIN19` `dZK` multiplication checks before opening and on-demand `SignAndShareAir` defenses).
-2. **Proof parameters.** Worker dispute proofs use 58 FRI queries. Offline `DkgBind` and `NonceBind` use 30 queries. The [parameter checker](../scripts/verify_lattice_security.py) lists the soundness assumptions for each circuit. The complete protocol still needs independent cryptographic review.
+2. **Proof parameters.** ML-DSA dispute proofs and offline `DkgBind` and `NonceBind` proofs all use 47 FRI queries. The [parameter checker](../scripts/verify_lattice_security.py) lists the soundness assumptions for each circuit. The complete protocol still needs independent cryptographic review.
 3. **Hardware & Audit Prerequisites**: Before mainnet root generation, the stack requires cross-region WAN distributed DKG ceremonies, physical power-cut soak testing, FIPS 140-3 Level 3 HSM / hardware monotonic counter integration for Track A trust anchors, and an independent third-party cryptographic audit.

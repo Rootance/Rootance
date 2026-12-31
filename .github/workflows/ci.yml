@@ -112,13 +112,16 @@ jobs:
         with:
           key: ci-e2e-nodes
           cache-on-failure: true
-      # One Cargo invocation: a separate `-p rta-node --example` build resolves a different
-      # feature set and recompiles rta-core / rta-mpc / rta-node from scratch.
+      # --workspace --example would enable testkit's dev-only audit features.
+      # Build the standalone gateway separately so the node libraries stay lean.
       - name: Build multi-host binaries & threshold fixture (ci profile)
-        run: cargo build --profile ci --locked --workspace --bins --example threshold_dev_order
+        run: |
+          cargo build --profile ci --locked -p rta-core -p rta-cli --bins
+          cargo build --profile ci --locked -p rta-node --bins --example threshold_dev_order \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/node-artifacts.jsonl"
       - name: Verify clean production binary symbols & machine-code zero-float / anti-folding guards
         run: |
-          python3 -B scripts/verify_clean_prod_features.py
+          python3 -B scripts/verify_clean_prod_features.py --node-artifacts "$RUNNER_TEMP/node-artifacts.jsonl"
           python3 -B scripts/verify_machine_code_guards.py --profile ci --no-build --require-bin rta-validator
       - name: Smoke-test Linux io_uring runtime, offline storage scrub & signer high-water fence CLI
         run: |

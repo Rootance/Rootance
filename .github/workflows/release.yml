@@ -73,7 +73,9 @@ jobs:
       - name: Build all Rootance binaries (Unix)
         if: ${{ matrix.include_node }}
         shell: bash
-        run: cargo build --release --locked --target ${{ matrix.rust_target }} --workspace --bins
+        run: |
+          cargo build --release --locked --target ${{ matrix.rust_target }} -p rta-core -p rta-cli --bins
+          cargo build --release --locked --target ${{ matrix.rust_target }} -p rta-node --bins
 
       - name: Build portable Rootance binaries (Windows)
         if: ${{ !matrix.include_node }}

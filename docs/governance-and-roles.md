@@ -79,7 +79,7 @@ The Foundation serves as the legal bridge between the decentralized BFT ledger a
 Independent cross-jurisdictional operators holding shares of the Root CA (`11-of-16`), Issuing CA (`9-of-13`), and `PQ-TKD` (`9-of-13`) master keys:
 
 - **No Blind Signing**: Every `rta-signer` replica reconstructs X.509 / CRL / MTC TBS payloads locally from finalized L1 authorization proofs (`local_tbs.rs`) and enforces per-nonce `fsync` WAL tombstones before emitting any share.
-- **Accountability & Handover**: Bound by 58-query `KoalaBear` STARK dispute proofs, a 28-day exit cooldown, and Track A FIPS 140-3 Level 3 HSM dual-control SLAs upon mainnet certification. During a `PQ-TKD` committee handover, both outgoing and incoming quorums jointly endorse the complete live master set and verify a public self-test extraction per active master before retirement proceeds (wire domain tags and unbonding-reserve rules are detailed in [Threshold Protocol 21](threshold-protocol-21.md)).
+- **Accountability & Handover**: Bound by `KoalaBear` STARK dispute proofs, a 28-day exit cooldown, and Track A FIPS 140-3 Level 3 HSM dual-control SLAs upon mainnet certification. During a `PQ-TKD` committee handover, both outgoing and incoming quorums jointly endorse the complete live master set and verify a public self-test extraction per active master before retirement proceeds (wire domain tags and unbonding-reserve rules are detailed in [Threshold Protocol 21](threshold-protocol-21.md)).
 
 ### 3.3 L1 Validators & Multi-Vantage dACME Operators
 

@@ -5,15 +5,11 @@
 //!
 //! - **Bytes in, Bytes out + Explicit Entropy**: Every state transition executes exclusively via
 //!   [`SansIoParty::step`] consuming a [`StepInput`] (`from_peer`, `wire_frame`, `step_entropy`).
-//! - **Causal WAL-Before-Send Type Barrier**: [`StepEffects`] keeps `outbound_messages` strictly
-//!   private! Whenever `pre_send_wal_barrier` is `Some(WalBarrierKind)`, the outer driver **cannot**
-//!   extract outbound wire packets without supplying a matching [`WalFsyncReceipt`] to
-//!   [`StepEffects::release_after_wal_fsync`], eliminating crash/VM-snapshot nonce-reuse bugs by
-//!   construction.
-//! - **Zero-Overhead Compile-Time `RuleMask` + Adversarial Rule-Drop Audit Hooks**: Production
-//!   constructors lock [`RuleMask::ALL_ENABLED`], while [`RuleMask::without`] lets
-//!   `crates/rta-testkit/tests/dropped_rules_audit.rs` drop one security rule at a time and prove
-//!   every single check stops a concrete secret-recovery or bias exploit.
+//! - A gated [`StepEffects`] requires a matching [`WalFsyncReceipt`] before
+//!   [`StepEffects::release_after_wal_fsync`] returns its outbound messages.
+//!   The driver is responsible for persisting the record before issuing the receipt.
+//! - Production constructors use [`RuleMask::ALL_ENABLED`]. The `RuleMask::without`
+//!   helper is available only to unit tests and explicit audit builds.
 
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use crate::aead_channel::{

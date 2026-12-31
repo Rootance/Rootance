@@ -63,7 +63,7 @@ flowchart TB
         L0["Block #1 Header Leaf"]
         L1["..."]
         LH["Block #H Header Leaf\n(leaf_idx = H - 1)"]
-        LM["Permanent L1LandmarkRecord (every 30 wall slots)\nCommits post_header_log_root = MTH(D[0:L])\nUpgraded asynchronously to 58-query STARK"]
+        LM["Permanent L1LandmarkRecord (every 30 wall slots)\nCommits post_header_log_root = MTH(D[0:L])\nUpgraded asynchronously to 47-query STARK"]
         L0 --- LM
         L1 --- LM
         LH --- LM
@@ -107,7 +107,7 @@ Simply stripping every large byte array out of transactions would break determin
 
 Whenever physical BFT time crosses a **30-wall-slot window** (~60 seconds at steady state), validators persist a permanent **`L1LandmarkRecord`** committing `post_header_log_root = MTH(D[0:tree_size])`.
 
-When optional WOTS aggregation is enabled in signed genesis, validators broadcast piggybacked `~4.48 KB` `LandmarkWotsShare`s over `CH_LANDMARK_WOTS` and upgrade the landmark asynchronously to a 58-query Proven Johnson-Bound Plonky3 `FinalityAggregateAir` STARK (`>= 128-bit` proven mathematical soundness):
+When optional WOTS aggregation is enabled in signed genesis, validators broadcast piggybacked `~4.48 KB` `LandmarkWotsShare`s over `CH_LANDMARK_WOTS` and upgrade the landmark asynchronously to a 47-query Proven Johnson-Bound Plonky3 `FinalityAggregateAir` STARK (`>= 128-bit` proven mathematical soundness):
 
 - **Two-Layer Asymmetric Circuit (`< 15 ms` / `< 128 KiB` per-validator setup)**: Each validator derives only its own `2,048` epoch WOTS-C leaves (`wots_epoch_root`, `32 B`). Inside `FinalityAggregateAir`, the lower 11 Merkle levels lock every direction bit to `epoch_landmark_idx` via an in-circuit shift register (preventing cross-slot multi-signature forgery), while the upper levels fold into the validator-set Merkle tree;
 - **Exact Non-Power-of-Two Quorum Pinning**: The 32-byte WOTS trust anchor (`compute_simplex_wots_anchor`) binds both the Poseidon2 validator Merkle root and the exact `validator_count`, allowing light clients on any roster size (4, 5, 13, 64, ...) to verify STARK landmarks using **only a 32-byte `--wots-root` pin** with zero quorum-downgrade exposure;
@@ -116,7 +116,7 @@ When optional WOTS aggregation is enabled in signed genesis, validators broadcas
 | Proof Tier | When Used | What Travels Over the Wire | Typical Total Size (CBOR) | Offline Verify Time |
 | :--- | :--- | :--- | :---: | :---: |
 | **Tier 1: `"simplex-landmark"`** | Client already cached the covering Landmark (`?known_landmark=<id>`) | **`0` signatures, `0` STARKs!** Only `SimplexHeader` + SHA-256 inclusion path | **`~750–930 B` (`< 1 KB`!)** | **`< 5 µs`** |
-| **Tier 2: `"simplex-stark"`** | Uncached client querying a block covered by a STARK Landmark | Single 58-query `FinalityAggregateAir` STARK Landmark + `< 640 B` path (`0` `ML-DSA-65` PKs) | **`~37–45 KB`** | **`~3–6 ms`** |
+| **Tier 2: `"simplex-stark"`** | Uncached client querying a block covered by a STARK Landmark | Single 47-query `FinalityAggregateAir` STARK Landmark + `< 640 B` path (`0` `ML-DSA-65` PKs) | **`~37–45 KB`** | **`~3–6 ms`** |
 | **Tier 3: `"simplex-mldsa65"`** | Fresh tip block not yet covered by the next 30-slot Landmark | `43/64` `ML-DSA-65` finality sigs + optional `< 1.1 KB` ancestry proof (`?omit_pks=1` omits `125 KB` PKs) | **`~143 KB`** *(73%+ smaller than legacy JSON)* | **`~2–4 ms`** |
 
 Account, certificate, and arbitrary state-key proofs also support all three finality tiers in **both** `application/json` (default) and compact `application/cbor` (`?format=cbor` / `Accept: application/cbor`), with `known_landmark` and `omit_pks=1`. Authenticate the header, then verify the requested key’s inclusion or exclusion against its state root. Cross-epoch ancestry uses the validator set of the directly certified descendant; a new epoch can reset the view counter, while heights and timestamps must increase strictly.
@@ -237,9 +237,9 @@ curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 | `crates/rta-core/src/mtc_plants/tiled_log.rs` / `ledger.rs` | Height-8 RFC 9162 `L1HeaderTiledLog` (`8,192 B` immutable tiles) & generic 3-state `MapSavepoint` / `SetSavepoint` |
 | `crates/rta-core/src/chain_kernel.rs` | Lock-free `ChainAuthSnapshot` (`rpds`), `Rayon` parallel pre-verification, single-pass $O(K)$ proposal filter & witness-free `replay_canonical_block` |
 | `crates/rta-core/src/light_client.rs` | `verify_l1_landmark_record`, count-bound WOTS anchor `compute_simplex_wots_anchor` & 3-tier binary CBOR offline proof verifiers |
-| `crates/rta-zk/src/finality_air.rs` | 58-query Proven Johnson-Bound two-layer asymmetric `FinalityAggregateAir`, `ValidatorWotsEpochTree` (`2,048` slots/epoch) & `< 60 µs` share verifier |
+| `crates/rta-zk/src/finality_air.rs` | 47-query Proven Johnson-Bound two-layer asymmetric `FinalityAggregateAir`, `ValidatorWotsEpochTree` (`2,048` slots/epoch) & `< 60 µs` share verifier |
 | `crates/rta-node/src/storage_engine.rs` | `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + append-only `LandmarkAnchorStore` journal & `/chain/tlog/*` tile endpoints |
 | `crates/rta-node/src/consensus_node.rs` / `gateway_edge.rs` | `CH_MEMPOOL_BATCH` primary/backup silent-dedup micro-batches, `CompactProposal` non-blocking pull assembly, `PrebuiltNextProposal`, `CH_LANDMARK_WOTS` aggregator & `UpstreamKeepAlivePool` dual delivery |
 
 > [!NOTE]
-> **Pre-Mainnet Security Caveat**: Rootance is currently an active pre-testnet prototype (internal wire, storage, and signer-vault format versions reset to `1` at public testnet launch). While the 58-query Proven Johnson-Bound soundness parameters for `FinalityAggregateAir` are reproducibly checked by `python3 -B scripts/verify_lattice_security.py`, the circuits, storage engine, and validator key custody have not yet undergone external third-party cryptographic audit sign-off, nor do they claim production FIPS 140-3 Level 3 HSM custody or CCADB / WebTrust audit completion.
+> **Pre-Mainnet Security Caveat**: Rootance is currently an active pre-testnet prototype (internal wire, storage, and signer-vault format versions reset to `1` at public testnet launch). While the 47-query Proven Johnson-Bound soundness parameters for `FinalityAggregateAir` are reproducibly checked by `python3 -B scripts/verify_lattice_security.py`, the circuits, storage engine, and validator key custody have not yet undergone external third-party cryptographic audit sign-off, nor do they claim production FIPS 140-3 Level 3 HSM custody or CCADB / WebTrust audit completion.

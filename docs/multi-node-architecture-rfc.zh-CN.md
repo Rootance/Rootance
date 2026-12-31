@@ -115,8 +115,8 @@ sequenceDiagram
 ### 2.3 统一 Plonky3 零知识子系统（`crates/rta-zk`）
 
 统一采用基于 31-bit **`KoalaBear`** 素域（$p = 2^{31} - 2^{24} + 1$）及其 5 次扩域（`QuinticTrinomialExtensionField<KoalaBear>`，$p^5 \approx 2^{154.94}$）、`Poseidon2KoalaBear<16>` / `Poseidon2KoalaBear<24>` 与 SIMD 向量化 LogUp 范围查表（`Range13` / `Range15`）的 **Plonky3**，并按职责显式区分两档经脚本审计的 FRI 可靠性配置（`ZK-01`）：
-- `SignAndShareAir`、签名争议、重分享证明和 `TkdExtractShareAir` 使用 58 次 FRI 查询，按 Johnson 界估算。各电路假设见[参数检查](../scripts/verify_lattice_security.py)。
-- 离线 `DkgBind` 和 `NonceBind` 证明使用 30 次查询，较高的可靠性估计依赖 FRI 接近容量猜想。
+- 紧凑档使用 47 次查询（`log_blowup = 5`），覆盖离线绑定、签名与争议、重分享、配对种子派生和公开终局证明。
+- Fast-LDE 档使用 58 次查询（`log_blowup = 4`），用于 `BeaconShortnessAir`、`TkdExtractShareAir` 和 `TkdAnchorBatchAir`。各电路的假设见[参数检查](../scripts/verify_lattice_security.py)。
 
 | `crates/rta-zk` 电路 | 触发频率 | 协议职责 | 实测 / 目标性能预算 |
 | :--- | :--- | :--- | :--- |
@@ -241,7 +241,7 @@ flowchart TB
 1. **`rta-validator`（L1 共识）**
    - 如果乱序到达的交易占满单个发送者的额度，验证者会在该账户补交下一笔可执行交易时，优先移除该账户 nonce 最高的待处理交易。账户和全局上限保持不变。
    - 运行 Commonware `simplex`（对 `~460 B` `SimplexHeader::simplex_digest()` 投票、`1,024` 笔/块单遍三态 `MapSavepoint` 过滤、`--epoch N > 0` 时由签名 `EpochStart` 边界锚点派生的 `BeaconShuffledElector` 下一任 Leader 投票空窗期预构建 `PrebuiltNextProposal`、拉取式 `AnnouncedCertificateRelay`，以及在启动时和每次 L1 地标边界推进的投票密钥库与链数据目录双计数快照回滚守卫；届隔离投票密钥轮换原语 `VoteKeyPost` / `TurnHandoverCertificate` 已在 `rta_node::term_keys` 就绪，待后续链上纪元换届协议与轻客户端 `turn_digest` 线格式统一接入）+ `chain_kernel` + 四支柱 `StorageEngine`（通过 `--page-cache-mb 256` 与 `--app-cache-mb 128` 调优；设 `0` 可禁用分页并使用全内存可验证记录/质押热行缓存）；
-   - 内存仅保留最近的终局块（最多 `512` 个且不超过 `256 MiB`）、最多 `16,384` 笔的交易池（总计不超过 `64 MiB`，每个发送者约 `1 MiB`）、`<= 64 MiB` 的 `VerifiedBatchStore`，以及地标记录的小型索引；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 58-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
+   - 内存仅保留最近的终局块（最多 `512` 个且不超过 `256 MiB`）、最多 `16,384` 笔的交易池（总计不超过 `64 MiB`，每个发送者约 `1 MiB`）、`<= 64 MiB` 的 `VerifiedBatchStore`，以及地标记录的小型索引；分离见证后的紧凑规范块归档于 `ColdCanonicalArchive`，最近 24 小时热窗口终局证书与见证包存放于 `PrunableAuthArchive`，每 30 槽生成的永久地标锚点 `L1LandmarkRecord`（在 `CH_LANDMARK_WOTS` 后台异步升级为 47-query Proven Johnson-Bound `FinalityAggregateAir` STARK）存放于 `LandmarkAnchorStore`。落后验证者可跨越热证书区间与 `> 24h` 已裁剪冷区间（`BatchFinalityAuth::LandmarkAnchored` + 无见证 `replay_canonical_block`）平滑追块，零死锁；
    - 启用可选的 WOTS 聚合时，每个验证者通过 `RTA_LANDMARK_WOTS_SEED` 读取独立的 32 字节十六进制种子。签署创世文件前，各验证者运行 `rta-validator --print-pubkey --peers <完整名单> --epoch <纪元>`，按 `validator_index` 升序将公开的 `wots_epoch_root_hex` 写入 `PublicGenesis` 的可选 CBOR 键 10，格式为 `[epoch, [root, ...]]`，每个根编码为 32 字节。验证者和委员会的创世投票均覆盖此字段，节点启动时核对本地根。种子仅在本机保存，每个网络和纪元独立使用。未配置根、纪元不匹配或槽位耗尽时，节点保留 ML-DSA 法定人数证书。备用证明者在 5 秒后可接手聚合。
    - 纪元 0 从创世开始。使用 `--epoch N`（`N > 0`）时，`PublicGenesis` 必须包含 CBOR 键 11，格式为 `{1: 纪元, 2: 高度, 3: 摘要}`，指明新纪元接续哪个终局区块。先停止全部验证者，再让每个节点在旧纪元下单独运行（此时无法终局新区块），比较各自已提交的高度。取其中最高的区块，从 `/rpc/block/{height}` 读取它的 `digest`。验证者以 BFT 法定人数签署 `PublicGenesis::validator_vote_digest()`，它覆盖创世摘要和键 11。创世摘要本身不变，因此委员会投票和验证者数据目录继续有效。若 `--epoch` 与签名的纪元不同、本地在该高度的区块不同，或本地已在其他纪元提交了更高的区块，验证者会拒绝启动。尚未到达该高度的验证者可以启动，并从对端补齐缺少的区块。
    - 每条轨道通过 `--mtc-trust FILE` 独立固定 CA 证书和镜像机构公钥。未配置该轨道时拒绝发布。WOTS 聚合器按本地地标进度保留最近 512 个已证明编号和最多 32 组提前到达的份额。
@@ -291,7 +291,7 @@ flowchart LR
 | M1 | 响应签名、争议状态机、预签名与拒绝采样接口 | 拒绝采样和超时不能用于归责。 |
 | M2 | `ReshareDealAir`、`ReshareAccAir`、`SignDisputeAir` 与 ML-KEM 投递重演 | 测试覆盖两种模数、见证篡改和迟到消息。 |
 | M3 | Commonware Simplex、混合传输、可验证存储、进程隔离 | 确定性故障模拟与本地多进程测试覆盖不同场景。 |
-| M4 | Profile P2 参考 DKG、预处理与私有拒绝、密文证明和检查点 | `rta-signer --mpc-self-test` (`--features simulation`) 在单个进程内运行 3-of-5 案例。Simplex 门限协议有独立的发布条件。 |
+| M4 | Profile P2 参考 DKG、预处理与私有拒绝、密文证明和检查点 | `rta-signer --mpc-self-test` 在单个进程内运行 3-of-5 案例。Simplex 门限协议有独立的发布条件。 |
 
 ---
 

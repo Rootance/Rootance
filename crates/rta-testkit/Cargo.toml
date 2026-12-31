@@ -11,8 +11,8 @@ description = "Internal Rootance test-only protocol fixtures, simulation ceremon
 [dependencies]
 rta-ct.workspace = true
 rta-zk.workspace = true
-rta-core = { workspace = true, features = ["__internal_rule_drop_audit"] }
-rta-mpc = { workspace = true, features = ["__internal_rule_drop_audit"] }
+rta-core.workspace = true
+rta-mpc.workspace = true
 cbor2.workspace = true
 chacha20poly1305.workspace = true
 fips204.workspace = true
@@ -25,3 +25,9 @@ serde_json.workspace = true
 sha2.workspace = true
 sha3.workspace = true
 zeroize.workspace = true
+
+# Only this package's integration tests need the audit hooks. Normal edges
+# also participate in feature unification during `cargo build --workspace --bins`.
+[dev-dependencies]
+rta-core = { workspace = true, features = ["__internal_rule_drop_audit"] }
+rta-mpc = { workspace = true, features = ["__internal_rule_drop_audit"] }

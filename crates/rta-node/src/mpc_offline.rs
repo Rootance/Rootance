@@ -5,8 +5,8 @@
 //! stack:
 //! - [`SignedMpcOfflineEnvelope`]: `ML-DSA-65`-authenticated [`MpcOfflineWireMessage`] packets
 //!   transmitted over [`crate::pq_transport::CH_MPC_OFFLINE`], bound to `(chain_id, channel = 7)`.
-//! - `ProfileP2CommitteeRuntime`: In-process single-RNG simulation harness (`--mpc-self-test`,
-//!   `TS-11`) exercising Profile P2 DKG, width-16 nonce preprocessing, private rejection signing,
+//! - `ProfileP2CommitteeRuntime`: Test-only single-RNG harness (`TS-11`) exercising
+//!   Profile P2 DKG, width-16 nonce preprocessing, private rejection signing,
 //!   and `CH_MPC_OFFLINE` envelope framing. Distributed multi-host ceremonies execute via
 //!   `rta-signer --ceremony` (`ceremony_net`) and `rta-signer --worker` (`signer_worker`).
 //! - [`LightClientFinalityCheckpoint`]: Asynchronous light-client finality checkpoint compressing

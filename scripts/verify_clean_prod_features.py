@@ -7,7 +7,8 @@ Enforces the Clean-Slate feature-isolation invariants (`RTA-CN-UPGRADE` §3.2):
 2. `crates/rta-testkit` sets `publish = false` and never appears in the normal/build dependency
    graph of any production binary (`rta-validator`, `rta-signer`, `rta-gateway`, `rta-cli`,
    `rta-core`).
-3. `rta-ct/valgrind-taint` is never enabled in any production binary.
+3. `valgrind-taint` and `__internal_rule_drop_audit` stay off, including when Cargo unifies
+   normal dependencies across the workspace for `--workspace --bins`.
 4. `rta-cli` remains strictly decoupled with ZERO `commonware-*` dependencies.
 5. Multi-host node binaries (`rta-validator`, `rta-signer`, `rta-gateway`) do NOT activate
    `rta-core/standalone-gateway`.
@@ -18,6 +19,8 @@ Run from repository root:
 
 from __future__ import annotations
 
+import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -31,6 +34,8 @@ BANNED_PROD_FEATURES = {
     "dev-dealer",
     "dev-single-host",
 }
+
+BANNED_ACTIVE_FEATURES = BANNED_PROD_FEATURES | {"valgrind-taint", "__internal_rule_drop_audit"}
 
 PROD_CRATE_TOMLS = [
     REPO_ROOT / "crates" / "rta-ct" / "Cargo.toml",
@@ -88,42 +93,48 @@ def check_cargo_tomls() -> list[str]:
     return errors
 
 
-def check_package_tree(pkg: str, bin_names: list[str], allow_standalone_gateway: bool) -> list[str]:
+def check_package_tree(pkg: str | None, bin_names: list[str], allow_standalone_gateway: bool) -> list[str]:
     errors: list[str] = []
     cmd = [
         "cargo",
         "tree",
         "--locked",
+        "--color",
+        "never",
         "--edges",
         "normal,build",
         "--prefix",
         "none",
         "--format",
         "{p} [{f}]",
-        "-p",
-        pkg,
     ]
+    cmd.extend(["-p", pkg] if pkg else ["--workspace"])
     if pkg == "rta-core" and allow_standalone_gateway:
         cmd.extend(["--features", "standalone-gateway"])
     out = subprocess.check_output(cmd, cwd=REPO_ROOT, text=True)
+    seen = set()
     for raw in out.splitlines():
         line = raw.strip()
         if not line:
             continue
-        m = re.match(r"^([A-Za-z0-9_-]+)\s+v[^\[]+\[(.*)\]$", line)
+        m = re.match(r"^([A-Za-z0-9_-]+)\s+v[^\[]+\[(.*)\](?: \(\*\))?$", line)
         if not m:
             continue
         crate_name, feat_csv = m.group(1), m.group(2).strip()
+        if (crate_name, feat_csv) in seen:
+            continue
+        seen.add((crate_name, feat_csv))
         feats = {f.strip() for f in feat_csv.split(",") if f.strip()}
 
-        if crate_name == "rta-testkit":
+        # The workspace includes testkit as a root. Check reachability separately per package.
+        if pkg and crate_name == "rta-testkit":
             errors.append(f"package `{pkg}` links test-only crate `rta-testkit`!")
         if pkg == "rta-cli" and crate_name.startswith("commonware-"):
             errors.append(f"package `rta-cli` links forbidden dependency `{crate_name}`!")
-        for banned in (*BANNED_PROD_FEATURES, "valgrind-taint", "__internal_rule_drop_audit"):
+        for banned in BANNED_ACTIVE_FEATURES:
             if banned in feats:
                 errors.append(
-                    f"package `{pkg}` activates banned feature `{banned}` on `{crate_name}`!"
+                    f"`{pkg or 'workspace'}` activates banned feature `{banned}` on `{crate_name}`!"
                 )
         if (
             not allow_standalone_gateway
@@ -133,6 +144,11 @@ def check_package_tree(pkg: str, bin_names: list[str], allow_standalone_gateway:
             errors.append(
                 f"multi-host package `{pkg}` unexpectedly activates `rta-core/standalone-gateway`!"
             )
+
+    expected = {pkg} if pkg else {name for name, _, _ in PROD_PACKAGES}
+    missing = expected - {name for name, _ in seen}
+    if missing:
+        errors.append(f"cargo tree missing expected packages: {sorted(missing)}")
 
     # If compiled binaries exist under `target/ci` or `target/release`, audit their symbol tables too.
     for prof in ("ci", "release"):
@@ -153,8 +169,37 @@ def check_package_tree(pkg: str, bin_names: list[str], allow_standalone_gateway:
     return errors
 
 
+def check_node_artifacts(path: pathlib.Path) -> list[str]:
+    """Check the actual combined build, including feature unification from example targets."""
+    errors = []
+    expected = {"rta_core", "rta_ct", "rta_mpc", "rta_node"}
+    seen = set()
+    with path.open(encoding="utf-8") as records:
+        for line in records:
+            msg = json.loads(line)
+            if msg.get("reason") != "compiler-artifact":
+                continue
+            name = msg["target"]["name"]
+            if name not in expected:
+                continue
+            seen.add(name)
+            forbidden = BANNED_ACTIVE_FEATURES | {"standalone-gateway"}
+            illegal = forbidden.intersection(msg["features"])
+            if illegal:
+                errors.append(f"node build activates {sorted(illegal)} on `{name}`")
+    if expected - seen:
+        errors.append(f"node build missing compiler artifacts: {sorted(expected - seen)}")
+    return errors
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--node-artifacts", type=pathlib.Path, help="Cargo JSON lines from the node build")
+    args = parser.parse_args()
     errors = check_cargo_tomls()
+    if args.node_artifacts:
+        errors.extend(check_node_artifacts(args.node_artifacts))
+    errors.extend(check_package_tree(None, [], True))
     for pkg, bin_names, allow_standalone in PROD_PACKAGES:
         pkg_errs = check_package_tree(pkg, bin_names, allow_standalone)
         errors.extend(pkg_errs)

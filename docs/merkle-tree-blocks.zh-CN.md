@@ -65,7 +65,7 @@ flowchart TB
         L0["块 #1 头叶哈希"]
         L1["..."]
         LH["块 #H 头叶哈希\n(leaf_idx = H - 1)"]
-        LM["地标锚点 L1LandmarkRecord (每 30 墙钟槽)\n承诺 post_header_log_root = MTH(D[0:L])\n后台异步升级为 58 查询 STARK"]
+        LM["地标锚点 L1LandmarkRecord (每 30 墙钟槽)\n承诺 post_header_log_root = MTH(D[0:L])\n后台异步升级为 47 查询 STARK"]
         L0 --- LM
         L1 --- LM
         LH --- LM
@@ -117,7 +117,7 @@ Rootance 的外科手术式方案精准划定了边界：
 
 为了彻底打掉轻客户端每次查询都要搬运 `142 KB+` 验证者签名的负担，每当链上物理墙钟跨越 **`30` 个 2 秒槽位**（稳态约 60 秒，与 `StrongBeacon` 周期对齐），存储引擎会自动为该边界块固化一条永久地标记录 **`L1LandmarkRecord`**，锁死截至该高度的历史树根 `post_header_log_root`。
 
-在此基础上，集群可选启用后台 **`CH_LANDMARK_WOTS` 顺风车聚合引擎**，把 `43/64` 份验证者背书进一步浓缩成单份抗量子零知识证明（Plonky3 `KoalaBear` 5 次扩域 **58 查询 Proven Johnson-Bound** `FinalityAggregateAir` STARK，具备 `>= 128-bit` 严格数学可证安全界）：
+在此基础上，集群可选启用后台 **`CH_LANDMARK_WOTS` 顺风车聚合引擎**，把 `43/64` 份验证者背书进一步浓缩成单份抗量子零知识证明（Plonky3 `KoalaBear` 5 次扩域 **47 查询 Proven Johnson-Bound** `FinalityAggregateAir` STARK，具备 `>= 128-bit` 严格数学可证安全界）：
 
 - **双层非对称 Merkle 电路（单机建树 `< 15 ms`，内存 `< 128 KiB`）**：
   - 每个验证者在纪元启动时只需在本地派生属于自己的 `2,048` 个地标槽位 WOTS-C 公钥（折叠成一个 32 字节 `wots_epoch_root` 写入签名创世/纪元名单），无需替全网其他验证者派生任何密钥；
@@ -130,7 +130,7 @@ Rootance 的外科手术式方案精准划定了边界：
 | 证明层级 | 适用场景 | 证明里装了什么 | 典型总体积（CBOR，含业务回执） | 离线验真耗时 |
 | :--- | :--- | :--- | :---: | :---: |
 | **Tier 1：`"simplex-landmark"`** | 客户端本地已缓存地标（传 `?known_landmark=<id>`） | **`0` 个签名、`0` 份 STARK！** 仅含 `SimplexHeader` + 通向已知地标的 SHA-256 路径 | **`~750–930 B`（`< 1 KB`！）** | **`< 5 µs`** |
-| **Tier 2：`"simplex-stark"`** | 客户端无该地标缓存，但该历史块已被 STARK 地标覆盖 | 单份 58 查询 `FinalityAggregateAir` STARK 地标 + `< 640 B` 包含路径（无需 `125 KB` 公钥表） | **`~37–45 KB`** | **`~3–6 ms`** |
+| **Tier 2：`"simplex-stark"`** | 客户端无该地标缓存，但该历史块已被 STARK 地标覆盖 | 单份 47 查询 `FinalityAggregateAir` STARK 地标 + `< 640 B` 包含路径（无需 `125 KB` 公钥表） | **`~37–45 KB`** | **`~3–6 ms`** |
 | **Tier 3：`"simplex-mldsa65"`** | 刚出炉、尚未跨过下一个 30 槽地标的最新尖端块 | `43/64` `ML-DSA-65` 终局签名 + 可选 `< 1.1 KB` 跨代祖先路径（传 `?omit_pks=1` 省去 `125 KB` 公钥表） | **`~143 KB`** *（比旧 JSON Hex 省 73%+）* | **`~2–4 ms`** |
 
 账户、证书和任意状态键的状态证明同样在 JSON 与 CBOR 双格式下支持这三层终局认证，并可配合 `known_landmark` 与 `omit_pks=1`。验证方先认证区块头，再针对其中的状态根验证目标键的存在或缺失。跨 Epoch 的祖先证明使用直签后继区块所属 Epoch 的验证者集合，允许视图号重置，要求高度和时间戳严格递增。
@@ -253,9 +253,9 @@ curl -s http://127.0.0.1:18880/chain/validators > /tmp/validators.json
 | `crates/rta-core/src/mtc_plants/tiled_log.rs` / `ledger.rs` | 高度-8 RFC 9162 `L1HeaderTiledLog`（`8,192 B` 不可变静态瓦片）与泛型三态 `MapSavepoint` / `SetSavepoint` |
 | `crates/rta-core/src/chain_kernel.rs` | 无锁持久化红黑树 `ChainAuthSnapshot`、`Rayon` 并行预验签、单遍 $O(K)$ 提案过滤与无见证确定性重放 `replay_canonical_block` |
 | `crates/rta-core/src/light_client.rs` | `verify_l1_landmark_record`、WOTS 人数绑定信任锚 `compute_simplex_wots_anchor` 与三级二进制 CBOR 离线证明校验器 |
-| `crates/rta-zk/src/finality_air.rs` | 58 查询 Proven Johnson-Bound 双层非对称 `FinalityAggregateAir`、`ValidatorWotsEpochTree`（2,048 槽/纪元）与 `< 60 µs` 单份额校验 |
+| `crates/rta-zk/src/finality_air.rs` | 47 查询 Proven Johnson-Bound 双层非对称 `FinalityAggregateAir`、`ValidatorWotsEpochTree`（2,048 槽/纪元）与 `< 60 µs` 单份额校验 |
 | `crates/rta-node/src/storage_engine.rs` | `ColdCanonicalArchive` + 24h `PrunableAuthArchive` + 独立追加式 `LandmarkAnchorStore` 日志及 `/chain/tlog/*` 瓦片服务 |
 | `crates/rta-node/src/consensus_node.rs` / `gateway_edge.rs` | `CH_MEMPOOL_BATCH` 主备静默去重微批、`CompactProposal` 异步补拉组装、后台 `PrebuiltNextProposal` 预构建、`CH_LANDMARK_WOTS` STARK 聚合与网关 `UpstreamKeepAlivePool` 双路投递 |
 
 > [!NOTE]
-> **主网前诚实安全声明**：当前仓库处于活跃公开测试网前原型阶段（公开测试网启动时内部线协议、存储与密钥库格式版本号将统一重置为 `1`）。双层非对称 `FinalityAggregateAir` 的 58 查询 Proven Johnson-Bound 参数可通过 `python3 -B scripts/verify_lattice_security.py` 独立复现核验，但整套协议电路、存储引擎与验证者密钥托管尚未完成外部独立第三方密码学审计，亦未声明生产级 FIPS 140-3 Level 3 HSM 托管或 WebTrust / CCADB 根计划审计签字。
+> **主网前诚实安全声明**：当前仓库处于活跃公开测试网前原型阶段（公开测试网启动时内部线协议、存储与密钥库格式版本号将统一重置为 `1`）。双层非对称 `FinalityAggregateAir` 的 47 查询 Proven Johnson-Bound 参数可通过 `python3 -B scripts/verify_lattice_security.py` 独立复现核验，但整套协议电路、存储引擎与验证者密钥托管尚未完成外部独立第三方密码学审计，亦未声明生产级 FIPS 140-3 Level 3 HSM 托管或 WebTrust / CCADB 根计划审计签字。

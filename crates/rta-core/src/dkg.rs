@@ -7,9 +7,8 @@
 //!
 //! > **Security Boundary Notice**: `run_distributed_keygen` and `reshare_to_node_ids` in `rta-core`
 //! > are single-process fixture/genesis helpers (each component zeroized on drop). Multi-host
-//! > deployments run dealerless active MPC (`rta_mpc::active::ceremony::distributed_dkg` and
-//! > `rta_mpc::run_profile_p2_dkg`) across isolated `rta-signer` vaults without any party ever
-//! > holding plaintext `(s_1, s_2)`.
+//! > deployments run `LocalMpcParticipant::distributed_dkg` across isolated signer vaults.
+//! > The in-process Profile P2 reference DKG lives in `rta-testkit`.
 
 use crate::ring::{
     compute_tr, expand_a, mat_vec_mul, mod_q, pk_encode, power2round_vec, NttPoly, Poly, ETA, K, L,

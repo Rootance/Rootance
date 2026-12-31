@@ -889,16 +889,10 @@ impl<const RATE: usize> MultiShakeX4<RATE> {
         }
     }
 
-    /// Squeezes one full rate block (`RATE` bytes) per lane directly.
+    /// Reads the next `RATE` bytes per lane, including any unread partial block.
     #[inline]
     pub fn squeeze_next_blocks(&mut self, outs: &mut [[u8; RATE]; 4]) {
-        if self.pos != 0 {
-            keccak_f1600_x4(&mut self.states);
-        }
-        for (lane, out) in outs.iter_mut().enumerate() {
-            extract_bytes_from_state(&self.states[lane], 0, out);
-        }
-        self.pos = RATE;
+        self.squeeze_lockstep(outs.each_mut().map(|out| &mut out[..]));
     }
 }
 
@@ -1049,6 +1043,28 @@ mod tests {
     use super::*;
     use sha3::Digest;
     use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
+
+    #[test]
+    fn shake_block_reads_continue_from_partial_reads() {
+        let seeds: [&[u8]; 4] = [b"a", b"b", b"c", b"d"];
+        let mut reader = Shake256x4::absorb_short(seeds);
+        let mut prefix = [[0u8; 7]; 4];
+        reader.squeeze_lockstep(prefix.each_mut().map(|p| &mut p[..]));
+        let mut block = [[0u8; SHAKE256_RATE]; 4];
+        reader.squeeze_next_blocks(&mut block);
+        let mut tail = [[0u8; 5]; 4];
+        reader.squeeze_lockstep(tail.each_mut().map(|p| &mut p[..]));
+        for lane in 0..4 {
+            let mut h = Shake256::default();
+            h.update(seeds[lane]);
+            let mut reference = h.finalize_xof();
+            for got in [&prefix[lane][..], &block[lane], &tail[lane]] {
+                let mut expected = vec![0; got.len()];
+                reference.read(&mut expected);
+                assert_eq!(got, expected);
+            }
+        }
+    }
 
     #[test]
     fn multi_state_shake128_and_shake256_match_scalar_reference_bit_for_bit() {

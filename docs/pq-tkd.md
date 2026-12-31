@@ -94,6 +94,7 @@ Because $\mathbf{u}_{\mathsf{id}}$ can be computed from the identity string alon
 
 - The sender encapsulates a 256-bit symmetric key to the MPK and identity using a Dual-Regev construction with Fujisaki–Okamoto (FO) re-encryption, then encrypts the payload with authenticated encryption.
 - The receiver checks the FO re-encryption and authentication tag before releasing plaintext. A full adaptive chosen-ciphertext security proof for this instantiation remains open.
+- For batch trial decryption, pass candidate keys from a single master. The scope and any nonempty recipient identity must match. Ordinary ciphertexts may omit the identity. Registered beacon seeds must retain their public routing fields. The Rust API returns the index and plaintext only for a unique match.
 - The compact ciphertext adds 36,560 bytes to the plaintext. A 64-byte plaintext occupies 36,624 bytes. After the initial key envelope, the symmetric ratchet uses 80 bytes for a subsequent 64-byte message.
 
 ### 3.3 Optimistic 1-Round Blinded Extraction & Dispute-Only `KoalaBear` STARK

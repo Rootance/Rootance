@@ -17,9 +17,8 @@ Adapts `crypto-notes/notes/000001-threshold-ml-dsa/code/tools/altered.py` to Roo
    - On Linux hosts with `valgrind`: runs each chosen altered execution under Valgrind Memcheck
      (`--track-origins=yes --xml=yes`), asserting zero secret-dependent `Cond` / `Addr*` /
      `Value*` errors in production crates and identical termination verdicts.
-   - On macOS / hosts without `valgrind`: re-executes each chosen altered run natively with
-     `RTA_VERIFY_STACK_SCRUB=1`, verifying 100% deterministic termination verdicts, zero unexpected
-     panics or hangs, and post-call dead-frame stack scrubbing.
+   - On macOS / hosts without `valgrind`: re-executes each chosen run natively and checks
+     deterministic termination. The rta-ct unit test checks stack wipe coverage separately.
 """
 
 from __future__ import annotations
@@ -115,7 +114,6 @@ def run_once(
     call_prefix: list[str],
     alter_spec: str,
     timeout_s: float,
-    extra_env: dict[str, str] | None = None,
 ) -> tuple[str, str]:
     """Executes one harness run with `ALTER=<alter_spec>` and classifies how it ended."""
     env = dict(os.environ)
@@ -123,8 +121,6 @@ def run_once(
     env["RTA_ALTER"] = alter_spec
     env["RAYON_NUM_THREADS"] = env.get("RAYON_NUM_THREADS", "2")
     env["RUST_TEST_THREADS"] = "1"
-    if extra_env:
-        env.update(extra_env)
 
     try:
         proc = subprocess.run(
@@ -202,6 +198,17 @@ def main() -> int:
 
     print(
         f"[ct-altered] building `ct_altered_harness` (valgrind_taint={use_valgrind}, jobs={jobs})..."
+    )
+    # The unit test can observe the live wipe buffer inside rta-ct. Reading a
+    # fresh zero-filled local after the call cannot establish stack coverage.
+    subprocess.run(
+        [
+            "cargo", "test", "--locked", "-p", "rta-ct", "--lib",
+            "child_frame_stack_canary_is_scrubbed_on_return",
+        ],
+        cwd=REPO_ROOT,
+        env={"CARGO_BUILD_JOBS": "2", "RAYON_NUM_THREADS": "2", **os.environ},
+        check=True,
     )
     exe = build_harness_binary(use_valgrind_taint=use_valgrind)
     base_cmd = [str(exe), "--exact", "ct_altered_protocol_suite", "--nocapture"]
@@ -292,7 +299,6 @@ def main() -> int:
                     vg_cmd,
                     change,
                     timeout_s=max(180.0, timeout_s * 6.0),
-                    extra_env={"RTA_VERIFY_STACK_SCRUB": "1"},
                 )
                 leaks: list[str] = []
                 if xml_path.is_file():
@@ -322,7 +328,7 @@ def main() -> int:
         print("RTA CT ALTERED TAINT AUDIT (Valgrind Memcheck): ALL CHECKS PASSED")
         return 0
 
-    # Native macOS / non-Valgrind determinism + post-call stack-scrub verification:
+    # Native macOS / non-Valgrind determinism:
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         re_results = list(
             pool.map(
@@ -330,14 +336,13 @@ def main() -> int:
                     base_cmd,
                     item[0],
                     timeout_s=timeout_s,
-                    extra_env={"RTA_VERIFY_STACK_SCRUB": "1"},
                 ),
                 chosen,
             )
         )
 
     for (change, phase, expected_end), (again, _) in zip(chosen, re_results):
-        print(f"  [native-scrub] {change:<10s} ({phase:<14s}) -> {again[:120]}")
+        print(f"  [native] {change:<10s} ({phase:<14s}) -> {again[:120]}")
         if again != expected_end:
             print(
                 f"FAIL: non-deterministic altered end for {change}: first={expected_end} vs second={again}",
@@ -347,7 +352,7 @@ def main() -> int:
 
     print(
         "[NOTE] Linux Valgrind Memcheck binary not available on this host; "
-        "verified native altered-message refusal/dispute determinism and dead-frame stack scrubbing."
+        "verified native altered-message refusal/dispute determinism and rta-ct stack wipe coverage."
     )
     print("RTA CT ALTERED REFUSAL/DISPUTE AUDIT: ALL CHECKS PASSED")
     return 0

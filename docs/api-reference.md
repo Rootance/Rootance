@@ -204,7 +204,7 @@ but stay owned by their first registrant (revocation keeps ownership).
 
 On `rta-validator`, `GET /rpc/account/{id}/proof`, `/rpc/cert/{smt_key_hex}/proof` and `/rpc/state/proof/{state_key_hex}` authenticate the current QMDB value or its absence. Use the same paths under `/chain` on `rta-gateway`. Standalone `rta-core --serve` offers the account and state paths but no certificate path. Both deployments share the exact same outer types (`AccountProofResponse`, `CertProofResponse`, `StateProofEnvelope`) in `application/json` (default) and `application/cbor` (`Accept: application/cbor` or `?format=cbor`).
 
-On Simplex multi-host nodes, a covering `?known_landmark=<id>` selects a locally verified landmark (`SimplexProofAuthCbor::Landmark`, 0 signatures, `< 1 KB`). Otherwise the node prefers a covering 58-query STARK (`SimplexProofAuthCbor::Stark`) and falls back to an `ML-DSA-65` quorum certificate (`SimplexProofAuthCbor::Mldsa65`). With `omit_pks=1`, supply the sorted validator roster locally. If the finalized header cannot be matched to the committed state, the server returns HTTP 503.
+On Simplex multi-host nodes, a covering `?known_landmark=<id>` selects a locally verified landmark (`SimplexProofAuthCbor::Landmark`, 0 signatures, `< 1 KB`). Otherwise the node prefers a covering 47-query STARK (`SimplexProofAuthCbor::Stark`) and falls back to an `ML-DSA-65` quorum certificate (`SimplexProofAuthCbor::Mldsa65`). With `omit_pks=1`, supply the sorted validator roster locally. If the finalized header cannot be matched to the committed state, the server returns HTTP 503.
 
 | `SimplexStateProofCbor` CBOR key | Structured type | JSON field name (1:1 isomorphic) |
 | --- | --- | --- |
@@ -643,7 +643,7 @@ tkd-ibe-ciphertext = {
 ; GET /rpc/block/{height}, POST /rpc/tx, and POST /rpc/tx/batch (<= 64 txs, lock-free Rayon parallel auth)
 ; (account, certificate, state, randomness, TSA and transaction proofs support JSON
 ; and binary `Accept: application/cbor` (`?known_landmark=<id>`, `?omit_pks=1`), producing 3-tier offline proofs:
-; 0-signature `< 1 KB` `SimplexProofAuthCbor::Landmark`, 58-query `SimplexProofAuthCbor::Stark`, or `SimplexProofAuthCbor::Mldsa65`,
+; 0-signature `< 1 KB` `SimplexProofAuthCbor::Landmark`, 47-query `SimplexProofAuthCbor::Stark`, or `SimplexProofAuthCbor::Mldsa65`,
 ; `rta_core::light_client` verifies QMDB inclusion and exclusion directly);
 ; stateless rta-gateway proxies /chain/{status,finalized,validators,tlog/*,account/*,cert/*,state/proof/*,randomness/*,timelock/*,tsa/*,tx/*/proof,mmb/*,block/*,tx,tx/batch},
 ; /pki/tsa/timestamp/{digest_hex}, and /mtc/{track}/{log_no}/* over a persistent HTTP/1.1 Keep-Alive connection pool
@@ -658,7 +658,7 @@ tkd-ibe-ciphertext = {
 ; CH_MEMPOOL_BATCH (9) carries primary 50 ms / backup 250 ms silent-dedup MicroBatch dissemination, and batches of the
 ; transactions that a leader proposes before any batch carried them; a compact proposal has at most 1,024 slices and may
 ; not select a batch entry twice;
-; CH_LANDMARK_WOTS (10) carries LandmarkWotsShare and 58-query FinalityAggregateAir StarkReady broadcasts.
+; CH_LANDMARK_WOTS (10) carries LandmarkWotsShare and 47-query FinalityAggregateAir StarkReady broadcasts.
 ; Optional signed PublicGenesis key 10 is [epoch: uint, validator_roots: [1* bstr .size 32]] in validator PK order.
 ; With key 10 the Genesis hash covers [original_body, landmark_wots]. Omitting it preserves the original hash.
 ; Optional PublicGenesis key 11 is {1: epoch uint, 2: height uint, 3: Simplex digest bstr .size 32}, the finalized block a
@@ -1079,7 +1079,11 @@ Within one signing RPC, a verified head and its proofs can be reused for less th
 | `Sweep` | Refresh finality, reclaim expired allocations and remove unassigned spare stock in certified spent ranges for the same issuer and epoch. Returns the status reply |
 | `Status` | Report node, verified height and used TKD session count |
 
-Use the signed `rotation_id` in `RTA-ZK-RESHARE-DEAL-FS-V3-KB|`, `RTA-ZK-RESHARE-ACC-FS-V3-KB|` and `RTA-RESHARE-SUBSHARE-AAD-V2|`. Disputed L2 `PQ-TKD` partial shares carry an on-demand `112 × 4,096` `KoalaBear` `TkdExtractShareAir` STARK proof envelope (`AIR_ID_TKD_EXTRACT_SHARE = 4`; `ReshareDealAir = 5`, `ReshareAccAir = 6`, `SignDisputeAir = 7`, `PairSeedDeriveAir = 8`, `FinalityAggregateAir = 9`; slashing and resharing STARKs use `58` FRI queries for `>= 128.6`-bit Proven Johnson-Bound composite soundness). Offline encrypted delivery binds the recipient transport key and derives a key under `RTA-OFFLINE-AEAD-KEY-21|`. Fold fragments are signed and limited to 240 KiB of payload each. Slots are zero-based within a bundle of 16 (`rta_zk::threshold::SLOTS = 16`, indices `0..15`).
+Use the signed `rotation_id` in `RTA-ZK-RESHARE-DEAL-FS-V3-KB|`, `RTA-ZK-RESHARE-ACC-FS-V3-KB|` and `RTA-RESHARE-SUBSHARE-AAD-V2|`. Disputed L2 `PQ-TKD` partial shares carry an on-demand `112 × 4,096` `KoalaBear` `TkdExtractShareAir` STARK proof envelope (`AIR_ID_TKD_EXTRACT_SHARE = 4`; `ReshareDealAir = 5`, `ReshareAccAir = 6`, `SignDisputeAir = 7`, `PairSeedDeriveAir = 8`, `FinalityAggregateAir = 9`, `BeaconShortnessAir = 10`, `TkdAnchorBatchAir = 11`).
+
+The canonical STARK envelope uses integer CBOR keys 1 (version), 2 (AIR ID), 3 (32-byte public values digest), and 4 (FRI proof bytes). The digest is SHA3-256 of `RTA-ZK-STARK-V1-PV|`, the version and AIR ID as one byte each, the little-endian u64 public value count and the canonical little-endian u32 values. AIR IDs 4, 10 and 11 use Fast-LDE (58 queries). The other STARK AIRs use the compact profile (47 queries).
+
+Offline encrypted delivery binds the recipient transport key and derives a key under `RTA-OFFLINE-AEAD-KEY-21|`. Fold fragments are signed and limited to 240 KiB of payload each. Slots are zero-based within a bundle of 16 (`rta_zk::threshold::SLOTS = 16`, indices `0..15`).
 
 The bit-sliced PRSS bootstrap header retains its 36-byte length. Bytes 0–31 contain the coin commitment, 32–34 the little-endian commitment count and byte 35 the mandatory suite identifier `2`. The echo hash covers the suite. Each shared 32-byte seed keys AES-256 with counter blocks `BE128(0), BE128(1), ...`. Output lanes are little-endian. Each base-field sampling call draws 32 lanes at a time, takes five low-to-high 23-bit candidates per lane, discards values at least 8,380,417 and discards the unused tail of the last group. This internal KOS arithmetic dealing uses 32-byte seeds or explicit little-endian three-byte shares. The independent preparation streams retain ChaCha20. No suite negotiation or fallback is supported.
 
@@ -1098,6 +1102,8 @@ The CLI validates the complete `threshold order` argument list before `POST /cha
 For an anchored status check, run `rta-cli threshold status --url URL --call-id ID --chain-id CHAIN --validator-keys keys.json` with a trusted roster of 64 ML-DSA public keys. `rta-cli` verifies the finality proof, the QMDB proof and the decoded call ID in-process. A historical proof cannot attest that this is the newest status. Test committees with 4–63 keys require explicit `--dev`. Without pins, the result is marked unverified. The validator accepts `--key-seed` only with `--dev`.
 
 ## PQ-TKD explicit master compatibility
+
+The MP12 expansion tags are `RTA-TKD-MP12-A0-SIMD-V1|`, `RTA-TKD-MP12-ABIND-SIMD-V1|` and `RTA-TKD-MP12-APAD-SIMD-V1|`. Each SHAKE256 input starts with the ASCII tag and one NUL byte, followed by the 32-byte `rho_a`, a little-endian u32 counter for ABIND only, then zero-based row and column bytes. The four FO sampling streams use `RTA-TKD-FO-CBD4-SIMD-V1|`, one NUL byte, the 32-byte coins and a lane byte from 0 through 3. Implementations must agree on these inputs even when running without SIMD.
 
 The standalone directory returns a GLOBAL inclusion proof against the finalized state root. Verify it with `verify_tkd_legacy_key_json`, an independently pinned consensus key digest, the expected chain and K, and a minimum finalized height. Only immutable encryption material is bound by K. Resolve membership and thresholds through authenticated committee state. The direct simulator has no Protocol 21 budget. The validator summary at `/rpc/threshold/pending` includes per-order `key_id` and a nullable `tkd_budget` with counters and a state key. Verify the latter through the existing state proof endpoint.
 

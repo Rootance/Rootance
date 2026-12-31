@@ -70,7 +70,7 @@ For context see [MAC checking in MASCOT](https://eprint.iacr.org/2016/505.pdf#pa
 | --- | --- | --- |
 | A0 Recovery | Per-endpoint errors survive mixed rounds. Switching after a refusal consumes fresh material. Timeouts do not incur penalties. | A local error stops the attempt. |
 | A1 Proofs | Binding, share, pair derivation and directed-delivery replay checks | Individual component estimates do not establish lifetime security. |
-| A2 Active MPC | Workers use `MaliciousBitslicedMpcEngine` for joint 16-slot sampling, HighBits and online checks. The in-memory reference signer requires tests or the `simulation` feature. | Distributed inventory cost and cross-host issuance still need measurement. |
+| A2 Active MPC | Workers use `MaliciousBitslicedMpcEngine` for joint 16-slot sampling, HighBits and online checks. The in-memory reference signer lives in `rta-testkit`. | Distributed inventory cost and cross-host issuance still need measurement. |
 | A3 Protocol | Orders, locks, receipts, refunds, CRLs and historical evidence | Asynchronous TLS profiles cover servers, clients and dual mTLS. Mailbox proof is unavailable. |
 | A4 Storage | Unified four-pillar storage, durable journal, dual-track PLANTS MTC tiled store + persisted checkpoints, finality checkpoint, per-entry history and restart | Encrypted materials survive restart. Exhaustive power-cut tests remain open. |
 | A5 Processes | Signed genesis, isolated holders, same-root proofs, committee tests, derivation delivery and restart | Loopback coverage uses four validators and 13 TKD holders. Cross-host acceptance is pending. |
@@ -107,7 +107,7 @@ The signing test uses throwaway keys and in-process links. The STARK samples bel
 
 [Data and reproduction](research/threshold-mldsa65/README.md) include the same-host baseline. The post-preparation measurement includes local vote generation and excludes driver forwarding. The four-slot case measures preparation alone. Savings from overlapping finality were not measured.
 
-The hiding PCS consumes owned matrices. Optimized builds retain only the bus columns for the ML-DSA and Poseidon permutation traces. Debug builds keep full rows for constraint diagnostics. The 58-query dispute profile and quotient chunk count are unchanged.
+The hiding PCS consumes owned matrices. Optimized builds retain only the bus columns for the ML-DSA and Poseidon permutation traces. Debug builds keep full rows for constraint diagnostics. ML-DSA dispute proofs use the compact FRI profile.
 
 Cross-host latency remains unmeasured. Duplex I/O overlaps peers within each exchange. Dependent exchanges still require separate network turns. Time and bytes per offline bundle, disk writes and validator requests need measurement on the target deployment.
 
@@ -200,7 +200,7 @@ rta-signer --worker --vault-dir "$VAULT" --passphrase-file "$PASS" \
 
 ## Proof error estimates
 
-The [parameter check](../scripts/verify_lattice_security.py) estimates the single-proof Johnson bound for `SignAndShareAir` at 58 queries. The current model gives 128.71 bits at width four and 128.45 bits at width 16. Offline `DkgBind` and `NonceBind` use 30 queries and rely on the FRI proximity-gap conjecture for their higher estimate. The separate public finality circuit uses 58 queries. Lifetime composition, temporary memory copies and adaptive queries still require independent review.
+The [FRI configuration](../crates/rta-zk/src/stark_config.rs) uses 47 queries for `SignAndShareAir`, `DkgBind`, `NonceBind`, resharing and public finality. The large-trace beacon and TKD circuits use 58 queries. The [parameter checker](../scripts/verify_lattice_security.py) reports estimates per circuit. Lifetime composition, temporary memory copies and adaptive queries still require independent review.
 
 Short sampling, squares, rejection flags and public outputs use Reed–Solomon consistency for openings. The folding and online paths also use pre-authenticated data. Fold coefficients use 23 or 52 bits each. Encrypted deliveries bind the recipient key and session. Cross-domain bits use a tree of XORs.
 
@@ -208,7 +208,7 @@ Short sampling, squares, rejection flags and public outputs use Reed–Solomon c
 
 ### Lightweight acceptance
 
-A standalone signer build omits the single-host ACME gateway. The `rta-core` package enables `standalone-gateway` by default and the CLI requests it explicitly. Build `rta-signer` with `--features simulation` to run the in-process `--mpc-self-test`.
+A standalone signer build omits the single-host ACME gateway. The `rta-core` package enables `standalone-gateway` by default and the CLI requests it explicitly. The default signer build includes the in-process `--mpc-self-test`.
 
 Run this command alone from the repository root on macOS or Linux. It requires Rust, Python 3, `ps`, `nice` and loopback TCP. Avoid concurrent builds or stress tests.
 
