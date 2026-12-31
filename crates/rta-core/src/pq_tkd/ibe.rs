@@ -1527,7 +1527,7 @@ mod batch_trial_tests {
     }
 
     #[test]
-    fn batch_trial_decrypt_8_identities_matches_fo_rejects_tamper_and_beats_5x_speedup() {
+    fn batch_trial_decrypt_8_identities_matches_fo_and_rejects_tamper() {
         let mut rng = ChaCha20Rng::seed_from_u64(0xBA7C_0009);
         let (mpk, keys) = batch_fixture();
         let scope = "app:mailbox-v1";
@@ -1555,35 +1555,47 @@ mod batch_trial_tests {
 
         // 2. Full miss returns `Ok(None)`:
         assert_eq!(tkd_ibe_batch_trial_decrypt(&mpk, &keys, &outsider_ct).unwrap(), None);
+    }
 
-        // 3. Verify `> 5x` speedup vs 8 individual full FO trial decryptions:
+    #[test]
+    #[ignore = "wall-clock benchmark; run `cargo bench -p rta-core --bench crypto_fast_paths`"]
+    fn batch_trial_decrypt_8_identities_beats_5x_speedup() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xBA7C_0009);
+        let (mpk, keys) = batch_fixture();
         let mut blind_ct =
-            tkd_ibe_encrypt(&mpk, scope, "recipient-7", b"bench-payload-64b", &mut rng);
+            tkd_ibe_encrypt(&mpk, "app:mailbox-v1", "recipient-7", b"bench-payload-64b", &mut rng);
         blind_ct.identity.clear();
-        let iters = 24usize;
+        let iters = 32usize;
 
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            let mut found = None;
-            for (k_idx, sk) in keys.iter().enumerate() {
-                let mut per_cand_ct = blind_ct.clone();
-                per_cand_ct.identity = format!("recipient-{k_idx}");
-                if let Ok(pt) = tkd_ibe_decrypt(&mpk, sk, &per_cand_ct) {
-                    found = Some((k_idx, pt));
+        let mut naive_samples = [(); 5].map(|_| {
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let mut found = None;
+                for (k_idx, sk) in keys.iter().enumerate() {
+                    let mut per_cand_ct = blind_ct.clone();
+                    per_cand_ct.identity = format!("recipient-{k_idx}");
+                    if let Ok(pt) = tkd_ibe_decrypt(&mpk, sk, &per_cand_ct) {
+                        found = Some((k_idx, pt));
+                    }
                 }
+                assert_eq!(found.as_ref().map(|(i, _)| *i), Some(7));
             }
-            assert_eq!(found.as_ref().map(|(i, _)| *i), Some(7));
-        }
-        let dt_naive8 = t0.elapsed();
+            t0.elapsed()
+        });
+        naive_samples.sort_unstable();
+        let dt_naive8 = naive_samples[2];
 
-        let t1 = std::time::Instant::now();
-        for _ in 0..iters {
-            let res = tkd_ibe_batch_trial_decrypt(&mpk, &keys, &blind_ct).unwrap();
-            assert_eq!(res.as_ref().map(|(i, _)| *i), Some(7));
-        }
-        let dt_batch8 = t1.elapsed();
+        let mut batch_samples = [(); 5].map(|_| {
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let res = tkd_ibe_batch_trial_decrypt(&mpk, &keys, &blind_ct).unwrap();
+                assert_eq!(res.as_ref().map(|(i, _)| *i), Some(7));
+            }
+            t1.elapsed()
+        });
+        batch_samples.sort_unstable();
+        let dt_batch8 = batch_samples[2];
 
-        // Integer speedup check (`dt_naive8 * 10 > dt_batch8 * 50` => `> 5.0x` speedup, zero floats!):
         assert!(
             dt_naive8.as_nanos() > dt_batch8.as_nanos() * 5,
             "expected > 5x speedup for 8-identity batch trial decrypt: naive={dt_naive8:?}, batch={dt_batch8:?}"

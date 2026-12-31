@@ -17,6 +17,10 @@ required-features = ["standalone-gateway"]
 name = "bft_clock_and_beacon"
 required-features = ["standalone-gateway"]
 
+[[bench]]
+name = "crypto_fast_paths"
+harness = false
+
 [features]
 default = ["standalone-gateway"]
 # The standalone HTTP simulator and its snapshot types are unused by

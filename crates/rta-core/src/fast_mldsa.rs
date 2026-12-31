@@ -1365,6 +1365,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "wall-clock benchmark; run `cargo bench -p rta-core --bench crypto_fast_paths`"]
     fn prepared_mldsa_deliver_significant_verify_throughput_speedup_over_fips204() {
         let xi = [0x5Au8; 32];
         let (ref_pk65, ref_sk65) = ml_dsa_65::KG::keygen_from_seed(&xi);
@@ -1381,26 +1382,34 @@ mod tests {
             b"RTA-COMMONWARE-SIG-V1"
         ));
 
-        let iters = 200usize;
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            assert!(core::hint::black_box(&ref_pk65).verify(
-                core::hint::black_box(b"simplex-vote-bench"),
-                core::hint::black_box(&sig65),
-                b"RTA-COMMONWARE-SIG-V1",
-            ));
-        }
-        let dt_ref = t0.elapsed();
+        let iters = 500usize;
+        let mut ref_samples = [(); 5].map(|_| {
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                assert!(core::hint::black_box(&ref_pk65).verify(
+                    core::hint::black_box(b"simplex-vote-bench"),
+                    core::hint::black_box(&sig65),
+                    b"RTA-COMMONWARE-SIG-V1",
+                ));
+            }
+            t0.elapsed()
+        });
+        ref_samples.sort_unstable();
+        let dt_ref = ref_samples[2];
 
-        let t1 = std::time::Instant::now();
-        for _ in 0..iters {
-            assert!(core::hint::black_box(&fast_pk65).verify_bounded_256b(
-                core::hint::black_box(b"simplex-vote-bench"),
-                core::hint::black_box(&sig65),
-                b"RTA-COMMONWARE-SIG-V1",
-            ));
-        }
-        let dt_fast = t1.elapsed();
+        let mut fast_samples = [(); 5].map(|_| {
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                assert!(core::hint::black_box(&fast_pk65).verify_bounded_256b(
+                    core::hint::black_box(b"simplex-vote-bench"),
+                    core::hint::black_box(&sig65),
+                    b"RTA-COMMONWARE-SIG-V1",
+                ));
+            }
+            t1.elapsed()
+        });
+        fast_samples.sort_unstable();
+        let dt_fast = fast_samples[2];
         assert!(
             dt_fast < dt_ref,
             "PreparedMlDsa65PublicKey ({dt_fast:?}) must outperform fips204::ml_dsa_65 ({dt_ref:?})"

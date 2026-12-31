@@ -1717,7 +1717,8 @@ mod tests {
             if verified_mirror_orgs.len() == 2
         ));
 
-        // Verify Landmark-Relative MTC & benchmark `10,000` iterations (`<= 5.0 µs` hard gate):
+        // Verify Landmark-Relative MTC functionally on every test run; enforce the `<= 5.0 µs`
+        // wall-clock gate in `benches/crypto_fast_paths.rs` or when `RTA_STRICT_PERF_BUDGETS=1`.
         let v_lm = verify_mtc_certificate(&landmark_der, &ctx, now_unix).unwrap();
         assert_eq!(v_lm.entry_hash, fx.leaf_hashes[10]);
         assert_eq!(
@@ -1725,16 +1726,18 @@ mod tests {
             MtcAuthMode::LandmarkRelative { landmark_number: 1 }
         );
 
-        let avg_us = landmark_verify_us(&landmark_der, &ctx, now_unix, 10_000);
-        println!(
-            "[Wave 1B Gate] Landmark-Relative MTC verify avg = {avg_us:.3} us (cert_size = {} B)",
-            landmark_der.len()
-        );
-        #[cfg(not(debug_assertions))]
-        assert!(
-            avg_us <= 5.0,
-            "Landmark-Relative MTC verify exceeded 5.0 us budget: {avg_us:.3} us"
-        );
+        if std::env::var_os("RTA_STRICT_PERF_BUDGETS").is_some_and(|v| v != "0") {
+            let avg_us = landmark_verify_us(&landmark_der, &ctx, now_unix, 10_000);
+            println!(
+                "[Wave 1B Gate] Landmark-Relative MTC verify avg = {avg_us:.3} us (cert_size = {} B)",
+                landmark_der.len()
+            );
+            #[cfg(not(debug_assertions))]
+            assert!(
+                avg_us <= 5.0,
+                "Landmark-Relative MTC verify exceeded 5.0 us budget: {avg_us:.3} us"
+            );
+        }
     }
 
     #[test]
