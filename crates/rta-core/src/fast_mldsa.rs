@@ -547,6 +547,7 @@ pub struct PreparedMlDsa65PrivateKey {
 impl PreparedMlDsa65PrivateKey {
     /// FIPS 204 Algorithm 6 `ML-DSA-65.KeyGen_internal(xi)` returning `(PreparedPublicKey, PreparedPrivateKey)`.
     pub fn keygen_from_seed(xi: &[u8; 32]) -> (PreparedMlDsa65PublicKey, Self) {
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
         rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             rta_ct::secret_slice(xi);
             let mut h_seed = Zeroizing::new([0u8; 128]);
@@ -605,6 +606,7 @@ impl PreparedMlDsa65PrivateKey {
     }
 
     pub fn try_from_bytes(mut sk_bytes: [u8; MLDSA65_SK_BYTES]) -> Result<Self, &'static str> {
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
         rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             let sk_z = Zeroizing::new(sk_bytes);
             sk_bytes.zeroize();
@@ -659,6 +661,7 @@ impl PreparedMlDsa65PrivateKey {
         rnd: &[u8; 32],
         mu: &[u8; 64],
     ) -> Result<[u8; SIG_BYTES], &'static str> {
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
         rta_ct::run_and_wipe_stack::<65536, _>(|| {
             rta_ct::secret_slice(&*self.cap_k);
             rta_ct::secret_slice(rnd);
@@ -913,6 +916,7 @@ pub struct PreparedMlDsa44PrivateKey {
 
 impl PreparedMlDsa44PrivateKey {
     pub fn keygen_from_seed(xi: &[u8; 32]) -> (PreparedMlDsa44PublicKey, Self) {
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
         rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             rta_ct::secret_slice(xi);
             let mut h_seed = Zeroizing::new([0u8; 128]);
@@ -973,6 +977,7 @@ impl PreparedMlDsa44PrivateKey {
     }
 
     pub fn try_from_bytes(mut sk_bytes: [u8; MLDSA44_SK_BYTES]) -> Result<Self, &'static str> {
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
         rta_ct::run_and_wipe_stack::<PRIVATE_KEY_STACK_WIPE, _>(|| {
             let sk_z = Zeroizing::new(sk_bytes);
             sk_bytes.zeroize();
@@ -1024,6 +1029,7 @@ impl PreparedMlDsa44PrivateKey {
         rnd: &[u8; 32],
         mu: &[u8; 64],
     ) -> Result<[u8; MLDSA44_SIG_BYTES], &'static str> {
+        let _hw = rta_ct::hw::HardwareCtGuard::enter();
         rta_ct::run_and_wipe_stack::<65536, _>(|| {
             rta_ct::secret_slice(&*self.cap_k);
             rta_ct::secret_slice(rnd);
@@ -1187,9 +1193,9 @@ impl PreparedMlDsa44PrivateKey {
 // 3. Process-Wide Sharded `PreparedMlDsa{65,44}PublicKey` Caches
 // ============================================================================
 
-const MLDSA65_PK_CACHE_SHARDS: usize = 256;
-const MLDSA44_PK_CACHE_SHARDS: usize = 64;
-const MLDSA_PK_CACHE_PER_SHARD: usize = 16;
+const MLDSA65_PK_CACHE_SHARDS: usize = 32;
+const MLDSA44_PK_CACHE_SHARDS: usize = 16;
+const MLDSA_PK_CACHE_PER_SHARD: usize = 8;
 
 type MlDsa65PkShard = std::sync::RwLock<
     Vec<(
@@ -1207,22 +1213,65 @@ type MlDsa44PkShard = std::sync::RwLock<
     )>,
 >;
 
-/// 256-shard (`4,096`-slot) bounded cache of pre-expanded [`PreparedMlDsa65PublicKey`] instances
-/// (`tr = SHAKE256(pk)` + SIMD-expanded `Â` + `NTT(t_1 · 2^13)`), using an inline 64-bit tag to
-/// skip non-matching entries without dereferencing `Box<[u8; 1952]>` (`RTA-CN-UPGRADE` §4.2.4).
-pub fn cached_ml_dsa_65_pk(
-    raw: &[u8],
-) -> Result<std::sync::Arc<PreparedMlDsa65PublicKey>, &'static str> {
+fn ml_dsa_65_cache_shards() -> &'static [MlDsa65PkShard] {
     static CACHE: std::sync::OnceLock<Box<[MlDsa65PkShard]>> = std::sync::OnceLock::new();
-    let pk_arr: &[u8; PK_BYTES] = raw
-        .try_into()
-        .map_err(|_| "bad ML-DSA-65 public key length (expected 1952 B)")?;
-    let shards = CACHE.get_or_init(|| {
+    CACHE.get_or_init(|| {
         (0..MLDSA65_PK_CACHE_SHARDS)
             .map(|_| std::sync::RwLock::new(Vec::with_capacity(MLDSA_PK_CACHE_PER_SHARD)))
             .collect::<Vec<_>>()
             .into_boxed_slice()
-    });
+    })
+}
+
+fn ml_dsa_44_cache_shards() -> &'static [MlDsa44PkShard] {
+    static CACHE: std::sync::OnceLock<Box<[MlDsa44PkShard]>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        (0..MLDSA44_PK_CACHE_SHARDS)
+            .map(|_| std::sync::RwLock::new(Vec::with_capacity(MLDSA_PK_CACHE_PER_SHARD)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn cached_ml_dsa_65_contains(pk_arr: &[u8; PK_BYTES]) -> bool {
+    let shards = ml_dsa_65_cache_shards();
+    let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
+        & (MLDSA65_PK_CACHE_SHARDS - 1);
+    let tag = u64::from_le_bytes(pk_arr[8..16].try_into().unwrap());
+    shards[shard_idx]
+        .read()
+        .map(|g| g.iter().any(|(t, k, _)| *t == tag && k.as_slice() == pk_arr))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn cached_ml_dsa_44_contains(pk_arr: &[u8; MLDSA44_PK_BYTES]) -> bool {
+    let shards = ml_dsa_44_cache_shards();
+    let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
+        & (MLDSA44_PK_CACHE_SHARDS - 1);
+    let tag = u64::from_le_bytes(pk_arr[8..16].try_into().unwrap());
+    shards[shard_idx]
+        .read()
+        .map(|g| g.iter().any(|(t, k, _)| *t == tag && k.as_slice() == pk_arr))
+        .unwrap_or(false)
+}
+
+/// 32-shard (`256`-slot, `~10.4 MiB` max) bounded cache of pre-expanded
+/// [`PreparedMlDsa65PublicKey`] instances (`tr = SHAKE256(pk)` + SIMD-expanded `Â` +
+/// `NTT(t_1 · 2^13)`), using an inline 64-bit tag to skip non-matching entries without
+/// dereferencing `Box<[u8; 1952]>` (`RTA-CN-UPGRADE` §4.2.4).
+///
+/// Reserved for authenticated or committee-pinned keys (validators, L2 signers, registered on-chain
+/// credentials). Untrusted one-shot keys (such as inline ACME JWKs) must verify directly with
+/// [`PreparedMlDsa65PublicKey::try_from_bytes`] to avoid cache pollution.
+pub fn cached_ml_dsa_65_pk(
+    raw: &[u8],
+) -> Result<std::sync::Arc<PreparedMlDsa65PublicKey>, &'static str> {
+    let pk_arr: &[u8; PK_BYTES] = raw
+        .try_into()
+        .map_err(|_| "bad ML-DSA-65 public key length (expected 1952 B)")?;
+    let shards = ml_dsa_65_cache_shards();
     let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
         & (MLDSA65_PK_CACHE_SHARDS - 1);
     let tag = u64::from_le_bytes(pk_arr[8..16].try_into().unwrap());
@@ -1250,21 +1299,18 @@ pub fn cached_ml_dsa_65_pk(
     Ok(parsed)
 }
 
-/// 64-shard (`1,024`-slot) bounded cache of pre-expanded [`PreparedMlDsa44PublicKey`] instances
-/// for PLANTS MTC cosigner / revocation-status verification and ACME `ML-DSA-44` JWS checks.
+/// 16-shard (`128`-slot, `~2.9 MiB` max) bounded cache of pre-expanded
+/// [`PreparedMlDsa44PublicKey`] instances for PLANTS MTC cosigner / revocation-status verification.
+///
+/// Untrusted one-shot certificate self-revocation JWKs must verify directly via
+/// [`PreparedMlDsa44PublicKey::try_from_bytes`] without inserting into this cache.
 pub fn cached_ml_dsa_44_pk(
     raw: &[u8],
 ) -> Result<std::sync::Arc<PreparedMlDsa44PublicKey>, &'static str> {
-    static CACHE: std::sync::OnceLock<Box<[MlDsa44PkShard]>> = std::sync::OnceLock::new();
     let pk_arr: &[u8; MLDSA44_PK_BYTES] = raw
         .try_into()
         .map_err(|_| "bad ML-DSA-44 public key length (expected 1312 B)")?;
-    let shards = CACHE.get_or_init(|| {
-        (0..MLDSA44_PK_CACHE_SHARDS)
-            .map(|_| std::sync::RwLock::new(Vec::with_capacity(MLDSA_PK_CACHE_PER_SHARD)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    });
+    let shards = ml_dsa_44_cache_shards();
     let shard_idx = (u64::from_le_bytes(pk_arr[0..8].try_into().unwrap()) as usize)
         & (MLDSA44_PK_CACHE_SHARDS - 1);
     let tag = u64::from_le_bytes(pk_arr[8..16].try_into().unwrap());

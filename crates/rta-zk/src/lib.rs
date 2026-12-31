@@ -26,6 +26,7 @@ pub mod lookup_range;
 pub mod mldsa_air;
 pub mod poseidon;
 pub mod reshare;
+#[cfg(any(test, feature = "experimental-rs-pcs"))]
 pub mod rs_poly_multiplier;
 pub(crate) mod secret_trace;
 pub mod stark_config;
@@ -73,6 +74,7 @@ pub use reshare::{
     SignDisputeProofV3, SignDisputeStatement, SignDisputeWitness, ZkSignDisputeProofV4,
     ZkSignDisputeStatementV4, ZkSignDisputeWitnessV4,
 };
+#[cfg(any(test, feature = "experimental-rs-pcs"))]
 pub use rs_poly_multiplier::{
     commit_rs_table, derive_ood_evaluation_point, evaluate_committed_rows,
     prove_rs_poly_multiplier_opening, verify_rs_poly_multiplier_opening,

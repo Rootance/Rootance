@@ -270,6 +270,56 @@ pub mod hw {
         pub core_dumps_disabled: bool,
     }
 
+    impl ProcessHardeningReport {
+        /// Returns human-readable diagnostic warnings for any requested OS/CPU hardening safeguard
+        /// that could not be activated on the current host.
+        ///
+        /// - `requested_disable_core_dumps`: checks `self.core_dumps_disabled` on Unix hosts.
+        /// - `check_linux_ssbd`: checks `self.ssbd_enabled` (normally `cfg!(target_os = "linux")`).
+        /// - `require_aarch64_dit`: checks `self.capabilities.aarch64_dit` (normally
+        ///   `cfg!(target_arch = "aarch64")` on secret-key signing daemons).
+        pub fn collect_warnings(
+            &self,
+            requested_disable_core_dumps: bool,
+            check_linux_ssbd: bool,
+            require_aarch64_dit: bool,
+        ) -> std::vec::Vec<&'static str> {
+            let mut warnings = std::vec::Vec::new();
+            if requested_disable_core_dumps && !self.core_dumps_disabled {
+                warnings.push(
+                    "failed to disable process core dumps (PR_SET_DUMPABLE / RLIMIT_CORE); secret memory could be written to disk on crash",
+                );
+            }
+            if check_linux_ssbd && !self.ssbd_enabled {
+                warnings.push(
+                    "failed to enable Linux PR_SPEC_STORE_BYPASS_DISABLE (SSBD); per-process speculative store bypass mitigation is inactive",
+                );
+            }
+            if require_aarch64_dit && !self.capabilities.aarch64_dit {
+                warnings.push(
+                    "AArch64 CPU does not advertise FEAT_DIT; hardware data-independent timing (PSTATE.DIT) is unavailable",
+                );
+            }
+            warnings
+        }
+
+        /// Logs any active hardening warnings for `daemon_name` to `stderr` without aborting startup.
+        pub fn emit_stderr_warnings(
+            &self,
+            daemon_name: &str,
+            requested_disable_core_dumps: bool,
+            require_ct_isa: bool,
+        ) {
+            for msg in self.collect_warnings(
+                requested_disable_core_dumps && cfg!(unix),
+                cfg!(target_os = "linux"),
+                require_ct_isa && cfg!(target_arch = "aarch64"),
+            ) {
+                std::eprintln!("WARN [{daemon_name}]: {msg}");
+            }
+        }
+    }
+
     /// Detects CPU constant-time capabilities once per process.
     pub fn cpu_ct_capabilities() -> CpuCtCapabilities {
         static CAPS: OnceLock<CpuCtCapabilities> = OnceLock::new();
@@ -431,6 +481,16 @@ pub mod hw {
             ssbd_enabled,
             core_dumps_disabled,
         }
+    }
+
+    /// Permanently enables hardware constant-time execution mode (`PSTATE.DIT` on AArch64,
+    /// `MXCSR = 0x1fbf` on x86_64) on the calling worker thread for its entire lifetime.
+    ///
+    /// Intended for worker thread pool `start_handler` hooks (such as `rayon::ThreadPoolBuilder`)
+    /// so every data-parallel worker thread executes under hardware CT protections from birth.
+    #[inline]
+    pub fn enter_permanent_thread_ct_mode() {
+        core::mem::forget(HardwareCtGuard::enter());
     }
 
     /// RAII guard enabling CPU data-independent timing (`PSTATE.DIT` on AArch64, `MXCSR = 0x1fbf`
@@ -640,5 +700,44 @@ mod tests {
         {
             let _g = hw::HardwareCtGuard::enter();
         }
+
+        // Verify permanent worker-thread mode on an isolated thread so we do not mutate the test
+        // runner thread's baseline register state.
+        std::thread::spawn(|| {
+            hw::enter_permanent_thread_ct_mode();
+            #[cfg(target_arch = "aarch64")]
+            if hw::cpu_ct_capabilities().aarch64_dit {
+                assert_eq!(hw::HardwareCtGuard::current_aarch64_dit_bit(), Some(true));
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "hw-mode")]
+    #[test]
+    fn process_hardening_report_flags_missing_mitigations() {
+        let degraded = hw::ProcessHardeningReport {
+            capabilities: hw::CpuCtCapabilities {
+                aarch64_dit: false,
+                aarch64_sb: false,
+                x86_64_sse2: false,
+            },
+            ssbd_enabled: false,
+            core_dumps_disabled: false,
+        };
+        assert_eq!(degraded.collect_warnings(true, true, true).len(), 3);
+        assert_eq!(degraded.collect_warnings(false, false, false).len(), 0);
+
+        let healthy = hw::ProcessHardeningReport {
+            capabilities: hw::CpuCtCapabilities {
+                aarch64_dit: true,
+                aarch64_sb: true,
+                x86_64_sse2: true,
+            },
+            ssbd_enabled: true,
+            core_dumps_disabled: true,
+        };
+        assert!(healthy.collect_warnings(true, true, true).is_empty());
     }
 }

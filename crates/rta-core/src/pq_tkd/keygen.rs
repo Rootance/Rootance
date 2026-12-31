@@ -299,6 +299,7 @@ pub fn generate_masked_perturbation_pool_parallel(
     use rand_chacha::ChaCha20Rng;
     use rayon::prelude::*;
 
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     let master_seed = Zeroizing::new(master_seed);
     if num_slots == 0 {
         return Err("EMPTY_PERTURBATION_POOL_BATCH".into());
@@ -324,6 +325,7 @@ pub fn generate_masked_perturbation_pool_parallel(
         (0..num_slots)
             .into_par_iter()
             .map(|offset| {
+                let _hw = rta_ct::hw::HardwareCtGuard::enter();
                 let slot_id = start_slot_id + offset as u64;
                 let mut h = Sha3Hasher::new();
                 h.update(b"RTA-TKD-PAR-PERTURB-SLOT-V1|");

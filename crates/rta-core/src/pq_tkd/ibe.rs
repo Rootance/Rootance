@@ -606,6 +606,7 @@ pub(super) fn encrypt_cached<R: Rng>(
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<TkdIbeCiphertextV3, String> {
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     rta_ct::wiped!(65536, {
         // Sampled inside the block: `wiped!` moves its captures, so a `Copy` seed declared outside
         // would leave an unwiped original in this frame.
@@ -954,6 +955,7 @@ fn decrypt_cached_owned_const<const ENFORCE_FO: bool>(
 ) -> Result<Vec<u8>, String> {
     let binding_arr = *binding;
     let tag_arr = *aead_tag;
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     rta_ct::run_and_wipe_stack::<65536, _>(move || {
     let id_str = core::str::from_utf8(&sk_id.sub_identity)
         .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
@@ -1115,7 +1117,8 @@ impl ValidatedTkdMpk {
         decrypt_cached(self.mpk_digest(), sk_id, ciphertext)
     }
 
-    /// Trial decryption with the same routing rules as [`tkd_ibe_batch_trial_decrypt`].
+    /// Client/recipient offline multi-identity blind-delivery trial decryption with the same
+    /// routing rules as [`tkd_ibe_batch_trial_decrypt`].
     pub fn batch_trial_decrypt(
         &self,
         candidates: &[TkdDerivedIdentityKeyV3],
@@ -1128,9 +1131,13 @@ impl ValidatedTkdMpk {
     }
 }
 
-/// Scans all candidates under one master and returns the unique matching index and plaintext.
-/// Scope must match. An ordinary ciphertext can omit the identity for blind delivery.
-/// Registered beacon seeds must retain their public routing fields.
+/// Client/recipient offline multi-identity blind-delivery SDK routine: scans all candidate
+/// derived identity keys under one master public key and returns the unique matching index and
+/// plaintext.
+///
+/// Scope must match. An ordinary ciphertext can omit the identity string for anonymous/blind
+/// delivery; registered beacon seeds must retain their public routing fields. (Validator and
+/// threshold signer daemons never invoke client IBE decryption.)
 ///
 /// 1. Unpacks and forward-NTT-transforms the 42 ciphertext polynomials `c` **ONCE** (`42` NTTs
 ///    shared across all `M` candidate identities instead of `42 * M`).
@@ -1165,6 +1172,7 @@ fn batch_trial_decrypt_cached(
     candidates: &[TkdDerivedIdentityKeyV3],
     ciphertext: &TkdIbeCiphertextV3,
 ) -> Result<Option<(usize, Vec<u8>)>, String> {
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     if ciphertext.version != TKD_IBE_CT_VERSION {
         return Err(format!(
             "UNSUPPORTED_TKD_IBE_CT_VERSION: expected {TKD_IBE_CT_VERSION}, got {}",

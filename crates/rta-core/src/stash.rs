@@ -418,6 +418,7 @@ impl PqPreSignatureStash {
             .into_par_iter()
             .enumerate()
             .map(|(slot_idx, mut seed)| {
+                let _hw = rta_ct::hw::HardwareCtGuard::enter();
                 let mut slot_rng = ChaCha20Rng::from_seed(seed);
                 seed.zeroize();
                 let range_size = (2 * GAMMA1) as u32;

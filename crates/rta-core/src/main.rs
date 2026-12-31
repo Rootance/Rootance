@@ -867,6 +867,11 @@ fn main() {
         println!("rta-core {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    let _ = rayon::ThreadPoolBuilder::new()
+        .start_handler(|_| {
+            rta_ct::hw::enter_permanent_thread_ct_mode();
+        })
+        .build_global();
     if args.len() >= 2 && args[1] == "--serve" {
         let cfg = match parse_serve_config(&args[2..]) {
             Ok(c) => c,

@@ -555,6 +555,7 @@ pub fn prove_beacon_shortness_chunk(
         .par_chunks_exact_mut(BEACON_AIR_TRACE_WIDTH)
         .enumerate()
         .try_for_each(|(j, row)| -> Result<(), String> {
+            let _hw = rta_ct::hw::HardwareCtGuard::enter();
             row[S_COORD] = Val::ONE;
             row[COL_COORD_REM] = Val::new((BEACON_AIR_COORDS - j) as u32);
 

@@ -410,19 +410,24 @@ pub fn compute_pairwise_seed_commitments_map(
 // ============================================================================
 
 /// Order of the monomial group `<X>` in `Z[X]/(X^256 + 1)` (`X^256 = -1`, `X^512 = 1`).
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 pub const CYCLOTOMIC_MONOMIAL_ORDER: usize = 512;
 /// Exponent stride (`16`) placing up to `32` dynamic committee slots at roots `\omega_i = X^{16(i - 1)}`
 /// so every pairwise exponent difference `d = (e_i - e_j) mod 512` has `2^4 | d` (`v >= 4`),
 /// bounding every cleared factor `2 / (1 - X^d) = \sum_{m=0}^{2^{8-v}-1} X^{m d}` to `<= 16` unit terms!
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 pub const CYCLOTOMIC_SHORT_LAGRANGE_STRIDE: usize = 16;
 /// Maximum committee size supported at stride `16` (`512 / 16 = 32 >= MAX_TKD_THRESHOLD = 21`).
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 pub const CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES: usize = 32;
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 const _: () = assert!(
     CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES * CYCLOTOMIC_SHORT_LAGRANGE_STRIDE
         == CYCLOTOMIC_MONOMIAL_ORDER
 );
 
 /// Multiplies a signed integer polynomial `p(X) \in Z[X]/(X^256 + 1)` by the monomial `X^{exp mod 512}`.
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 #[inline]
 pub fn cyclotomic_monomial_mul_z(p: &[i64; 256], exp: isize) -> [i64; 256] {
     let e = exp.rem_euclid(CYCLOTOMIC_MONOMIAL_ORDER as isize) as usize;
@@ -440,6 +445,7 @@ pub fn cyclotomic_monomial_mul_z(p: &[i64; 256], exp: isize) -> [i64; 256] {
 }
 
 /// Negacyclic schoolbook multiplication in `Z[X]/(X^256 + 1)` over exact `i64` integers.
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 pub fn cyclotomic_poly_mul_z(a: &[i64; 256], b: &[i64; 256]) -> [i64; 256] {
     let mut out = [0i64; 256];
     for i in 0..256 {
@@ -464,6 +470,7 @@ pub fn cyclotomic_poly_mul_z(a: &[i64; 256], b: &[i64; 256]) -> [i64; 256] {
 
 /// Maps `party_slot \in 1..=CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES` to its cyclotomic exponent
 /// `e_i = 16 * (party_slot - 1) \in {0, 16, ..., 496}`.
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 #[inline]
 pub fn cyclotomic_party_exponent(party_slot: NodeId) -> Result<usize, String> {
     if party_slot == 0 || (party_slot as usize) > CYCLOTOMIC_SHORT_LAGRANGE_MAX_PARTIES {
@@ -482,6 +489,7 @@ pub fn cyclotomic_party_exponent(party_slot: NodeId) -> Result<usize, String> {
 /// `\frac{-2 \omega_j}{\omega_i - \omega_j} = \frac{2}{1 - X^{e_i - e_j}} = \sum_{m=0}^{2^{8-v}-1} X^{m(e_i - e_j) \bmod 512}`,
 /// every pairwise factor has `<= 16` coefficients in `{-1, 0, +1}`, eliminating `O(Q)` modular
 /// inverse noise explosion completely and satisfying `\sum_{i \in S} \tilde{\lambda}_{i, S}(X) == 2^{|S| - 1}` over `Z`!
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 pub fn cyclotomic_cleared_lagrange_polys(
     signer_slots: &[NodeId],
 ) -> Result<(i64, BTreeMap<NodeId, [i64; 256]>), String> {
@@ -533,6 +541,7 @@ pub fn cyclotomic_cleared_lagrange_polys(
 
 /// Shares `secret \in R_q` (`q = modulus`) across `party_slots \subseteq 1..=32` by evaluating a
 /// degree-`< threshold` polynomial `F(Y) \in R_q[Y]` at cyclotomic roots `Y = \omega_i = X^{16(i - 1)}`.
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 pub fn share_poly_cyclotomic_roots<R: Rng>(
     secret: &[i64; 256],
     threshold: usize,
@@ -579,6 +588,7 @@ pub fn share_poly_cyclotomic_roots<R: Rng>(
 /// noisy cyclotomic shares `y_i = \Delta \cdot F(\omega_i) + e_i \pmod{modulus}` by applying the
 /// short integer Lagrange weights `\tilde{\lambda}_{i, S}(X)` mod `modulus`, centering into
 /// `(-modulus/2, modulus/2]`, and rounding by `2^{|S| - 1} * signal_scale` without `O(modulus)` noise blow-up!
+#[cfg(any(test, feature = "experimental-cyclotomic-lagrange"))]
 pub fn reconstruct_noisy_cyclotomic_shares(
     noisy_shares: &BTreeMap<NodeId, [i64; 256]>,
     subset: &[NodeId],

@@ -7,7 +7,14 @@ repository.workspace = true
 license.workspace = true
 description = "Rootance (rta-zk): Plonky3 KoalaBear quintic-extension + Poseidon2-16 + LogUp Zero-Knowledge STARK circuits and FIPS 203 ML-KEM-768 deterministic verifiable sub-share delivery"
 
+[features]
+default = []
+# Prototype Theorem 1G conjecture-free RS polynomial-multiplier commitment scheme
+# (`rs_poly_multiplier`), gated off from production builds until wired into a live AIR.
+experimental-rs-pcs = []
+
 [dependencies]
+rta-ct = { workspace = true, features = ["hw-mode"] }
 fips203.workspace = true
 chacha20poly1305.workspace = true
 sha3.workspace = true

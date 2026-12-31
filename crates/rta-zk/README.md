@@ -5,7 +5,7 @@ Plonky3 (`0.8.0`) 31-bit **`KoalaBear`** quintic-extension (`QuinticTrinomialExt
 > **Audit & Soundness Regime Notice (`ZK-01`)**: Every STARK in `rta-zk` achieves **unconditional `>= 128`-bit Proven Johnson-Bound soundness** (zero conjectured proximity-gap assumption), verified in [`scripts/verify_lattice_security.py`](../../scripts/verify_lattice_security.py):
 > 1. **Compact Proof Tier (`log_blowup = 5` / `B = 32`, `Q = 47`, `16`-bit query PoW -> `133.50` query bits)**: used for on-chain, light-client, and `MlDsaKoalaAir` proofs (`FinalityAggregateAir`, `ZkSignDisputeProofV4`, `SignDisputeAir`, `ReshareDealAir`, `ReshareAccAir`, `DkgBindAir`, `NonceBindAir`, `SignAndShareAir`, `PairSeedDeriveAir`).
 > 2. **Fast-LDE Large-Trace Tier (`log_blowup = 4` / `B = 16`, `Q = 58`, `16`-bit query PoW -> `132.00` query bits, `-50%` LDE RAM & FFT time)**: used for wide/tall `>= 4,096`-row circuits (`BeaconShortnessAir` `613 x 4,096`, `TkdExtractShareAir` `112 x 4,096`, and `TkdAnchorBatchAir` `8,192..32,768`).
-> 3. **Conjecture-Free RS Polynomial Multipliers (`rs_poly_multiplier`, Theorem 1G)**: `28` column openings (`139.44` unconditional composite bits) for $k \le 256$ Reed-Solomon tables.
+> 3. **Conjecture-Free RS Polynomial Multipliers (`rs_poly_multiplier`, `feature = "experimental-rs-pcs"`, Theorem 1G)**: `28` column openings (`139.44` unconditional composite bits) for $k \le 256$ Reed-Solomon tables (prototype PCS gated off in production node builds until wired into a live AIR).
 >
 > **Independent third-party cryptographic audit sign-off remains a mainnet prerequisite** ([RFC-001](../../docs/multi-node-architecture-rfc.md)).
 

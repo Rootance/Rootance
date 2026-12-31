@@ -18,9 +18,9 @@
 //!    LDE memory and FFT proving time by **50%** on wide/tall `>= 4,096`-row AIRs
 //!    (`BeaconShortnessAir` `613 x 4,096`, `TkdExtractShareAir` `112 x 4,096`, and
 //!    `TkdAnchorBatchAir` `8,192..32,768` rows) so 16 GB hosts never thrash RAM.
-//! - Paired with [`crate::rs_poly_multiplier`] (`000012` Theorem 1G conjecture-free Reed-Solomon
-//!   polynomial multipliers achieving `>= 139`-bit unconditional soundness in `28` queries on
-//!   single-layer $k \le 256$ short/linear Reed-Solomon tables).
+//! - Paired with `rs_poly_multiplier` (`feature = "experimental-rs-pcs"`, `000012` Theorem 1G
+//!   conjecture-free Reed-Solomon polynomial multipliers achieving `>= 139`-bit unconditional
+//!   soundness in `28` queries on single-layer $k \le 256$ short/linear Reed-Solomon tables).
 
 use cbor2::Cbor;
 use p3_challenger::DuplexChallenger;

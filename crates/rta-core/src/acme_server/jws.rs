@@ -91,16 +91,24 @@ fn verify_acme_jws_inner(
         ));
     }
 
-    let (caller, decoded_key, cert_mldsa44_pk) = match (hdr.jwk, hdr.kid) {
+    enum JwsVerifyTarget {
+        UncachedInline(UncachedJwkVerifier),
+        CachedAccount(DecodedAcmeKey),
+    }
+
+    let (caller, verify_target) = match (hdr.jwk, hdr.kid) {
         (Some(jwk), None) if allow_jwk && allow_mldsa44_cert_key && hdr.alg == "ML-DSA-44" => {
-            let pk = jwk
-                .decode_mldsa44_cert_key()
+            let (pk, verifier) = jwk
+                .decode_mldsa44_cert_key_uncached()
                 .map_err(|e| (400, "urn:ietf:params:acme:error:badPublicKey".into(), e))?;
-            (VerifiedJwsCaller::CertKeyMlDsa44(pk), None, Some(pk))
+            (
+                VerifiedJwsCaller::CertKeyMlDsa44(pk),
+                JwsVerifyTarget::UncachedInline(verifier),
+            )
         }
         (Some(jwk), None) if allow_jwk => {
-            let dk = jwk
-                .decode_key()
+            let (dk, verifier) = jwk
+                .decode_key_uncached()
                 .map_err(|e| (400, "urn:ietf:params:acme:error:badPublicKey".into(), e))?;
             if dk.jws_alg_name() != hdr.alg {
                 return Err((
@@ -112,10 +120,9 @@ fn verify_acme_jws_inner(
             (
                 VerifiedJwsCaller::NewOrJwk {
                     jwk,
-                    decoded: dk.clone(),
+                    decoded: dk,
                 },
-                Some(dk),
-                None,
+                JwsVerifyTarget::UncachedInline(verifier),
             )
         }
         (None, Some(kid)) => {
@@ -204,7 +211,10 @@ fn verify_acme_jws_inner(
                     ),
                 ));
             }
-            (VerifiedJwsCaller::ExistingAccount(acct), Some(dk), None)
+            (
+                VerifiedJwsCaller::ExistingAccount(acct),
+                JwsVerifyTarget::CachedAccount(dk),
+            )
         }
         _ => {
             return Err((
@@ -223,30 +233,15 @@ fn verify_acme_jws_inner(
         )
     })?;
     let signing_input = format!("{}.{}", jws.protected, jws.payload);
-    if let Some(dk) = decoded_key {
-        dk.verify_jws_signature(signing_input.as_bytes(), &sig_vec)
-            .map_err(|e| (403, "urn:ietf:params:acme:error:unauthorized".into(), e))?;
-    } else if let Some(pk_arr) = cert_mldsa44_pk {
-        let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_vec.as_slice().try_into().map_err(|_| {
-            (
-                403,
-                "urn:ietf:params:acme:error:unauthorized".into(),
-                "invalid ML-DSA-44 JWS signature length (expected 2420 B)".into(),
-            )
-        })?;
-        let pk = crate::fast_mldsa::cached_ml_dsa_44_pk(&pk_arr).map_err(|_| {
-            (
-                403,
-                "urn:ietf:params:acme:error:unauthorized".into(),
-                "malformed ML-DSA-44 public key".into(),
-            )
-        })?;
-        if !pk.verify(signing_input.as_bytes(), &sig_arr, b"") {
-            return Err((
-                403,
-                "urn:ietf:params:acme:error:unauthorized".into(),
-                "ML-DSA-44 JWS signature verification failed".into(),
-            ));
+    match verify_target {
+        JwsVerifyTarget::UncachedInline(verifier) => {
+            verifier
+                .verify(signing_input.as_bytes(), &sig_vec)
+                .map_err(|e| (403, "urn:ietf:params:acme:error:unauthorized".into(), e))?;
+        }
+        JwsVerifyTarget::CachedAccount(dk) => {
+            dk.verify_jws_signature(signing_input.as_bytes(), &sig_vec)
+                .map_err(|e| (403, "urn:ietf:params:acme:error:unauthorized".into(), e))?;
         }
     }
 
@@ -263,4 +258,50 @@ fn verify_acme_jws_inner(
     };
 
     Ok((caller, payload_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fast_mldsa::{
+        cached_ml_dsa_44_contains, cached_ml_dsa_65_contains, PreparedMlDsa44PrivateKey,
+        PreparedMlDsa65PrivateKey,
+    };
+
+    #[test]
+    fn inline_jwk_decoding_and_verification_do_not_pollute_global_pk_caches() {
+        let (pk65, sk65) = PreparedMlDsa65PrivateKey::keygen_from_seed(&[0x61; 32]);
+        let (pk44, sk44) = PreparedMlDsa44PrivateKey::keygen_from_seed(&[0x44; 32]);
+        assert!(!cached_ml_dsa_65_contains(pk65.as_bytes()));
+        assert!(!cached_ml_dsa_44_contains(pk44.as_bytes()));
+
+        let jwk65 = AcmeJwk::from_mldsa65_pk(pk65.as_bytes());
+        let (dk65, ver65) = jwk65.decode_key_uncached().unwrap();
+        assert!(!cached_ml_dsa_65_contains(pk65.as_bytes()));
+        let sig65 = sk65
+            .try_sign_with_seed(&[0u8; 32], b"hdr.payload", b"")
+            .unwrap();
+        ver65.verify(b"hdr.payload", &sig65).unwrap();
+        dk65.verify_jws_signature_uncached(b"hdr.payload", &sig65)
+            .unwrap();
+        assert!(ver65.verify(b"hdr.tampered", &sig65).is_err());
+        assert!(!cached_ml_dsa_65_contains(pk65.as_bytes()));
+
+        let jwk44 = AcmeJwk {
+            kty: "AKP".into(),
+            alg: Some("ML-DSA-44".into()),
+            pub_b64: Some(URL_SAFE_NO_PAD.encode(pk44.as_bytes())),
+            crv: None,
+            x: None,
+            y: None,
+        };
+        let (_, ver44) = jwk44.decode_mldsa44_cert_key_uncached().unwrap();
+        assert!(!cached_ml_dsa_44_contains(pk44.as_bytes()));
+        let sig44 = sk44
+            .try_sign_with_seed(&[0u8; 32], b"cert.revoke", b"")
+            .unwrap();
+        ver44.verify(b"cert.revoke", &sig44).unwrap();
+        assert!(ver44.verify(b"cert.tampered", &sig44).is_err());
+        assert!(!cached_ml_dsa_44_contains(pk44.as_bytes()));
+    }
 }

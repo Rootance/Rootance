@@ -209,7 +209,7 @@ fn stop_for_upgrade(id: u64) {
 }
 
 fn main() {
-    let _hardening = rta_ct::hw::init_process_security_modes(false);
+    let hardening = rta_ct::hw::init_process_security_modes(false);
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--verify-threshold-status"] {
         use std::io::Read;
@@ -498,6 +498,12 @@ fn main() {
         }
     }
 
+    let _ = ::rayon::ThreadPoolBuilder::new()
+        .start_handler(|_| {
+            rta_ct::hw::enter_permanent_thread_ct_mode();
+        })
+        .build_global();
+
     if verify_stateless {
         if scrub_storage || print_pubkey {
             eprintln!("error: select only one offline validator command");
@@ -740,6 +746,7 @@ fn main() {
         }
         return;
     }
+    hardening.emit_stderr_warnings("rta-validator", false, true);
     let peer_map: Map<MlDsa65PublicKey, Address> = peers_list
         .iter()
         .map(|(p, a)| (p.clone(), (*a).into()))

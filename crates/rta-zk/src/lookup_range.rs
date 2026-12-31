@@ -520,6 +520,7 @@ impl LogUpAirInstance for Poseidon2KoalaSubAir {
             .zip(main.values.par_chunks_exact(chunk_rows * stride))
             .zip(chunk_sums.par_iter_mut())
             .for_each(|((perm_chunk, main_chunk), chunk_sum)| {
+                let _hw = rta_ct::hw::HardwareCtGuard::enter();
                 let mut denoms = vec![Challenge::ONE; chunk_rows];
                 let mut mults = vec![Val::ZERO; chunk_rows];
 
@@ -808,6 +809,7 @@ pub fn finalize_perm_prefix_sums(
         .par_chunks_exact_mut(chunk_rows * perm_base_w)
         .zip(offsets.par_iter())
         .for_each(|(perm_chunk, &offset)| {
+            let _hw = rta_ct::hw::HardwareCtGuard::enter();
             if offset != Challenge::ZERO {
                 let off_basis: &[Val] =
                     BasedVectorSpace::<Val>::as_basis_coefficients_slice(&offset);
@@ -1918,6 +1920,7 @@ where
                 perm_next: Vec::with_capacity(perm_ext_w),
             },
             |bufs, (blk_idx, dst_chunk)| {
+                let _hw = rta_ct::hw::HardwareCtGuard::enter();
                 let i_start = blk_idx * pack_w;
                 let is_first = PackedChallenge::from(*PackedVal::from_slice(
                     &sels.is_first_row[i_start..i_start + pack_w],

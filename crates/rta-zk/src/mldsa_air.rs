@@ -625,6 +625,7 @@ impl LogUpAirInstance for MlDsaKoalaAir {
             .zip(chunk_sums.par_iter_mut())
             .enumerate()
             .for_each(|(chunk_idx, (perm_chunk, chunk_sum))| {
+                let _hw = rta_ct::hw::HardwareCtGuard::enter();
                 let r_base_chunk = chunk_idx * chunk_rows;
                 let mut denoms = vec![Challenge::ONE; chunk_rows * DENOMS_PER_ROW];
                 let mut flags_row = vec![[Val::ZERO; 8]; chunk_rows];
@@ -1207,7 +1208,10 @@ pub fn generate_mldsa_koala_traces(
     // — wait: `block_eval` per block can be computed in parallel first!
     let block_evals: Vec<Fq6> = witnesses
         .par_iter()
-        .map(|w| Fq6::eval_mldsa_share(&w.coeffs, alpha, gamma))
+        .map(|w| {
+            let _hw = rta_ct::hw::HardwareCtGuard::enter();
+            Fq6::eval_mldsa_share(&w.coeffs, alpha, gamma)
+        })
         .collect();
 
     let mut block_stmt_in = Vec::with_capacity(num_blocks);
@@ -1252,6 +1256,7 @@ pub fn generate_mldsa_koala_traces(
         .zip(p2_inputs.par_chunks_exact_mut(166))
         .enumerate()
         .map(|(b_idx, (blk_slice, p2_blk))| {
+            let _hw = rta_ct::hw::HardwareCtGuard::enter();
             let w = &witnesses[b_idx];
             let perm = default_koalabear_poseidon2_16();
             let mut stmt_cur = block_stmt_in[b_idx];

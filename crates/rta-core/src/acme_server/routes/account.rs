@@ -450,8 +450,8 @@ pub(in crate::acme_server) fn key_change(
         );
         return;
     };
-    let new_decoded = match new_jwk.decode_key() {
-        Ok(k) => k,
+    let (new_decoded, new_verifier) = match new_jwk.decode_key_uncached() {
+        Ok(pair) => pair,
         Err(e) => {
             send_acme_problem(
                 stream,
@@ -484,7 +484,7 @@ pub(in crate::acme_server) fn key_change(
         return;
     };
     let inner_input = format!("{}.{}", inner.protected, inner.payload);
-    if let Err(e) = new_decoded.verify_jws_signature(inner_input.as_bytes(), &isig) {
+    if let Err(e) = new_verifier.verify(inner_input.as_bytes(), &isig) {
         send_acme_problem(
             stream,
             &mut st,

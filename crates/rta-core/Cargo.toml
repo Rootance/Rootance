@@ -26,12 +26,15 @@ default = ["standalone-gateway"]
 # The standalone HTTP simulator and its snapshot types are unused by
 # multi-host validators, MPC workers and the lightweight acceptance binary.
 standalone-gateway = []
+# Prototype cyclotomic roots-of-unity short Lagrange noisy-share interpolation (`shamir.rs`),
+# gated off from production builds until wired into a live DKG/reshare ceremony.
+experimental-cyclotomic-lagrange = []
 # Internal adversarial rule-drop audit hooks (enabled ONLY by `rta-testkit`; banned in
 # production crates/binaries by `scripts/verify_clean_prod_features.py`).
 __internal_rule_drop_audit = []
 
 [dependencies]
-rta-ct.workspace = true
+rta-ct = { workspace = true, features = ["hw-mode"] }
 rta-zk.workspace = true
 aes.workspace = true
 chacha20poly1305.workspace = true

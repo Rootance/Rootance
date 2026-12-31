@@ -320,6 +320,7 @@ pub fn sample_g_syndrome(
     w_syndrome: &[PolyMp12; TKD_K_MP12],
     seed_g: &[u8; 32],
 ) -> (Box<[[i32; MP12_N]; TKD_M1_MP12]>, Box<[[u32; MP12_N]; TKD_M1_MP12]>) {
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     rta_ct::run_and_wipe_stack::<65536, _>(|| {
         rta_ct::secret_slice(seed_g);
         let mut h = Shake256::default();
@@ -374,6 +375,7 @@ pub fn sample_g_syndrome_batch_parallel(
     batch: &[([PolyMp12; TKD_K_MP12], [u8; 32])],
 ) -> Vec<(Box<[[i32; MP12_N]; TKD_M1_MP12]>, Box<[[u32; MP12_N]; TKD_M1_MP12]>)> {
     use rayon::prelude::*;
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     warm_sample_g_cdt_tables();
     batch
         .par_iter()
@@ -395,6 +397,7 @@ pub fn sample_schur_perturbation_batch_parallel(
     Box<[[i32; MP12_N]; TKD_M1_MP12]>,
 )> {
     use rayon::prelude::*;
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     warm_sample_g_cdt_tables();
     let mut r_ntt: Box<[[NttPolyMp12; TKD_M1_MP12]; TKD_M0_MP12]> = box_array_from_fn(|l| {
         core::array::from_fn(|n| {
@@ -617,6 +620,7 @@ pub(super) fn sample_schur_perturbation_signed_with_r_ntt_for_draws(
     Box<[[i32; MP12_N]; TKD_M0_MP12]>,
     Box<[[i32; MP12_N]; TKD_M1_MP12]>,
 ) {
+    let _hw = rta_ct::hw::HardwareCtGuard::enter();
     let mut h = Shake256::default();
     h.update(b"RTA-TKD-MP12-PERTURB-V4|");
     h.update(seed_p);

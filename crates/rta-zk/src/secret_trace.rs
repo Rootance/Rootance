@@ -149,6 +149,7 @@ pub fn permutation_rows_koala16(
         .par_chunks_exact_mut(row_stride * pack_w)
         .zip(inputs.par_chunks_exact(pack_w))
         .for_each(|(rows_chunk, input_chunk)| {
+            let _hw = rta_ct::hw::HardwareCtGuard::enter();
             // 1. Write initial inputs `0..16` for each lane.
             for (lane, inp) in input_chunk.iter().enumerate() {
                 let row = &mut rows_chunk[lane * row_stride..(lane + 1) * row_stride];

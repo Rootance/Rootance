@@ -244,7 +244,7 @@ fn latest_strong_beacon(rpc: &str, chain: &str) -> Result<(u64, [u8; 32]), Strin
 }
 
 fn main() {
-    let _hardening = rta_ct::hw::init_process_security_modes(true);
+    let hardening = rta_ct::hw::init_process_security_modes(true);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut vault_dir = PathBuf::from("./rta-signer-vault");
     let mut passphrase_src: Option<PassphraseSource> = None;
@@ -537,6 +537,13 @@ fn main() {
             }
         }
     }
+
+    let _ = ::rayon::ThreadPoolBuilder::new()
+        .start_handler(|_| {
+            rta_ct::hw::enter_permanent_thread_ct_mode();
+        })
+        .build_global();
+    hardening.emit_stderr_warnings("rta-signer", true, true);
 
     if issuer_jobs.is_some() && (!driver || key_slot == ThresholdKeySlot::Tkd)
         || (replenish.is_some() && !worker)

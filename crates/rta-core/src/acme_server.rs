@@ -474,6 +474,69 @@ impl DecodedAcmeKey {
             }
         }
     }
+
+    /// Verifies a one-shot JWS signature without inserting `ML-DSA-65` keys into the process-wide
+    /// prepared-key cache (used for unauthenticated inline `jwk` requests).
+    pub fn verify_jws_signature_uncached(
+        &self,
+        signing_input: &[u8],
+        sig_bytes: &[u8],
+    ) -> Result<(), String> {
+        match self {
+            Self::MlDsa65(pk_arr) => {
+                let sig_arr: [u8; SIG_BYTES] = sig_bytes
+                    .try_into()
+                    .map_err(|_| "invalid ML-DSA-65 JWS signature length (expected 3309 B)")?;
+                let pk = crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(*pk_arr)
+                    .map_err(|_| "malformed ML-DSA-65 public key")?;
+                if pk.verify(signing_input, &sig_arr, b"") {
+                    Ok(())
+                } else {
+                    Err("ML-DSA-65 JWS signature verification failed".into())
+                }
+            }
+            Self::Es256Sec1(_) => self.verify_jws_signature(signing_input, sig_bytes),
+        }
+    }
+}
+
+pub(super) enum UncachedJwkVerifier {
+    MlDsa65(Box<crate::fast_mldsa::PreparedMlDsa65PublicKey>),
+    Es256(P256VerifyingKey),
+    CertMlDsa44(Box<crate::fast_mldsa::PreparedMlDsa44PublicKey>),
+}
+
+impl UncachedJwkVerifier {
+    pub(super) fn verify(&self, signing_input: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::MlDsa65(pk) => {
+                let sig_arr: [u8; SIG_BYTES] = sig_bytes
+                    .try_into()
+                    .map_err(|_| "invalid ML-DSA-65 JWS signature length (expected 3309 B)")?;
+                if pk.verify(signing_input, &sig_arr, b"") {
+                    Ok(())
+                } else {
+                    Err("ML-DSA-65 JWS signature verification failed".into())
+                }
+            }
+            Self::Es256(vk) => {
+                let sig = P256Signature::from_slice(sig_bytes)
+                    .map_err(|_| "invalid ES256 JWS signature length (expected 64 B raw r||s)")?;
+                vk.verify(signing_input, &sig)
+                    .map_err(|_| "ES256 (NIST P-256) JWS signature verification failed".into())
+            }
+            Self::CertMlDsa44(pk) => {
+                let sig_arr: [u8; ML_DSA_44_SIG_BYTES] = sig_bytes
+                    .try_into()
+                    .map_err(|_| "invalid ML-DSA-44 JWS signature length (expected 2420 B)")?;
+                if pk.verify(signing_input, &sig_arr, b"") {
+                    Ok(())
+                } else {
+                    Err("ML-DSA-44 JWS signature verification failed".into())
+                }
+            }
+        }
+    }
 }
 
 impl AcmeJwk {
@@ -504,7 +567,9 @@ impl AcmeJwk {
         })
     }
 
-    pub fn decode_mldsa44_cert_key(&self) -> Result<[u8; ML_DSA_44_PK_BYTES], String> {
+    pub(super) fn decode_mldsa44_cert_key_uncached(
+        &self,
+    ) -> Result<([u8; ML_DSA_44_PK_BYTES], UncachedJwkVerifier), String> {
         if self.kty != "AKP" || self.alg.as_deref() != Some("ML-DSA-44") {
             return Err("AKP JWK requires alg='ML-DSA-44' for MTC certificate self-revocation".into());
         }
@@ -521,12 +586,16 @@ impl AcmeJwk {
                 ML_DSA_44_PK_BYTES
             )
         })?;
-        crate::fast_mldsa::cached_ml_dsa_44_pk(&arr)
+        let prepared = crate::fast_mldsa::PreparedMlDsa44PublicKey::try_from_bytes(arr)
             .map_err(|_| "malformed ML-DSA-44 public key")?;
-        Ok(arr)
+        Ok((arr, UncachedJwkVerifier::CertMlDsa44(Box::new(prepared))))
     }
 
-    pub fn decode_key(&self) -> Result<DecodedAcmeKey, String> {
+    pub fn decode_mldsa44_cert_key(&self) -> Result<[u8; ML_DSA_44_PK_BYTES], String> {
+        self.decode_mldsa44_cert_key_uncached().map(|(arr, _)| arr)
+    }
+
+    pub(super) fn decode_key_uncached(&self) -> Result<(DecodedAcmeKey, UncachedJwkVerifier), String> {
         match self.kty.as_str() {
             "AKP" => {
                 if self.alg.as_deref() != Some("ML-DSA-65") {
@@ -543,9 +612,12 @@ impl AcmeJwk {
                     .as_slice()
                     .try_into()
                     .map_err(|_| format!("expected {}B ML-DSA-65 public key in JWK", PK_BYTES))?;
-                crate::fast_mldsa::cached_ml_dsa_65_pk(&arr)
+                let prepared = crate::fast_mldsa::PreparedMlDsa65PublicKey::try_from_bytes(arr)
                     .map_err(|_| "malformed ML-DSA-65 public key")?;
-                Ok(DecodedAcmeKey::MlDsa65(arr))
+                Ok((
+                    DecodedAcmeKey::MlDsa65(arr),
+                    UncachedJwkVerifier::MlDsa65(Box::new(prepared)),
+                ))
             }
             "EC" => {
                 if self.crv.as_deref() != Some("P-256") {
@@ -567,8 +639,9 @@ impl AcmeJwk {
                 let pt = Sec1Point::from_affine_coordinates(&xa.into(), &ya.into(), false);
                 let vk = P256VerifyingKey::from_sec1_point(&pt)
                     .map_err(|_| "invalid P-256 curve point in JWK")?;
-                Ok(DecodedAcmeKey::Es256Sec1(
-                    vk.to_sec1_point(true).as_bytes().to_vec(),
+                Ok((
+                    DecodedAcmeKey::Es256Sec1(vk.to_sec1_point(true).as_bytes().to_vec()),
+                    UncachedJwkVerifier::Es256(vk),
                 ))
             }
             other => Err(format!(
@@ -576,6 +649,10 @@ impl AcmeJwk {
                 other
             )),
         }
+    }
+
+    pub fn decode_key(&self) -> Result<DecodedAcmeKey, String> {
+        self.decode_key_uncached().map(|(dk, _)| dk)
     }
 
     /// Computes exact **RFC 7638** canonical JSON JWK Thumbprint (strict lexicographic key order).

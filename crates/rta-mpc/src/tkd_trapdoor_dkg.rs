@@ -2092,6 +2092,7 @@ pub fn run_distributed_mp12_trapdoor_dkg_aead<R: Rng>(
                     .name(format!("tkd-dkg-{id}"))
                     .stack_size(2 * 1024 * 1024)
                     .spawn_scoped(s, move || {
+                        let _hw = rta_ct::hw::HardwareCtGuard::enter();
                         participant_dkg(
                             &mut ep,
                             epoch,
@@ -2596,6 +2597,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                     .name(format!("tkd-reshare-{id}"))
                     .stack_size(2 * 1024 * 1024)
                     .spawn_scoped(s, move || {
+                        let _hw = rta_ct::hw::HardwareCtGuard::enter();
                         finalize_epoch(
                             &mut ep,
                             new_epoch,

@@ -7,8 +7,9 @@ Enforces the Clean-Slate feature-isolation invariants (`RTA-CN-UPGRADE` §3.2):
 2. `crates/rta-testkit` sets `publish = false` and never appears in the normal/build dependency
    graph of any production binary (`rta-validator`, `rta-signer`, `rta-gateway`, `rta-cli`,
    `rta-core`).
-3. `valgrind-taint` and `__internal_rule_drop_audit` stay off, including when Cargo unifies
-   normal dependencies across the workspace for `--workspace --bins`.
+3. `valgrind-taint`, `__internal_rule_drop_audit`, and `experimental-*` prototype features
+   (`experimental-moulin`, `experimental-rs-pcs`, `experimental-cyclotomic-lagrange`) stay off,
+   including when Cargo unifies normal dependencies across the workspace for `--workspace --bins`.
 4. `rta-cli` remains strictly decoupled with ZERO `commonware-*` dependencies.
 5. Multi-host node binaries (`rta-validator`, `rta-signer`, `rta-gateway`) do NOT activate
    `rta-core/standalone-gateway`.
@@ -35,7 +36,13 @@ BANNED_PROD_FEATURES = {
     "dev-single-host",
 }
 
-BANNED_ACTIVE_FEATURES = BANNED_PROD_FEATURES | {"valgrind-taint", "__internal_rule_drop_audit"}
+BANNED_ACTIVE_FEATURES = BANNED_PROD_FEATURES | {
+    "valgrind-taint",
+    "__internal_rule_drop_audit",
+    "experimental-moulin",
+    "experimental-rs-pcs",
+    "experimental-cyclotomic-lagrange",
+}
 
 PROD_CRATE_TOMLS = [
     REPO_ROOT / "crates" / "rta-ct" / "Cargo.toml",
@@ -172,7 +179,7 @@ def check_package_tree(pkg: str | None, bin_names: list[str], allow_standalone_g
 def check_node_artifacts(path: pathlib.Path) -> list[str]:
     """Check the actual combined build, including feature unification from example targets."""
     errors = []
-    expected = {"rta_core", "rta_ct", "rta_mpc", "rta_node"}
+    expected = {"rta_core", "rta_ct", "rta_mpc", "rta_node", "rta_zk"}
     seen = set()
     with path.open(encoding="utf-8") as records:
         for line in records:

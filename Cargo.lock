@@ -4250,6 +4250,7 @@ dependencies = [
  "postcard",
  "rand 0.10.5",
  "rayon",
+ "rta-ct",
  "serde",
  "serde_bytes",
  "sha3 0.12.0",

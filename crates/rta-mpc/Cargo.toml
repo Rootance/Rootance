@@ -9,6 +9,9 @@ description = "Rootance (rta-mpc): Pure-Rust arXiv:2601.20917 Profile P2 zero-ha
 
 [features]
 default = []
+# Prototype 6-slot `Moulin` single-scalar rejection engine (`moulin_scalar`), gated off from
+# production node binaries until dealerless Moulin offline preprocessing is implemented.
+experimental-moulin = []
 # Internal adversarial rule-drop audit harnesses & centralized test dealers (enabled ONLY by
 # `rta-testkit`; banned in production binaries by `scripts/verify_clean_prod_features.py`).
 __internal_rule_drop_audit = []

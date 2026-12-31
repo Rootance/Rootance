@@ -2052,6 +2052,7 @@ impl LogUpAirInstance for TkdExtractShareAir {
             .zip(chunk_sums.par_iter_mut())
             .enumerate()
             .for_each(|(chunk_idx, (perm_chunk, chunk_sum))| {
+                let _hw = rta_ct::hw::HardwareCtGuard::enter();
                 let r_base = chunk_idx * chunk_rows;
                 let mut denoms = vec![Challenge::ONE; chunk_rows * DENOMS_PER_ROW];
                 let mut s_reds = vec![Val::ZERO; chunk_rows];

@@ -34,6 +34,11 @@ pub mod binding;
 pub mod dabit_esc;
 pub mod gf256;
 pub mod gf2_128_hw;
+#[cfg(any(
+    test,
+    feature = "experimental-moulin",
+    feature = "__internal_rule_drop_audit"
+))]
 pub mod moulin_scalar;
 pub mod offline;
 pub mod online;
@@ -43,6 +48,11 @@ pub mod wire;
 
 #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 pub use moulin_scalar::build_moulin_compact_bundle_from_entropy;
+#[cfg(any(
+    test,
+    feature = "experimental-moulin",
+    feature = "__internal_rule_drop_audit"
+))]
 pub use moulin_scalar::{
     admitted_cells, assemble_moulin_fips204_signature, compute_and_verify_key_gram_prime,
     lift_fp_to_fq_round, mix_hadamard_paley_11264, pick_best_offset_challenge,
