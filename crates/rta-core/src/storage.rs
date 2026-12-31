@@ -28,9 +28,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-/// Bumped for the `RTA-SIMPLEX-V2|` vote domain: stored certificates and vote journals signed under
-/// the previous one no longer verify, and `L1ConsensusEquivocation` evidence now names its domain.
-pub const STORAGE_SCHEMA_VERSION: u32 = 52;
+/// Bumped for Wave CN-3/CN-4 clean-slate protocol invariants (`RTA-TKD-A0-V3|` domain separation,
+/// unified `version = 1` `log_blowup = 5` / `Q = 47` Plonky3 STARK envelope, and 3-key F_P SPDZ
+/// authenticated compact Moulin bundles).
+pub const STORAGE_SCHEMA_VERSION: u32 = 53;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).
 #[derive(Clone, Debug, PartialEq, Eq)]

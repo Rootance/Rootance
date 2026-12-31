@@ -15,23 +15,30 @@
 //!   `crates/rta-testkit/tests/dropped_rules_audit.rs` drop one security rule at a time and prove
 //!   every single check stops a concrete secret-recovery or bias exploit.
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use crate::aead_channel::{
-    finalize_handshake_half, initiate_handshake_half_seeded, verify_broadcast_equivocation_evidence,
-    AeadRoundFrame, EchoDisputeTrigger, EchoPermitVote, EchoTranscriptHasher,
-    MpcAeadHandshakeMsg, MpcAeadLink, MpcPeerPrivateIdentity, MpcPeerPublicIdentity,
-    PendingHandshakeHalf, SignedDisputeBroadcastFrame,
+    verify_broadcast_equivocation_evidence, EchoDisputeTrigger, EchoPermitVote,
+    EchoTranscriptHasher, SignedDisputeBroadcastFrame,
 };
+use crate::aead_channel::{
+    finalize_handshake_half, initiate_handshake_half_seeded, AeadRoundFrame, MpcAeadHandshakeMsg,
+    MpcAeadLink, MpcPeerPrivateIdentity, MpcPeerPublicIdentity, PendingHandshakeHalf,
+};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use crate::gf2_128_hw::gf2_128_mul;
-use crate::offline::{
-    compute_node_bundle_commit_root, presig_manifest_v3_signing_digest, AeadParticipantBundleOut,
-};
-use crate::online::{
-    MpcPrivateRejectionReport, SignAttemptOutcome, ThresholdDisputeEvidence,
-};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use crate::offline::{compute_node_bundle_commit_root, presig_manifest_v3_signing_digest};
+use crate::offline::AeadParticipantBundleOut;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use crate::online::MpcPrivateRejectionReport;
+use crate::online::{SignAttemptOutcome, ThresholdDisputeEvidence};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use crate::MpcMetrics;
 use cbor2::Cbor;
 use fips204::ml_dsa_65;
-use fips204::traits::{SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
+use fips204::traits::{SerDes as DsaSerDes, Verifier as DsaVerifier};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use fips204::traits::Signer as DsaSigner;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rta_core::beacon_pke::{
@@ -41,24 +48,32 @@ use rta_core::beacon_pke::{
     BeaconPkBatchManifest, BeaconPkeCiphertext, BeaconRevealShare, BeaconRoundPublicKey,
     PreparedBeaconRoundDecryptor,
 };
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::committee::RTA_COMMONWARE_MLDSA65_CTX;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::dkg::{PqKeyTranscript, ReplicaState};
 use rta_core::pq_tkd::{
     add_mp12_fast, compute_mpk_digest, expand_mp12_public_matrices, lagrange_mp12_at_zero,
     mul_fast_mp12, pack_poly_slice_mp12_30, signed_to_mp12, sub_mp12_fast, NttPolyMp12, PolyMp12,
     TkdIbeMasterPublicKeyV3, MP12_N, Q_MP12, TKD_GADGET_DIGITS,
 };
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::ring::{
     compute_c_tilde, compute_mu, decompose, high_bits_adjacent_count, high_bits_vec,
     low_bits_centered_vec, make_hint_vec, mat_vec_mul, mod_q, poly_mul, sample_in_ball,
     sig_encode, sig_within_sample_in_ball_limit, vec_inf_norm, w1_encode, Poly, BETA, GAMMA1,
-    GAMMA2, K, L, OMEGA, PK_BYTES, Q, SIG_BYTES,
+    GAMMA2, K, L, OMEGA, Q,
 };
-use rta_core::shamir::{lagrange_coefficients, validate_signer_set, NodeId};
+use rta_core::ring::{PK_BYTES, SIG_BYTES};
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use rta_core::shamir::{lagrange_coefficients, validate_signer_set};
+use rta_core::shamir::NodeId;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::signer::{
     release_gate_accepts, replica_create_single_slot_share, CombinedThresholdSignature,
     SingleSlotSigShare,
 };
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 use rta_core::stash::{
     compute_slot_nonce_poseidon_commitment, PreSigBundleManifestV3, PreSignatureBundlePublic,
     ReplicaNonceBundleShare,
@@ -68,11 +83,14 @@ use rta_zk::{
 };
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use std::collections::BTreeSet;
 use zeroize::{Zeroize, Zeroizing};
 
 const CH_SANS_IO_MPC: u64 = 7;
 const CH_SANS_IO_BEACON: u64 = 8;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 const MANIFEST_ATTEST_CTX: &[u8] = b"rta-presig-manifest-v3";
 const TKD_MPK_ATTEST_CTX: &[u8] = b"rta-tkd-mpk-attest-v1";
 const BEACON_ACCEPT_CTX: &[u8] = b"RTA-BEACON-ACCEPT-SIG-V1";
@@ -123,6 +141,7 @@ impl RuleMask {
     pub const ALL_ENABLED: Self = Self(Self::ALL_BITS);
 
     /// Adversarial audit constructor disabling exactly one rule to verify exploit reproduction.
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
     #[inline]
     pub const fn without(rule: RuleId) -> Self {
         Self(Self::ALL_BITS & !(1u32 << (rule as u8)))
@@ -130,7 +149,15 @@ impl RuleMask {
 
     #[inline(always)]
     pub const fn has(self, rule: RuleId) -> bool {
-        (self.0 & (1u32 << (rule as u8))) != 0
+        #[cfg(not(any(test, feature = "__internal_rule_drop_audit")))]
+        {
+            let _ = (self.0, rule);
+            true
+        }
+        #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+        {
+            (self.0 & (1u32 << (rule as u8))) != 0
+        }
     }
 }
 
@@ -445,6 +472,7 @@ fn derive_step_rng(
     Ok(rng)
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn shamir_eval_mod_q(secret: i32, coeffs: &[i32], x: NodeId) -> i32 {
     let x_q = mod_q(x as i64) as i64;
     let mut acc = 0i64;
@@ -454,6 +482,7 @@ fn shamir_eval_mod_q(secret: i32, coeffs: &[i32], x: NodeId) -> i32 {
     mod_q(acc * x_q + secret as i64)
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn lagrange_interpolate_zero_mod_q(points: &[(NodeId, i32)]) -> Result<i32, String> {
     let ids: Vec<NodeId> = points.iter().map(|&(id, _)| id).collect();
     validate_signer_set(&ids, ids.len())?;
@@ -467,6 +496,7 @@ fn lagrange_interpolate_zero_mod_q(points: &[(NodeId, i32)]) -> Result<i32, Stri
 
 /// Checks that all `(NodeId, y)` points lie on a single polynomial of degree `<= max_deg` over `F_Q`
 /// and returns its value at `x = 0`.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn reed_solomon_open_degree_checked_mod_q(
     points: &[(NodeId, i32)],
     max_deg: usize,
@@ -501,6 +531,7 @@ fn reed_solomon_open_degree_checked_mod_q(
     Ok(val0)
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn pow_mod_q(mut base: i64, mut exp: u32) -> i64 {
     base = mod_q(base) as i64;
     let mut acc = 1i64;
@@ -514,6 +545,7 @@ fn pow_mod_q(mut base: i64, mut exp: u32) -> i64 {
     acc
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn compute_gf128_mac_digest(session_id: &[u8; 32], round: u64, bits: &[u8]) -> u128 {
     let mut h = Sha3_256::new();
     h.update(b"RTA-SANS-IO-SPDZ-MAC-VAL-V1|");
@@ -529,12 +561,14 @@ fn compute_gf128_mac_digest(session_id: &[u8; 32], round: u64, bits: &[u8]) -> u
 // 3. Sans-I/O Offline Pre-Signature State Machine (`OfflinePresigStateMachine`)
 // ============================================================================
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum OfflineWireEnvelope {
     Handshake(MpcAeadHandshakeMsg),
     Aead(AeadRoundFrame),
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct OfflineDealerSharePayload {
     #[cbor(key = 1)]
@@ -549,6 +583,7 @@ struct OfflineDealerSharePayload {
     mac_alpha_share_lo: u64,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct OfflineDeltaAndCommPayload {
     #[cbor(key = 1)]
@@ -557,6 +592,7 @@ struct OfflineDeltaAndCommPayload {
     slot_commitments: Vec<ByteArray<32>>,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct OfflineMacAndManifestSigPayload {
     #[cbor(key = 1)]
@@ -569,6 +605,7 @@ struct OfflineMacAndManifestSigPayload {
     manifest_sig: ByteBuf,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OfflineStage {
     Init,
@@ -579,7 +616,9 @@ enum OfflineStage {
     Done,
 }
 
-/// Pure Sans-I/O state machine for dealerless multi-party AEAD pre-signature bundle generation.
+/// Simplified Sans-I/O rule-drop & meter audit harness for pre-signature bundle transport
+/// (NOT bit-sliced and NOT for production signing; production uses [`crate::offline::run_aead_presig_bundle_ceremony`]).
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 pub struct OfflinePresigStateMachine {
     chain_id: String,
     exec_epoch: u64,
@@ -610,6 +649,7 @@ pub struct OfflinePresigStateMachine {
     per_node_commit_roots: Vec<ByteArray<32>>,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl OfflinePresigStateMachine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -699,6 +739,7 @@ impl OfflinePresigStateMachine {
     }
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl SansIoParty for OfflinePresigStateMachine {
     fn local_id(&self) -> NodeId {
         self.local_ident.node_id
@@ -1330,12 +1371,14 @@ impl SansIoParty for OfflinePresigStateMachine {
 // 4. Sans-I/O Online Private Signing State Machine (`OnlineSignStateMachine`)
 // ============================================================================
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 enum OnlineWireEnvelope {
     Handshake(MpcAeadHandshakeMsg),
     Aead(AeadRoundFrame),
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct OnlineMaskDealPayload {
     #[cbor(key = 1)]
@@ -1348,6 +1391,7 @@ struct OnlineMaskDealPayload {
     mac_alpha_lo: u64,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct OnlineMaskedSlotBroadcast {
     #[cbor(key = 1)]
@@ -1358,6 +1402,7 @@ struct OnlineMaskedSlotBroadcast {
     delta_v: Vec<i32>,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct OnlineGateAndPermitPayload {
     #[cbor(key = 1)]
@@ -1372,6 +1417,7 @@ struct OnlineGateAndPermitPayload {
     signed_history: Vec<SignedDisputeBroadcastFrame>,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Cbor)]
 struct OnlineOpenWinnerPayload {
     #[cbor(key = 1)]
@@ -1381,6 +1427,7 @@ struct OnlineOpenWinnerPayload {
 }
 
 /// Optional Byzantine behavior hooks for deterministic testing in `ProtocolMeter` & `dropped_rules_audit`.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Debug, Default)]
 pub struct SansIoOnlineFaultConfig {
     pub poison_slot0_delta: Option<i32>,
@@ -1389,6 +1436,7 @@ pub struct SansIoOnlineFaultConfig {
     pub force_accept_bit_override: Option<u8>,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnlineStage {
     Init,
@@ -1400,8 +1448,9 @@ enum OnlineStage {
     Done,
 }
 
-/// Pure Sans-I/O state machine for online threshold `ML-DSA-65` signing with Pre-Open SPDZ MAC,
-/// `EchoTranscriptHasher` quorum permits, and type-enforced WAL tombstones.
+/// Simplified Sans-I/O rule-drop & meter audit harness for online threshold `ML-DSA-65` flow
+/// (NOT bit-sliced and NOT for production signing; production uses [`crate::online::run_aead_online_sign_with_fault_isolation_and_wal`]).
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone)]
 pub struct OnlineSignStateMachine {
     chain_id: String,
@@ -1442,6 +1491,7 @@ pub struct OnlineSignStateMachine {
     rejected_count: usize,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl OnlineSignStateMachine {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1581,6 +1631,7 @@ impl OnlineSignStateMachine {
     }
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl SansIoParty for OnlineSignStateMachine {
     fn local_id(&self) -> NodeId {
         self.local_ident.node_id
@@ -2488,6 +2539,7 @@ impl SansIoParty for OnlineSignStateMachine {
 
 /// Decodes a raw `OnlineOpenWinnerPayload` out of an unencrypted/captured or peer-observed Round 4
 /// payload when auditing `RULE_SPDZ_MAC_BEFORE_Z_RELEASE`.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 pub fn inspect_online_round4_wire_tag(wire_bytes: &[u8]) -> Result<(NodeId, u64, u8), String> {
     let env: OnlineWireEnvelope = cbor2::from_slice(wire_bytes).map_err(|e| e.to_string())?;
     match env {
@@ -2577,6 +2629,7 @@ impl TrapdoorDkgStateMachine {
             || roster[0] == 0
             || roster.windows(2).any(|w| w[0] >= w[1])
             || !roster.contains(&local_ident.node_id)
+            || !roster.iter().all(|id| peer_pubs.contains_key(id))
         {
             return Err("INVALID_SANS_IO_TRAPDOOR_DKG_CONFIG".into());
         }
@@ -2629,6 +2682,7 @@ impl TrapdoorDkgStateMachine {
         local_ident: MpcPeerPrivateIdentity,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
     ) -> Result<Self, String> {
+        let my_id = local_ident.node_id;
         let mut sm = Self::new_dkg(
             chain_id,
             ceremony_id,
@@ -2639,9 +2693,19 @@ impl TrapdoorDkgStateMachine {
             local_ident,
             peer_pubs,
         )?;
+        if old_quorum.is_empty()
+            || old_quorum[0] == 0
+            || old_quorum.windows(2).any(|w| w[0] >= w[1])
+            || !old_quorum.iter().all(|id| sm.roster.contains(id))
+        {
+            return Err("INVALID_SANS_IO_TRAPDOOR_OLD_QUORUM".into());
+        }
         if let Some(old_r) = old_r_share_if_dealer {
             sm.existing_old_share = Some((old_quorum, old_r));
         } else {
+            if old_quorum.contains(&my_id) {
+                return Err("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER".into());
+            }
             let zero_box: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
                 vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
                     .into_boxed_slice()
@@ -2803,14 +2867,18 @@ impl SansIoParty for TrapdoorDkgStateMachine {
                         (false, z)
                     }
                 } else {
-                    // Fresh DKG: first 2 dealers each sample `U[-1, 1]` so sum lies strictly in `[-2, 2]`!
+                    // Fresh DKG: use `f + 1 = (n - t + 1).max(2).min(n)` independent dealers so no
+                    // `f`-corrupt coalition knows the combined trapdoor `R`.
+                    // (Production fresh DKG uses `tkd_trapdoor_dkg::run_distributed_mp12_trapdoor_dkg_aead`
+                    // with mod-5 bit-rejection and Ring Beaver triples.)
+                    let fresh_dealer_count = (n - self.threshold + 1).max(2).min(n);
                     let my_pos = self.roster.binary_search(&my_id).unwrap();
                     let mut sampled: Box<[[[u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]> =
                         vec![[[0u32; MP12_N]; TKD_M1_MP12]; TKD_M0_MP12]
                             .into_boxed_slice()
                             .try_into()
                             .unwrap();
-                    if my_pos < 2 {
+                    if my_pos < fresh_dealer_count {
                         for l in 0..TKD_M0_MP12 {
                             for col in 0..TKD_M1_MP12 {
                                 for m_idx in 0..MP12_N {
@@ -2955,20 +3023,25 @@ impl SansIoParty for TrapdoorDkgStateMachine {
                     }
                 }
 
-                for &id in &self.roster {
+                let fresh_dealer_count = (n - self.threshold + 1).max(2).min(n);
+                for (pos, &id) in self.roster.iter().enumerate() {
                     let row = self.in_r1.remove(&id).unwrap();
                     let contrib = rta_core::pq_tkd::unpack_poly_vec_mp12_30(
                         &row.b_contrib_packed,
                         TKD_K_MP12 * TKD_M1_MP12,
                     )?;
-                    for (dst, src) in b_polys.iter_mut().zip(contrib.iter()) {
-                        for m_idx in 0..MP12_N {
-                            dst.0[m_idx] = add_mp12_fast(dst.0[m_idx], src.0[m_idx]);
-                        }
-                    }
-                    if !row.r_share_flat.is_empty() {
+                    let expected_dealer = match self.existing_old_share {
+                        Some((ref old_q, _)) => old_q.contains(&id),
+                        None => pos < fresh_dealer_count,
+                    };
+                    if expected_dealer {
                         if row.r_share_flat.len() != total_r {
                             return Err("INVALID_TKD_R_SHARE_LEN".into());
+                        }
+                        for (dst, src) in b_polys.iter_mut().zip(contrib.iter()) {
+                            for m_idx in 0..MP12_N {
+                                dst.0[m_idx] = add_mp12_fast(dst.0[m_idx], src.0[m_idx]);
+                            }
                         }
                         let mut cursor = 0usize;
                         for l in 0..TKD_M0_MP12 {
@@ -2984,6 +3057,10 @@ impl SansIoParty for TrapdoorDkgStateMachine {
                                 }
                             }
                         }
+                    } else if !row.r_share_flat.is_empty()
+                        || contrib.iter().any(|p| p.0.iter().any(|&c| c != 0))
+                    {
+                        return Err("UNEXPECTED_NON_DEALER_TKD_CONTRIBUTION".into());
                     }
                 }
 
@@ -2993,7 +3070,7 @@ impl SansIoParty for TrapdoorDkgStateMachine {
                     .existing_old_share
                     .as_ref()
                     .map(|(q, _)| q.len())
-                    .unwrap_or(2.min(n));
+                    .unwrap_or(fresh_dealer_count);
                 let mpk = TkdIbeMasterPublicKeyV3 {
                     version: 3,
                     threshold: self.threshold,
@@ -3241,7 +3318,7 @@ impl BeaconWorkerStateMachine {
         auth_sk_seed: [u8; 32],
         member_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     ) -> Result<Self, String> {
-        Self::with_rule_mask(
+        Self::build_with_rule_mask(
             chain_id,
             params,
             batch_pk_root,
@@ -3258,8 +3335,42 @@ impl BeaconWorkerStateMachine {
         )
     }
 
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
     #[allow(clippy::too_many_arguments)]
     pub fn with_rule_mask(
+        chain_id: &str,
+        params: BeaconBatchParams,
+        batch_pk_root: [u8; 32],
+        transcript_root: [u8; 32],
+        target_round: u64,
+        round_pk: BeaconRoundPublicKey,
+        round_pk_proof: BeaconMerkleProof,
+        frozen_seed_set_root: [u8; 32],
+        active_submissions: Vec<(NodeId, BeaconPkeCiphertext)>,
+        vault: &BeaconMemberBatchVault,
+        auth_sk_seed: [u8; 32],
+        member_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+        rules: RuleMask,
+    ) -> Result<Self, String> {
+        Self::build_with_rule_mask(
+            chain_id,
+            params,
+            batch_pk_root,
+            transcript_root,
+            target_round,
+            round_pk,
+            round_pk_proof,
+            frozen_seed_set_root,
+            active_submissions,
+            vault,
+            auth_sk_seed,
+            member_auth_pks,
+            rules,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_rule_mask(
         chain_id: &str,
         params: BeaconBatchParams,
         batch_pk_root: [u8; 32],
@@ -3277,6 +3388,16 @@ impl BeaconWorkerStateMachine {
         let end_round = params.validate()?;
         if target_round < params.start_round || target_round >= end_round {
             return Err("BEACON_TARGET_ROUND_OUT_OF_RANGE".into());
+        }
+        if !params.members.contains(&vault.node_id) {
+            return Err("BEACON_VAULT_NODE_NOT_IN_MEMBERS".into());
+        }
+        if !params
+            .members
+            .iter()
+            .all(|id| member_auth_pks.contains_key(id))
+        {
+            return Err("BEACON_MISSING_MEMBER_AUTH_PK".into());
         }
         let raw_params = cbor2::to_canonical_vec(&params).map_err(|e| e.to_string())?;
         let mut h = Sha3_256::new();
@@ -3321,6 +3442,7 @@ impl BeaconWorkerStateMachine {
 
     /// Simulates a late / adaptive validator replacing the last ciphertext AFTER `frozen_seed_set_root`
     /// was already committed (`RULE_BEACON_COMMIT_BEFORE_SEED_SET` adversarial test hook).
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
     pub fn replace_active_submissions_post_commit(
         &mut self,
         tampered: Vec<(NodeId, BeaconPkeCiphertext)>,
@@ -3747,6 +3869,7 @@ impl SansIoParty for BeaconWorkerStateMachine {
 // ============================================================================
 
 /// Fault injection mode for deterministic `ML-DSA-65` signing audit tests.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeterministicSignFault {
     /// Flips 1 coefficient of `c` (`c[deg] += delta`) ONLY during Pass 1 while reusing the exact
@@ -3757,6 +3880,7 @@ pub enum DeterministicSignFault {
 
 /// Pure deterministic `ML-DSA-65` signer & verifier governed by [`RuleMask`] (`128 KiB` `rta_ct::wiped!`
 /// child stack frame + dual-pass equality + `SampleInBall <= 256 B` + post-sign self-verification).
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 pub struct DeterministicMlDsaFaultGuard {
     pk_bytes: [u8; PK_BYTES],
     sk_bytes: Zeroizing<[u8; ml_dsa_65::SK_LEN]>,
@@ -3770,6 +3894,7 @@ pub struct DeterministicMlDsaFaultGuard {
     faulted: bool,
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 impl DeterministicMlDsaFaultGuard {
     pub fn from_seed(seed: [u8; 32], rules: RuleMask) -> Self {
         use fips204::traits::KeyGen as _;
@@ -3920,6 +4045,7 @@ impl DeterministicMlDsaFaultGuard {
     }
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn unpack_mldsa65_sk_vectors(sk_bytes: &[u8; ml_dsa_65::SK_LEN]) -> ([Poly; L], [Poly; K], [Poly; K]) {
     // FIPS 204 ML-DSA-65 `skEncode`: `rho(32) || K(32) || tr(64) || s1(5 * 128 = 640) || s2(6 * 128 = 768) || t0(6 * 416 = 2496)` = 4,032 B.
     let unpack_eta4 = |bytes: &[u8]| -> Poly {
@@ -3971,6 +4097,7 @@ fn unpack_mldsa65_sk_vectors(sk_bytes: &[u8; ml_dsa_65::SK_LEN]) -> ([Poly; L], 
 }
 
 /// Unpacks the `L = 5` 20-bit signed `z` polynomials from an `ML-DSA-65` signature (`sig[48..3248]`).
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 pub fn unpack_sig_z(sig: &[u8; SIG_BYTES]) -> [Poly; L] {
     let mut z = [Poly::ZERO; L];
     for j in 0..L {

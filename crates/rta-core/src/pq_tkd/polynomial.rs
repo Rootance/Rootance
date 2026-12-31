@@ -801,7 +801,9 @@ const Q_MP12_INV_MOD_2_28: u32 = 1 + (1 << 18);
 const F_INV256_SCALE_27_MOD_Q: u32 =
     (((1u128 << 27) * (inv_mp12(256) as u128)) % (Q_MP12 as u128)) as u32;
 const F_INV256_SCALE_27_SHOUP: u32 = shoup_quot(F_INV256_SCALE_27_MOD_Q);
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 const SCALE_27_MOD_Q: u32 = ((1u64 << 27) % (Q_MP12 as u64)) as u32;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 const SCALE_27_SHOUP: u32 = shoup_quot(SCALE_27_MOD_Q);
 const SCALE_28_MOD_Q: u32 = ((1u64 << 28) % (Q_MP12 as u64)) as u32;
 const SCALE_28_SHOUP: u32 = shoup_quot(SCALE_28_MOD_Q);
@@ -816,6 +818,7 @@ const fn compress_from_z_mod_q<const MASK: u32>(y_scaled_2q: u32) -> u32 {
     diff.wrapping_mul(Q_MP12_INV_MOD_2_28) & MASK
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[inline(always)]
 pub(super) const fn compress_27(x: u32) -> u32 {
     compress_from_z_mod_q::<0x07FF_FFFF>(shoup_mul_2q(x, SCALE_27_MOD_Q, SCALE_27_SHOUP))
@@ -1113,6 +1116,7 @@ pub(super) fn inv_ntt256_fused_diff_27(a: &mut [u32; MP12_N], src_864: &[u8]) ->
 
 /// Packs one canonical `256`-coefficient `R_Q` polynomial via 27-bit modulus-switching into `864` bytes
 /// (`8 x 27` bits = `216` bits = `27` bytes per 8-coefficient block).
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[inline(always)]
 pub(super) fn pack_one_poly_compressed_27(coeffs: &[u32; MP12_N], dst_864: &mut [u8]) {
     for (oct, dst27) in coeffs.chunks_exact(8).zip(dst_864.chunks_exact_mut(27)) {

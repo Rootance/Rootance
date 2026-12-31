@@ -786,6 +786,9 @@ impl PreparedMlDsa65PrivateKey {
                 for p in &z {
                     rta_ct::open_slice(&p.0);
                 }
+                for p in &h {
+                    rta_ct::open_slice(&p.0);
+                }
                 let sig = sig_encode(&c_tilde, &z, &h);
                 return Ok(sig);
             }
@@ -1144,6 +1147,9 @@ impl PreparedMlDsa44PrivateKey {
 
                 rta_ct::open_slice(&c_tilde);
                 for p in &z {
+                    rta_ct::open_slice(&p.0);
+                }
+                for p in &h {
                     rta_ct::open_slice(&p.0);
                 }
 

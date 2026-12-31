@@ -7,6 +7,12 @@ repository.workspace = true
 license.workspace = true
 description = "Rootance (rta-mpc): Pure-Rust arXiv:2601.20917 Profile P2 zero-hardware-trust dealerless DKG, Shamir + edaBits offline Nonce MPC (mod 2*gamma1 & oblivious HighBits), and private MPC rejection evaluation for FIPS 204 ML-DSA-65"
 
+[features]
+default = []
+# Internal adversarial rule-drop audit harnesses & centralized test dealers (enabled ONLY by
+# `rta-testkit`; banned in production binaries by `scripts/verify_clean_prod_features.py`).
+__internal_rule_drop_audit = []
+
 [dependencies]
 rta-ct = { workspace = true, features = ["hw-mode"] }
 rta-core.workspace = true

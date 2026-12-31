@@ -27,7 +27,7 @@ fn ensure_cached_test_genesis_template_dir() -> Result<PathBuf, String> {
         }
     }
 
-    let tag = format!("rta-test-genesis-s{}-slots16-cn-v2", STORAGE_SCHEMA_VERSION);
+    let tag = format!("rta-test-genesis-s{}-slots16-v1", STORAGE_SCHEMA_VERSION);
     let cache_dir = std::env::temp_dir().join(&tag);
     let ready_marker = cache_dir.join("ready");
     if ready_marker.exists() {

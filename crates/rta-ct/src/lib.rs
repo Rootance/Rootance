@@ -26,8 +26,10 @@
 //!      Apple M3/M4, **not** on Apple M1/M2 (`GoFetch`); production `rta-signer` hosts must not run
 //!      on M1/M2 hardware. On AMD Zen 3/4, transient store-queue reloads can persist even under
 //!      `SSBD`, so secret values must never flow into pointer/index registers.
-//!    - **x86_64 (`MXCSR`)**: Ensures `MXCSR` bits `0x1fbf` (DAZ, FTZ, and masked SIMD exceptions)
-//!      are set on entry and leaves sticky flags set on return to avoid ~200-cycle `ldmxcsr` stalls.
+//!    - **x86_64 (`MXCSR`)**: Ensures `MXCSR` bits `0x1fbf` (all 6 SIMD FP exception masks
+//!      `0x1f80` + all 6 sticky exception flags `0x003f` pre-set, preventing first-exception
+//!      microcode assists on Ice Lake+ `vpmul*` units) are set on entry and leaves sticky flags set
+//!      on return to avoid ~200-cycle `ldmxcsr` stalls.
 //!    - **Linux Daemon Hardening ([`hw::init_process_security_modes`])**: Enables per-process
 //!      `PR_SPEC_STORE_BYPASS` disable (`SSBD`) and `PR_SET_DUMPABLE(0)` on `rta-signer` /
 //!      `rta-validator` startup.
@@ -481,8 +483,9 @@ pub mod hw {
             {
                 let mut mxcsr: u32 = 0;
                 // SAFETY: `stmxcsr`/`ldmxcsr` are baseline x86_64 SSE2 instructions. Setting
-                // `0x1fbf` masks SIMD FP exceptions and sets DAZ/FTZ; leaving sticky flags set
-                // avoids paying ~200-cycle `ldmxcsr` stalls on subsequent calls (`000003`).
+                // `0x1fbf` masks all 6 SIMD FP exceptions (`0x1f80`) and pre-sets all 6 sticky
+                // exception flags (`0x003f`), preventing Ice Lake+ `vpmul*` first-exception
+                // microcode assists while avoiding ~200-cycle `ldmxcsr` stalls on return (`000003`).
                 unsafe {
                     core::arch::asm!(
                         "stmxcsr [{p}]",

@@ -22,6 +22,9 @@ default = ["standalone-gateway"]
 # The standalone HTTP simulator and its snapshot types are unused by
 # multi-host validators, MPC workers and the lightweight acceptance binary.
 standalone-gateway = []
+# Internal adversarial rule-drop audit hooks (enabled ONLY by `rta-testkit`; banned in
+# production crates/binaries by `scripts/verify_clean_prod_features.py`).
+__internal_rule_drop_audit = []
 
 [dependencies]
 rta-ct.workspace = true

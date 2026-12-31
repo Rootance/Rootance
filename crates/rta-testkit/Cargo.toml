@@ -11,8 +11,8 @@ description = "Internal Rootance test-only protocol fixtures, simulation ceremon
 [dependencies]
 rta-ct.workspace = true
 rta-zk.workspace = true
-rta-core.workspace = true
-rta-mpc.workspace = true
+rta-core = { workspace = true, features = ["__internal_rule_drop_audit"] }
+rta-mpc = { workspace = true, features = ["__internal_rule_drop_audit"] }
 cbor2.workspace = true
 chacha20poly1305.workspace = true
 fips204.workspace = true

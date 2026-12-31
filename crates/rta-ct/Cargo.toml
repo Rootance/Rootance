@@ -10,7 +10,7 @@ description = "Zero-dependency constant-time declassification annotations, deter
 [features]
 default = []
 # Enables OS/CPU hardware constant-time execution guards (`PSTATE.DIT` on AArch64,
-# `MXCSR` DAZ/FTZ on x86_64, and Linux `SSBD` / `PR_SET_DUMPABLE` daemon hardening).
+# `MXCSR = 0x1fbf` masked + pre-set sticky FP flags on x86_64, and Linux `SSBD` / `PR_SET_DUMPABLE`).
 hw-mode = []
 # Enables Valgrind Memcheck `UNDEFINED`/`DEFINED` client-request taint tracking without
 # overriding workspace `RUSTFLAGS`. Must never be enabled in production binaries.

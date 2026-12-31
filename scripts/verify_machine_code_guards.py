@@ -484,7 +484,7 @@ def verify_double_sign_unfolded(
     artifact_path: pathlib.Path,
 ) -> tuple[bool, str]:
     proc = subprocess.run(
-        [objdump_bin, "-d", str(artifact_path)],
+        [objdump_bin, "-dr", str(artifact_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -494,7 +494,11 @@ def verify_double_sign_unfolded(
     in_target = False
     target_symbol = ""
     sign_calls = 0
+    verify_calls = 0
     total_calls = 0
+    last_was_call = False
+    last_call_counted_sign = False
+    last_call_counted_verify = False
 
     for line in proc.stdout.splitlines():
         fh = FUNC_HDR_RE.match(line)
@@ -504,58 +508,66 @@ def verify_double_sign_unfolded(
                 in_target = True
                 target_symbol = dem
                 sign_calls = 0
+                verify_calls = 0
                 total_calls = 0
+                last_was_call = False
+                last_call_counted_sign = False
+                last_call_counted_verify = False
             elif in_target:
                 break
             continue
         if not in_target:
             continue
+
         im = INSN_LINE_RE.match(line)
-        if not im:
+        if im:
+            op = im.group(1).lower()
+            rest = im.group(2) or ""
+            last_was_call = op in call_mnemonics
+            last_call_counted_sign = False
+            last_call_counted_verify = False
+            if last_was_call:
+                total_calls += 1
+                # Ignore Mach-O/ELF self-offset annotations (`<...sign_twice_and_verify+0x...>`)
+                # so only real callee symbols (without `+0x`) are inspected on the call line.
+                m_sym = re.search(r"<([^>+]+)>", rest)
+                if m_sym:
+                    callee = rust_legacy_demangle(m_sym.group(1))
+                    if "try_sign_with_seed" in callee or "try_sign_mu_with_seed" in callee:
+                        sign_calls += 1
+                        last_call_counted_sign = True
+                    elif "verify" in callee and "sign_twice_and_verify" not in callee:
+                        verify_calls += 1
+                        last_call_counted_verify = True
             continue
-        op = im.group(1).lower()
-        rest = im.group(2) or ""
-        if op in call_mnemonics:
-            total_calls += 1
-            if "try_sign_with_seed" in rest or "sign" in rest:
+
+        # Relocation line immediately following a `bl`/`call` in relocatable `.rlib` objects:
+        if last_was_call and ("RELOC" in line or "R_" in line):
+            dem_reloc = rust_legacy_demangle(line)
+            if not last_call_counted_sign and (
+                "try_sign_with_seed" in dem_reloc or "try_sign_mu_with_seed" in dem_reloc
+            ):
                 sign_calls += 1
+                last_call_counted_sign = True
+            elif (
+                not last_call_counted_verify
+                and "verify" in dem_reloc
+                and "sign_twice_and_verify" not in dem_reloc
+            ):
+                verify_calls += 1
+                last_call_counted_verify = True
 
     if not target_symbol:
         return (
             False,
             f"`MlDsa65PrivateKey::sign_twice_and_verify` symbol missing/inlined in {artifact_path.name}",
         )
-    # In `.rlib` objects, cross-crate relocations inside `<sign_twice_and_verify>` may render as
-    # `bl 0x...` without inline relocation symbol names unless `-r` is passed; check `-dr` as well!
-    if sign_calls < 2:
-        proc_r = subprocess.run(
-            [objdump_bin, "-dr", str(artifact_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=True,
-        )
-        in_target_r = False
-        reloc_sign_calls = 0
-        for line in proc_r.stdout.splitlines():
-            fh = FUNC_HDR_RE.match(line)
-            if fh:
-                dem = rust_legacy_demangle(fh.group(1))
-                if "MlDsa65PrivateKey" in dem and "sign_twice_and_verify" in dem:
-                    in_target_r = True
-                    reloc_sign_calls = 0
-                elif in_target_r:
-                    break
-                continue
-            if in_target_r and "try_sign_with_seed" in line:
-                reloc_sign_calls += 1
-        sign_calls = max(sign_calls, reloc_sign_calls)
 
-    ok = sign_calls >= 2 and total_calls >= 3
+    ok = sign_calls >= 2 and verify_calls >= 1 and total_calls >= 3
     return (
         ok,
         f"{artifact_path.name} :: `{target_symbol}` has {sign_calls} `try_sign_with_seed` calls "
-        f"({total_calls} total calls; expected >= 2 sign calls + self-verify)",
+        f"and {verify_calls} verify calls ({total_calls} total calls; expected >= 2 sign + >= 1 verify)",
     )
 
 
@@ -599,17 +611,11 @@ def main() -> int:
             f"{len(fails)} illegal FP functions, {accepted} allowlisted display functions"
         )
 
-    # Check `sign_twice_and_verify` in `rta-validator` binary if built (covers ThinLTO!),
-    # plus `librta_node.rlib`.
+    # Check `sign_twice_and_verify` in `librta_node.rlib`, plus `rta-validator` if a fresh
+    # binary (built at or after `librta_node.rlib`) exists under `prof_dir` (covers ThinLTO!).
     validator_bin = prof_dir / "rta-validator"
     checked_double_sign = False
-    for target in (validator_bin,):
-        if target.is_file():
-            ok, detail = verify_double_sign_unfolded(objdump_bin, arch, target)
-            checked_double_sign = True
-            print(f"[{'PASS' if ok else 'FAIL'}] {detail}")
-            if not ok:
-                all_failures.append(detail)
+    node_rlib: pathlib.Path | None = None
     try:
         node_rlib = find_rlib(prof_dir, "rta_node", cargo_rlibs)
         ok, detail = verify_double_sign_unfolded(objdump_bin, arch, node_rlib)
@@ -618,10 +624,25 @@ def main() -> int:
         if not ok:
             all_failures.append(detail)
     except FileNotFoundError:
-        if not checked_double_sign:
-            all_failures.append(
-                f"neither `rta-validator` nor `librta_node.rlib` found under {prof_dir}"
+        pass
+
+    if validator_bin.is_file():
+        if node_rlib is not None and validator_bin.stat().st_mtime + 1.0 < node_rlib.stat().st_mtime:
+            print(
+                f"[SKIP] {validator_bin.name} is older than {node_rlib.name} "
+                f"(rebuild `--bin rta-validator --profile {args.profile}` to audit linked binary)"
             )
+        else:
+            ok, detail = verify_double_sign_unfolded(objdump_bin, arch, validator_bin)
+            checked_double_sign = True
+            print(f"[{'PASS' if ok else 'FAIL'}] {detail}")
+            if not ok:
+                all_failures.append(detail)
+
+    if not checked_double_sign:
+        all_failures.append(
+            f"neither `rta-validator` nor `librta_node.rlib` found under {prof_dir}"
+        )
 
     if all_failures:
         for f in all_failures:

@@ -40,6 +40,14 @@ import xml.etree.ElementTree as ET
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOP_RE = re.compile(r"^hop (\d+) ([1-9]\d*) (\d+) (\w+) (\d+) (\S+)", re.M)
+VALGRIND_TAINT_LEAK_KINDS = {
+    "UninitCondition",
+    "UninitValue",
+    "SyscallParam",
+    "InvalidRead",
+    "InvalidWrite",
+    "InvalidJump",
+}
 PRODUCTION_CRATE_DIRS = (
     "crates/rta-ct/src/",
     "crates/rta-core/src/",
@@ -291,7 +299,7 @@ def main() -> int:
                     root = ET.parse(xml_path).getroot()
                     for err in root.findall("error"):
                         kind = err.findtext("kind", "")
-                        if kind.startswith(("Cond", "Value", "Addr")) and production_frame_counts(err):
+                        if kind in VALGRIND_TAINT_LEAK_KINDS and production_frame_counts(err):
                             what = err.findtext("what", kind)
                             leaks.append(f"{kind}: {what}")
                 return change, phase, again, leaks

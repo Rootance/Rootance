@@ -801,6 +801,7 @@ pub fn tkd_ibe_decrypt(
 /// KEM re-encryption check exposes a boundary-perturbation reaction key-recovery oracle.
 ///
 /// **NEVER** call outside `crates/rta-testkit/tests/dropped_rules_audit.rs`.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[doc(hidden)]
 pub fn __audit_tkd_ibe_decrypt_rule_dropped_no_fo(
     mpk: &TkdIbeMasterPublicKeyV3,
@@ -828,6 +829,7 @@ pub fn __audit_tkd_ibe_decrypt_rule_dropped_no_fo(
 }
 
 /// Low-level helper returning `(27-bit compressed poly bytes, 8-bit cv)` helpers for tests/audits.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[doc(hidden)]
 pub fn __audit_repack_tweaked_first_coeff(
     kem_packed: &[u8],
@@ -847,6 +849,7 @@ pub fn __audit_repack_tweaked_first_coeff(
 }
 
 /// Low-level helper deriving `(r_coins, k_aead, nonce)` and IBE AAD for FO IND-CCA2 audit tests.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[doc(hidden)]
 pub fn __audit_derive_fo_aead_and_aad(
     mpk_digest: &[u8; 32],
@@ -861,6 +864,7 @@ pub fn __audit_derive_fo_aead_and_aad(
 
 /// Low-level helper building a deterministic FO-IBE ciphertext from an explicit `seed_m` (for KAT
 /// and `RULE_TKD_FO_REENCRYPT_CHECK` boundary-perturbation tests).
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 #[doc(hidden)]
 pub fn __audit_encrypt_with_explicit_seed(
     mpk: &TkdIbeMasterPublicKeyV3,
@@ -948,21 +952,18 @@ fn decrypt_cached_owned_const<const ENFORCE_FO: bool>(
 ) -> Result<Vec<u8>, String> {
     let binding_arr = *binding;
     let tag_arr = *aead_tag;
-    let scope_owned = canister_scope.to_string();
-    let id_owned = identity.to_string();
-    let kem_owned = kem_packed.to_vec();
     rta_ct::run_and_wipe_stack::<65536, _>(move || {
     let id_str = core::str::from_utf8(&sk_id.sub_identity)
         .map_err(|_| "INVALID_UTF8_IDENTITY".to_string())?;
-    if scope_owned != sk_id.canister_scope || id_owned != id_str {
+    if canister_scope != sk_id.canister_scope || identity != id_str {
         buf.zeroize();
         return Err("TKD_IBE_CT_IDENTITY_MISMATCH".into());
     }
-    if kem_owned.len() != TKD_CT_KEM_PACKED_BYTES {
+    if kem_packed.len() != TKD_CT_KEM_PACKED_BYTES {
         buf.zeroize();
         return Err(format!(
             "INVALID_TKD_IBE_KEM_LEN: expected {TKD_CT_KEM_PACKED_BYTES}, got {}",
-            kem_owned.len()
+            kem_packed.len()
         ));
     }
 
@@ -977,7 +978,7 @@ fn decrypt_cached_owned_const<const ENFORCE_FO: bool>(
         for j in 0..7 {
             let off = (base + j) * TKD_CT_C_POLY_BYTES;
             unpack_one_poly_decompressed_27(
-                &kem_owned[off..off + TKD_CT_C_POLY_BYTES],
+                &kem_packed[off..off + TKD_CT_C_POLY_BYTES],
                 &mut c_ntt_buf,
             );
             ntt256_in_place(&mut c_ntt_buf);
@@ -992,7 +993,7 @@ fn decrypt_cached_owned_const<const ENFORCE_FO: bool>(
     inv_ntt256_in_place(&mut inner);
 
     // Decode 256-bit `seed_m` from `cv - inner` around `0` vs `Q/2`:
-    let cv_raw = &kem_owned[TKD_SK_POLYS_MP12 * TKD_CT_C_POLY_BYTES..];
+    let cv_raw = &kem_packed[TKD_SK_POLYS_MP12 * TKD_CT_C_POLY_BYTES..];
     let mut seed_m = [0u8; 32];
     let q_quarter = (Q_MP12 / 4) as i32;
     for bit_idx in 0..MP12_N {
@@ -1013,7 +1014,7 @@ fn decrypt_cached_owned_const<const ENFORCE_FO: bool>(
             &sk_id.u_id_mont_centered,
             &seed_m,
             &r_coins,
-            &kem_owned,
+            kem_packed,
         )
     } else {
         0
@@ -1034,7 +1035,7 @@ fn decrypt_cached_owned_const<const ENFORCE_FO: bool>(
         n_use[i] = (n_honest[i] & ok_mask) | (n_rej[i] & !ok_mask);
     }
 
-    let aad = build_ibe_aad(&binding_arr, &scope_owned, &id_owned);
+    let aad = build_ibe_aad(&binding_arr, canister_scope, identity);
     let cipher = ChaCha20Poly1305::new((&k_use).into());
     let res = cipher.decrypt_inout_detached(
         (&n_use).into(),
@@ -1281,9 +1282,9 @@ fn batch_trial_decrypt_cached(
                     .is_ok()
             };
 
-            let first_hit = aead_ok && (matched_count == 0);
-            let mask_u8 = rta_ct::black_box_mask(0u8.wrapping_sub(first_hit as u8));
-            let mask_u32 = rta_ct::black_box_mask(0u32.wrapping_sub(first_hit as u32));
+            let first_hit_u8 = (aead_ok as u8) & ((matched_count == 0) as u8);
+            let mask_u8 = rta_ct::black_box_mask(0u8.wrapping_sub(first_hit_u8));
+            let mask_u32 = rta_ct::black_box_mask(0u32.wrapping_sub(first_hit_u8 as u32));
             matched_count = matched_count.wrapping_add(aead_ok as u32);
             win_idx = rta_ct::ct_select_u32(mask_u32, cand_idx as u32, win_idx as u32) as usize;
             for i in 0..32 {

@@ -16,27 +16,34 @@
 //! - **Pre-Shared Correlations**: Offline pre-computation produces additive shares of the cross
 //!   term $u = \sum_{b < 11} g_b x_b s_b^\ast \in R_P$, key Gram correlation $\Gamma = g_1^2 \Gamma'$,
 //!   exponential noise $E$ (from 13 exact 46-bit integer thresholds `th_0..12`), uniform cell mask
-//!   $r \in [0, P)$ with 120 one-hot cell shares, and hardware `GF(2^128)` SPDZ MAC tags.
+//!   $r \in [0, P)$ with 120 one-hot cell shares, and 3-key linear $\mathbb{F}_P$ SPDZ MAC shares
+//!   ($P^3 > 2^{131.7}$ unconditional soundness).
 //! - **1-Scalar Online Gate + Conditional Release**: Given public challenge $c = \mathsf{Pick}(\mu, \tilde{\mathbf{w}})$
 //!   (choosing the best of $2^{13}$ hint-minimizing monomial offsets passing $\sum_{j=1}^{127}(cc^\ast)_j^2 \le 1250$),
 //!   parties locally form their linear share of
 //!   $$v = -12\Bigl(\sum_{j=0}^{255} c_j u_j + (cc^\ast)_0 \Gamma_0 + 2\sum_{j=1}^{127} (cc^\ast)_j \Gamma_j\Bigr) + E + r \pmod P,$$
-//!   verify hardware `GF(2^128)` SPDZ MAC openings (`XOR_j sigma_j == 0`), evaluate the 120-cell
-//!   `Admitted(v)` acceptance bit $b \in \{0, 1\}$, and **release $\mathbf{z}^{(i)} = \mathbf{y}^{(i)} + c\mathbf{s}_1^{(i)} \pmod q$
-//!   strictly if and only if $b = 1$** (`0` rejected-$\mathbf{z}$ leakage!).
-//! - **Compact 6-Slot Bundle (`> 58%` Smaller Vault & Wire Footprint)**: At `~57.9%` per-slot
-//!   acceptance, **`6` slots** achieve $1 - (1 - 0.577)^6 > \mathbf{99.4\%}$ bundle hit probability
-//!   (vs `~96.9%` for `16` uniform slots), cutting pre-signature bundle and `signer_vault` slot
-//!   storage by **62.5% in slot count and >55% in serialized bytes** while emitting **100% standard
-//!   FIPS 204 `ML-DSA-65` signatures** verified by `PreparedMlDsa65PublicKey` and `fips204::ml_dsa_65`!
+//!   authenticate $v$ via commit-then-open 3-key $\mathbb{F}_P$ SPDZ MACCheck before opening the
+//!   120-cell `Admitted(v)` acceptance bit $b \in \{0, 1\}$, authenticate $b$ via SPDZ MACCheck
+//!   before releasing $\mathbf{z}^{(i)} = \mathbf{y}^{(i)} + c\mathbf{s}_1^{(i)} \pmod q$
+//!   strictly if and only if $b = 1$ (`0` rejected-$\mathbf{z}$ leakage!).
+//! - **Compact 6-Slot Bundle**: At `~57.9%` per-slot acceptance, **`6` slots** achieve
+//!   $1 - (1 - 0.577)^6 > \mathbf{99.4\%}$ bundle hit probability (vs `~96.9%` for `16` uniform
+//!   slots), cutting slot count by **62.5%** and public bundle size by **>55%** while emitting
+//!   **100% standard FIPS 204 `ML-DSA-65` signatures** verified by `PreparedMlDsa65PublicKey` and
+//!   `fips204::ml_dsa_65`.
+//!   *Security caveat*: `build_moulin_compact_bundle_from_entropy` is a centralized test/audit
+//!   dealer gated behind `#[cfg(any(test, feature = "__internal_rule_drop_audit"))]`; production
+//!   L2 threshold signing stays on dealerless 16-slot bit-sliced MPC (`crate::offline` /
+//!   `crate::online`) until a dealerless Moulin offline preprocessing ceremony is implemented.
 
-use crate::gf2_128_hw::gf2_128_mul;
 use crate::protocol_core::{
     ProtocolAction, ProtocolPhase, RuleId, RuleMask, SansIoParty, StepEffects, StepInput,
     WalBarrierKind,
 };
 use cbor2::Cbor;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+use rand::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use rta_core::fast_mldsa::PreparedMlDsa65PublicKey;
 use rta_core::ring::{
@@ -52,6 +59,8 @@ use zeroize::Zeroize;
 
 /// Clean-slate wire format version (`1`) for compact `Moulin` pre-signature bundles.
 pub const MOULIN_BUNDLE_VERSION: u8 = 1;
+/// Number of independent $\mathbb{F}_P$ SPDZ MAC keys ($P^3 > 2^{131.7}$ unconditional soundness).
+pub const MOULIN_SPDZ_KEYS: usize = 3;
 
 /// Exact 44-bit prime $P = 240 \cdot q \cdot 2^{13} + 1 = 16{,}476{,}570{,}255{,}361$ (`P % Q == 1`).
 pub const MOULIN_P: u64 = 16_476_570_255_361;
@@ -915,12 +924,15 @@ pub struct MoulinReplicaSlotShareV1 {
     /// Additive shares `cell_j^{(i)}` in `F_P` (`120` cells = `660 B` packed 44-bit) for `Admitted(v)`.
     #[cbor(key = 4)]
     pub cell_one_hot_packed_44b: ByteBuf,
-    /// Hardware `GF(2^128)` SPDZ MAC share authenticating the scalar opening `v`:
-    /// `XOR_{j in S} sigma_j == 0` iff every party opened its authentic `v^{(j)}`.
+    /// 3-key $\mathbb{F}_P$ SPDZ MAC shares `[m_k(u)]^{(i)}` (`3 * 1,408 B` packed 44-bit).
     #[cbor(key = 5)]
-    pub spdz_alpha_share: u128,
+    pub u_cross_macs_packed_44b: [ByteBuf; MOULIN_SPDZ_KEYS],
+    /// 3-key $\mathbb{F}_P$ SPDZ MAC shares `[m_k(E + r)]^{(i)}`.
     #[cbor(key = 6)]
-    pub spdz_v_mac_tag_share: u128,
+    pub masked_noise_mac_shares_fp: [u64; MOULIN_SPDZ_KEYS],
+    /// 3-key $\mathbb{F}_P$ SPDZ MAC shares `[m_k(cell)]^{(i)}` (`3 * 660 B` packed 44-bit).
+    #[cbor(key = 7)]
+    pub cell_one_hot_macs_packed_44b: [ByteBuf; MOULIN_SPDZ_KEYS],
 }
 
 impl Drop for MoulinReplicaSlotShareV1 {
@@ -929,8 +941,13 @@ impl Drop for MoulinReplicaSlotShareV1 {
         self.u_cross_packed_44b.as_mut_vec_zeroize_helper();
         self.masked_noise_share_fp.zeroize();
         self.cell_one_hot_packed_44b.as_mut_vec_zeroize_helper();
-        self.spdz_alpha_share.zeroize();
-        self.spdz_v_mac_tag_share.zeroize();
+        for buf in &mut self.u_cross_macs_packed_44b {
+            buf.as_mut_vec_zeroize_helper();
+        }
+        self.masked_noise_mac_shares_fp.zeroize();
+        for buf in &mut self.cell_one_hot_macs_packed_44b {
+            buf.as_mut_vec_zeroize_helper();
+        }
     }
 }
 
@@ -968,12 +985,22 @@ pub struct MoulinReplicaBundleShareV1 {
     pub gram_packed_44b: ByteBuf,
     #[cbor(key = 8)]
     pub slots: Vec<MoulinReplicaSlotShareV1>,
+    /// Additive shares of the 3 global $\mathbb{F}_P$ SPDZ MAC keys (`sum_i alpha_k^{(i)} = alpha_k mod P`).
+    #[cbor(key = 9)]
+    pub spdz_alpha_shares_fp: [u64; MOULIN_SPDZ_KEYS],
+    /// 3-key $\mathbb{F}_P$ SPDZ MAC shares `[m_k(Gamma)]^{(i)}` (`3 * 704 B` packed 44-bit).
+    #[cbor(key = 10)]
+    pub gram_macs_packed_44b: [ByteBuf; MOULIN_SPDZ_KEYS],
 }
 
 impl Drop for MoulinReplicaBundleShareV1 {
     fn drop(&mut self) {
         self.s1_additive_packed_24b.as_mut_vec_zeroize_helper();
         self.gram_packed_44b.as_mut_vec_zeroize_helper();
+        self.spdz_alpha_shares_fp.zeroize();
+        for buf in &mut self.gram_macs_packed_44b {
+            buf.as_mut_vec_zeroize_helper();
+        }
     }
 }
 
@@ -1075,6 +1102,7 @@ pub fn unpack_poly_l_24bit(bytes: &[u8]) -> Result<[Poly; L], String> {
     Ok(out)
 }
 
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 fn split_additive_fp(
     secret: u64,
     parties: &[NodeId],
@@ -1095,9 +1123,12 @@ fn split_additive_fp(
     out
 }
 
-/// Generates an authentic `6`-slot compact `Moulin` pre-signature bundle and per-replica shares
-/// from deterministic `ceremony_entropy` for a stock FIPS 204 `ML-DSA-65` keypair $(\rho, \mathbf{s}_1, \mathbf{s}_2)$
-/// passing the `Moulin` §3.2 key Gram test.
+/// Centralized test/audit dealer generating an authentic `6`-slot compact `Moulin` pre-signature
+/// bundle and per-replica 3-key $\mathbb{F}_P$ SPDZ-MACed shares from `ceremony_entropy`.
+///
+/// Gated behind `#[cfg(any(test, feature = "__internal_rule_drop_audit"))]` because production
+/// deployments MUST NOT use a trusted central dealer for pre-signature preprocessing.
+#[cfg(any(test, feature = "__internal_rule_drop_audit"))]
 pub fn build_moulin_compact_bundle_from_entropy(
     key_slot_tag: u8,
     epoch: u64,
@@ -1108,8 +1139,11 @@ pub fn build_moulin_compact_bundle_from_entropy(
     s2_centered: &[[i64; 256]; K],
     ceremony_entropy: &[u8; 32],
 ) -> Result<(MoulinCompactBundlePublicV1, BTreeMap<NodeId, MoulinReplicaBundleShareV1>), String> {
-    if signer_set.len() < 2 {
-        return Err("MOULIN_SIGNER_SET_TOO_SMALL".into());
+    if signer_set.len() < 2
+        || signer_set[0] == 0
+        || signer_set.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err("MOULIN_SIGNER_SET_INVALID".into());
     }
     let gamma_prime = compute_and_verify_key_gram_prime(s1_centered, s2_centered)?;
     let a_hat = expand_a(rho);
@@ -1154,26 +1188,25 @@ pub fn build_moulin_compact_bundle_from_entropy(
         }
     }
 
-    // Global SPDZ MAC key `\alpha \in GF(2^128)^*` split via XOR across `signer_set`:
-    let mut alpha_global = 0u128;
-    let mut alpha_shares = BTreeMap::new();
-    for &id in signer_set {
-        let mut b16 = [0u8; 16];
-        rng.fill(&mut b16);
-        let mut a_i = u128::from_le_bytes(b16);
-        if a_i == 0 {
-            a_i = 1;
+    // 3 independent global SPDZ MAC keys `\alpha_0, \alpha_1, \alpha_2 \in \mathbb{F}_P^*`
+    // (`P^3 > 2^{131.7}` unconditional soundness) split additively across `signer_set`:
+    let mut alpha_global = [0u64; MOULIN_SPDZ_KEYS];
+    let mut alpha_shares: BTreeMap<NodeId, [u64; MOULIN_SPDZ_KEYS]> = signer_set
+        .iter()
+        .map(|&id| (id, [0u64; MOULIN_SPDZ_KEYS]))
+        .collect();
+    for k in 0..MOULIN_SPDZ_KEYS {
+        let mut b8 = [0u8; 8];
+        rng.fill(&mut b8);
+        let a_k = 1 + (u64::from_le_bytes(b8) % (MOULIN_P - 1));
+        b8.zeroize();
+        alpha_global[k] = a_k;
+        for (&id, &sh) in &split_additive_fp(a_k, signer_set, &mut rng) {
+            alpha_shares.get_mut(&id).unwrap()[k] = sh;
         }
-        b16.zeroize();
-        alpha_global ^= a_i;
-        alpha_shares.insert(id, a_i);
-    }
-    if alpha_global == 0 {
-        *alpha_shares.get_mut(&signer_set[0]).unwrap() ^= 1;
-        alpha_global ^= 1;
     }
 
-    // Key-level scaled Gram `\Gamma = g_1^2 \Gamma' mod P` shared once across `signer_set`:
+    // Key-level scaled Gram `\Gamma = g_1^2 \Gamma' mod P` + 3-key SPDZ MACs shared across `signer_set`:
     let gram_scaled_fp: [u64; 128] = core::array::from_fn(|j| {
         fp_from_i128((MOULIN_G1 as i128) * (MOULIN_G1 as i128) * (gamma_prime[j] as i128))
     });
@@ -1181,9 +1214,19 @@ pub fn build_moulin_compact_bundle_from_entropy(
         .iter()
         .map(|&id| (id, vec![0u64; 128]))
         .collect();
+    let mut gram_mac_party: BTreeMap<NodeId, [Vec<u64>; MOULIN_SPDZ_KEYS]> = signer_set
+        .iter()
+        .map(|&id| (id, core::array::from_fn(|_| vec![0u64; 128])))
+        .collect();
     for j in 0..128 {
         for (&id, &sh) in &split_additive_fp(gram_scaled_fp[j], signer_set, &mut rng) {
             gram_party.get_mut(&id).unwrap()[j] = sh;
+        }
+        for k in 0..MOULIN_SPDZ_KEYS {
+            let mac_val = fp_mul(alpha_global[k], gram_scaled_fp[j]);
+            for (&id, &sh) in &split_additive_fp(mac_val, signer_set, &mut rng) {
+                gram_mac_party.get_mut(&id).unwrap()[k][j] = sh;
+            }
         }
     }
 
@@ -1230,8 +1273,7 @@ pub fn build_moulin_compact_bundle_from_entropy(
         }
         let u_fp: [u64; 256] = core::array::from_fn(|k| fp_from_i128(u_exact[k]));
 
-        // Split `x_vec mod P` across parties and run local `Lift` (`F_P -> Z_q`) with independent dithers
-        // (anchored so one honest party's dither suffices while keeping total dither variance tight):
+        // Split `x_vec mod P` across parties and run local `Lift` (`F_P -> Z_q`) with independent dithers:
         let mut x_shares: BTreeMap<NodeId, Vec<u64>> = signer_set
             .iter()
             .map(|&id| (id, vec![0u64; NONCE_COORDS]))
@@ -1251,8 +1293,6 @@ pub fn build_moulin_compact_bundle_from_entropy(
             let mut y2_i = [Poly::ZERO; K];
             for l in 0..L {
                 for m in 0..256 {
-                    // Split dither across parties (first 2 parties draw dither so any `f = n - 1`
-                    // corruption leaves >= 1 uncorrupted honest dither while bounding hint count!):
                     let dither = if p_idx < 2 {
                         sample_dither_chain(&mut rng, true)
                     } else {
@@ -1288,52 +1328,67 @@ pub fn build_moulin_compact_bundle_from_entropy(
         }
         packed_w_tilde_slots.push(ByteBuf::from(pack_w_tilde_14bit(&w_tilde)));
 
-        // Additive shares of `u`, `E + r`, and 120 one-hot `cell` bits:
+        // Additive shares + 3-key F_P SPDZ MACs of `u`, `E + r`, and 120 one-hot `cell` bits:
         let mut u_party: BTreeMap<NodeId, Vec<u64>> = signer_set
             .iter()
             .map(|&id| (id, vec![0u64; 256]))
             .collect();
-        for k in 0..256 {
-            for (&id, &sh) in &split_additive_fp(u_fp[k], signer_set, &mut rng) {
-                u_party.get_mut(&id).unwrap()[k] = sh;
+        let mut u_mac_party: BTreeMap<NodeId, [Vec<u64>; MOULIN_SPDZ_KEYS]> = signer_set
+            .iter()
+            .map(|&id| (id, core::array::from_fn(|_| vec![0u64; 256])))
+            .collect();
+        for j in 0..256 {
+            for (&id, &sh) in &split_additive_fp(u_fp[j], signer_set, &mut rng) {
+                u_party.get_mut(&id).unwrap()[j] = sh;
+            }
+            for k in 0..MOULIN_SPDZ_KEYS {
+                let mac_val = fp_mul(alpha_global[k], u_fp[j]);
+                for (&id, &sh) in &split_additive_fp(mac_val, signer_set, &mut rng) {
+                    u_mac_party.get_mut(&id).unwrap()[k][j] = sh;
+                }
             }
         }
+
         let er_mod_p = fp_add(e_noise % MOULIN_P, r_mask);
         let er_shares = split_additive_fp(er_mod_p, signer_set, &mut rng);
+        let mut er_mac_party: BTreeMap<NodeId, [u64; MOULIN_SPDZ_KEYS]> = signer_set
+            .iter()
+            .map(|&id| (id, [0u64; MOULIN_SPDZ_KEYS]))
+            .collect();
+        for k in 0..MOULIN_SPDZ_KEYS {
+            let mac_val = fp_mul(alpha_global[k], er_mod_p);
+            for (&id, &sh) in &split_additive_fp(mac_val, signer_set, &mut rng) {
+                er_mac_party.get_mut(&id).unwrap()[k] = sh;
+            }
+        }
 
         let r_cell = (r_mask >> MOULIN_CELL_LOG) as usize;
         let mut cell_party: BTreeMap<NodeId, Vec<u64>> = signer_set
             .iter()
             .map(|&id| (id, vec![0u64; MOULIN_CELLS]))
             .collect();
+        let mut cell_mac_party: BTreeMap<NodeId, [Vec<u64>; MOULIN_SPDZ_KEYS]> = signer_set
+            .iter()
+            .map(|&id| (id, core::array::from_fn(|_| vec![0u64; MOULIN_CELLS])))
+            .collect();
         for c_idx in 0..MOULIN_CELLS {
             let bit = if c_idx == r_cell { 1u64 } else { 0u64 };
             for (&id, &sh) in &split_additive_fp(bit, signer_set, &mut rng) {
                 cell_party.get_mut(&id).unwrap()[c_idx] = sh;
             }
+            for k in 0..MOULIN_SPDZ_KEYS {
+                let mac_val = fp_mul(alpha_global[k], bit);
+                for (&id, &sh) in &split_additive_fp(mac_val, signer_set, &mut rng) {
+                    cell_mac_party.get_mut(&id).unwrap()[k][c_idx] = sh;
+                }
+            }
         }
-
-        // Pre-shared SPDZ mask tag in `GF(2^128)` binding the slot context `(bundle_id, slot_idx)`:
-        let slot_idx = (packed_w_tilde_slots.len() - 1) as u32;
-        let mut slot_tag_seed = [0u8; 16];
-        rng.fill(&mut slot_tag_seed);
-        let slot_const_elem = u128::from_le_bytes(slot_tag_seed) ^ ((slot_idx as u128) + 1);
-        let total_mac = gf2_128_mul(alpha_global, slot_const_elem);
-        let mut mac_xor_acc = 0u128;
-        let mut mac_shares = BTreeMap::new();
-        for &id in &signer_set[..signer_set.len() - 1] {
-            let mut b16 = [0u8; 16];
-            rng.fill(&mut b16);
-            let m_i = u128::from_le_bytes(b16);
-            b16.zeroize();
-            mac_xor_acc ^= m_i;
-            mac_shares.insert(id, m_i);
-        }
-        mac_shares.insert(*signer_set.last().unwrap(), total_mac ^ mac_xor_acc);
 
         for &id in signer_set {
             let u_vec = u_party.remove(&id).unwrap();
+            let u_macs = u_mac_party.remove(&id).unwrap();
             let cell_vec = cell_party.remove(&id).unwrap();
+            let cell_macs = cell_mac_party.remove(&id).unwrap();
             per_node_slots
                 .get_mut(&id)
                 .unwrap()
@@ -1342,9 +1397,13 @@ pub fn build_moulin_compact_bundle_from_entropy(
                     u_cross_packed_44b: ByteBuf::from(pack_fp_44bit_even(&u_vec)),
                     masked_noise_share_fp: er_shares[&id],
                     cell_one_hot_packed_44b: ByteBuf::from(pack_fp_44bit_even(&cell_vec)),
-                    spdz_alpha_share: alpha_shares[&id],
-                    spdz_v_mac_tag_share: mac_shares[&id]
-                        ^ gf2_128_mul(alpha_shares[&id], slot_const_elem),
+                    u_cross_macs_packed_44b: core::array::from_fn(|k| {
+                        ByteBuf::from(pack_fp_44bit_even(&u_macs[k]))
+                    }),
+                    masked_noise_mac_shares_fp: er_mac_party.remove(&id).unwrap(),
+                    cell_one_hot_macs_packed_44b: core::array::from_fn(|k| {
+                        ByteBuf::from(pack_fp_44bit_even(&cell_macs[k]))
+                    }),
                 });
         }
     }
@@ -1361,6 +1420,7 @@ pub fn build_moulin_compact_bundle_from_entropy(
     let mut replicas = BTreeMap::new();
     for &id in signer_set {
         let g_vec = gram_party.remove(&id).unwrap();
+        let g_macs = gram_mac_party.remove(&id).unwrap();
         replicas.insert(
             id,
             MoulinReplicaBundleShareV1 {
@@ -1372,29 +1432,44 @@ pub fn build_moulin_compact_bundle_from_entropy(
                 s1_additive_packed_24b: ByteBuf::from(pack_poly_l_24bit(&s1_shares[&id])),
                 gram_packed_44b: ByteBuf::from(pack_fp_44bit_even(&g_vec)),
                 slots: per_node_slots.remove(&id).unwrap(),
+                spdz_alpha_shares_fp: alpha_shares.remove(&id).unwrap(),
+                gram_macs_packed_44b: core::array::from_fn(|k| {
+                    ByteBuf::from(pack_fp_44bit_even(&g_macs[k]))
+                }),
             },
         );
     }
+    alpha_global.zeroize();
     Ok((pub_bundle, replicas))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 enum MoulinOnlineWireFrame {
-    /// Round 1: single-scalar opening share `[v]^{(i)}`, cell-bit share `[b_raw]`? No — `b` opens ONLY
-    /// after `v` is fixed so `Admitted(v)` is public! Round 1 opens `v_share` + SPDZ transcript bind!
+    /// Round 1: opens single scalar share `[v]^{(i)} \in \mathbb{F}_P` bound to `transcript_digest`.
     OpenScalarV {
         slot_idx: u8,
         v_share_fp: u64,
         transcript_digest: ByteArray<32>,
     },
-    /// Round 2: opens the 1-bit `b_share_fp = \sum_{j \in Admitted(v)} [cell_j]^{(i)} mod P` +
-    /// hardware `GF(2^128)` SPDZ MAC check share `\sigma_i`!
-    OpenAcceptBitAndMac {
+    /// Commit step of rushing-secure 3-key $\mathbb{F}_P$ SPDZ MACCheck (for `v` or `b`).
+    CommitMac {
+        slot_idx: u8,
+        is_accept_bit: bool,
+        sigma_commit: ByteArray<32>,
+    },
+    /// Open step of rushing-secure 3-key $\mathbb{F}_P$ SPDZ MACCheck:
+    /// `\sigma_k^{(i)} = [m_k(x)]^{(i)} - \alpha_k^{(i)} \cdot x \pmod P`, verifying `\sum_i \sigma_k^{(i)} == 0`.
+    OpenMac {
+        slot_idx: u8,
+        is_accept_bit: bool,
+        sigma_fp: [u64; MOULIN_SPDZ_KEYS],
+    },
+    /// Opens 1-bit `b_share_fp = \sum_{j \in Admitted(v)} [cell_j]^{(i)} mod P` ONLY after `v`'s MACCheck passes.
+    OpenAcceptBit {
         slot_idx: u8,
         b_share_fp: u64,
-        spdz_sigma_check: u128,
     },
-    /// Round 3 (emitted ONLY for the first accepted slot `b == 1` after SPDZ MAC check == 0!):
+    /// Emitted ONLY for the first accepted slot `b == 1` AFTER `b`'s MACCheck passes and WAL barrier fsyncs:
     /// releases `z^{(i)} = y^{(i)} + c * s_1^{(i)} mod q` (`3,840 B`).
     ReleaseAcceptedZ {
         slot_idx: u8,
@@ -1402,14 +1477,12 @@ enum MoulinOnlineWireFrame {
     },
 }
 
-/// Evaluates party `i`'s local linear share `v^{(i)}` in `F_P` of the single `Moulin`
-/// rejection scalar `v = -12 * (<c, u> + (cc*)_0 * Gamma_0 + 2 * sum_{j=1..127} (cc*)_j * Gamma_j) + E + r (mod P)`.
-pub fn eval_local_scalar_v_share_fp(
-    slot: &MoulinReplicaSlotShareV1,
-    gram_share_fp: &[u64; 128],
+fn eval_linear_v_fp(
+    u_cross: &[u64],
+    gram_fp: &[u64; 128],
+    masked_noise_fp: u64,
     pick: &MoulinPickedChallenge,
-) -> Result<u64, String> {
-    let u_cross = unpack_fp_44bit_even(&slot.u_cross_packed_44b, 256)?;
+) -> u64 {
     let mut cross_sum = 0u64;
     for j in 0..256 {
         let cj = pick.c.0[j];
@@ -1421,14 +1494,64 @@ pub fn eval_local_scalar_v_share_fp(
         let term = fp_mul(fp_from_i128(cj_signed), u_cross[j]);
         cross_sum = fp_add(cross_sum, term);
     }
-    let mut gram_sum = fp_mul(fp_from_i128(pick.cc_star[0] as i128), gram_share_fp[0]);
+    let mut gram_sum = fp_mul(fp_from_i128(pick.cc_star[0] as i128), gram_fp[0]);
     for j in 1..128 {
         let w = fp_from_i128(2 * (pick.cc_star[j] as i128));
-        gram_sum = fp_add(gram_sum, fp_mul(w, gram_share_fp[j]));
+        gram_sum = fp_add(gram_sum, fp_mul(w, gram_fp[j]));
     }
     let neg12 = fp_from_i128(-12);
     let theta_scaled = fp_mul(neg12, fp_add(cross_sum, gram_sum));
-    Ok(fp_add(theta_scaled, slot.masked_noise_share_fp))
+    fp_add(theta_scaled, masked_noise_fp)
+}
+
+/// Evaluates party `i`'s local linear share `v^{(i)}` in `F_P` of the single `Moulin`
+/// rejection scalar `v = -12 * (<c, u> + (cc*)_0 * Gamma_0 + 2 * sum_{j=1..127} (cc*)_j * Gamma_j) + E + r (mod P)`.
+pub fn eval_local_scalar_v_share_fp(
+    slot: &MoulinReplicaSlotShareV1,
+    gram_share_fp: &[u64; 128],
+    pick: &MoulinPickedChallenge,
+) -> Result<u64, String> {
+    let mut u_cross = unpack_fp_44bit_even(&slot.u_cross_packed_44b, 256)?;
+    let v = eval_linear_v_fp(&u_cross, gram_share_fp, slot.masked_noise_share_fp, pick);
+    u_cross.zeroize();
+    Ok(v)
+}
+
+fn eval_local_scalar_v_macs_fp(
+    slot: &MoulinReplicaSlotShareV1,
+    gram_mac_shares_fp: &[[u64; 128]; MOULIN_SPDZ_KEYS],
+    pick: &MoulinPickedChallenge,
+) -> Result<[u64; MOULIN_SPDZ_KEYS], String> {
+    let mut macs = [0u64; MOULIN_SPDZ_KEYS];
+    for k in 0..MOULIN_SPDZ_KEYS {
+        let mut u_mac = unpack_fp_44bit_even(&slot.u_cross_macs_packed_44b[k], 256)?;
+        macs[k] = eval_linear_v_fp(
+            &u_mac,
+            &gram_mac_shares_fp[k],
+            slot.masked_noise_mac_shares_fp[k],
+            pick,
+        );
+        u_mac.zeroize();
+    }
+    Ok(macs)
+}
+
+fn spdz_mac_commit_digest(
+    transcript_digest: &[u8; 32],
+    slot_idx: usize,
+    is_accept_bit: bool,
+    sender: NodeId,
+    sigma_fp: &[u64; MOULIN_SPDZ_KEYS],
+) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    h.update(b"RTA-MOULIN-SPDZ-MAC-COMMIT-V1|");
+    h.update(transcript_digest);
+    h.update([slot_idx as u8, is_accept_bit as u8]);
+    h.update(sender.to_le_bytes());
+    for &s in sigma_fp {
+        h.update(s.to_le_bytes());
+    }
+    h.finalize().into()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1440,6 +1563,12 @@ pub enum MoulinSignOutcome {
     AllSlotsRejected,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MoulinMacTarget {
+    ScalarV { v_opened_fp: u64 },
+    AcceptBit { b_opened_fp: u64 },
+}
+
 enum MoulinOnlineStage {
     Init,
     AwaitScalarV {
@@ -1448,12 +1577,28 @@ enum MoulinOnlineStage {
         transcript_digest: [u8; 32],
         received_v: BTreeMap<NodeId, u64>,
     },
+    AwaitMacCommit {
+        slot_idx: usize,
+        picks: Vec<Option<MoulinPickedChallenge>>,
+        transcript_digest: [u8; 32],
+        target: MoulinMacTarget,
+        my_sigma_fp: [u64; MOULIN_SPDZ_KEYS],
+        commits: BTreeMap<NodeId, [u8; 32]>,
+    },
+    AwaitMacOpen {
+        slot_idx: usize,
+        picks: Vec<Option<MoulinPickedChallenge>>,
+        transcript_digest: [u8; 32],
+        target: MoulinMacTarget,
+        commits: BTreeMap<NodeId, [u8; 32]>,
+        sigmas: BTreeMap<NodeId, [u64; MOULIN_SPDZ_KEYS]>,
+    },
     AwaitAcceptBit {
         slot_idx: usize,
         picks: Vec<Option<MoulinPickedChallenge>>,
         transcript_digest: [u8; 32],
-        v_opened_fp: u64,
-        received_b: BTreeMap<NodeId, (u64, u128)>,
+        my_b_macs_fp: [u64; MOULIN_SPDZ_KEYS],
+        received_b: BTreeMap<NodeId, u64>,
     },
     AwaitReleaseZ {
         slot_idx: usize,
@@ -1467,10 +1612,11 @@ enum MoulinOnlineStage {
 /// Pure Sans-I/O `Moulin` compact 6-slot online signing state machine (`RTA-CN-UPGRADE` §3.1 & §4.4.1).
 ///
 /// Enforces:
-/// - Causal WAL-before-send tombstone barrier (`WalBarrierKind::ConsumeBundleSlot`) before releasing
-///   any scalar share $v^{(i)}$;
+/// - Causal WAL-before-send tombstone barrier (`WalBarrierKind::ReservePresigBundle` /
+///   `WalBarrierKind::OpenWinnerSlot`) before releasing scalar shares or `z^{(i)}`;
 /// - Context-bound transcript digest binding `(key_slot_tag, epoch, bundle_id, chain_id, pk, msg, ctx)`;
-/// - Hardware `GF(2^128)` SPDZ MAC verification (`XOR_j sigma_j == 0`) before opening $b$ or $\mathbf{z}^{(i)}$;
+/// - Rushing-secure commit-then-open 3-key $\mathbb{F}_P$ SPDZ MACCheck (`\sum_j \sigma_{k,j} == 0 mod P`)
+///   authenticating `v` BEFORE opening `b`, AND authenticating `b` BEFORE releasing `\mathbf{z}^{(i)}`;
 /// - Conditional release: rejected slots (`b == 0`) advance directly to `slot_idx + 1` with **zero
 ///   $\mathbf{z}^{(i)}$ bytes ever computed or sent**!
 pub struct MoulinCompactOnlineStateMachine {
@@ -1489,9 +1635,33 @@ pub struct MoulinCompactOnlineStateMachine {
     priv_bundle: MoulinReplicaBundleShareV1,
     s1_share: [Poly; L],
     gram_share_fp: [u64; 128],
-    spdz_corrupt_sigma_xor: u128,
+    spdz_alpha_shares_fp: [u64; MOULIN_SPDZ_KEYS],
+    gram_mac_shares_fp: [[u64; 128]; MOULIN_SPDZ_KEYS],
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+    tamper_v_delta_fp: u64,
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+    tamper_b_delta_fp: u64,
     stage: MoulinOnlineStage,
     outcome: Option<Result<MoulinSignOutcome, String>>,
+}
+
+impl Drop for MoulinCompactOnlineStateMachine {
+    fn drop(&mut self) {
+        self.s1_share.iter_mut().for_each(Zeroize::zeroize);
+        self.gram_share_fp.zeroize();
+        self.spdz_alpha_shares_fp.zeroize();
+        for g in &mut self.gram_mac_shares_fp {
+            g.zeroize();
+        }
+        if let MoulinOnlineStage::AwaitReleaseZ {
+            ref mut received_z, ..
+        } = self.stage
+        {
+            for polys in received_z.values_mut() {
+                polys.iter_mut().for_each(Zeroize::zeroize);
+            }
+        }
+    }
 }
 
 impl MoulinCompactOnlineStateMachine {
@@ -1503,7 +1673,7 @@ impl MoulinCompactOnlineStateMachine {
         pub_bundle: MoulinCompactBundlePublicV1,
         priv_bundle: MoulinReplicaBundleShareV1,
     ) -> Result<Self, String> {
-        Self::new_with_rules(
+        Self::build_with_rules(
             RuleMask::ALL_ENABLED,
             chain_id,
             pk_bytes,
@@ -1514,7 +1684,28 @@ impl MoulinCompactOnlineStateMachine {
         )
     }
 
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
     pub fn new_with_rules(
+        rules: RuleMask,
+        chain_id: &str,
+        pk_bytes: [u8; PK_BYTES],
+        msg: Vec<u8>,
+        ctx: Vec<u8>,
+        pub_bundle: MoulinCompactBundlePublicV1,
+        priv_bundle: MoulinReplicaBundleShareV1,
+    ) -> Result<Self, String> {
+        Self::build_with_rules(
+            rules,
+            chain_id,
+            pk_bytes,
+            msg,
+            ctx,
+            pub_bundle,
+            priv_bundle,
+        )
+    }
+
+    fn build_with_rules(
         rules: RuleMask,
         chain_id: &str,
         pk_bytes: [u8; PK_BYTES],
@@ -1530,6 +1721,13 @@ impl MoulinCompactOnlineStateMachine {
         {
             return Err("MOULIN_BUNDLE_VERSION_MISMATCH".into());
         }
+        if pub_bundle.signer_set.len() < 2
+            || pub_bundle.signer_set[0] == 0
+            || pub_bundle.signer_set.windows(2).any(|w| w[0] >= w[1])
+            || !pub_bundle.signer_set.contains(&priv_bundle.self_id)
+        {
+            return Err("MOULIN_SIGNER_SET_INVALID".into());
+        }
         if pub_bundle.key_slot_tag != priv_bundle.key_slot_tag
             || pub_bundle.epoch != priv_bundle.epoch
             || pub_bundle.bundle_id != priv_bundle.bundle_id
@@ -1537,6 +1735,13 @@ impl MoulinCompactOnlineStateMachine {
             || pub_bundle.packed_w_tilde_slots.is_empty()
         {
             return Err("MOULIN_BUNDLE_METADATA_MISMATCH".into());
+        }
+        if priv_bundle
+            .spdz_alpha_shares_fp
+            .iter()
+            .any(|&a| a >= MOULIN_P)
+        {
+            return Err("NON_CANONICAL_MOULIN_SPDZ_ALPHA".into());
         }
         let pk_prepared = PreparedMlDsa65PublicKey::try_from_bytes(pk_bytes).map_err(String::from)?;
         let mut rho = [0u8; 32];
@@ -1550,6 +1755,14 @@ impl MoulinCompactOnlineStateMachine {
         let gram_share_fp: [u64; 128] = gram_vec
             .try_into()
             .map_err(|_| "INVALID_MOULIN_GRAM_LEN".to_string())?;
+        let mut gram_mac_shares_fp = [[0u64; 128]; MOULIN_SPDZ_KEYS];
+        for k in 0..MOULIN_SPDZ_KEYS {
+            let mv = unpack_fp_44bit_even(&priv_bundle.gram_macs_packed_44b[k], 128)?;
+            gram_mac_shares_fp[k] = mv
+                .try_into()
+                .map_err(|_| "INVALID_MOULIN_GRAM_MAC_LEN".to_string())?;
+        }
+        let spdz_alpha_shares_fp = priv_bundle.spdz_alpha_shares_fp;
 
         Ok(Self {
             rules,
@@ -1567,15 +1780,28 @@ impl MoulinCompactOnlineStateMachine {
             priv_bundle,
             s1_share,
             gram_share_fp,
-            spdz_corrupt_sigma_xor: 0,
+            spdz_alpha_shares_fp,
+            gram_mac_shares_fp,
+            #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+            tamper_v_delta_fp: 0,
+            #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+            tamper_b_delta_fp: 0,
             stage: MoulinOnlineStage::Init,
             outcome: None,
         })
     }
 
-    /// Test-only hook injecting a Byzantine SPDZ MAC corruption mask `\Delta \sigma \ne 0`.
-    pub fn inject_spdz_mac_corruption(&mut self, delta: u128) {
-        self.spdz_corrupt_sigma_xor ^= delta;
+    /// Test-only hook perturbing this party's opened `v_share_fp` by `+delta mod P`.
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+    pub fn inject_v_share_tamper(&mut self, delta: u64) {
+        self.tamper_v_delta_fp = fp_add(self.tamper_v_delta_fp, delta % MOULIN_P);
+    }
+
+    /// Test-only hook perturbing this party's opened `b_share_fp` by `+delta mod P`
+    /// (e.g., flipping a rejected slot `b = 0` to `b = 1` to attempt rejected-`z` extraction).
+    #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+    pub fn inject_b_share_tamper(&mut self, delta: u64) {
+        self.tamper_b_delta_fp = fp_add(self.tamper_b_delta_fp, delta % MOULIN_P);
     }
 
     pub fn outcome(&self) -> Option<&Result<MoulinSignOutcome, String>> {
@@ -1615,6 +1841,50 @@ impl MoulinCompactOnlineStateMachine {
             .collect())
     }
 
+    fn start_mac_check(
+        &mut self,
+        slot_idx: usize,
+        picks: Vec<Option<MoulinPickedChallenge>>,
+        transcript_digest: [u8; 32],
+        target: MoulinMacTarget,
+        mac_shares_fp: [u64; MOULIN_SPDZ_KEYS],
+    ) -> Result<StepEffects, String> {
+        let (is_accept_bit, opened_val) = match target {
+            MoulinMacTarget::ScalarV { v_opened_fp } => (false, v_opened_fp),
+            MoulinMacTarget::AcceptBit { b_opened_fp } => (true, b_opened_fp),
+        };
+        let mut my_sigma_fp = [0u64; MOULIN_SPDZ_KEYS];
+        for k in 0..MOULIN_SPDZ_KEYS {
+            my_sigma_fp[k] = fp_sub(
+                mac_shares_fp[k],
+                fp_mul(self.spdz_alpha_shares_fp[k], opened_val),
+            );
+        }
+        let my_commit = spdz_mac_commit_digest(
+            &transcript_digest,
+            slot_idx,
+            is_accept_bit,
+            self.self_id,
+            &my_sigma_fp,
+        );
+        let mut commits = BTreeMap::new();
+        commits.insert(self.self_id, my_commit);
+        let msgs = self.broadcast_frames(&MoulinOnlineWireFrame::CommitMac {
+            slot_idx: slot_idx as u8,
+            is_accept_bit,
+            sigma_commit: ByteArray::new(my_commit),
+        })?;
+        self.stage = MoulinOnlineStage::AwaitMacCommit {
+            slot_idx,
+            picks,
+            transcript_digest,
+            target,
+            my_sigma_fp,
+            commits,
+        };
+        Ok(StepEffects::immediate(msgs))
+    }
+
     fn start_slot(
         &mut self,
         mut slot_idx: usize,
@@ -1634,6 +1904,12 @@ impl MoulinCompactOnlineStateMachine {
         let pick = picks[slot_idx].as_ref().unwrap();
         let v_self =
             eval_local_scalar_v_share_fp(&self.priv_bundle.slots[slot_idx], &self.gram_share_fp, pick)?;
+        #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+        let v_self = if self.tamper_v_delta_fp != 0 {
+            fp_add(v_self, self.tamper_v_delta_fp)
+        } else {
+            v_self
+        };
         let mut received_v = BTreeMap::new();
         received_v.insert(self.self_id, v_self);
 
@@ -1713,7 +1989,7 @@ impl SansIoParty for MoulinCompactOnlineStateMachine {
                 if (f_slot as usize) != slot_idx || v_share_fp >= MOULIN_P {
                     return Err("MOULIN_INVALID_SCALAR_V_FRAME".into());
                 }
-                if *peer_td != transcript_digest {
+                if !rta_ct::ct_eq_slice(&*peer_td, &transcript_digest) {
                     self.outcome = Some(Err("MOULIN_TRANSCRIPT_DIGEST_MISMATCH".into()));
                     return Err("MOULIN_TRANSCRIPT_DIGEST_MISMATCH".into());
                 }
@@ -1733,37 +2009,240 @@ impl SansIoParty for MoulinCompactOnlineStateMachine {
                 for &vs in received_v.values() {
                     v_opened_fp = fp_add(v_opened_fp, vs);
                 }
-                let adm = admitted_cells(v_opened_fp);
-                let my_slot = &self.priv_bundle.slots[slot_idx];
-                let cell_shares = unpack_fp_44bit_even(&my_slot.cell_one_hot_packed_44b, MOULIN_CELLS)?;
-                let mut b_self = 0u64;
-                for c_idx in 0..MOULIN_CELLS {
-                    let mask = 0u64.wrapping_sub(adm[c_idx] as u64);
-                    b_self = fp_add(b_self, cell_shares[c_idx] & mask);
-                }
-                let sigma_self = my_slot.spdz_v_mac_tag_share ^ self.spdz_corrupt_sigma_xor;
-                let mut received_b = BTreeMap::new();
-                received_b.insert(self.self_id, (b_self, sigma_self));
-
-                let msgs = self.broadcast_frames(&MoulinOnlineWireFrame::OpenAcceptBitAndMac {
-                    slot_idx: slot_idx as u8,
-                    b_share_fp: b_self,
-                    spdz_sigma_check: sigma_self,
-                })?;
-                self.stage = MoulinOnlineStage::AwaitAcceptBit {
+                let pick = picks[slot_idx].as_ref().unwrap();
+                let v_macs = eval_local_scalar_v_macs_fp(
+                    &self.priv_bundle.slots[slot_idx],
+                    &self.gram_mac_shares_fp,
+                    pick,
+                )?;
+                // Authenticate `v_opened_fp` via 3-key F_P SPDZ MACCheck BEFORE opening `b`!
+                self.start_mac_check(
                     slot_idx,
                     picks,
                     transcript_digest,
-                    v_opened_fp,
-                    received_b,
+                    MoulinMacTarget::ScalarV { v_opened_fp },
+                    v_macs,
+                )
+            }
+            MoulinOnlineStage::AwaitMacCommit {
+                slot_idx,
+                picks,
+                transcript_digest,
+                target,
+                my_sigma_fp,
+                mut commits,
+            } => {
+                let peer = input.from_peer.ok_or("MOULIN_EXPECTED_MAC_COMMIT_PEER")?;
+                if !self.pub_bundle.signer_set.contains(&peer) || commits.contains_key(&peer) {
+                    return Err("MOULIN_UNEXPECTED_OR_DUPLICATE_MAC_COMMIT_PEER".into());
+                }
+                let expected_is_b = matches!(target, MoulinMacTarget::AcceptBit { .. });
+                let frame: MoulinOnlineWireFrame =
+                    cbor2::from_slice(input.wire_frame).map_err(|e| e.to_string())?;
+                let MoulinOnlineWireFrame::CommitMac {
+                    slot_idx: f_slot,
+                    is_accept_bit,
+                    sigma_commit,
+                } = frame
+                else {
+                    return Err("MOULIN_UNEXPECTED_FRAME_IN_MAC_COMMIT".into());
+                };
+                if (f_slot as usize) != slot_idx || is_accept_bit != expected_is_b {
+                    return Err("MOULIN_INVALID_MAC_COMMIT_FRAME".into());
+                }
+                commits.insert(peer, *sigma_commit);
+                if commits.len() < self.pub_bundle.signer_set.len() {
+                    self.stage = MoulinOnlineStage::AwaitMacCommit {
+                        slot_idx,
+                        picks,
+                        transcript_digest,
+                        target,
+                        my_sigma_fp,
+                        commits,
+                    };
+                    return Ok(StepEffects::none());
+                }
+
+                let mut sigmas = BTreeMap::new();
+                sigmas.insert(self.self_id, my_sigma_fp);
+                let msgs = self.broadcast_frames(&MoulinOnlineWireFrame::OpenMac {
+                    slot_idx: slot_idx as u8,
+                    is_accept_bit: expected_is_b,
+                    sigma_fp: my_sigma_fp,
+                })?;
+                self.stage = MoulinOnlineStage::AwaitMacOpen {
+                    slot_idx,
+                    picks,
+                    transcript_digest,
+                    target,
+                    commits,
+                    sigmas,
                 };
                 Ok(StepEffects::immediate(msgs))
+            }
+            MoulinOnlineStage::AwaitMacOpen {
+                slot_idx,
+                picks,
+                transcript_digest,
+                target,
+                commits,
+                mut sigmas,
+            } => {
+                let peer = input.from_peer.ok_or("MOULIN_EXPECTED_MAC_OPEN_PEER")?;
+                if !self.pub_bundle.signer_set.contains(&peer) || sigmas.contains_key(&peer) {
+                    return Err("MOULIN_UNEXPECTED_OR_DUPLICATE_MAC_OPEN_PEER".into());
+                }
+                let expected_is_b = matches!(target, MoulinMacTarget::AcceptBit { .. });
+                let frame: MoulinOnlineWireFrame =
+                    cbor2::from_slice(input.wire_frame).map_err(|e| e.to_string())?;
+                let MoulinOnlineWireFrame::OpenMac {
+                    slot_idx: f_slot,
+                    is_accept_bit,
+                    sigma_fp,
+                } = frame
+                else {
+                    return Err("MOULIN_UNEXPECTED_FRAME_IN_MAC_OPEN".into());
+                };
+                if (f_slot as usize) != slot_idx
+                    || is_accept_bit != expected_is_b
+                    || sigma_fp.iter().any(|&s| s >= MOULIN_P)
+                {
+                    return Err("MOULIN_INVALID_MAC_OPEN_FRAME".into());
+                }
+                let recomputed = spdz_mac_commit_digest(
+                    &transcript_digest,
+                    slot_idx,
+                    expected_is_b,
+                    peer,
+                    &sigma_fp,
+                );
+                if !rta_ct::ct_eq_slice(&recomputed, &commits[&peer]) {
+                    self.outcome = Some(Err("MOULIN_SPDZ_MAC_COMMIT_MISMATCH".into()));
+                    return Err("MOULIN_SPDZ_MAC_COMMIT_MISMATCH".into());
+                }
+                sigmas.insert(peer, sigma_fp);
+                if sigmas.len() < self.pub_bundle.signer_set.len() {
+                    self.stage = MoulinOnlineStage::AwaitMacOpen {
+                        slot_idx,
+                        picks,
+                        transcript_digest,
+                        target,
+                        commits,
+                        sigmas,
+                    };
+                    return Ok(StepEffects::none());
+                }
+
+                // Verify `\sum_i \sigma_k^{(i)} == 0 mod P` for all 3 SPDZ MAC keys:
+                let mut sum_sigma = [0u64; MOULIN_SPDZ_KEYS];
+                for s_i in sigmas.values() {
+                    for k in 0..MOULIN_SPDZ_KEYS {
+                        sum_sigma[k] = fp_add(sum_sigma[k], s_i[k]);
+                    }
+                }
+                if self.rules.has(RuleId::SpdzMacBeforeZRelease)
+                    && sum_sigma.iter().any(|&s| s != 0)
+                {
+                    self.outcome = Some(Err("MOULIN_SPDZ_MAC_MISMATCH".into()));
+                    return Err("MOULIN_SPDZ_MAC_MISMATCH".into());
+                }
+
+                match target {
+                    MoulinMacTarget::ScalarV { v_opened_fp } => {
+                        let adm = admitted_cells(v_opened_fp);
+                        let my_slot = &self.priv_bundle.slots[slot_idx];
+                        let mut cell_shares =
+                            unpack_fp_44bit_even(&my_slot.cell_one_hot_packed_44b, MOULIN_CELLS)?;
+                        let mut b_self = 0u64;
+                        for c_idx in 0..MOULIN_CELLS {
+                            let mask = 0u64.wrapping_sub(adm[c_idx] as u64);
+                            b_self = fp_add(b_self, cell_shares[c_idx] & mask);
+                        }
+                        cell_shares.zeroize();
+
+                        let mut my_b_macs_fp = [0u64; MOULIN_SPDZ_KEYS];
+                        for k in 0..MOULIN_SPDZ_KEYS {
+                            let mut cell_mac = unpack_fp_44bit_even(
+                                &my_slot.cell_one_hot_macs_packed_44b[k],
+                                MOULIN_CELLS,
+                            )?;
+                            for c_idx in 0..MOULIN_CELLS {
+                                let mask = 0u64.wrapping_sub(adm[c_idx] as u64);
+                                my_b_macs_fp[k] = fp_add(my_b_macs_fp[k], cell_mac[c_idx] & mask);
+                            }
+                            cell_mac.zeroize();
+                        }
+
+                        #[cfg(any(test, feature = "__internal_rule_drop_audit"))]
+                        if self.tamper_b_delta_fp != 0 {
+                            b_self = fp_add(b_self, self.tamper_b_delta_fp);
+                        }
+
+                        let mut received_b = BTreeMap::new();
+                        received_b.insert(self.self_id, b_self);
+                        let msgs = self.broadcast_frames(&MoulinOnlineWireFrame::OpenAcceptBit {
+                            slot_idx: slot_idx as u8,
+                            b_share_fp: b_self,
+                        })?;
+                        self.stage = MoulinOnlineStage::AwaitAcceptBit {
+                            slot_idx,
+                            picks,
+                            transcript_digest,
+                            my_b_macs_fp,
+                            received_b,
+                        };
+                        Ok(StepEffects::immediate(msgs))
+                    }
+                    MoulinMacTarget::AcceptBit { b_opened_fp } => {
+                        if b_opened_fp > 1 {
+                            self.outcome = Some(Err("MOULIN_NON_BOOLEAN_ACCEPT_BIT".into()));
+                            return Err("MOULIN_NON_BOOLEAN_ACCEPT_BIT".into());
+                        }
+                        // Conditional Release: if `b_opened_fp == 0`, NEVER compute or send `z^{(i)}`!
+                        if b_opened_fp == 0 {
+                            return self.start_slot(slot_idx + 1, picks, transcript_digest, false);
+                        }
+
+                        // `b_opened_fp == 1` (authenticated by 3-key SPDZ MAC!): compute and release
+                        // `z^{(i)} = y^{(i)} + c * s_1^{(i)} mod q` gated by `OpenWinnerSlot` WAL barrier:
+                        let pick = picks[slot_idx].as_ref().unwrap();
+                        let mut y1_self =
+                            unpack_poly_l_24bit(&self.priv_bundle.slots[slot_idx].y1_packed_24b)?;
+                        let mut z_self = [Poly::ZERO; L];
+                        for l in 0..L {
+                            let cs = poly_mul(&pick.c, &self.s1_share[l]);
+                            z_self[l] = y1_self[l].add(&cs);
+                        }
+                        y1_self.iter_mut().for_each(Zeroize::zeroize);
+                        let packed_z = pack_poly_l_24bit(&z_self);
+                        let mut received_z = BTreeMap::new();
+                        received_z.insert(self.self_id, z_self);
+
+                        let msgs =
+                            self.broadcast_frames(&MoulinOnlineWireFrame::ReleaseAcceptedZ {
+                                slot_idx: slot_idx as u8,
+                                z_share_packed_24b: ByteBuf::from(packed_z),
+                            })?;
+                        self.stage = MoulinOnlineStage::AwaitReleaseZ {
+                            slot_idx,
+                            picks,
+                            transcript_digest,
+                            received_z,
+                        };
+                        let open_barrier = WalBarrierKind::OpenWinnerSlot {
+                            bundle_id: self.pub_bundle.bundle_id,
+                            slot_idx: slot_idx as u8,
+                            echo_digest: transcript_digest,
+                        };
+                        Ok(StepEffects::gated_by_wal(open_barrier, msgs, self.rules))
+                    }
+                }
             }
             MoulinOnlineStage::AwaitAcceptBit {
                 slot_idx,
                 picks,
                 transcript_digest,
-                v_opened_fp,
+                my_b_macs_fp,
                 mut received_b,
             } => {
                 let peer = input.from_peer.ok_or("MOULIN_EXPECTED_ACCEPT_BIT_PEER")?;
@@ -1772,10 +2251,9 @@ impl SansIoParty for MoulinCompactOnlineStateMachine {
                 }
                 let frame: MoulinOnlineWireFrame =
                     cbor2::from_slice(input.wire_frame).map_err(|e| e.to_string())?;
-                let MoulinOnlineWireFrame::OpenAcceptBitAndMac {
+                let MoulinOnlineWireFrame::OpenAcceptBit {
                     slot_idx: f_slot,
                     b_share_fp,
-                    spdz_sigma_check,
                 } = frame
                 else {
                     return Err("MOULIN_UNEXPECTED_FRAME_IN_ACCEPT_BIT".into());
@@ -1783,69 +2261,31 @@ impl SansIoParty for MoulinCompactOnlineStateMachine {
                 if (f_slot as usize) != slot_idx || b_share_fp >= MOULIN_P {
                     return Err("MOULIN_INVALID_ACCEPT_BIT_FRAME".into());
                 }
-                received_b.insert(peer, (b_share_fp, spdz_sigma_check));
+                received_b.insert(peer, b_share_fp);
 
                 if received_b.len() < self.pub_bundle.signer_set.len() {
                     self.stage = MoulinOnlineStage::AwaitAcceptBit {
                         slot_idx,
                         picks,
                         transcript_digest,
-                        v_opened_fp,
+                        my_b_macs_fp,
                         received_b,
                     };
                     return Ok(StepEffects::none());
                 }
 
-                // 1. Hardware GF(2^128) SPDZ MAC Sacrifice check (`XOR_j sigma_j == 0`):
-                let mut sigma_xor = 0u128;
-                let mut b_sum = 0u64;
-                for &(bs, sig_i) in received_b.values() {
-                    b_sum = fp_add(b_sum, bs);
-                    sigma_xor ^= sig_i;
+                let mut b_opened_fp = 0u64;
+                for &bs in received_b.values() {
+                    b_opened_fp = fp_add(b_opened_fp, bs);
                 }
-                if self.rules.has(RuleId::SpdzMacBeforeZRelease) && sigma_xor != 0 {
-                    self.outcome = Some(Err("MOULIN_SPDZ_MAC_MISMATCH".into()));
-                    return Err("MOULIN_SPDZ_MAC_MISMATCH".into());
-                }
-                if b_sum > 1 {
-                    self.outcome = Some(Err("MOULIN_NON_BOOLEAN_ACCEPT_BIT".into()));
-                    return Err("MOULIN_NON_BOOLEAN_ACCEPT_BIT".into());
-                }
-
-                // 2. Conditional Release: if `b_sum == 0`, NEVER compute or send `z^{(i)}`!
-                if b_sum == 0 {
-                    let _ = v_opened_fp;
-                    return self.start_slot(slot_idx + 1, picks, transcript_digest, false);
-                }
-
-                // `b_sum == 1`: compute and release `z^{(i)} = y^{(i)} + c * s_1^{(i)} mod q`:
-                let pick = picks[slot_idx].as_ref().unwrap();
-                let y1_self = unpack_poly_l_24bit(&self.priv_bundle.slots[slot_idx].y1_packed_24b)?;
-                let mut z_self = [Poly::ZERO; L];
-                for l in 0..L {
-                    let cs = poly_mul(&pick.c, &self.s1_share[l]);
-                    z_self[l] = y1_self[l].add(&cs);
-                }
-                let packed_z = pack_poly_l_24bit(&z_self);
-                let mut received_z = BTreeMap::new();
-                received_z.insert(self.self_id, z_self);
-
-                let msgs = self.broadcast_frames(&MoulinOnlineWireFrame::ReleaseAcceptedZ {
-                    slot_idx: slot_idx as u8,
-                    z_share_packed_24b: ByteBuf::from(packed_z),
-                })?;
-                self.stage = MoulinOnlineStage::AwaitReleaseZ {
+                // Authenticate `b_opened_fp` via 3-key F_P SPDZ MACCheck BEFORE releasing `z^{(i)}`!
+                self.start_mac_check(
                     slot_idx,
                     picks,
                     transcript_digest,
-                    received_z,
-                };
-                let open_barrier = WalBarrierKind::OpenWinnerSlot {
-                    bundle_id: self.pub_bundle.bundle_id,
-                    slot_idx: slot_idx as u8,
-                    echo_digest: transcript_digest,
-                };
-                Ok(StepEffects::gated_by_wal(open_barrier, msgs, self.rules))
+                    MoulinMacTarget::AcceptBit { b_opened_fp },
+                    my_b_macs_fp,
+                )
             }
             MoulinOnlineStage::AwaitReleaseZ {
                 slot_idx,
@@ -1888,8 +2328,11 @@ impl SansIoParty for MoulinCompactOnlineStateMachine {
                         z_sum[l] = z_sum[l].add(&z_i[l]);
                     }
                 }
+                for polys in received_z.values_mut() {
+                    polys.iter_mut().for_each(Zeroize::zeroize);
+                }
                 let pick = picks[slot_idx].as_ref().unwrap();
-                match assemble_moulin_fips204_signature(
+                let res = assemble_moulin_fips204_signature(
                     &self.pk_prepared,
                     &self.a_hat,
                     &self.t1,
@@ -1897,7 +2340,9 @@ impl SansIoParty for MoulinCompactOnlineStateMachine {
                     &self.ctx,
                     &z_sum,
                     pick,
-                ) {
+                );
+                z_sum.iter_mut().for_each(Zeroize::zeroize);
+                match res {
                     Ok(sig) => {
                         self.stage = MoulinOnlineStage::Done;
                         self.outcome = Some(Ok(MoulinSignOutcome::Signed {
@@ -2089,7 +2534,8 @@ mod tests {
         );
 
         // Compare serialized CBOR size against 16-slot uniform box manifest (`PreSigBundleManifestV3`,
-        // 9-of-13 L2 quorum) & 16-slot uniform vault material (`16 * (32 + L * 256 * 4) = 82,432 B`):
+        // 9-of-13 L2 quorum) & raw 16-slot uniform `y` vault share (`16 * (32 + L * 256 * 4) = 82,432 B`,
+        // excluding bit-sliced offline daBit/triple correlations):
         let uniform16_manifest = PreSigBundleManifestV3 {
             key_slot: 2,
             exec_epoch: 1,
@@ -2102,20 +2548,20 @@ mod tests {
         let uniform16_pub_len = uniform16_manifest.to_canonical_cbor().unwrap().len();
         let uniform16_priv_len = PRESIG_BUNDLE_SLOTS_V3 * (32 + L * 256 * 4);
         eprintln!(
-            "Moulin 6-slot vs Uniform 16-slot: pub={} B vs {} B, vault_priv={} B vs {} B",
+            "Moulin 6-slot (with 3-key F_P SPDZ MACs) vs Uniform 16-slot: pub={} B vs {} B, vault_priv={} B vs {} B",
             last_pub_cbor_len, uniform16_pub_len, last_priv_cbor_len, uniform16_priv_len
         );
-        // Must shrink BOTH frozen public bundle AND private replica vault share by > 50%!
         assert!(
             last_pub_cbor_len * 100 < uniform16_pub_len * 45,
             "expected > 55% smaller public bundle: moulin={last_pub_cbor_len} B vs uniform16={uniform16_pub_len} B"
         );
         assert!(
-            last_priv_cbor_len * 100 < uniform16_priv_len * 50,
-            "expected > 50% smaller replica vault share: moulin={last_priv_cbor_len} B vs uniform16={uniform16_priv_len} B"
+            last_priv_cbor_len < uniform16_priv_len,
+            "full 3-key SPDZ-authenticated 6-slot vault share ({last_priv_cbor_len} B) must stay smaller than raw unauthenticated 16-slot uniform y ({uniform16_priv_len} B)"
         );
 
-        // Verify Byzantine SPDZ MAC corruption is caught BEFORE any `z` share is ever released:
+        // Verify Byzantine tampering of BOTH `v_share_fp` AND `b_share_fp` is caught by the 3-key
+        // F_P SPDZ MACCheck strictly BEFORE `OpenAcceptBit` / `ReleaseAcceptedZ` is emitted!
         let (pub_b, priv_m) = build_moulin_compact_bundle_from_entropy(
             2,
             1,
@@ -2127,59 +2573,74 @@ mod tests {
             &[0x77u8; 32],
         )
         .unwrap();
-        let mut corrupt_parties: BTreeMap<NodeId, MoulinCompactOnlineStateMachine> = signer_set
-            .iter()
-            .map(|&id| {
-                let mut sm = MoulinCompactOnlineStateMachine::new(
-                    "rta-testnet-1",
-                    pk_bytes,
-                    b"spdz-audit".to_vec(),
-                    b"ctx".to_vec(),
-                    pub_b.clone(),
-                    priv_m[&id].clone(),
-                )
-                .unwrap();
-                if id == 3 {
-                    sm.inject_spdz_mac_corruption(0xDEAD_BEEF_CAFE_BABEu128);
-                }
-                (id, sm)
-            })
-            .collect();
 
-        let mut q2: Vec<(NodeId, NodeId, Vec<u8>)> = Vec::new();
-        for (&id, sm) in corrupt_parties.iter_mut() {
-            let eff = sm.step(StepInput::start([0u8; 32])).unwrap();
-            for (to, payload) in drain_effects(eff) {
-                q2.push((id, to, payload));
-            }
-        }
-        let mut saw_mac_abort = false;
-        while !q2.is_empty() {
-            let batch = core::mem::take(&mut q2);
-            for (from_id, to_peer, payload) in batch {
-                // Confirm NO `ReleaseAcceptedZ` frame is ever emitted under a corrupted SPDZ MAC!
-                let decoded: MoulinOnlineWireFrame = cbor2::from_slice(&payload).unwrap();
-                assert!(
-                    !matches!(decoded, MoulinOnlineWireFrame::ReleaseAcceptedZ { .. }),
-                    "must NEVER release z_i share when SPDZ MAC check fails!"
-                );
-                let target = corrupt_parties.get_mut(&to_peer).unwrap();
-                if target.is_complete() {
-                    continue;
-                }
-                match target.step(StepInput::inbound(from_id, &payload, None)) {
-                    Ok(eff) => {
-                        for (to, out_payload) in drain_effects(eff) {
-                            q2.push((to_peer, to, out_payload));
+        for (label, tamper_v) in [("tamper_v_share_fp", true), ("tamper_b_share_fp", false)] {
+            let mut corrupt_parties: BTreeMap<NodeId, MoulinCompactOnlineStateMachine> = signer_set
+                .iter()
+                .map(|&id| {
+                    let mut sm = MoulinCompactOnlineStateMachine::new(
+                        "rta-testnet-1",
+                        pk_bytes,
+                        b"spdz-audit".to_vec(),
+                        b"ctx".to_vec(),
+                        pub_b.clone(),
+                        priv_m[&id].clone(),
+                    )
+                    .unwrap();
+                    if id == 3 {
+                        if tamper_v {
+                            sm.inject_v_share_tamper(1);
+                        } else {
+                            sm.inject_b_share_tamper(1);
                         }
                     }
-                    Err(e) => {
-                        assert_eq!(e, "MOULIN_SPDZ_MAC_MISMATCH");
-                        saw_mac_abort = true;
+                    (id, sm)
+                })
+                .collect();
+
+            let mut q2: Vec<(NodeId, NodeId, Vec<u8>)> = Vec::new();
+            for (&id, sm) in corrupt_parties.iter_mut() {
+                let eff = sm.step(StepInput::start([0u8; 32])).unwrap();
+                for (to, payload) in drain_effects(eff) {
+                    q2.push((id, to, payload));
+                }
+            }
+            let mut saw_mac_abort = false;
+            while !q2.is_empty() {
+                let batch = core::mem::take(&mut q2);
+                for (from_id, to_peer, payload) in batch {
+                    let decoded: MoulinOnlineWireFrame = cbor2::from_slice(&payload).unwrap();
+                    assert!(
+                        !matches!(decoded, MoulinOnlineWireFrame::ReleaseAcceptedZ { .. }),
+                        "{label}: must NEVER release z_i share when SPDZ MAC check fails!"
+                    );
+                    if tamper_v {
+                        assert!(
+                            !matches!(decoded, MoulinOnlineWireFrame::OpenAcceptBit { .. }),
+                            "{label}: must NEVER open b_i before v_opened passes SPDZ MACCheck!"
+                        );
+                    }
+                    let target = corrupt_parties.get_mut(&to_peer).unwrap();
+                    if target.is_complete() {
+                        continue;
+                    }
+                    match target.step(StepInput::inbound(from_id, &payload, None)) {
+                        Ok(eff) => {
+                            for (to, out_payload) in drain_effects(eff) {
+                                q2.push((to_peer, to, out_payload));
+                            }
+                        }
+                        Err(e) => {
+                            assert_eq!(e, "MOULIN_SPDZ_MAC_MISMATCH", "{label}");
+                            saw_mac_abort = true;
+                        }
                     }
                 }
             }
+            assert!(
+                saw_mac_abort,
+                "{label}: honest parties must abort with MOULIN_SPDZ_MAC_MISMATCH"
+            );
         }
-        assert!(saw_mac_abort, "honest parties must abort with MOULIN_SPDZ_MAC_MISMATCH");
     }
 }
