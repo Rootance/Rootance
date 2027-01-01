@@ -93,7 +93,70 @@ HARD_FORBIDDEN_SUBSTRINGS = (
 )
 
 FUNC_HDR_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
-INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2,8}\s+)+([A-Za-z0-9_.]+)(?:\s+(.*))?$")
+RELOC_LINE_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+(?:R_[A-Z0-9_]+|[A-Z0-9_]+_RELOC_[A-Z0-9_]+|RELOC_)\b"
+)
+# Matches `objdump -d --no-show-raw-insn` lines: `<hex-addr>:\t<mnemonic>[ <operands>]`.
+INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s+([A-Za-z][A-Za-z0-9_.]*)(?:\s+(.*))?$")
+X86_INSN_PREFIXES = frozenset(
+    {
+        "addr32",
+        "data16",
+        "data32",
+        "lock",
+        "rep",
+        "repe",
+        "repz",
+        "repne",
+        "repnz",
+        "notrack",
+        "bnd",
+        "cs",
+        "ds",
+        "es",
+        "fs",
+        "gs",
+        "ss",
+        "rex",
+        "rex.w",
+        "rex.b",
+        "rex.x",
+        "rex.r",
+        "rex.rb",
+        "rex.rx",
+        "rex.xb",
+        "rex.rxb",
+        "rex.wr",
+        "rex.wb",
+        "rex.wx",
+        "rex.wrb",
+        "rex.wrx",
+        "rex.wxb",
+        "rex.wrxb",
+    }
+)
+X86_CALLEE_SAVED_REGS = frozenset({"%rbx", "%rbp", "%r12", "%r13", "%r14", "%r15"})
+COMMENT_ADDR_RE = re.compile(r"#\s*(?:0x)?([0-9a-fA-F]+)\b")
+
+
+def parse_insn_line(line: str, arch: str) -> tuple[str, str] | None:
+    """Parses one `--no-show-raw-insn` disassembly line into `(mnemonic, operands)`."""
+    if RELOC_LINE_RE.match(line):
+        return None
+    im = INSN_LINE_RE.match(line)
+    if not im:
+        return None
+    op = im.group(1).lower()
+    rest = (im.group(2) or "").strip()
+    if arch == "x86_64":
+        while op in X86_INSN_PREFIXES and rest:
+            parts = rest.split(None, 1)
+            next_op = parts[0].lower()
+            if not re.fullmatch(r"[a-z][a-z0-9_.]*", next_op):
+                break
+            op = next_op
+            rest = parts[1].strip() if len(parts) > 1 else ""
+    return op, rest
 
 
 def _parse_v0_base62(s: str, i: int) -> tuple[int, int]:
@@ -469,7 +532,7 @@ def scan_rlib_for_floats(
 ) -> tuple[int, int, list[str]]:
     fp_re = ARM_FP_OP if arch == "aarch64" else X86_FP_OP
     proc = subprocess.run(
-        [objdump_bin, "-d", str(rlib_path)],
+        [objdump_bin, "-d", "--no-show-raw-insn", str(rlib_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -485,11 +548,10 @@ def scan_rlib_for_floats(
         if fh:
             cur_func = rust_legacy_demangle(fh.group(1))
             continue
-        im = INSN_LINE_RE.match(line)
-        if not im:
+        parsed = parse_insn_line(line, arch)
+        if not parsed:
             continue
-        op = im.group(1).lower()
-        rest = (im.group(2) or "").strip()
+        op, rest = parsed
         insn_count += 1
 
         hit: str | None = None
@@ -498,7 +560,7 @@ def scan_rlib_for_floats(
                 pass
             else:
                 hit = op
-        elif op in ("bl", "call", "callq", "b", "jmp"):
+        elif op in ("bl", "call", "callq", "b", "jmp", "jmpq"):
             sm = SOFT_FLOAT_SYM.search(rest)
             if sm:
                 hit = f"{sm.group(0)}()"
@@ -519,51 +581,137 @@ def scan_rlib_for_floats(
     return insn_count, len(accepted_funcs), fail_lines
 
 
-def find_target_symbol_via_nm(artifact_path: pathlib.Path) -> list[str]:
-    """Finds candidate mangled symbol names for `MlDsa65PrivateKey::sign_twice_and_verify` via `nm`
-    so linked 40+ MB binaries disassemble in <0.2s instead of ~25s."""
-    nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
-    if not nm_bin or artifact_path.suffix == ".rlib":
-        return []
-    proc = subprocess.run(
-        [nm_bin, str(artifact_path)],
+def find_nm() -> str | None:
+    return shutil.which("llvm-nm") or shutil.which("nm")
+
+
+def load_binary_symbol_maps(
+    objdump_bin: str,
+    artifact_path: pathlib.Path,
+) -> tuple[list[str], dict[int, list[str]], dict[int, list[str]]]:
+    """Loads target symbol candidates, `vaddr -> [raw_sym]`, and ELF GOT `slot_vaddr -> [raw_sym]`."""
+    if artifact_path.suffix == ".rlib":
+        return [], {}, {}
+
+    target_cands: list[str] = []
+    addr_to_syms: dict[int, list[str]] = {}
+    nm_bin = find_nm()
+    if nm_bin:
+        proc = subprocess.run(
+            [nm_bin, str(artifact_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                raw_sym = parts[-1]
+                if len(parts) >= 3:
+                    try:
+                        addr = int(parts[0], 16)
+                        addr_to_syms.setdefault(addr, []).append(raw_sym)
+                    except ValueError:
+                        pass
+                if "sign_twice_and_verify" not in raw_sym:
+                    continue
+                dem = rust_legacy_demangle(raw_sym)
+                if "MlDsa65PrivateKey" in dem and "sign_twice_and_verify" in dem:
+                    if raw_sym not in target_cands:
+                        target_cands.append(raw_sym)
+                    # Mach-O `nm` prefixes symbols with `_`, while some `objdump` versions match either form.
+                    if raw_sym.startswith("_") and raw_sym[1:] not in target_cands:
+                        target_cands.append(raw_sym[1:])
+
+    # Resolve ELF PIE GOT-indirect calls (`call *0x...(%rip) # <got_addr> <_GLOBAL_OFFSET_TABLE_+...>`)
+    # by mapping dynamic relocation offsets (`.rela.dyn` / `.rela.plt`) to target symbols.
+    got_to_syms: dict[int, list[str]] = {}
+    dyn = subprocess.run(
+        [objdump_bin, "-R", str(artifact_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
         check=False,
     )
-    if proc.returncode != 0:
-        return []
-    cands: list[str] = []
-    for line in proc.stdout.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        raw_sym = parts[-1]
-        if "sign_twice_and_verify" not in raw_sym:
-            continue
-        dem = rust_legacy_demangle(raw_sym)
-        if "MlDsa65PrivateKey" in dem and "sign_twice_and_verify" in dem:
-            cands.append(raw_sym)
-            # Mach-O `nm` prefixes symbols with `_`, while some `objdump` versions match either form.
-            if raw_sym.startswith("_") and raw_sym[1:] not in cands:
-                cands.append(raw_sym[1:])
-    return cands
+    if dyn.returncode == 0:
+        for line in dyn.stdout.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            try:
+                slot_addr = int(parts[0], 16)
+            except ValueError:
+                continue
+            rtype = parts[1]
+            val = parts[2]
+            if rtype.endswith("RELATIVE"):
+                m_target = re.search(r"(?:\+0x|^0x)([0-9a-fA-F]+)$", val)
+                if m_target:
+                    target_addr = int(m_target.group(1), 16)
+                    syms = addr_to_syms.get(target_addr)
+                    if syms:
+                        got_to_syms.setdefault(slot_addr, []).extend(syms)
+            elif any(k in rtype for k in ("GLOB_DAT", "JUMP_SLOT", "_64", "ABS64")):
+                sym = val.split("@", 1)[0].split("+", 1)[0]
+                if sym:
+                    got_to_syms.setdefault(slot_addr, []).append(sym)
 
-
-def disassemble_target_function(objdump_bin: str, artifact_path: pathlib.Path) -> str:
-    for sym in find_target_symbol_via_nm(artifact_path):
-        fast = subprocess.run(
-            [objdump_bin, "-dr", f"--disassemble-symbols={sym}", str(artifact_path)],
+    # Fallback for `.relr.dyn` (`DT_RELR` packed relative relocations on modern Linux toolchains)
+    # and non-PIE static `.got` slots where the target vaddr is stored directly in `.got` / `.got.plt`.
+    if addr_to_syms:
+        got_dump = subprocess.run(
+            [objdump_bin, "-s", "-j", ".got", "-j", ".got.plt", str(artifact_path)],
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             check=False,
         )
-        if fast.returncode == 0 and "<" in fast.stdout and "sign_twice_and_verify" in fast.stdout:
-            return fast.stdout
+        if got_dump.returncode == 0:
+            for line in got_dump.stdout.splitlines():
+                m_row = re.match(r"^\s*([0-9a-fA-F]+)\s+((?:[0-9a-fA-F]{8}\s+){1,4})", line)
+                if not m_row:
+                    continue
+                base_addr = int(m_row.group(1), 16)
+                hex_bytes = bytes.fromhex("".join(m_row.group(2).split()))
+                for off in range(0, len(hex_bytes) - 7, 8):
+                    slot_addr = base_addr + off
+                    if slot_addr in got_to_syms:
+                        continue
+                    target_addr = int.from_bytes(hex_bytes[off : off + 8], "little")
+                    syms = addr_to_syms.get(target_addr)
+                    if syms:
+                        got_to_syms.setdefault(slot_addr, []).extend(syms)
+
+    return target_cands, addr_to_syms, got_to_syms
+
+
+def disassemble_target_function(
+    objdump_bin: str,
+    artifact_path: pathlib.Path,
+    target_cands: list[str],
+) -> str:
+    for sym in target_cands:
+        # `llvm-objdump` / macOS `objdump` accepts `--disassemble-symbols=<sym>`, while GNU binutils
+        # `objdump` accepts `--disassemble=<sym>`.
+        for flag in (f"--disassemble-symbols={sym}", f"--disassemble={sym}"):
+            fast = subprocess.run(
+                [objdump_bin, "-dr", "--no-show-raw-insn", flag, str(artifact_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            if (
+                fast.returncode == 0
+                and "<" in fast.stdout
+                and "sign_twice_and_verify" in fast.stdout
+            ):
+                return fast.stdout
     proc = subprocess.run(
-        [objdump_bin, "-dr", str(artifact_path)],
+        [objdump_bin, "-dr", "--no-show-raw-insn", str(artifact_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -572,13 +720,53 @@ def disassemble_target_function(objdump_bin: str, artifact_path: pathlib.Path) -
     return proc.stdout
 
 
+def _classify_callee_symbols(raw_syms: list[str]) -> str | None:
+    """Returns `'sign'`, `'verify'`, or `None` for a list of candidate callee symbols."""
+    for raw in raw_syms:
+        dem = rust_legacy_demangle(raw)
+        for cand in (dem, raw):
+            if "try_sign_with_seed" in cand or "try_sign_mu_with_seed" in cand:
+                return "sign"
+    for raw in raw_syms:
+        dem = rust_legacy_demangle(raw)
+        for cand in (dem, raw):
+            if "verify" in cand and "sign_twice_and_verify" not in cand:
+                return "verify"
+    return None
+
+
+def _resolve_operand_symbols(
+    rest: str,
+    addr_to_syms: dict[int, list[str]],
+    got_to_syms: dict[int, list[str]],
+) -> list[str]:
+    syms: list[str] = []
+    # Direct symbol annotation without `+0x...` offset (ignores intra-function self-offsets and
+    # `_GLOBAL_OFFSET_TABLE_+0x...`).
+    m_sym = re.search(r"<([^>+]+)>", rest)
+    if m_sym:
+        syms.append(m_sym.group(1))
+    # RIP-relative / PIE comment target address (`# 68b70 <_GLOBAL_OFFSET_TABLE_+0x390>` or
+    # `# 9848 <_RNv...>`): check GOT dynamic relocations first, then direct symbol addresses.
+    m_addr = COMMENT_ADDR_RE.search(rest)
+    if m_addr:
+        addr = int(m_addr.group(1), 16)
+        if addr in got_to_syms:
+            syms.extend(got_to_syms[addr])
+        if addr in addr_to_syms:
+            syms.extend(addr_to_syms[addr])
+    return syms
+
+
 def verify_double_sign_unfolded(
     objdump_bin: str,
     arch: str,
     artifact_path: pathlib.Path,
 ) -> tuple[bool, str]:
-    disasm_text = disassemble_target_function(objdump_bin, artifact_path)
+    target_cands, addr_to_syms, got_to_syms = load_binary_symbol_maps(objdump_bin, artifact_path)
+    disasm_text = disassemble_target_function(objdump_bin, artifact_path, target_cands)
     call_mnemonics = {"bl", "blr"} if arch == "aarch64" else {"call", "callq"}
+    tail_jmp_mnemonics = {"b"} if arch == "aarch64" else {"jmp", "jmpq"}
     in_target = False
     target_symbol = ""
     sign_calls = 0
@@ -587,6 +775,9 @@ def verify_double_sign_unfolded(
     last_was_call = False
     last_call_counted_sign = False
     last_call_counted_verify = False
+    # Tracks hoisted function-pointer loads (`lea ...(%rip), %r12` / `mov ...(%rip), %r12`) for
+    # indirect calls (`call *%r12`) on x86_64 PIC/PIE builds.
+    reg_targets: dict[str, list[str]] = {}
 
     for line in disasm_text.splitlines():
         fh = FUNC_HDR_RE.match(line)
@@ -601,49 +792,83 @@ def verify_double_sign_unfolded(
                 last_was_call = False
                 last_call_counted_sign = False
                 last_call_counted_verify = False
+                reg_targets.clear()
             elif in_target:
                 break
             continue
         if not in_target:
             continue
 
-        im = INSN_LINE_RE.match(line)
-        if im:
-            op = im.group(1).lower()
-            rest = im.group(2) or ""
-            last_was_call = op in call_mnemonics
-            last_call_counted_sign = False
-            last_call_counted_verify = False
+        # Relocation line immediately following a `bl`/`call` in relocatable `.rlib` objects:
+        if RELOC_LINE_RE.match(line) or (last_was_call and ("RELOC" in line or "R_" in line)):
             if last_was_call:
-                total_calls += 1
-                # Ignore Mach-O/ELF self-offset annotations (`<...sign_twice_and_verify+0x...>`)
-                # so only real callee symbols (without `+0x`) are inspected on the call line.
-                m_sym = re.search(r"<([^>+]+)>", rest)
-                if m_sym:
-                    callee = rust_legacy_demangle(m_sym.group(1))
-                    if "try_sign_with_seed" in callee or "try_sign_mu_with_seed" in callee:
-                        sign_calls += 1
-                        last_call_counted_sign = True
-                    elif "verify" in callee and "sign_twice_and_verify" not in callee:
-                        verify_calls += 1
-                        last_call_counted_verify = True
+                reloc_kind = _classify_callee_symbols([line])
+                if reloc_kind == "sign" and not last_call_counted_sign:
+                    sign_calls += 1
+                    last_call_counted_sign = True
+                elif reloc_kind == "verify" and not last_call_counted_verify:
+                    verify_calls += 1
+                    last_call_counted_verify = True
             continue
 
-        # Relocation line immediately following a `bl`/`call` in relocatable `.rlib` objects:
-        if last_was_call and ("RELOC" in line or "R_" in line):
-            dem_reloc = rust_legacy_demangle(line)
-            if not last_call_counted_sign and (
-                "try_sign_with_seed" in dem_reloc or "try_sign_mu_with_seed" in dem_reloc
-            ):
+        parsed = parse_insn_line(line, arch)
+        if not parsed:
+            continue
+        op, rest = parsed
+
+        # Track hoisted x86_64 RIP-relative address / GOT loads into registers (`lea`/`mov`).
+        if arch == "x86_64" and op in ("lea", "leaq", "mov", "movq") and "(%rip)" in rest:
+            m_dst = re.search(r",\s*(%[a-z0-9]+)\b", rest.split("#", 1)[0])
+            if m_dst:
+                reg = m_dst.group(1)
+                resolved = _resolve_operand_symbols(rest, addr_to_syms, got_to_syms)
+                if resolved:
+                    reg_targets[reg] = resolved
+                else:
+                    reg_targets.pop(reg, None)
+            last_was_call = False
+            continue
+
+        is_call = op in call_mnemonics
+        is_ext_tail_jmp = False
+        resolved_syms: list[str] = []
+        if is_call:
+            resolved_syms = _resolve_operand_symbols(rest, addr_to_syms, got_to_syms)
+            if not resolved_syms and arch == "x86_64":
+                m_ind = re.match(r"^\*(%[a-z0-9]+)\b", rest)
+                if m_ind and m_ind.group(1) in reg_targets:
+                    resolved_syms = reg_targets[m_ind.group(1)]
+        elif op in tail_jmp_mnemonics:
+            cand_syms = _resolve_operand_symbols(rest, addr_to_syms, got_to_syms)
+            if not cand_syms and arch == "x86_64":
+                m_ind = re.match(r"^\*(%[a-z0-9]+)\b", rest)
+                if m_ind and m_ind.group(1) in reg_targets:
+                    cand_syms = reg_targets[m_ind.group(1)]
+            if _classify_callee_symbols(cand_syms) is not None:
+                is_ext_tail_jmp = True
+                resolved_syms = cand_syms
+        elif arch == "x86_64" and reg_targets:
+            # Invalidate any tracked register overwritten by a non-RIP-relative instruction.
+            m_dst = re.search(r",\s*(%[a-z0-9]+)\b", rest.split("#", 1)[0])
+            if m_dst:
+                reg_targets.pop(m_dst.group(1), None)
+
+        last_was_call = is_call or is_ext_tail_jmp
+        last_call_counted_sign = False
+        last_call_counted_verify = False
+        if last_was_call:
+            total_calls += 1
+            kind = _classify_callee_symbols(resolved_syms)
+            if kind == "sign":
                 sign_calls += 1
                 last_call_counted_sign = True
-            elif (
-                not last_call_counted_verify
-                and "verify" in dem_reloc
-                and "sign_twice_and_verify" not in dem_reloc
-            ):
+            elif kind == "verify":
                 verify_calls += 1
                 last_call_counted_verify = True
+            if arch == "x86_64":
+                for reg in list(reg_targets):
+                    if reg not in X86_CALLEE_SAVED_REGS:
+                        reg_targets.pop(reg, None)
 
     if not target_symbol:
         return (
