@@ -22,10 +22,10 @@
 
 use crate::aead_bitsliced_circuit::{AeadActorMpcEngine, BitslicedMpcExchange, PackedShareBits};
 use crate::aead_channel::{
-    finalize_handshake_half, initiate_handshake_half_seeded,
-    verify_broadcast_equivocation_evidence, AeadRoundFrame, EchoDisputeTrigger, EchoPermitVote,
-    EchoTranscriptHasher, MpcAeadHandshakeMsg, MpcAeadLink, MpcPeerPrivateIdentity,
-    MpcPeerPublicIdentity, PendingHandshakeHalf, SignedDisputeBroadcastFrame,
+    finalize_handshake_half, initiate_handshake_half_seeded, AeadRoundFrame, EchoDisputeTrigger,
+    EchoPermitVote, EchoTranscriptHasher, MpcAeadHandshakeMsg, MpcAeadLink,
+    MpcPeerPrivateIdentity, MpcPeerPublicIdentity, PendingHandshakeHalf,
+    SignedDisputeBroadcastFrame,
 };
 use crate::offline::{
     compute_node_bundle_commit_root, presig_manifest_v3_signing_digest, AeadParticipantBundleOut,
@@ -1635,8 +1635,15 @@ fn build_envelope_shifts_and_limits(expected_w1: &[Poly; K]) -> (Vec<i32>, Vec<u
     (shifts, limits)
 }
 
+/// Upper bound on the raw CBOR byte size of a single peer's `OnlinePermitAndHistoryPayload`
+/// or post-abort `Vec<SignedDisputeBroadcastFrame>` (`<= 2 * signers` `ML-DSA-65` frames plus
+/// one optional `EchoPermitVote`), checked before `cbor2::from_slice` heap deserialization.
+const fn max_dispute_history_wire_bytes(signers: usize) -> usize {
+    (2 * signers + 2) * 4_096
+}
+
 /// Rejects a history longer than an honest session produces: each signer broadcasts once per slot
-/// wave and there are at most two waves. The scan below compares every pair of frames.
+/// wave and there are at most two waves.
 fn check_dispute_history_len(
     peer: NodeId,
     history: &[SignedDisputeBroadcastFrame],
@@ -1648,31 +1655,63 @@ fn check_dispute_history_len(
     Ok(())
 }
 
-fn scan_broadcast_equivocation(
+/// Linear, deduplicated, session-bound `ML-DSA-65` broadcast equivocation scanner.
+///
+/// Ignores any frame not bound to `session_id` (preventing cross-session replay of stale or
+/// already-slashed equivocation frames from suppressing a peer's current-session abort/refusal)
+/// and verifies each unique `(sender, round, payload_sha3, signature)` tuple at most once.
+pub(crate) fn scan_session_broadcast_equivocation(
+    session_id: &[u8; 32],
     frames: &[SignedDisputeBroadcastFrame],
     roster_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
 ) -> Option<ThresholdDisputeEvidence> {
-    for i in 0..frames.len() {
-        for j in (i + 1)..frames.len() {
-            if let Some(culprit) =
-                verify_broadcast_equivocation_evidence(&frames[i], &frames[j], roster_pks)
-            {
-                return Some(ThresholdDisputeEvidence::Equivocation {
-                    culprit,
-                    frame_a: frames[i].clone(),
-                    frame_b: frames[j].clone(),
-                });
+    let mut verified_by_round: BTreeMap<(NodeId, u64), &SignedDisputeBroadcastFrame> =
+        BTreeMap::new();
+    let mut attempted: BTreeSet<(NodeId, u64, [u8; 32], [u8; 32])> = BTreeSet::new();
+
+    for frame in frames {
+        if *frame.session_id != *session_id || frame.signature.len() != SIG_BYTES {
+            continue;
+        }
+        let Some(pk) = roster_pks.get(&frame.sender) else {
+            continue;
+        };
+        if let Some(prev) = verified_by_round.get(&(frame.sender, frame.round)) {
+            if prev.payload_sha3 == frame.payload_sha3 {
+                continue;
             }
         }
+        let sig_digest: [u8; 32] = Sha3_256::digest(&frame.signature).into();
+        if !attempted.insert((
+            frame.sender,
+            frame.round,
+            *frame.payload_sha3,
+            sig_digest,
+        )) {
+            continue;
+        }
+        if !frame.verify(pk) {
+            continue;
+        }
+        if let Some(prev) = verified_by_round.get(&(frame.sender, frame.round)) {
+            return Some(ThresholdDisputeEvidence::Equivocation {
+                culprit: frame.sender,
+                frame_a: (*prev).clone(),
+                frame_b: frame.clone(),
+            });
+        }
+        verified_by_round.insert((frame.sender, frame.round), frame);
     }
     None
 }
 
 fn scan_dispute_history_round(
+    session_id: &[u8; 32],
     peers: &[NodeId],
     recv: &BTreeMap<NodeId, Zeroizing<Vec<u8>>>,
     roster_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
 ) -> Option<ThresholdDisputeEvidence> {
+    let max_wire = max_dispute_history_wire_bytes(peers.len());
     let mut all_frames = Vec::new();
     for &id in peers {
         // Ignore any peer's malformed or oversized history so the culprit cannot prevent
@@ -1680,6 +1719,9 @@ fn scan_dispute_history_round(
         let Some(raw) = recv.get(&id) else {
             continue;
         };
+        if raw.len() > max_wire {
+            continue;
+        }
         let Ok(peer_hist) = cbor2::from_slice::<Vec<SignedDisputeBroadcastFrame>>(raw) else {
             continue;
         };
@@ -1688,7 +1730,7 @@ fn scan_dispute_history_round(
         }
         all_frames.extend(peer_hist);
     }
-    scan_broadcast_equivocation(&all_frames, roster_pks)
+    scan_session_broadcast_equivocation(session_id, &all_frames, roster_pks)
 }
 
 enum PermitRoundOutcome {
@@ -1697,11 +1739,13 @@ enum PermitRoundOutcome {
 }
 
 fn decode_permit_round_and_scan_equivocation(
+    session_id: &[u8; 32],
     signer_set: &[NodeId],
     permit_in: &BTreeMap<NodeId, Zeroizing<Vec<u8>>>,
     roster_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
 ) -> Result<PermitRoundOutcome, String> {
     let t = signer_set.len();
+    let max_wire = max_dispute_history_wire_bytes(t);
     let mut ordered_permits = Vec::with_capacity(t);
     let mut all_signed_frames = Vec::new();
     let mut first_malformed_err: Option<String> = None;
@@ -1710,6 +1754,10 @@ fn decode_permit_round_and_scan_equivocation(
             first_malformed_err.get_or_insert_with(|| format!("MISSING_ONLINE_PERMIT:{id}"));
             continue;
         };
+        if raw.len() > max_wire {
+            first_malformed_err.get_or_insert_with(|| format!("OVERSIZED_DISPUTE_HISTORY:{id}"));
+            continue;
+        }
         let decoded = match cbor2::from_slice::<OnlinePermitAndHistoryPayload>(raw) {
             Ok(d) => d,
             Err(e) => {
@@ -1726,7 +1774,9 @@ fn decode_permit_round_and_scan_equivocation(
             ordered_permits.push(p);
         }
     }
-    if let Some(ev) = scan_broadcast_equivocation(&all_signed_frames, roster_pks) {
+    if let Some(ev) =
+        scan_session_broadcast_equivocation(session_id, &all_signed_frames, roster_pks)
+    {
         return Ok(PermitRoundOutcome::Equivocation(ev));
     }
     if let Some(err) = first_malformed_err {
@@ -1954,6 +2004,10 @@ impl OnlineSignStateMachine {
             || pub_bundle.bundle_width > rta_zk::threshold::SLOTS
             || pub_bundle.slots_w1_encoded.len() < pub_bundle.bundle_width
             || pub_bundle.slots_w1_polys.len() < pub_bundle.bundle_width
+            || pub_bundle.nonce_poseidon_commitments.len() < pub_bundle.bundle_width
+            || !pub_bundle.nonce_poseidon_commitments[..pub_bundle.bundle_width]
+                .iter()
+                .all(|m| signer_set.iter().all(|id| m.contains_key(id)))
             || nonce_share.y_shares.len() < pub_bundle.bundle_width
             || nonce_share.y_salts.len() < pub_bundle.bundle_width
         {
@@ -2021,6 +2075,10 @@ impl OnlineSignStateMachine {
 
     pub fn attempt_no(&self) -> u8 {
         self.attempt_no
+    }
+
+    pub fn session_id(&self) -> [u8; 32] {
+        self.session_id
     }
 
     /// Returns all wire-signed [`SignedDisputeBroadcastFrame`]s recorded by this signer so far.
@@ -2126,7 +2184,10 @@ async fn run_online_sign_coroutine(
                 .exchange_custom_round(DOMAIN_ONLINE_PERMIT_DISPUTE, 2, None, fanout)
                 .await?;
             Ok::<Option<ThresholdDisputeEvidence>, String>(scan_dispute_history_round(
-                &peers, &recv, &pks,
+                &session_id,
+                &peers,
+                &recv,
+                &pks,
             ))
         };
 
@@ -2661,8 +2722,12 @@ async fn run_online_sign_coroutine(
             .exchange_custom_round(DOMAIN_ONLINE_PERMIT_DISPUTE, 1, None, permit_fanout)
             .await?;
 
-        let ordered_permits =
-            match decode_permit_round_and_scan_equivocation(&signer_set, &permit_in, &roster_pks) {
+        let ordered_permits = match decode_permit_round_and_scan_equivocation(
+            &session_id,
+            &signer_set,
+            &permit_in,
+            &roster_pks,
+        ) {
                 Ok(PermitRoundOutcome::Equivocation(ev)) => {
                     drop(win_single);
                     return Ok((
@@ -3081,6 +3146,7 @@ enum TrapdoorCeremonyMode {
         old_quorum: Vec<NodeId>,
         old_pub_ids: BTreeMap<NodeId, MpcPeerPublicIdentity>,
         packages: BTreeMap<NodeId, SealedTrapdoorResharePackage>,
+        finalized_anchors: BTreeMap<NodeId, ByteArray<32>>,
     },
 }
 
@@ -3208,10 +3274,16 @@ impl TrapdoorDkgStateMachine {
     ) -> Result<Self, String> {
         let mut h = Sha3_256::new();
         h.update(b"RTA-SANS-IO-TKD-DKG-V1|");
+        h.update((chain_id.len() as u32).to_be_bytes());
         h.update(chain_id.as_bytes());
         h.update(ceremony_id.to_be_bytes());
         h.update(epoch.to_be_bytes());
         h.update(rho_a_context);
+        h.update((threshold as u32).to_be_bytes());
+        h.update((roster.len() as u32).to_be_bytes());
+        for &id in &roster {
+            h.update(id.to_be_bytes());
+        }
         let session_id: [u8; 32] = h.finalize().into();
         Self::new_dkg_with_options(
             chain_id,
@@ -3305,15 +3377,8 @@ impl TrapdoorDkgStateMachine {
         independent_stark_openings: bool,
     ) -> Result<Self, String> {
         let my_id = local_ident.node_id;
-        let mut h = Sha3_256::new();
-        h.update(b"RTA-SANS-IO-TKD-RESHARE-V1|");
-        h.update(chain_id.as_bytes());
-        h.update(ceremony_id.to_be_bytes());
-        h.update(new_epoch.to_be_bytes());
-        h.update(&*expected_mpk.mpk_digest);
-        let session_id: [u8; 32] = h.finalize().into();
-
-        if new_threshold < 2
+        if new_epoch < 2
+            || new_threshold < 2
             || new_threshold > MAX_TKD_THRESHOLD
             || new_threshold >= roster.len()
             || roster.len() > 31
@@ -3321,14 +3386,63 @@ impl TrapdoorDkgStateMachine {
             || old_quorum.len() < expected_mpk.threshold
             || old_quorum[0] == 0
             || old_quorum.windows(2).any(|w| w[0] >= w[1])
-            || !old_quorum.iter().all(|id| roster.contains(id))
         {
             return Err("INVALID_SANS_IO_TRAPDOOR_OLD_QUORUM".into());
         }
         old_quorum.truncate(expected_mpk.threshold);
+        if !old_quorum.iter().all(|id| roster.contains(id)) {
+            return Err("INVALID_SANS_IO_TRAPDOOR_OLD_QUORUM".into());
+        }
         if old_quorum.contains(&my_id) && old_replica_if_dealer.is_none() {
             return Err("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER".into());
         }
+        if !old_quorum
+            .iter()
+            .all(|id| finalized_anchors.contains_key(id))
+        {
+            return Err("MISSING_FINALIZED_ANCHOR_FOR_RESHARE_DEALER".into());
+        }
+        if old_quorum.contains(&my_id) {
+            let old_rep = old_replica_if_dealer
+                .as_deref()
+                .ok_or("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER")?;
+            if old_rep.mpk.rho_a != expected_mpk.rho_a
+                || old_rep.mpk.b_packed != expected_mpk.b_packed
+                || old_rep.mpk.mpk_digest != expected_mpk.mpk_digest
+                || old_rep.node_id != my_id
+                || old_rep.epoch.checked_add(1) != Some(new_epoch)
+            {
+                return Err("OLD_QUORUM_MPK_MISMATCH".into());
+            }
+            let header = rta_core::pq_tkd::tkd_epoch_header(old_rep)?;
+            let verified = rta_core::pq_tkd::verify_tkd_vault_bytes_and_anchor_commitment(
+                old_rep.epoch,
+                my_id,
+                &header,
+            )?;
+            if !rta_ct::ct_eq_slice(&*finalized_anchors[&my_id], &verified) {
+                return Err("UNPINNED_RESHARE_DEALER_ANCHOR".into());
+            }
+        }
+
+        let mut h = Sha3_256::new();
+        h.update(b"RTA-SANS-IO-TKD-RESHARE-V1|");
+        h.update((chain_id.len() as u32).to_be_bytes());
+        h.update(chain_id.as_bytes());
+        h.update(ceremony_id.to_be_bytes());
+        h.update(new_epoch.to_be_bytes());
+        h.update(&*expected_mpk.mpk_digest);
+        h.update((new_threshold as u32).to_be_bytes());
+        h.update((roster.len() as u32).to_be_bytes());
+        for &id in &roster {
+            h.update(id.to_be_bytes());
+        }
+        h.update((old_quorum.len() as u32).to_be_bytes());
+        for &id in &old_quorum {
+            h.update(id.to_be_bytes());
+        }
+        let session_id: [u8; 32] = h.finalize().into();
+
         let mut sm = Self::new_dkg_with_options(
             chain_id,
             ceremony_id,
@@ -3369,12 +3483,14 @@ impl TrapdoorDkgStateMachine {
         old_quorum: Vec<NodeId>,
         old_pub_ids: BTreeMap<NodeId, MpcPeerPublicIdentity>,
         packages: BTreeMap<NodeId, SealedTrapdoorResharePackage>,
+        finalized_anchors: BTreeMap<NodeId, ByteArray<32>>,
         local_ident: MpcPeerPrivateIdentity,
         peer_pubs: BTreeMap<NodeId, MpcPeerPublicIdentity>,
         prf_book: PairwisePrfBook,
         independent_stark_openings: bool,
     ) -> Result<Self, String> {
-        if new_threshold < 2
+        if new_epoch < 2
+            || new_threshold < 2
             || new_threshold > MAX_TKD_THRESHOLD
             || new_threshold >= roster.len()
             || roster.len() > 31
@@ -3382,9 +3498,11 @@ impl TrapdoorDkgStateMachine {
             || old_quorum.len() != expected_mpk.threshold
             || old_quorum[0] == 0
             || old_quorum.windows(2).any(|w| w[0] >= w[1])
-            || !old_quorum
-                .iter()
-                .all(|id| old_pub_ids.contains_key(id) && packages.contains_key(id))
+            || !old_quorum.iter().all(|id| {
+                old_pub_ids.contains_key(id)
+                    && packages.contains_key(id)
+                    && finalized_anchors.contains_key(id)
+            })
         {
             return Err("INVALID_SANS_IO_TRAPDOOR_RESHARE_PACKAGES".into());
         }
@@ -3406,6 +3524,7 @@ impl TrapdoorDkgStateMachine {
             old_quorum,
             old_pub_ids,
             packages,
+            finalized_anchors,
         });
         sm.is_reshare_phase = true;
         Ok(sm)
@@ -3507,6 +3626,7 @@ async fn run_trapdoor_dkg_coroutine(
                 &old_quorum,
                 &old_pubs,
                 &pkgs_for_me,
+                &finalized_anchors,
                 &local_ident,
                 epoch,
                 threshold,
@@ -3523,6 +3643,7 @@ async fn run_trapdoor_dkg_coroutine(
             old_quorum,
             old_pub_ids,
             packages,
+            finalized_anchors,
         } => {
             let out = combine_packages_and_finalize_reshare_async(
                 &mut ch,
@@ -3532,6 +3653,7 @@ async fn run_trapdoor_dkg_coroutine(
                 &old_quorum,
                 &old_pub_ids,
                 &packages,
+                &finalized_anchors,
                 &local_ident,
                 epoch,
                 threshold,
@@ -3632,6 +3754,7 @@ async fn combine_packages_and_finalize_reshare_async(
     old_quorum: &[NodeId],
     old_pub_ids: &BTreeMap<NodeId, MpcPeerPublicIdentity>,
     packages: &BTreeMap<NodeId, SealedTrapdoorResharePackage>,
+    finalized_anchors: &BTreeMap<NodeId, ByteArray<32>>,
     local_ident: &MpcPeerPrivateIdentity,
     new_epoch: u64,
     new_threshold: usize,
@@ -3666,6 +3789,7 @@ async fn combine_packages_and_finalize_reshare_async(
             old_pub,
             my_id,
             local_ident,
+            finalized_anchors,
             pkg,
         )?;
         roots_concat.extend_from_slice(&dealer_root);
@@ -4872,10 +4996,12 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Post-abort dispute history scan: culprit sends malformed CBOR or oversized history.
+        // 1. Post-abort dispute history scan: culprit sends malformed CBOR, >2*t frames, or >max_wire bytes.
+        let raw_wire_bomb = vec![0xA5u8; max_dispute_history_wire_bytes(signers.len()) + 1];
         for bad_culprit_raw in [
             vec![0xFFu8; 4],
             cbor2::to_canonical_vec(&vec![frame_a.clone(); 2 * signers.len() + 1]).unwrap(),
+            raw_wire_bomb.clone(),
         ] {
             let mut recv = BTreeMap::new();
             recv.insert(1, Zeroizing::new(bad_culprit_raw));
@@ -4887,15 +5013,15 @@ mod tests {
                 3,
                 Zeroizing::new(cbor2::to_canonical_vec(&vec![frame_b.clone()]).unwrap()),
             );
-            let ev = scan_dispute_history_round(&signers, &recv, &pks)
+            let ev = scan_dispute_history_round(&session, &signers, &recv, &pks)
                 .expect("honest peers' histories must still expose equivocation");
             assert_eq!(ev.culprit_node_id(), 1);
             assert!(matches!(ev, ThresholdDisputeEvidence::Equivocation { .. }));
         }
 
-        // 2. Round-7 permit/history scan: culprit sends invalid CBOR or oversized history, yet
-        //    equivocation across honest peers still takes precedence; without equivocation,
-        //    oversized history still returns an error.
+        // 2. Round-7 permit/history scan: culprit sends invalid CBOR, >2*t frames, or >max_wire bytes,
+        //    yet equivocation across honest peers still takes precedence; without equivocation,
+        //    oversized history (both frame-count and raw-byte-cap) returns OVERSIZED_DISPUTE_HISTORY.
         for bad_culprit_raw in [
             vec![0xFFu8; 4],
             cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
@@ -4903,6 +5029,7 @@ mod tests {
                 signed_history: vec![frame_a.clone(); 2 * signers.len() + 1],
             })
             .unwrap(),
+            raw_wire_bomb.clone(),
         ] {
             let mut permit_in = BTreeMap::new();
             permit_in.insert(1, Zeroizing::new(bad_culprit_raw));
@@ -4926,7 +5053,7 @@ mod tests {
                     .unwrap(),
                 ),
             );
-            let res = decode_permit_round_and_scan_equivocation(&signers, &permit_in, &pks)
+            let res = decode_permit_round_and_scan_equivocation(&session, &signers, &permit_in, &pks)
                 .expect("equivocation must win over culprit's malformed permit payload");
             match res {
                 PermitRoundOutcome::Equivocation(ev) => assert_eq!(ev.culprit_node_id(), 1),
@@ -4934,35 +5061,108 @@ mod tests {
             }
         }
 
-        let mut no_equiv_oversized = BTreeMap::new();
-        no_equiv_oversized.insert(
+        for oversized_raw in [
+            cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                permit: None,
+                signed_history: vec![frame_a.clone(); 2 * signers.len() + 1],
+            })
+            .unwrap(),
+            raw_wire_bomb,
+        ] {
+            let mut no_equiv_oversized = BTreeMap::new();
+            no_equiv_oversized.insert(1, Zeroizing::new(oversized_raw));
+            for id in [2u32, 3] {
+                no_equiv_oversized.insert(
+                    id,
+                    Zeroizing::new(
+                        cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                            permit: None,
+                            signed_history: vec![frame_a.clone()],
+                        })
+                        .unwrap(),
+                    ),
+                );
+            }
+            assert_eq!(
+                decode_permit_round_and_scan_equivocation(
+                    &session,
+                    &signers,
+                    &no_equiv_oversized,
+                    &pks,
+                )
+                .err()
+                .as_deref(),
+                Some("OVERSIZED_DISPUTE_HISTORY:1")
+            );
+        }
+
+        // 3. Cross-session replay defense: validly signed equivocation frames from a stale/other
+        //    session MUST be ignored so a malicious peer cannot replay already-slashed evidence to
+        //    mask its own Round-7 permit refusal or post-abort failure.
+        let stale_session = [0x99u8; 32];
+        let stale_a = SignedDisputeBroadcastFrame::sign_seeded(
+            stale_session,
+            7,
+            b"stale-payload-a",
+            &ids[&2],
+            &[3u8; 32],
+        )
+        .unwrap();
+        let stale_b = SignedDisputeBroadcastFrame::sign_seeded(
+            stale_session,
+            7,
+            b"stale-payload-b",
+            &ids[&2],
+            &[4u8; 32],
+        )
+        .unwrap();
+        let mut replay_recv = BTreeMap::new();
+        replay_recv.insert(
             1,
+            Zeroizing::new(
+                cbor2::to_canonical_vec(&vec![stale_a.clone(), stale_b.clone()]).unwrap(),
+            ),
+        );
+        replay_recv.insert(
+            2,
+            Zeroizing::new(cbor2::to_canonical_vec(&vec![frame_a.clone()]).unwrap()),
+        );
+        replay_recv.insert(
+            3,
+            Zeroizing::new(cbor2::to_canonical_vec(&vec![frame_a.clone()]).unwrap()),
+        );
+        assert!(
+            scan_dispute_history_round(&session, &signers, &replay_recv, &pks).is_none(),
+            "cross-session equivocation frames must be ignored"
+        );
+
+        let mut replay_permit_in = BTreeMap::new();
+        replay_permit_in.insert(1, Zeroizing::new(vec![0xFFu8; 4]));
+        replay_permit_in.insert(
+            2,
             Zeroizing::new(
                 cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
                     permit: None,
-                    signed_history: vec![frame_a.clone(); 2 * signers.len() + 1],
+                    signed_history: vec![stale_a, stale_b],
                 })
                 .unwrap(),
             ),
         );
-        for id in [2u32, 3] {
-            no_equiv_oversized.insert(
-                id,
-                Zeroizing::new(
-                    cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
-                        permit: None,
-                        signed_history: vec![frame_a.clone()],
-                    })
-                    .unwrap(),
-                ),
-            );
-        }
-        assert_eq!(
-            decode_permit_round_and_scan_equivocation(&signers, &no_equiv_oversized, &pks)
-                .err()
-                .as_deref(),
-            Some("OVERSIZED_DISPUTE_HISTORY:1")
+        replay_permit_in.insert(
+            3,
+            Zeroizing::new(
+                cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                    permit: None,
+                    signed_history: vec![frame_a],
+                })
+                .unwrap(),
+            ),
         );
+        let err =
+            decode_permit_round_and_scan_equivocation(&session, &signers, &replay_permit_in, &pks)
+                .err()
+                .expect("stale cross-session equivocation must not mask malformed permit");
+        assert!(err.starts_with("BAD_ONLINE_PERMIT_CBOR:"), "got {err}");
     }
 
     #[test]

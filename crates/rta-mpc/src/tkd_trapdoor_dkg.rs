@@ -2175,7 +2175,8 @@ fn derive_reshare_aead_key_nonce(ss: &[u8; 32], aad: &[u8]) -> (Zeroizing<[u8; 3
 /// Self-contained signed reshare dealer package transmitted to an incoming epoch member,
 /// bundling the `ML-KEM-768` + `ML-DSA-65` + `ChaCha20-Poly1305` sub-share envelope together
 /// with the dealer's public polynomial image commitments `(dealer_yr_packed, coeff_images_packed)`
-/// committed into the signed AEAD AAD (`dealer_root`).
+/// and the Epoch `e - 1` anchor header fields `(dealer_zr_packed, dealer_epoch_pad_commitment,
+/// dealer_slots_root)` authenticating `dealer_yr_packed` against `finalized_anchors[&old_id]`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SealedTrapdoorResharePackage {
     #[cbor(key = 1)]
@@ -2184,6 +2185,12 @@ pub struct SealedTrapdoorResharePackage {
     pub dealer_yr_packed: ByteBuf,
     #[cbor(key = 3)]
     pub coeff_images_packed: Vec<ByteBuf>,
+    #[cbor(key = 4)]
+    pub dealer_zr_packed: ByteBuf,
+    #[cbor(key = 5)]
+    pub dealer_epoch_pad_commitment: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub dealer_slots_root: ByteArray<32>,
 }
 
 pub(crate) fn compute_reshare_dealer_root(
@@ -2191,6 +2198,9 @@ pub(crate) fn compute_reshare_dealer_root(
     dealer_id: NodeId,
     new_threshold: usize,
     dealer_yr_packed: &[u8],
+    dealer_zr_packed: &[u8],
+    dealer_epoch_pad_commitment: &[u8; 32],
+    dealer_slots_root: &[u8; 32],
     coeff_images_packed: &[ByteBuf],
 ) -> [u8; 32] {
     let mut transcript = Sha3_256::new();
@@ -2198,8 +2208,15 @@ pub(crate) fn compute_reshare_dealer_root(
     transcript.update(session_id);
     transcript.update(dealer_id.to_be_bytes());
     transcript.update((new_threshold as u32).to_be_bytes());
+    transcript.update((dealer_yr_packed.len() as u64).to_be_bytes());
     transcript.update(dealer_yr_packed);
+    transcript.update((dealer_zr_packed.len() as u64).to_be_bytes());
+    transcript.update(dealer_zr_packed);
+    transcript.update(dealer_epoch_pad_commitment);
+    transcript.update(dealer_slots_root);
+    transcript.update((coeff_images_packed.len() as u32).to_be_bytes());
     for packed in coeff_images_packed {
+        transcript.update((packed.len() as u64).to_be_bytes());
         transcript.update(packed);
     }
     transcript.finalize().into()
@@ -2278,11 +2295,17 @@ pub(crate) fn seal_reshare_dealer_packages<R: Rng>(
     }
     drop(coefficients);
     let dealer_yr_packed = old_rep.public_anchor.yr_packed.clone();
+    let dealer_zr_packed = old_rep.public_anchor.zr_packed.clone();
+    let dealer_epoch_pad_commitment = old_rep.public_anchor.epoch_pad_commitment;
+    let dealer_slots_root = old_rep.public_anchor.slots_root()?;
     let root = compute_reshare_dealer_root(
         &session_id,
         old_id,
         new_threshold,
         &dealer_yr_packed,
+        &dealer_zr_packed,
+        &dealer_epoch_pad_commitment,
+        &dealer_slots_root,
         &coeff_images_packed,
     );
 
@@ -2346,15 +2369,19 @@ pub(crate) fn seal_reshare_dealer_packages<R: Rng>(
                 },
                 dealer_yr_packed: dealer_yr_packed.clone(),
                 coeff_images_packed: coeff_images_packed.clone(),
+                dealer_zr_packed: dealer_zr_packed.clone(),
+                dealer_epoch_pad_commitment,
+                dealer_slots_root,
             },
         );
     }
     Ok((packages, pinned))
 }
 
-/// Verifies the `ML-DSA-65` signature, `ML-KEM-768` + `ChaCha20-Poly1305` decryption, and
-/// `A_0 * R_{old -> new}` polynomial image consistency of a [`SealedTrapdoorResharePackage`],
-/// returning `(sub_polys, dealer_root, plaintext_sha3)`.
+/// Verifies the `ML-DSA-65` signature, pinned Epoch `new_epoch - 1` `finalized_anchors` header
+/// commitment, `ML-KEM-768` + `ChaCha20-Poly1305` decryption, and `A_0 * R_{old -> new}`
+/// polynomial image consistency of a [`SealedTrapdoorResharePackage`], returning
+/// `(sub_polys, dealer_root, plaintext_sha3)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_and_decrypt_reshare_package(
     chain_id: &str,
@@ -2366,10 +2393,12 @@ pub(crate) fn verify_and_decrypt_reshare_package(
     old_pub_id: &MpcPeerPublicIdentity,
     new_id: NodeId,
     new_priv_id: &MpcPeerPrivateIdentity,
+    finalized_anchors: &BTreeMap<NodeId, ByteArray<32>>,
     pkg: &SealedTrapdoorResharePackage,
 ) -> Result<(Zeroizing<Vec<PolyMp12>>, [u8; 32], [u8; 32]), String> {
     let env = &pkg.envelope;
-    if env.target_epoch != new_epoch
+    if new_epoch < 2
+        || env.target_epoch != new_epoch
         || env.sender != old_id
         || env.receiver != new_id
         || pkg.coeff_images_packed.len() != new_threshold.saturating_sub(1)
@@ -2381,6 +2410,9 @@ pub(crate) fn verify_and_decrypt_reshare_package(
         old_id,
         new_threshold,
         &pkg.dealer_yr_packed,
+        &pkg.dealer_zr_packed,
+        &pkg.dealer_epoch_pad_commitment,
+        &pkg.dealer_slots_root,
         &pkg.coeff_images_packed,
     );
     let aad = EncryptedTrapdoorReshareEnvelope::aad_bytes(
@@ -2403,6 +2435,20 @@ pub(crate) fn verify_and_decrypt_reshare_package(
     if !old_pk.verify(&sig_digest, &raw_sig, RESHARE_HANDOVER_SIG_CTX) {
         return Err(format!("INVALID_RESHARE_SIGNATURE_FROM_{old_id}"));
     }
+
+    let expected_anchor = finalized_anchors
+        .get(&old_id)
+        .ok_or_else(|| format!("MISSING_FINALIZED_ANCHOR_FOR_DEALER_{old_id}"))?;
+    rta_core::pq_tkd::verify_member_anchor_header_commitment(
+        new_epoch - 1,
+        old_id,
+        &pkg.dealer_yr_packed,
+        &pkg.dealer_zr_packed,
+        &pkg.dealer_epoch_pad_commitment,
+        &pkg.dealer_slots_root,
+        expected_anchor,
+    )
+    .map_err(|_| format!("UNPINNED_RESHARE_DEALER_ANCHOR_FROM_{old_id}"))?;
 
     let ss_bytes = new_priv_id.decaps_kem(&env.kem_ciphertext)?;
     let (aead_key, nonce) = derive_reshare_aead_key_nonce(&ss_bytes, &aad);
@@ -2829,6 +2875,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                 &old_pub_ids[&old_id],
                 new_id,
                 &new_priv_ids[&new_id],
+                finalized_anchors,
                 pkg,
             )?;
             if pinned_packets.remove(&(old_id, new_id)) != Some(pt_sha3) {
@@ -2863,6 +2910,7 @@ pub fn run_distributed_mp12_trapdoor_reshare_aead<R: Rng>(
                 old_quorum_ids.clone(),
                 old_pub_ids.clone(),
                 packages_by_new.remove(&id).unwrap(),
+                finalized_anchors.clone(),
                 local_clone,
                 new_pub_ids.clone(),
                 book,

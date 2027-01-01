@@ -1420,6 +1420,34 @@ fn finalize_anchor_commitment_from_slots_root(
     pair::derive(b"RTA-TKD-ANCHOR-POSEIDON2-V3-----", &raw)
 }
 
+/// Authenticates a replica's `(yr_packed, zr_packed, epoch_pad_commitment, slots_root)` header
+/// tuple against its finalized 32-byte Poseidon2 epoch anchor commitment in constant time.
+pub fn verify_member_anchor_header_commitment(
+    epoch: u64,
+    node_id: NodeId,
+    yr_packed: &[u8],
+    zr_packed: &[u8],
+    epoch_pad_commitment: &[u8; 32],
+    slots_root: &[u8; 32],
+    expected_commitment: &[u8; 32],
+) -> Result<(), String> {
+    if yr_packed.len() != TKD_MPK_B_PACKED_BYTES || zr_packed.len() != TKD_MPK_B_PACKED_BYTES {
+        return Err("TKD_ANCHOR_HEADER_DIM_INVALID".into());
+    }
+    let actual = finalize_anchor_commitment_from_slots_root(
+        epoch,
+        node_id,
+        yr_packed,
+        zr_packed,
+        epoch_pad_commitment,
+        slots_root,
+    );
+    if !ct_eq_bytes(&actual, expected_commitment) {
+        return Err("TKD_ANCHOR_COMMITMENT_MISMATCH".into());
+    }
+    Ok(())
+}
+
 impl TkdAnchorSlotOpeningV3 {
     pub fn verify_against_commitment(
         &self,

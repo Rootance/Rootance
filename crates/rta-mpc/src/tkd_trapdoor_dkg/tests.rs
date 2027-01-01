@@ -468,12 +468,16 @@ fn trapdoor_dkg_uses_entropy_supplied_after_the_handshake() {
 
 #[test]
 fn interactive_reshare_only_requires_shares_from_selected_dealers() {
-    use crate::protocol_core::TrapdoorDkgStateMachine;
+    use crate::protocol_core::{ProtocolAction, SansIoParty, StepInput, TrapdoorDkgStateMachine};
     use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
 
     let mut rng = ChaCha20Rng::seed_from_u64(0x5253_4852);
     let ids = vec![1, 2, 3, 4];
-    let (mpk, _) = run_pq_tkd_dkg_with_ids(1, 3, &ids, 1, &BTreeMap::new(), &mut rng).unwrap();
+    let (mpk, old) = run_pq_tkd_dkg_with_ids(1, 3, &ids, 1, &BTreeMap::new(), &mut rng).unwrap();
+    let anchors: BTreeMap<_, _> = old
+        .iter()
+        .map(|(&id, r)| (id, r.public_anchor.anchor_commitment(1, id).unwrap().into()))
+        .collect();
     let keys = make_peer_identities(&ids, &mut rng);
     let pubs: BTreeMap<_, _> = keys
         .iter()
@@ -489,7 +493,7 @@ fn interactive_reshare_only_requires_shares_from_selected_dealers() {
             ids.clone(),
             ids.clone(),
             None,
-            BTreeMap::new(),
+            anchors.clone(),
             keys[&id].duplicate(),
             pubs.clone(),
             true,
@@ -502,6 +506,206 @@ fn interactive_reshare_only_requires_shares_from_selected_dealers() {
         Some("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER")
     );
     assert!(without_share(4).is_ok());
+
+    // Trailing candidates beyond `expected_mpk.threshold` need not belong to `roster`:
+    assert!(TrapdoorDkgStateMachine::new_reshare(
+        "dealer-selection",
+        2,
+        2,
+        3,
+        mpk.clone(),
+        ids.clone(),
+        vec![1, 2, 3, 99],
+        Some(Box::new(old[&1].clone())),
+        anchors.clone(),
+        keys[&1].duplicate(),
+        pubs.clone(),
+        true,
+    )
+    .is_ok());
+
+    // Missing or tampered `finalized_anchors` fail upfront before any handshake:
+    assert_eq!(
+        TrapdoorDkgStateMachine::new_reshare(
+            "dealer-selection",
+            2,
+            2,
+            3,
+            mpk.clone(),
+            ids.clone(),
+            ids.clone(),
+            Some(Box::new(old[&1].clone())),
+            BTreeMap::new(),
+            keys[&1].duplicate(),
+            pubs.clone(),
+            true,
+        )
+        .err()
+        .as_deref(),
+        Some("MISSING_FINALIZED_ANCHOR_FOR_RESHARE_DEALER")
+    );
+    let mut bad_anchors = anchors.clone();
+    bad_anchors.insert(1, [0xEEu8; 32].into());
+    assert_eq!(
+        TrapdoorDkgStateMachine::new_reshare(
+            "dealer-selection",
+            2,
+            2,
+            3,
+            mpk.clone(),
+            ids.clone(),
+            ids.clone(),
+            Some(Box::new(old[&1].clone())),
+            bad_anchors,
+            keys[&1].duplicate(),
+            pubs.clone(),
+            true,
+        )
+        .err()
+        .as_deref(),
+        Some("UNPINNED_RESHARE_DEALER_ANCHOR")
+    );
+
+    // Mismatched `(new_threshold, roster, old_quorum)` are bound into `session_id` and abort at Round-0 handshake:
+    let mut peer_handshakes_to_2 = Vec::new();
+    for &peer in &[1u32, 3, 4] {
+        let mut sm_peer = TrapdoorDkgStateMachine::new_reshare(
+            "dealer-selection",
+            2,
+            2,
+            3,
+            mpk.clone(),
+            ids.clone(),
+            vec![1, 2, 3],
+            (peer <= 3).then(|| Box::new(old[&peer].clone())),
+            anchors.clone(),
+            keys[&peer].duplicate(),
+            pubs.clone(),
+            false,
+        )
+        .unwrap();
+        let payload = sm_peer
+            .step(StepInput::start([0x30 + peer as u8; 32]))
+            .unwrap()
+            .release_immediate()
+            .unwrap()
+            .into_iter()
+            .find_map(|act| match act {
+                ProtocolAction::SendDirect { to: 2, payload, .. } => Some(payload),
+                _ => None,
+            })
+            .unwrap();
+        peer_handshakes_to_2.push((peer, payload));
+    }
+    let mut sm_b = TrapdoorDkgStateMachine::new_reshare(
+        "dealer-selection",
+        2,
+        2,
+        3,
+        mpk,
+        ids,
+        vec![1, 2, 4],
+        Some(Box::new(old[&2].clone())),
+        anchors,
+        keys[&2].duplicate(),
+        pubs,
+        false,
+    )
+    .unwrap();
+    let _ = sm_b.step(StepInput::start([0x32; 32])).unwrap();
+    assert!(sm_b
+        .step(StepInput::inbound(
+            peer_handshakes_to_2[0].0,
+            &peer_handshakes_to_2[0].1,
+            Some([0x33; 32]),
+        ))
+        .is_ok());
+    assert!(sm_b
+        .step(StepInput::inbound(
+            peer_handshakes_to_2[1].0,
+            &peer_handshakes_to_2[1].1,
+            Some([0x34; 32]),
+        ))
+        .is_ok());
+    assert_eq!(
+        sm_b.step(StepInput::inbound(
+            peer_handshakes_to_2[2].0,
+            &peer_handshakes_to_2[2].1,
+            Some([0x35; 32]),
+        ))
+        .err()
+        .as_deref(),
+        Some("HANDSHAKE_ENVELOPE_MISMATCH")
+    );
+}
+
+#[test]
+fn interactive_reshare_receiver_rejects_forged_dealer_trapdoor_unpinned_to_anchor() {
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
+    use rta_testkit::reshare_pq_tkd_committee_with_ids;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5253_F09E);
+    let ids = vec![1u32, 2, 3];
+    let (mpk, e1) = run_pq_tkd_dkg_with_ids(1, 2, &ids, 1, &BTreeMap::new(), &mut rng).unwrap();
+    let (_, true_e2) =
+        reshare_pq_tkd_committee_with_ids(&e1, 2, 2, &ids, 1, &BTreeMap::new(), &mut rng).unwrap();
+    let (_, forged_e2) =
+        reshare_pq_tkd_committee_with_ids(&e1, 2, 2, &ids, 1, &BTreeMap::new(), &mut rng).unwrap();
+    let true_anchors_e2: BTreeMap<_, _> = true_e2
+        .iter()
+        .map(|(&id, r)| (id, r.public_anchor.anchor_commitment(2, id).unwrap().into()))
+        .collect();
+    let keys = make_peer_identities(&ids, &mut rng);
+    let pubs: BTreeMap<_, _> = keys
+        .iter()
+        .map(|(&id, k)| (id, k.public_identity()))
+        .collect();
+
+    // Compromised dealer 1 deals into Epoch 3 from a self-consistent forged Epoch-2 share
+    // `(R'_1, Y'_1 = A_0 R'_1)` (valid for `mpk` and `node_id = 1`, signed with its genuine ML-DSA-65 key,
+    // but NOT matching the consensus-finalized `true_anchors_e2[&1]`):
+    let forged_rep_1 = forged_e2[&1].clone();
+    let forged_anchor_1 = forged_rep_1
+        .public_anchor
+        .anchor_commitment(2, 1)
+        .unwrap()
+        .into();
+    let mut dealer_local_anchors = true_anchors_e2.clone();
+    dealer_local_anchors.insert(1, forged_anchor_1);
+
+    let session_id = [0x5Au8; 32];
+    let (pkgs, _) = seal_reshare_dealer_packages(
+        "forged-dealer-test",
+        session_id,
+        &mpk,
+        1,
+        &forged_rep_1,
+        &dealer_local_anchors,
+        &keys[&1],
+        3,
+        2,
+        &ids,
+        &pubs,
+        &mut rng,
+    )
+    .unwrap();
+
+    // Receiver 2 verifies against the consensus-pinned Epoch 2 `true_anchors_e2` and MUST reject!
+    let err = verify_and_decrypt_reshare_package(
+        "forged-dealer-test",
+        &session_id,
+        &mpk,
+        3,
+        2,
+        1,
+        &pubs[&1],
+        2,
+        &keys[&2],
+        &true_anchors_e2,
+        &pkgs[&2],
+    )
+    .unwrap_err();
+    assert_eq!(err, "UNPINNED_RESHARE_DEALER_ANCHOR_FROM_1");
 }
 
 /// Lowering the threshold still needs all `old threshold` dealers to rebuild the same trapdoor.

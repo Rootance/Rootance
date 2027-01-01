@@ -331,6 +331,12 @@ fn online_sign_rejects_incomplete_inputs_before_starting_the_handshake() {
     let mut short = public.clone();
     short.slots_w1_encoded.pop();
     assert!(build(short, share.clone(), vec![]).is_err());
+    let mut short = public.clone();
+    short.nonce_poseidon_commitments.pop();
+    assert!(build(short, share.clone(), vec![]).is_err());
+    let mut missing_comm = public.clone();
+    missing_comm.nonce_poseidon_commitments[0].remove(&3);
+    assert!(build(missing_comm, share.clone(), vec![]).is_err());
     assert!(build(public.clone(), share.clone(), vec![0; 256]).is_err());
     let mut wrong_bundle = share.clone();
     wrong_bundle.bundle_id += 1;

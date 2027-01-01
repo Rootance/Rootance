@@ -19,12 +19,11 @@
 //!    slashing evidence.
 
 use crate::aead_channel::{
-    verify_broadcast_equivocation_evidence, MpcPeerPrivateIdentity, MpcPeerPublicIdentity,
-    SignedDisputeBroadcastFrame,
+    MpcPeerPrivateIdentity, MpcPeerPublicIdentity, SignedDisputeBroadcastFrame,
 };
 use crate::protocol_core::{
-    OnlineSignStateMachine, ProtocolAction, ProtocolOutput, SansIoOnlineFaultConfig, SansIoParty,
-    StepEffects, StepInput, WalBarrierKind, WalFsyncReceipt,
+    scan_session_broadcast_equivocation, OnlineSignStateMachine, ProtocolAction, ProtocolOutput,
+    SansIoOnlineFaultConfig, SansIoParty, StepEffects, StepInput, WalBarrierKind, WalFsyncReceipt,
 };
 use crate::MpcMetrics;
 use rand::RngExt;
@@ -292,6 +291,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
         },
     }
 
+    let expected_session_id = parties[0].0.session_id();
     let actor_results: Vec<(NodeId, ActorResult)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(t);
         for (mut sm, my_inbox_rx) in parties {
@@ -532,25 +532,12 @@ pub fn run_aead_online_sign_attempt_with_identities(
         return Ok((SignAttemptOutcome::Dispute(ev), wal_by_node));
     }
 
-    // Scan wire-captured `SignedDisputeBroadcastFrame`s for dual-frame equivocation (`T07`)
+    // Scan wire-captured `SignedDisputeBroadcastFrame`s for session-bound dual-frame equivocation (`T07`)
     // whenever any actor aborted early before reaching the EchoPermit exchange:
-    for i in 0..wire_frames_pool.len() {
-        for j in (i + 1)..wire_frames_pool.len() {
-            let fa = &wire_frames_pool[i];
-            let fb = &wire_frames_pool[j];
-            if let Some(verified_culprit) =
-                verify_broadcast_equivocation_evidence(fa, fb, &roster_pks)
-            {
-                return Ok((
-                    SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::Equivocation {
-                        culprit: verified_culprit,
-                        frame_a: fa.clone(),
-                        frame_b: fb.clone(),
-                    }),
-                    wal_by_node,
-                ));
-            }
-        }
+    if let Some(ev) =
+        scan_session_broadcast_equivocation(&expected_session_id, &wire_frames_pool, &roster_pks)
+    {
+        return Ok((SignAttemptOutcome::Dispute(ev), wal_by_node));
     }
 
     if let Some(err) = first_pre_open_abort {
