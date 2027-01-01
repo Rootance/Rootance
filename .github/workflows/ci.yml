@@ -116,13 +116,17 @@ jobs:
       # Build the standalone gateway separately so the node libraries stay lean.
       - name: Build multi-host binaries & threshold fixture (ci profile)
         run: |
-          cargo build --profile ci --locked -p rta-core -p rta-cli --bins
+          cargo build --profile ci --locked -p rta-core -p rta-cli --bins \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/core-artifacts.jsonl"
           cargo build --profile ci --locked -p rta-node --bins --example threshold_dev_order \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/node-artifacts.jsonl"
       - name: Verify clean production binary symbols & machine-code zero-float / anti-folding guards
         run: |
           python3 -B scripts/verify_clean_prod_features.py --node-artifacts "$RUNNER_TEMP/node-artifacts.jsonl"
-          python3 -B scripts/verify_machine_code_guards.py --profile ci --no-build --require-bin rta-validator
+          python3 -B scripts/verify_machine_code_guards.py --profile ci --no-build \
+            --artifacts "$RUNNER_TEMP/core-artifacts.jsonl" \
+            --artifacts "$RUNNER_TEMP/node-artifacts.jsonl" \
+            --require-bin rta-validator
       - name: Smoke-test Linux io_uring runtime, offline storage scrub & signer high-water fence CLI
         run: |
           SCRUB_DIR="$RUNNER_TEMP/rta-iouring-scrub"
@@ -237,6 +241,13 @@ jobs:
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-clippy
+          cache-on-failure: true
       - name: Verify Commonware + Rootance Simplex ML-DSA-65 & clean production feature invariants
         run: |
           python3 -B scripts/verify_commonware_invariants.py
@@ -246,13 +257,6 @@ jobs:
         run: |
           python3 -B scripts/verify_lattice_security.py
           python3 -B scripts/test_accept_threshold_light.py
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-clippy
-          cache-on-failure: true
       # Denies all rustc warnings, clippy::correctness, and clippy::suspicious.
       # Style/complexity/perf and `cargo fmt --all --check` can be promoted to
       # blocking after a dedicated formatting & clippy cleanup pass.

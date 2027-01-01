@@ -347,12 +347,41 @@ def target_dir_for_profile(profile: str) -> pathlib.Path:
     return base / profile
 
 
+def parse_cargo_artifacts_jsonl(
+    lines: list[str],
+    rlibs_out: dict[str, pathlib.Path],
+    feat_counts: dict[str, int],
+    bins_out: dict[str, pathlib.Path],
+) -> None:
+    """Extracts `.rlib` and binary artifact paths from Cargo JSON lines."""
+    import json
+
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        target = msg.get("target", {})
+        raw_name = target.get("name", "")
+        target_name = raw_name.replace("-", "_")
+        f_cnt = len(msg.get("features", []))
+        for fn in msg.get("filenames", []):
+            if fn.endswith(".rlib") and f_cnt >= feat_counts.get(target_name, -1):
+                rlibs_out[target_name] = pathlib.Path(fn)
+                feat_counts[target_name] = f_cnt
+        exe = msg.get("executable")
+        if exe and "bin" in target.get("kind", []):
+            bins_out[raw_name] = pathlib.Path(exe)
+
+
 def find_rlibs_via_cargo(
     profile: str,
     packages: tuple[str, ...],
     extra_bins: tuple[str, ...] = (),
-) -> dict[str, pathlib.Path]:
-    """Resolves exact `.rlib` paths via `cargo build --message-format=json` (handles custom `build-dir`)."""
+) -> tuple[dict[str, pathlib.Path], dict[str, pathlib.Path]]:
+    """Resolves exact `.rlib` and binary paths via `cargo build --message-format=json` (handles custom & Cargo 1.100+ `build-dir`)."""
     env = dict(os.environ)
     env.setdefault("CARGO_BUILD_JOBS", "2")
     cmd = ["cargo", "build", "--locked", "--lib", "--message-format=json"]
@@ -381,19 +410,9 @@ def find_rlibs_via_cargo(
 
     out: dict[str, pathlib.Path] = {}
     feat_counts: dict[str, int] = {}
-    for line in proc.stdout.splitlines():
-        if not line.startswith('{"reason":"compiler-artifact"'):
-            continue
-        import json
-
-        msg = json.loads(line)
-        target_name = msg.get("target", {}).get("name", "").replace("-", "_")
-        f_cnt = len(msg.get("features", []))
-        for fn in msg.get("filenames", []):
-            if fn.endswith(".rlib") and f_cnt >= feat_counts.get(target_name, -1):
-                out[target_name] = pathlib.Path(fn)
-                feat_counts[target_name] = f_cnt
-    return out
+    bins: dict[str, pathlib.Path] = {}
+    parse_cargo_artifacts_jsonl(proc.stdout.splitlines(), out, feat_counts, bins)
+    return out, bins
 
 
 def find_rlib(
@@ -412,8 +431,21 @@ def find_rlib(
         reverse=True,
     )
     if not matches:
+        # Cargo 1.100+ new build-dir layout stores intermediate `.rlib`s in per-unit directories
+        # under `target/<profile>/build-unit` or `target/build/...` rather than `target/<profile>/deps`.
+        search_roots = [profile_dir]
+        build_dir = profile_dir.parent / "build"
+        if build_dir.is_dir():
+            search_roots.append(build_dir)
+        found: list[pathlib.Path] = []
+        for root in search_roots:
+            if root.is_dir():
+                found.extend(root.rglob(f"lib{crate_stem}-*.rlib"))
+        matches = sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+    if not matches:
         raise FileNotFoundError(
-            f"could not find lib{crate_stem}.rlib under {profile_dir} (build `--profile` first)"
+            f"could not find lib{crate_stem}.rlib under {profile_dir} "
+            "(build `--profile` first or pass `--artifacts <cargo-json>`)"
         )
     return matches[0]
 
@@ -646,6 +678,14 @@ def main() -> int:
         help="Inspect already-built artifacts under `target/<profile>` without invoking `cargo build`",
     )
     ap.add_argument(
+        "--artifacts",
+        action="append",
+        default=[],
+        type=pathlib.Path,
+        metavar="JSONL",
+        help="Cargo `--message-format=json*` output file(s) providing exact `.rlib` and binary paths",
+    )
+    ap.add_argument(
         "--require-bin",
         action="append",
         default=[],
@@ -663,14 +703,26 @@ def main() -> int:
     # Snapshot pre-existing `librta_node-*.rlib` mtime BEFORE running any metadata `cargo build`
     # so feature-set differences (`rta-core/standalone-gateway` vs multi-host `rta-node`) never
     # falsely mark a freshly linked `rta-validator` binary as stale.
-    pre_node_rlibs = sorted(
-        (prof_dir / "deps").glob("librta_node-*.rlib"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    pre_node_rlib_mtime = pre_node_rlibs[0].stat().st_mtime if pre_node_rlibs else None
+    pre_node_rlib_mtime: float | None = None
+    if not args.no_build:
+        pre_node_rlibs = sorted(
+            (prof_dir / "deps").glob("librta_node-*.rlib"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        pre_node_rlib_mtime = pre_node_rlibs[0].stat().st_mtime if pre_node_rlibs else None
 
     cargo_rlibs: dict[str, pathlib.Path] = {}
+    cargo_feat_counts: dict[str, int] = {}
+    cargo_bins: dict[str, pathlib.Path] = {}
+    for artifact_file in args.artifacts:
+        parse_cargo_artifacts_jsonl(
+            artifact_file.read_text(encoding="utf-8").splitlines(),
+            cargo_rlibs,
+            cargo_feat_counts,
+            cargo_bins,
+        )
+
     if not args.no_build:
         # Build `-p rta-node` (along with any `--require-bin` node binaries so they stay fresh)
         # in one invocation: Cargo emits `compiler-artifact` records for `rta_ct` (`hw-mode`),
@@ -678,21 +730,21 @@ def main() -> int:
         node_bins = tuple(
             b for b in required_bins if b in ("rta-validator", "rta-signer", "rta-gateway")
         )
-        cargo_rlibs.update(
-            find_rlibs_via_cargo(
-                args.profile,
-                ("rta-node",),
-                extra_bins=node_bins,
-            )
+        rlibs, bins = find_rlibs_via_cargo(
+            args.profile,
+            ("rta-node",),
+            extra_bins=node_bins,
         )
+        cargo_rlibs.update(rlibs)
+        cargo_bins.update(bins)
         # Also resolve `rta-core` with its default `standalone-gateway` feature so `acme_server`
         # and all standalone gateway modules are scanned for illegal FP instructions as well.
-        cargo_rlibs.update(
-            find_rlibs_via_cargo(
-                args.profile,
-                ("rta-core",),
-            )
+        core_rlibs, core_bins = find_rlibs_via_cargo(
+            args.profile,
+            ("rta-core",),
         )
+        cargo_rlibs.update(core_rlibs)
+        cargo_bins.update(core_bins)
         if node_bins:
             pre_node_rlib_mtime = None
 
@@ -734,6 +786,8 @@ def main() -> int:
     )
     for bin_name in candidate_bins:
         bin_path = prof_dir / bin_name
+        if not bin_path.is_file() and bin_name in cargo_bins:
+            bin_path = cargo_bins[bin_name]
         is_required = bin_name in required_bins
         if not bin_path.is_file():
             if is_required:

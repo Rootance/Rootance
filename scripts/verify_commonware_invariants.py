@@ -35,13 +35,71 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import subprocess
 import sys
+import tarfile
 from dataclasses import dataclass
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CARGO_LOCK = REPO_ROOT / "Cargo.lock"
 CARGO_HOME = pathlib.Path(os.environ.get("CARGO_HOME", pathlib.Path.home() / ".cargo"))
+
+
+class CrateSource:
+    """Read-only view over either an unpacked registry directory or a cached `.crate` tarball."""
+
+    def __init__(self, crate_name: str, version: str, *, dir_path: pathlib.Path | None = None, crate_path: pathlib.Path | None = None) -> None:
+        self.crate_name = crate_name
+        self.version = version
+        self._dir_path = dir_path
+        self._files: dict[str, str] | None = None
+        if dir_path is None:
+            if crate_path is None:
+                raise ValueError("either dir_path or crate_path must be set")
+            prefix = f"{crate_name}-{version}/"
+            files: dict[str, str] = {}
+            with tarfile.open(crate_path, "r:gz") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    name = member.name.lstrip("./")
+                    if name.startswith(prefix):
+                        rel = name[len(prefix) :]
+                    else:
+                        rel = name
+                    if not rel.endswith(".rs"):
+                        continue
+                    extracted = tf.extractfile(member)
+                    if extracted is not None:
+                        files[rel] = extracted.read().decode("utf-8")
+            self._files = files
+
+    def read_text(self, rel_posix: str) -> str:
+        if self._dir_path is not None:
+            return (self._dir_path / rel_posix).read_text(encoding="utf-8")
+        assert self._files is not None
+        if rel_posix not in self._files:
+            raise FileNotFoundError(
+                f"{rel_posix} not found in {self.crate_name}-{self.version}.crate"
+            )
+        return self._files[rel_posix]
+
+    def iter_rs_files(self, subdir_posix: str) -> list[tuple[str, str]]:
+        prefix = subdir_posix.rstrip("/") + "/"
+        if self._dir_path is not None:
+            base = self._dir_path / subdir_posix
+            out: list[tuple[str, str]] = []
+            for rs_file in sorted(base.rglob("*.rs")):
+                rel = rs_file.relative_to(self._dir_path).as_posix()
+                out.append((rel, rs_file.read_text(encoding="utf-8")))
+            return out
+        assert self._files is not None
+        return [
+            (rel, text)
+            for rel, text in sorted(self._files.items())
+            if rel.startswith(prefix) and rel.endswith(".rs")
+        ]
 
 
 def pinned_crate_version(crate_name: str) -> str:
@@ -56,14 +114,35 @@ def pinned_crate_version(crate_name: str) -> str:
     return match.group(1)
 
 
-def find_registry_crate(crate_name: str, version: str) -> pathlib.Path:
-    matches = sorted(CARGO_HOME.glob(f"registry/src/*/{crate_name}-{version}"))
-    if not matches:
-        raise RuntimeError(
-            f"{crate_name}-{version} not unpacked in {CARGO_HOME}/registry/src "
-            "(run `cargo fetch` first)"
+def _locate_registry_crate(crate_name: str, version: str) -> CrateSource | None:
+    src_matches = sorted(CARGO_HOME.glob(f"registry/src/*/{crate_name}-{version}"))
+    for path in src_matches:
+        if path.is_dir():
+            return CrateSource(crate_name, version, dir_path=path)
+    cache_matches = sorted(CARGO_HOME.glob(f"registry/cache/*/{crate_name}-{version}.crate"))
+    for path in cache_matches:
+        if path.is_file():
+            return CrateSource(crate_name, version, crate_path=path)
+    return None
+
+
+def find_registry_crate(crate_name: str, version: str, *, allow_fetch: bool = True) -> CrateSource:
+    found = _locate_registry_crate(crate_name, version)
+    if found is not None:
+        return found
+    if allow_fetch:
+        subprocess.run(
+            ["cargo", "fetch", "--locked"],
+            cwd=REPO_ROOT,
+            check=True,
         )
-    return matches[0]
+        found = _locate_registry_crate(crate_name, version)
+        if found is not None:
+            return found
+    raise RuntimeError(
+        f"{crate_name}-{version} not found in {CARGO_HOME}/registry/{{src,cache}} "
+        "(run `cargo fetch --locked` first)"
+    )
 
 
 def strip_cfg_test_tail(rust_source: str) -> str:
@@ -83,9 +162,8 @@ class InvariantCheck:
     detail: str
 
 
-def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
+def check_commonware_consensus(root: CrateSource) -> list[InvariantCheck]:
     checks: list[InvariantCheck] = []
-    simplex_dir = root / "src" / "simplex"
 
     # 1. Production vote-signing call sites across all non-mock/non-bench `src/simplex/**/*.rs`.
     # In Commonware 2026.12+, `voter/state.rs` invokes `sign_after::<D>(...)` at exactly 3 sites
@@ -93,8 +171,7 @@ def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
     # wrappers around `sign_after::<D>`. No other production actor (batcher, resolver, marshal) signs!
     sign_pat = re.compile(r"(?:\b(?:Notarize|Nullify|Finalize)::sign\b|\.sign_after\s*::)")
     prod_sign_sites: list[str] = []
-    for rs_file in sorted(simplex_dir.rglob("*.rs")):
-        rel = rs_file.relative_to(root).as_posix()
+    for rel, rs_text in root.iter_rs_files("src/simplex"):
         if (
             "/tests" in rel
             or rel.endswith("tests.rs")
@@ -102,7 +179,7 @@ def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
             or "/benches/" in rel
         ):
             continue
-        prod = strip_cfg_test_tail(rs_file.read_text(encoding="utf-8"))
+        prod = strip_cfg_test_tail(rs_text)
         for lineno, line in enumerate(prod.splitlines(), start=1):
             stripped = line.lstrip()
             if stripped.startswith("//"):
@@ -131,9 +208,7 @@ def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
     )
 
     # 2. Voter journal durability sync (`sync_journal`) exists in `voter/actor.rs`.
-    voter_actor = strip_cfg_test_tail(
-        (simplex_dir / "actors" / "voter" / "actor.rs").read_text(encoding="utf-8")
-    )
+    voter_actor = strip_cfg_test_tail(root.read_text("src/simplex/actors/voter/actor.rs"))
     sync_calls = len(re.findall(r"\bsync_journal\b", voter_actor))
     checks.append(
         InvariantCheck(
@@ -144,9 +219,7 @@ def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
     )
 
     # 3. Batcher certificate activity recording & signature verification gate.
-    batcher_actor = strip_cfg_test_tail(
-        (simplex_dir / "actors" / "batcher" / "actor.rs").read_text(encoding="utf-8")
-    )
+    batcher_actor = strip_cfg_test_tail(root.read_text("src/simplex/actors/batcher/actor.rs"))
     activity_calls = len(re.findall(r"self\.record_peer_activity\(&sender\)", batcher_actor))
     has_cert_verify = (
         "verify_certificate(" in batcher_actor
@@ -170,8 +243,7 @@ def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
 
     # 4. Batcher `add_network` enforces `sender == participant_key(vote.signer())`.
     batcher_files = "\n".join(
-        strip_cfg_test_tail(p.read_text(encoding="utf-8"))
-        for p in sorted((simplex_dir / "actors" / "batcher").rglob("*.rs"))
+        strip_cfg_test_tail(text) for _, text in root.iter_rs_files("src/simplex/actors/batcher")
     )
     has_sender_signer_bind = "fn add_network(" in batcher_files and (
         "participants().key(" in batcher_files or "participants().index(" in batcher_files
@@ -186,10 +258,8 @@ def check_commonware_consensus(root: pathlib.Path) -> list[InvariantCheck]:
     return checks
 
 
-def check_commonware_stream(root: pathlib.Path) -> list[InvariantCheck]:
-    cups_proto = strip_cfg_test_tail(
-        (root / "src" / "cups" / "protocol.rs").read_text(encoding="utf-8")
-    )
+def check_commonware_stream(root: CrateSource) -> list[InvariantCheck]:
+    cups_proto = strip_cfg_test_tail(root.read_text("src/cups/protocol.rs"))
     ok = (
         'b"_COMMONWARE_STREAM_CUPS"' in cups_proto
         and 'b"cipher_l2d"' in cups_proto

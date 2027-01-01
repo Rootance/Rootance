@@ -453,3 +453,82 @@ fn votes_are_heard_again_once_p2p_lifts_a_block() {
         assert_eq!(from, relay.pks[1]);
     });
 }
+
+/// Running a 4-validator Simplex cluster with [`start_announced_certificate_relay`] twice under the
+/// exact same deterministic seed must yield a byte-identical `Auditor::state()` digest.
+#[test]
+fn single_seed_simplex_with_announced_relay_reproduces_auditor_digest() {
+    fn run_once(seed: u64) -> (String, [u8; 32]) {
+        deterministic::Runner::seeded(seed).start(|context| async move {
+            let (template, schemes) = four_validator_setup(0x74);
+            let oracle = sim_network(&context, &schemes).await;
+            let quota = Quota::per_second(NZU32!(500));
+            let genesis_digest = template.genesis_digest();
+            let timing = SimplexTimingConfig {
+                epoch: 0,
+                leader_timeout: Duration::from_millis(500),
+                certification_timeout: Duration::from_millis(1_000),
+                timeout_retry: Duration::from_secs(3),
+                fetch_timeout: Duration::from_millis(400),
+                skip_timeout: Duration::from_secs(5),
+                view_retention: 32,
+            };
+
+            let mut states = Vec::with_capacity(schemes.len());
+            for (i, scheme) in schemes.into_iter().enumerate() {
+                let pk = scheme.signing_key().unwrap().public_key();
+                let vctx = context.child("validator").with_attribute("index", i);
+                let ctrl = oracle.control(pk.clone());
+                let votes = ctrl.register(CH_CONSENSUS_VOTES, quota).await.unwrap();
+                let certs = ctrl.register(CH_CONSENSUS_CERTS, quota).await.unwrap();
+                let resolver = ctrl.register(CH_CONSENSUS_RESOLVER, quota).await.unwrap();
+                let (bf_tx, bf_rx) = ctrl.register(CH_BACKFILL, quota).await.unwrap();
+
+                let state = Arc::new(Mutex::new(ConsensusState::new(
+                    template.clone(),
+                    scheme.clone(),
+                )));
+                let automaton = SimplexAutomaton::new(Arc::clone(&state), bf_tx, None);
+                spawn_backfill_actor(vctx.child("backfill"), automaton.clone(), bf_rx);
+                start_simplex_engine(
+                    vctx.child("engine"),
+                    format!("rta-relay-det-{i}"),
+                    scheme,
+                    oracle.control(pk),
+                    automaton,
+                    genesis_digest,
+                    &timing,
+                    votes,
+                    certs,
+                    resolver,
+                );
+                states.push(state);
+            }
+
+            let waiters: Vec<_> = states
+                .iter()
+                .map(|st| st.lock().unwrap().wait_for_finalized_count(3))
+                .collect();
+            for waiter in waiters {
+                let _ = waiter.await.expect("3 finalized blocks");
+            }
+            let tip_hash = states[0]
+                .lock()
+                .unwrap()
+                .finalized_entries()
+                .get(2)
+                .expect("block #3")
+                .ledger_block
+                .header_hash();
+            (context.auditor().state(), tip_hash)
+        })
+    }
+
+    let (digest_a, hash_a) = run_once(0xD37E_2027);
+    let (digest_b, hash_b) = run_once(0xD37E_2027);
+    assert_eq!(
+        digest_a, digest_b,
+        "single-seed deterministic Auditor digest with AnnouncedCertificateRelay must match byte-for-byte"
+    );
+    assert_eq!(hash_a, hash_b);
+}

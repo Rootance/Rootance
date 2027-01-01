@@ -1466,17 +1466,55 @@ where
     let rng = ChaCha20Rng::from_rng(context);
     let mut core = RelayCore::new(scheme, strategy, epoch, rng, blocked_set);
 
+    enum RelayEvent<Blk, VE, CE> {
+        BlockNotify(Option<MlDsa65PublicKey>),
+        P2pBlocked(Option<Blk>),
+        OwnVote(Option<IoBuf>),
+        OutboundCert(Option<(Recipients<MlDsa65PublicKey>, IoBuf, bool)>),
+        NetVote(Result<P2pMessage<MlDsa65PublicKey>, VE>),
+        NetCert(Result<P2pMessage<MlDsa65PublicKey>, CE>),
+        Tick,
+    }
+
     context.child("cert_relay").spawn(move |ctx| async move {
         let mut votes_out = votes_to_engine_tx;
         let mut certs_out = certs_to_engine_tx;
         let mut p2p_blocked = BTreeSet::new();
+        // Deterministic round-robin tie-break between inbound votes and certificates: avoids
+        // `futures::select!`'s OS-seeded RNG (which breaks single-seed `deterministic::Runner`
+        // `Auditor::state()` reproducibility) while preventing either network channel from
+        // starving the other under simultaneous traffic.
+        let mut prefer_cert_first = false;
 
         loop {
             let mut tick = std::pin::pin!(ctx.sleep(RELAY_TICK_INTERVAL).fuse());
             let mut net_vote_fut = std::pin::pin!(votes_net_rx.recv().fuse());
             let mut net_cert_fut = std::pin::pin!(certs_net_rx.recv().fuse());
-            futures::select! {
-                blocked_peer = block_notify_rx.next() => {
+            let event = if prefer_cert_first {
+                futures::select_biased! {
+                    blocked_peer = block_notify_rx.next() => RelayEvent::BlockNotify(blocked_peer),
+                    blocked_now = p2p_blocked_rx.next() => RelayEvent::P2pBlocked(blocked_now),
+                    tapped = own_vote_tap_rx.next() => RelayEvent::OwnVote(tapped),
+                    outbound_cert = own_cert_out_rx.next() => RelayEvent::OutboundCert(outbound_cert),
+                    net_cert = net_cert_fut => RelayEvent::NetCert(net_cert),
+                    net_vote = net_vote_fut => RelayEvent::NetVote(net_vote),
+                    _ = tick => RelayEvent::Tick,
+                }
+            } else {
+                futures::select_biased! {
+                    blocked_peer = block_notify_rx.next() => RelayEvent::BlockNotify(blocked_peer),
+                    blocked_now = p2p_blocked_rx.next() => RelayEvent::P2pBlocked(blocked_now),
+                    tapped = own_vote_tap_rx.next() => RelayEvent::OwnVote(tapped),
+                    outbound_cert = own_cert_out_rx.next() => RelayEvent::OutboundCert(outbound_cert),
+                    net_vote = net_vote_fut => RelayEvent::NetVote(net_vote),
+                    net_cert = net_cert_fut => RelayEvent::NetCert(net_cert),
+                    _ = tick => RelayEvent::Tick,
+                }
+            };
+            prefer_cert_first = !prefer_cert_first;
+
+            match event {
+                RelayEvent::BlockNotify(blocked_peer) => {
                     let Some(peer_pk) = blocked_peer else { break; };
                     if let Some(&peer_idx) = core.peer_index_by_pk.get(&peer_pk) {
                         core.peers[peer_idx].deferred_asks.clear();
@@ -1501,7 +1539,7 @@ where
                         }
                     }
                 }
-                blocked_now = p2p_blocked_rx.next() => {
+                RelayEvent::P2pBlocked(blocked_now) => {
                     // P2P lifts a block after its `block_duration`: listen to the peer again. One
                     // that P2P has not reported as blocked yet stays blocked, while peers newly
                     // blocked by other P2P channels are mirrored here immediately.
@@ -1541,7 +1579,7 @@ where
                         p2p_blocked = blocked_now;
                     }
                 }
-                tapped = own_vote_tap_rx.next() => {
+                RelayEvent::OwnVote(tapped) => {
                     let Some(raw_vote) = tapped else { break; };
                     if let Some(parsed) = parse_vote(raw_vote.as_ref(), core.participants.len()) {
                         if parsed.slot.epoch == core.epoch {
@@ -1554,7 +1592,7 @@ where
                         }
                     }
                 }
-                outbound_cert = own_cert_out_rx.next() => {
+                RelayEvent::OutboundCert(outbound_cert) => {
                     let Some((recipients, raw_cert, priority)) = outbound_cert else { break; };
                     match recipients {
                         Recipients::One(_) | Recipients::Some(_) => {
@@ -1583,7 +1621,7 @@ where
                         }
                     }
                 }
-                net_vote = net_vote_fut => {
+                RelayEvent::NetVote(net_vote) => {
                     let Ok((sender, raw_vote)) = net_vote else { break; };
                     'handle_vote: {
                         if core.is_blocked(&sender) {
@@ -1642,7 +1680,7 @@ where
                         let _ = votes_out.send((sender, raw_vote)).await;
                     }
                 }
-                net_cert = net_cert_fut => {
+                RelayEvent::NetCert(net_cert) => {
                     let Ok((sender, raw_msg)) = net_cert else { break; };
                     'handle_cert: {
                         if core.is_blocked(&sender) {
@@ -2085,7 +2123,7 @@ where
                         }
                     }
                 }
-                _ = tick => {}
+                RelayEvent::Tick => {}
             }
 
             // Flush any deferred responder Asks whose 100 ms hold window has elapsed, and dispatch

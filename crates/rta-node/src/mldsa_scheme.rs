@@ -1260,7 +1260,8 @@ pub fn activity_to_l1_equivocation<D: Digest>(
             let fi = Finalize::<MlDsa65SimplexScheme, D>::read(&mut raw).ok()?;
             let sig_nu = nu.attestation.signature.get()?;
             let sig_fi = fi.attestation.signature.get()?;
-            let ns_nu = SimplexSubject::<D>::Nullify { round: nu.round }.namespace(&scheme.namespace);
+            let subj_nu: SimplexSubject<'_, D> = SimplexSubject::Nullify { round: nu.round };
+            let ns_nu = subj_nu.namespace(&scheme.namespace);
             let ns_fi = SimplexSubject::Finalize {
                 proposal: &fi.proposal,
             }
@@ -1405,15 +1406,16 @@ mod tests {
         let nu_vote = schemes[0]
             .sign::<Sha256Digest>(SimplexSubject::Nullify { round })
             .unwrap();
+        let nu_subject: SimplexSubject<'_, Sha256Digest> = SimplexSubject::Nullify { round };
         assert!(verifier.verify_attestation(
             &mut rng,
-            SimplexSubject::<Sha256Digest>::Nullify { round },
+            nu_subject.clone(),
             &nu_vote,
             &Sequential,
         ));
         assert!(!other_chain_verifier.verify_attestation(
             &mut rng,
-            SimplexSubject::<Sha256Digest>::Nullify { round },
+            nu_subject,
             &nu_vote,
             &Sequential,
         ));
