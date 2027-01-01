@@ -1381,8 +1381,22 @@ pub fn prove_logup_stark_fast_lde(
     instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
     envelope_public_values: &[Val],
 ) -> Result<Vec<u8>, String> {
-    let env = prove_logup_stark_v3_inner(
+    prove_logup_stark_fast_lde_with_config(
         prover_fast_lde_stark_config(),
+        air_id,
+        instances,
+        envelope_public_values,
+    )
+}
+
+pub(crate) fn prove_logup_stark_fast_lde_with_config(
+    config: ZkStarkConfig,
+    air_id: u8,
+    instances: Vec<(&dyn LogUpAirInstance, ZeroizingFlatMatrix<Val>, &[Val])>,
+    envelope_public_values: &[Val],
+) -> Result<Vec<u8>, String> {
+    let env = prove_logup_stark_v3_inner(
+        config,
         verifier_fast_lde_stark_config().pcs(),
         FAST_LDE_FRI_LOG_BLOWUP,
         air_id,

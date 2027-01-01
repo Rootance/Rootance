@@ -406,6 +406,104 @@ fn dealerless_aead_mp12_dkg_and_zero_norm_growth_reshare_with_node_id_gt_20_and_
     .is_err());
 }
 
+#[test]
+fn trapdoor_dkg_uses_entropy_supplied_after_the_handshake() {
+    use crate::protocol_core::{ProtocolAction, SansIoParty, StepInput, TrapdoorDkgStateMachine};
+
+    // Stop at the first private deal. The preceding commitment and reveal use a single seed.
+    let first_deal = |reveal_entropy| {
+        let ids = vec![1, 2, 3, 4];
+        let mut rng = ChaCha20Rng::seed_from_u64(147);
+        let keys = make_peer_identities(&ids, &mut rng);
+        let pubs: BTreeMap<_, _> = keys
+            .iter()
+            .map(|(&id, k)| (id, k.public_identity()))
+            .collect();
+        let mut parties = BTreeMap::new();
+        let mut wave = Vec::new();
+        for (id, key) in keys {
+            let mut party = TrapdoorDkgStateMachine::new_dkg(
+                "entropy",
+                1,
+                1,
+                3,
+                [1; 32],
+                ids.clone(),
+                key,
+                pubs.clone(),
+                true,
+            )
+            .unwrap();
+            wave.push((id, party.step(StepInput::start([2; 32])).unwrap()));
+            parties.insert(id, party);
+        }
+        for entropy in [3, 4, reveal_entropy] {
+            let mut next = Vec::new();
+            for (from, effects) in wave {
+                for action in effects.release_immediate().unwrap() {
+                    let ProtocolAction::SendDirect { to, payload, .. } = action else {
+                        panic!("expected a direct frame");
+                    };
+                    let input = StepInput::inbound(from, &payload, Some([entropy; 32]));
+                    next.push((to, parties.get_mut(&to).unwrap().step(input).unwrap()));
+                }
+            }
+            wave = next;
+        }
+        for (from, effects) in wave {
+            if from == 1 {
+                for action in effects.release_immediate().unwrap() {
+                    if let ProtocolAction::SendDirect { to: 2, payload, .. } = action {
+                        return payload;
+                    }
+                }
+            }
+        }
+        panic!("missing first private deal");
+    };
+    let first = first_deal(5);
+    assert_eq!(first, first_deal(5));
+    assert_ne!(first, first_deal(6));
+}
+
+#[test]
+fn interactive_reshare_only_requires_shares_from_selected_dealers() {
+    use crate::protocol_core::TrapdoorDkgStateMachine;
+    use rta_core::pq_tkd::run_pq_tkd_dkg_with_ids;
+
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5253_4852);
+    let ids = vec![1, 2, 3, 4];
+    let (mpk, _) = run_pq_tkd_dkg_with_ids(1, 3, &ids, 1, &BTreeMap::new(), &mut rng).unwrap();
+    let keys = make_peer_identities(&ids, &mut rng);
+    let pubs: BTreeMap<_, _> = keys
+        .iter()
+        .map(|(&id, k)| (id, k.public_identity()))
+        .collect();
+    let without_share = |id| {
+        TrapdoorDkgStateMachine::new_reshare(
+            "dealer-selection",
+            2,
+            2,
+            3,
+            mpk.clone(),
+            ids.clone(),
+            ids.clone(),
+            None,
+            BTreeMap::new(),
+            keys[&id].duplicate(),
+            pubs.clone(),
+            true,
+        )
+    };
+
+    // Only the first three of the four candidates will deal.
+    assert_eq!(
+        without_share(3).err().as_deref(),
+        Some("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER")
+    );
+    assert!(without_share(4).is_ok());
+}
+
 /// Lowering the threshold still needs all `old threshold` dealers to rebuild the same trapdoor.
 /// This is also the state-machine run that verifies the anchor opening proofs.
 #[test]

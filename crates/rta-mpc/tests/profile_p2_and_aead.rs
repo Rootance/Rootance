@@ -280,6 +280,83 @@ fn profile_p2_traits_hit_rate_and_byzantine_tamper_detection_3_of_5_and_2_of_3()
 }
 
 #[test]
+fn online_sign_rejects_incomplete_inputs_before_starting_the_handshake() {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x5349_474e);
+    let dkg = run_profile_p2_dkg("online-inputs", 2, 3, 4, &mut rng).unwrap();
+    let bundle = ProfileP2NoncePreprocessor::new(2)
+        .generate_bundle_with_commitments(
+            1,
+            &dkg.transcript,
+            2,
+            NonceSamplingMode::UniformFipsBaseline,
+            &mut rng,
+        )
+        .unwrap();
+    let signers = vec![1, 2, 3];
+    let keys: BTreeMap<_, _> = signers
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                std::sync::Arc::new(MpcPeerPrivateIdentity::generate_random(id, &mut rng)),
+            )
+        })
+        .collect();
+    let pubs: BTreeMap<_, _> = keys
+        .iter()
+        .map(|(&id, k)| (id, k.public_identity()))
+        .collect();
+    let build = |public, share, ctx| {
+        OnlineSignStateMachine::new(
+            "online-inputs",
+            1,
+            0,
+            dkg.transcript.clone(),
+            dkg.replicas[&1].clone(),
+            public,
+            share,
+            signers.clone(),
+            keys[&1].clone(),
+            pubs.clone(),
+            vec![],
+            ctx,
+        )
+    };
+    let public = bundle.public_bundle;
+    let share = &bundle.replica_shares[&1];
+    assert!(build(public.clone(), share.clone(), vec![0; 255]).is_ok());
+    let mut short = public.clone();
+    short.slots_w1_polys.pop();
+    assert!(build(short, share.clone(), vec![]).is_err());
+    let mut short = public.clone();
+    short.slots_w1_encoded.pop();
+    assert!(build(short, share.clone(), vec![]).is_err());
+    assert!(build(public.clone(), share.clone(), vec![0; 256]).is_err());
+    let mut wrong_bundle = share.clone();
+    wrong_bundle.bundle_id += 1;
+    assert!(build(public.clone(), wrong_bundle, vec![]).is_err());
+
+    let mut shares = bundle.replica_shares;
+    shares.remove(&3);
+    let result = run_aead_online_sign_attempt(
+        "online-inputs",
+        1,
+        0,
+        &dkg.transcript,
+        &dkg.replicas,
+        &public,
+        &shares,
+        &signers,
+        b"test",
+        b"",
+        &OnlineFaultInjection::default(),
+        ONLINE_RECV_TIMEOUT,
+        Duration::ZERO,
+    );
+    assert_eq!(result.unwrap_err(), "MISSING_ONLINE_NONCE_SHARE:3");
+}
+
+#[test]
 fn aead_9_node_offline_presig_and_online_sign_fault_isolation_gates() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x9013_AEAD);
     let dkg = run_profile_p2_dkg("v3-aead-9of13", 2, 9, 13, &mut rng).unwrap();

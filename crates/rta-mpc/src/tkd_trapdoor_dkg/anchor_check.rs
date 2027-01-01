@@ -14,10 +14,11 @@
 //!   Only masked responses leave each worker; no master secret or perturbation is reconstructed.
 
 use super::*;
+use rta_zk::tkd_anchor_air::prove_tkd_anchor_batch_with_rng;
 use rta_zk::{
-    compute_mp12_anchor_mask_commitment, prove_tkd_anchor_batch, verify_tkd_anchor_batch,
-    Fq5Mp12, TkdAnchorBatchStatement, TkdAnchorBatchWitness, ANCHOR_MASK_POLYS,
-    ANCHOR_T0_POLYS, ANCHOR_T1_POLYS, ANCHOR_Z_CHALLENGES, MAX_ANCHOR_BATCH_SLOTS,
+    compute_mp12_anchor_mask_commitment, verify_tkd_anchor_batch, Fq5Mp12, TkdAnchorBatchStatement,
+    TkdAnchorBatchWitness, ANCHOR_MASK_POLYS, ANCHOR_T0_POLYS, ANCHOR_T1_POLYS,
+    ANCHOR_Z_CHALLENGES, MAX_ANCHOR_BATCH_SLOTS,
 };
 
 type Poly = [u32; MP12_N];
@@ -320,6 +321,7 @@ impl BatchRound<'_> {
         masks: &[Poly; ANCHOR_MASK_POLYS],
         salt_mask: &[u8; 32],
         quot_salt: &[u8; 32],
+        rng: &mut ChaCha20Rng,
     ) -> Result<Vec<u8>, String> {
         let response = self.projection.response(rep, &self.slot_ids, masks)?;
         let t0_response: [[u32; MP12_N]; ANCHOR_T0_POLYS] =
@@ -335,7 +337,7 @@ impl BatchRound<'_> {
         );
 
         let mut slot_refs = Vec::with_capacity(self.slot_ids.len());
-        let mut slot_salts = Vec::with_capacity(self.slot_ids.len());
+        let mut slot_salts = Zeroizing::new(Vec::with_capacity(self.slot_ids.len()));
         for &sid in &self.slot_ids {
             let slot = rep
                 .perturbation_pool
@@ -356,8 +358,7 @@ impl BatchRound<'_> {
             salt_quot: quot_salt,
         };
         let _guard = PROVER.lock().map_err(|_| "offline prover unavailable")?;
-        let (quot, proof) = prove_tkd_anchor_batch(&stmt, &wit)?;
-        slot_salts.zeroize();
+        let (quot, proof) = prove_tkd_anchor_batch_with_rng(&stmt, &wit, rng)?;
         let mut raw = pack_poly_slice_mp12_30(&response);
         raw.extend(quot);
         raw.extend(proof);
@@ -497,7 +498,15 @@ pub async fn verify_mp12_private_openings_async<C: AsyncTrapdoorMpcChannel>(
             projection: BatchProjection::sample(seed),
             matrices: &matrices,
         };
-        let proof = round.prove(rep, &headers[me], mask_com, &masks, &salt_mask, &quot_salt)?;
+        let proof = round.prove(
+            rep,
+            &headers[me],
+            mask_com,
+            &masks,
+            &salt_mask,
+            &quot_salt,
+            ch.rng_mut(),
+        )?;
         let proofs = exchange_async(
             ch,
             60,
@@ -566,9 +575,14 @@ fn offline_opening_stark_binds_both_masked_targets_and_commitments() {
         projection: BatchProjection::sample(seed),
         matrices: &matrices,
     };
+    let before_proof = rng.get_word_pos();
     let mut proof = round
-        .prove(rep, &hdr, mask_com, &masks, &salt_mask, &[37; 32])
+        .prove(rep, &hdr, mask_com, &masks, &salt_mask, &[37; 32], &mut rng)
         .unwrap();
+    assert!(
+        rng.get_word_pos() > before_proof,
+        "the prover must use the supplied RNG"
+    );
     round.verify(1, &hdr, mask_com, &proof).unwrap();
     for index in [0, RESPONSE_BYTES / 2, RESPONSE_BYTES] {
         proof[index] ^= 1;

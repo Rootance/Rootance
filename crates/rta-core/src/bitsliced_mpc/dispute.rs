@@ -1,4 +1,5 @@
 use super::*;
+use rta_zk::reshare::prove_zk_sign_dispute_v4_with_rng;
 
 impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExchange> {
     /// Executes the zero-`z`-leakage online signing dispute ceremony (`TS-02`, `TS-06`) across
@@ -306,7 +307,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
             blinded_evals: blinded_evals.clone(),
             signature: ByteBuf::new(),
         };
-        attestation.sign_in_place(my_auth_sk_bytes)?;
+        attestation.sign_with_rng(my_auth_sk_bytes, &mut self.rng)?;
 
         let share_coeffs = Zeroizing::new(mldsa_share_to_u64(&my_rep.s1_share));
         let nonce_coeffs = Zeroizing::new(mldsa_share_to_u64(&my_nonce.y_shares[disputed_slot]));
@@ -341,7 +342,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 blind_salt: &blind_salt,
                 quot_salt: &quot_salt,
             };
-            match prove_zk_sign_dispute_v4(&stmt, &wit) {
+            match prove_zk_sign_dispute_v4_with_rng(&stmt, &wit, &mut self.rng) {
                 Ok(bytes) => bytes,
                 // If this signer's own broadcast share contradicted its commitment (`MLDSA_LINEAR_RELATION_UNSATISFIED`),
                 // still exchange the signed attestation with an empty proof so honest peers do not hang in

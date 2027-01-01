@@ -1529,7 +1529,7 @@ pub fn prove_mldsa_linear_relation_v3(
     prove_logup_stark_v3(air_id, instances, &public_values)
 }
 
-fn prove_mldsa_linear_relation_v3_with_config(
+pub(crate) fn prove_mldsa_linear_relation_v3_with_config(
     config: ZkStarkConfig,
     air_id: u8,
     witnesses: &[MlDsaBlockWitness],

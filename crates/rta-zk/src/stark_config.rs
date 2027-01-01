@@ -36,7 +36,7 @@ use p3_merkle_tree::{MerkleTreeHidingMmcs, MerkleTreeMmcs};
 use p3_symmetric::{PaddingFreeSponge, TruncatedPermutation};
 use p3_uni_stark::StarkConfig;
 use rand::rngs::{StdRng, SysRng};
-use rand::{SeedableRng, TryRng};
+use rand::{SeedableRng, TryCryptoRng};
 use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
 use std::sync::OnceLock;
@@ -262,10 +262,14 @@ pub(crate) fn shared_perms() -> &'static (Perm16, Perm24) {
 }
 
 pub(crate) fn os_seeded_std_rng() -> StdRng {
+    seeded_std_rng(&mut SysRng)
+}
+
+fn seeded_std_rng(source: &mut impl TryCryptoRng) -> StdRng {
     let mut seed = [0u8; 32];
-    SysRng
+    source
         .try_fill_bytes(&mut seed)
-        .expect("OS CSPRNG (SysRng) failure");
+        .expect("prover CSPRNG failure");
     let rng = StdRng::from_seed(seed);
     seed.zeroize();
     rng
@@ -320,7 +324,11 @@ fn build_unified_unconditional_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> ZkSt
 /// `log_blowup = 5`, `16`-bit query PoW -> `133.50`-bit unconditional FRI query soundness) seeded
 /// from fresh OS CSPRNG entropy while sharing the global twiddle cache and Poseidon2 constants.
 pub fn prover_stark_config() -> ZkStarkConfig {
-    build_unified_unconditional_config(os_seeded_std_rng(), os_seeded_std_rng())
+    prover_stark_config_with_rng(&mut SysRng)
+}
+
+pub(crate) fn prover_stark_config_with_rng(rng: &mut impl TryCryptoRng) -> ZkStarkConfig {
+    build_unified_unconditional_config(seeded_std_rng(rng), seeded_std_rng(rng))
 }
 
 /// Returns the deterministic unified `>= 128`-bit **Proven Johnson-Bound** verifier STARK config.
@@ -360,7 +368,11 @@ fn build_fast_lde_unconditional_config(mmcs_rng: StdRng, pcs_rng: StdRng) -> ZkS
 /// `-50%` LDE memory & FFT time) for wide/tall `>= 4,096`-row AIRs (`BeaconShortnessAir`,
 /// `TkdExtractShareAir`, `TkdAnchorBatchAir`).
 pub fn prover_fast_lde_stark_config() -> ZkStarkConfig {
-    build_fast_lde_unconditional_config(os_seeded_std_rng(), os_seeded_std_rng())
+    prover_fast_lde_stark_config_with_rng(&mut SysRng)
+}
+
+pub(crate) fn prover_fast_lde_stark_config_with_rng(rng: &mut impl TryCryptoRng) -> ZkStarkConfig {
+    build_fast_lde_unconditional_config(seeded_std_rng(rng), seeded_std_rng(rng))
 }
 
 /// Returns the deterministic Fast-LDE `>= 128`-bit **Proven Johnson-Bound** verifier STARK config

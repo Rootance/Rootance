@@ -111,9 +111,8 @@ use fips204::traits::{SerDes, Signer, Verifier};
 use rta_zk::field_ext::{lagrange_weights_at, Fq6};
 use rta_zk::{
     compute_sign_blind_commitment, compute_sign_v_commitment, decrypt_arbitrary_payload,
-    encrypt_arbitrary_payload_deterministic, prove_zk_sign_dispute_v4, verify_zk_sign_dispute_v4,
-    ZkSignDisputeStatementV4, ZkSignDisputeWitnessV4, ML_KEM_768_CT_BYTES, ML_KEM_768_DK_BYTES,
-    ML_KEM_768_EK_BYTES, Q_MLDSA,
+    encrypt_arbitrary_payload_deterministic, verify_zk_sign_dispute_v4, ZkSignDisputeStatementV4,
+    ZkSignDisputeWitnessV4, ML_KEM_768_CT_BYTES, ML_KEM_768_DK_BYTES, ML_KEM_768_EK_BYTES, Q_MLDSA,
 };
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -340,11 +339,22 @@ impl WireZeroKnowledgeDisputeAttestation {
     }
 
     pub fn sign_in_place(&mut self, sk_bytes: &[u8; ml_dsa_65::SK_LEN]) -> Result<(), String> {
+        self.sign_with_rng(sk_bytes, &mut rand::rngs::SysRng)
+    }
+
+    fn sign_with_rng(
+        &mut self,
+        sk_bytes: &[u8; ml_dsa_65::SK_LEN],
+        rng: &mut impl rand::TryCryptoRng,
+    ) -> Result<(), String> {
         let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_bytes)
             .map_err(|_| "INVALID_DISPUTE_ATTEST_AUTH_SK".to_string())?;
         let digest = self.signing_digest();
+        let mut seed = Zeroizing::new([0u8; 32]);
+        rng.try_fill_bytes(&mut *seed)
+            .map_err(|_| "SIGN_DISPUTE_ATTEST_FAILED".to_string())?;
         let sig = sk
-            .try_sign(&digest, ZK_DISPUTE_ATTEST_SIG_CTX)
+            .try_sign_with_seed(&seed, &digest, ZK_DISPUTE_ATTEST_SIG_CTX)
             .map_err(|_| "SIGN_DISPUTE_ATTEST_FAILED".to_string())?;
         self.signature = ByteBuf::from(sig.to_vec());
         Ok(())
@@ -1532,6 +1542,17 @@ mod tests {
 
         let mut packets: BTreeMap<NodeId, WireReplicaSlotDisputePacket> =
             pkts_vec.into_iter().map(|p| (p.node_id, p)).collect();
+        // Replaying a step with the same private RNG state reproduces its attestation.
+        let mut attestation = packets[&1].attestation.clone();
+        let mut replay_rng = rng.clone();
+        attestation.sign_with_rng(&auth_sks[&1], &mut rng).unwrap();
+        let signature = attestation.signature.clone();
+        attestation
+            .sign_with_rng(&auth_sks[&1], &mut replay_rng)
+            .unwrap();
+        assert_eq!(attestation.signature, signature);
+        assert!(attestation.verify_signature(&auth_pks[&1]));
+
         // Verify packet CBOR wire size contains NO 1,280-coeff `masked_z` / `v_pub` polynomials
         // (`WireReplicaSlotDisputePacket` attestation is < 4.5 KiB including 3,309B ML-DSA-65 sig!):
         let att_cbor = cbor2::to_canonical_vec(&packets[&1].attestation).unwrap();

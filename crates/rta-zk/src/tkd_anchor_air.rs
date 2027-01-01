@@ -20,8 +20,8 @@ use crate::field_ext::FsChallengeStream;
 use crate::impl_logup_eval_methods;
 use crate::lookup_range::{
     extract_packed_challenge, finalize_perm_prefix_sums, pack_matrix_rows_wrap, poseidon2_16_denom,
-    prove_logup_stark_fast_lde, verify_logup_stark_fast_lde, write_ext_to_base, LogUpAirInstance,
-    LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
+    prove_logup_stark_fast_lde_with_config, verify_logup_stark_fast_lde, write_ext_to_base,
+    LogUpAirInstance, LogUpConstraintFolder, PackedChallenge, PackedVal, Poseidon2KoalaSubAir,
 };
 use crate::poseidon::{
     bytes_to_digest, compute_mp12_direct_sponge_commitment, compute_mp12_perturbation_commitment,
@@ -31,7 +31,10 @@ use crate::poseidon::{
     TKD_MP12_PERTURB_POLYS, TKD_MP12_QUOT_POLYS,
 };
 use crate::secret_trace::{wipe, SecretVec, ZeroizingFlatMatrix};
-use crate::stark_config::{Challenge, Val, AIR_ID_TKD_ANCHOR_CHECK};
+use crate::stark_config::{
+    os_seeded_std_rng, prover_fast_lde_stark_config_with_rng, Challenge, Val,
+    AIR_ID_TKD_ANCHOR_CHECK,
+};
 use crate::threshold::MAX_PROOF;
 use crate::tkd_air::share::{
     mp12_ntt512_forward, mp12_ntt512_inverse, sub_mp12, Fq5Mp12, TKD_BIND_ROWS_MP12, TKD_K_TPK,
@@ -2131,6 +2134,15 @@ pub fn prove_tkd_anchor_batch(
     stmt_template: &TkdAnchorBatchStatement<'_>,
     wit: &TkdAnchorBatchWitness<'_>,
 ) -> Result<([u8; 32], Vec<u8>), String> {
+    prove_tkd_anchor_batch_with_rng(stmt_template, wit, &mut os_seeded_std_rng())
+}
+
+/// Uses fresh hiding randomness from the participant's private CSPRNG for this batch.
+pub fn prove_tkd_anchor_batch_with_rng(
+    stmt_template: &TkdAnchorBatchStatement<'_>,
+    wit: &TkdAnchorBatchWitness<'_>,
+    rng: &mut impl rand::CryptoRng,
+) -> Result<([u8; 32], Vec<u8>), String> {
     let b_slots = stmt_template.slot_ids.len();
     if b_slots == 0
         || b_slots > MAX_ANCHOR_BATCH_SLOTS
@@ -2214,7 +2226,8 @@ pub fn prove_tkd_anchor_batch(
         (&air_main, main_mat, &prep_in.public_values),
         (&air_p2, p2_mat, &[]),
     ];
-    let proof_bytes = prove_logup_stark_fast_lde(
+    let proof_bytes = prove_logup_stark_fast_lde_with_config(
+        prover_fast_lde_stark_config_with_rng(rng),
         AIR_ID_TKD_ANCHOR_CHECK,
         instances,
         &prep_in.public_values,

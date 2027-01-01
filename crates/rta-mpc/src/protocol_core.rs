@@ -632,6 +632,12 @@ impl SansIoRoundHandle {
         self.shared.lock().unwrap().rng.fill(dst);
     }
 
+    fn fork_rng(&self) -> ChaCha20Rng {
+        let mut seed = Zeroizing::new([0u8; 32]);
+        self.fill_random_bytes(&mut *seed);
+        ChaCha20Rng::from_seed(*seed)
+    }
+
     fn exchange_custom_round(
         &self,
         domain: u8,
@@ -1141,8 +1147,12 @@ async fn run_offline_presig_coroutine(
         .await?;
 
     // 2. Local NTT `[w]_f = A * [y]_f (mod Q)` + Poseidon2 nonce commitments `Y_i^{(b,s)}`.
-    let mut y_shares = Vec::with_capacity(bundle_slots);
-    let mut y_salts = Vec::with_capacity(bundle_slots);
+    // Own the nonces in their zeroizing container even if a later round fails or is cancelled.
+    let mut local_share = ReplicaNonceBundleShare {
+        bundle_id,
+        y_shares: Vec::with_capacity(bundle_slots),
+        y_salts: Vec::with_capacity(bundle_slots),
+    };
     let mut my_slot_comms = Vec::with_capacity(bundle_slots);
     let mut w_minus_rw_bytes = Vec::with_capacity(3 * w_total + bundle_slots * 32);
 
@@ -1177,8 +1187,8 @@ async fn run_offline_presig_coroutine(
             &yt_polys,
             &salt,
         )?;
-        y_shares.push(yt_polys);
-        y_salts.push(salt);
+        local_share.y_shares.push(yt_polys);
+        local_share.y_salts.push(salt);
         my_slot_comms.push(comm);
     }
     for c in &my_slot_comms {
@@ -1354,11 +1364,7 @@ async fn run_offline_presig_coroutine(
             slots_w1_polys,
             nonce_poseidon_commitments,
         },
-        local_share: ReplicaNonceBundleShare {
-            bundle_id,
-            y_shares,
-            y_salts,
-        },
+        local_share,
         aead_rounds: total_aead_rounds,
     };
     Ok((
@@ -1865,13 +1871,18 @@ impl OnlineSignStateMachine {
     ) -> Result<Self, String> {
         validate_signer_set(&signer_set, transcript.threshold)?;
         let t = signer_set.len();
-        let f = ((t - 1) / 2).max(1);
+        let f = (t.saturating_sub(1) / 2).max(1);
         if t < 2 * f + 1
             || signer_set.windows(2).any(|w| w[0] >= w[1])
             || !signer_set.contains(&local_ident.node_id)
             || !signer_set.iter().all(|id| peer_pubs.contains_key(id))
+            || replica.node_id != local_ident.node_id
+            || ctx.len() > 255
+            || nonce_share.bundle_id != pub_bundle.bundle_id
             || pub_bundle.bundle_width == 0
             || pub_bundle.bundle_width > rta_zk::threshold::SLOTS
+            || pub_bundle.slots_w1_encoded.len() < pub_bundle.bundle_width
+            || pub_bundle.slots_w1_polys.len() < pub_bundle.bundle_width
             || nonce_share.y_shares.len() < pub_bundle.bundle_width
             || nonce_share.y_salts.len() < pub_bundle.bundle_width
         {
@@ -2916,13 +2927,19 @@ impl SansIoParty for OnlineSignStateMachine {
                         shared: Arc::clone(&shared),
                         default_domain: DOMAIN_ONLINE_MPC,
                     };
+                    // The coroutine consumes this bundle. A completed party must not retain a copy.
+                    let nonce_share = ReplicaNonceBundleShare {
+                        bundle_id: self.nonce_share.bundle_id,
+                        y_shares: std::mem::take(&mut self.nonce_share.y_shares),
+                        y_salts: std::mem::take(&mut self.nonce_share.y_salts),
+                    };
                     let fut = Box::pin(run_online_sign_coroutine(
                         self.chain_id.clone(),
                         self.session_id,
                         self.transcript.clone(),
                         self.replica.clone(),
                         self.pub_bundle.clone(),
-                        self.nonce_share.clone(),
+                        nonce_share,
                         self.signer_set.clone(),
                         Arc::clone(&self.local_ident),
                         self.roster_pks.clone(),
@@ -3048,6 +3065,8 @@ impl AsyncTrapdoorMpcChannel for SansIoTrapdoorChannel {
             .handle
             .exchange_custom_round(DOMAIN_TKD_DKG_MPC, phase, None, map)
             .await?;
+        // The driver mixed the inbound steps' entropy into the shared RNG during this round.
+        self.rng = self.handle.fork_rng();
         let mut ordered = Vec::with_capacity(self.member_ids.len());
         for &peer in &self.member_ids {
             ordered.push(
@@ -3208,8 +3227,8 @@ impl TrapdoorDkgStateMachine {
     /// exchanging `ML-KEM-768` + `ML-DSA-65` [`SealedTrapdoorResharePackage`]s over Round 1 AEAD
     /// links before running the new epoch's `[L_R]` + Gaussian perturbation pool ceremony.
     ///
-    /// A dealer's share must match its entry in `finalized_anchors`. See [`Self::new_dkg`] for
-    /// `independent_stark_openings`.
+    /// The first `expected_mpk.threshold` candidates deal. Only these members need an old share
+    /// matching `finalized_anchors`. See [`Self::new_dkg`] for `independent_stark_openings`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_reshare(
         chain_id: &str,
@@ -3238,6 +3257,7 @@ impl TrapdoorDkgStateMachine {
             || new_threshold > MAX_TKD_THRESHOLD
             || new_threshold >= roster.len()
             || roster.len() > 31
+            || !(2..=MAX_TKD_THRESHOLD).contains(&expected_mpk.threshold)
             || old_quorum.len() < expected_mpk.threshold
             || old_quorum[0] == 0
             || old_quorum.windows(2).any(|w| w[0] >= w[1])
@@ -3245,6 +3265,7 @@ impl TrapdoorDkgStateMachine {
         {
             return Err("INVALID_SANS_IO_TRAPDOOR_OLD_QUORUM".into());
         }
+        old_quorum.truncate(expected_mpk.threshold);
         if old_quorum.contains(&my_id) && old_replica_if_dealer.is_none() {
             return Err("MISSING_OLD_TRAPDOOR_SHARE_FOR_DEALER".into());
         }
@@ -3263,8 +3284,6 @@ impl TrapdoorDkgStateMachine {
             },
             independent_stark_openings,
         )?;
-        // The old threshold decides how many dealers are needed, not the new one.
-        old_quorum.truncate(expected_mpk.threshold);
         sm.mode = Some(TrapdoorCeremonyMode::ReshareInteractive {
             expected_mpk,
             old_quorum,
@@ -3299,6 +3318,7 @@ impl TrapdoorDkgStateMachine {
             || new_threshold > MAX_TKD_THRESHOLD
             || new_threshold >= roster.len()
             || roster.len() > 31
+            || !(2..=MAX_TKD_THRESHOLD).contains(&expected_mpk.threshold)
             || old_quorum.len() != expected_mpk.threshold
             || old_quorum[0] == 0
             || old_quorum.windows(2).any(|w| w[0] >= w[1])
@@ -3761,16 +3781,13 @@ impl SansIoParty for TrapdoorDkgStateMachine {
                     }
                     let init_transcript: [u8; 32] = h0.finalize().into();
 
-                    let mut base_rng = derive_step_rng(
+                    let base_rng = derive_step_rng(
                         b"tkd-dkg-core",
                         &self.session_id,
                         my_id,
                         self.step_no,
                         input.step_entropy,
                     )?;
-                    let mut ch_seed = Zeroizing::new([0u8; 32]);
-                    base_rng.fill(&mut *ch_seed);
-                    let ch_rng = ChaCha20Rng::from_seed(*ch_seed);
                     let shared = Arc::new(Mutex::new(AeadRoundSharedState {
                         my_id,
                         rng: base_rng,
@@ -3786,7 +3803,7 @@ impl SansIoParty for TrapdoorDkgStateMachine {
                     let channel = SansIoTrapdoorChannel {
                         local_id: my_id,
                         member_ids: self.roster.clone(),
-                        rng: ch_rng,
+                        rng: handle.fork_rng(),
                         handle,
                     };
                     let custody = if self.independent_stark_openings {

@@ -205,7 +205,7 @@ pub fn run_aead_online_sign_attempt_with_identities(
         ));
     }
     let t = signer_set.len();
-    let f = ((t - 1) / 2).max(1);
+    let f = (t.saturating_sub(1) / 2).max(1);
     if t < 2 * f + 1 {
         return Err("ONLINE_ACTIVE_MPC_REQUIRES_2F_PLUS_1_SIGNERS".into());
     }
@@ -240,12 +240,42 @@ pub fn run_aead_online_sign_attempt_with_identities(
         }
     }
 
+    // A local configuration error must not leave other signers waiting for a handshake timeout.
+    let mut parties = Vec::with_capacity(t);
     let mut inbox_txs = BTreeMap::new();
-    let mut inbox_rxs = BTreeMap::new();
-    for &b in signer_set {
-        let (itx, irx) = mpsc::channel::<(NodeId, Vec<u8>)>();
-        inbox_txs.insert(b, itx);
-        inbox_rxs.insert(b, irx);
+    for (id, identity) in privs {
+        let replica = replicas
+            .get(&id)
+            .ok_or_else(|| format!("MISSING_ONLINE_REPLICA:{id}"))?;
+        let share = nonce_shares
+            .get(&id)
+            .ok_or_else(|| format!("MISSING_ONLINE_NONCE_SHARE:{id}"))?;
+        let fault_cfg = SansIoOnlineFaultConfig {
+            poison_slot0_delta: faults.share_poisoning_nodes.contains(&id).then_some(4096),
+            corrupt_mac_tag: faults.corrupt_mac_tag_nodes.contains(&id),
+            equivocate_to_highest_peer: faults.equivocating_nodes.contains(&id),
+            force_accept_bit_override: None,
+            corrupt_gate_output: faults.corrupt_gate_output_nodes.contains(&id),
+        };
+        let sm = OnlineSignStateMachine::with_faults_and_wal(
+            chain_id,
+            exec_epoch,
+            attempt_no,
+            transcript.clone(),
+            replica.clone(),
+            pub_bundle.clone(),
+            share.clone(),
+            signer_set.to_vec(),
+            identity,
+            pubs.clone(),
+            msg.to_vec(),
+            ctx.to_vec(),
+            fault_cfg,
+            BTreeSet::new(),
+        )?;
+        let (tx, rx) = mpsc::channel::<(NodeId, Vec<u8>)>();
+        inbox_txs.insert(id, tx);
+        parties.push((sm, rx));
     }
 
     enum ActorResult {
@@ -264,26 +294,10 @@ pub fn run_aead_online_sign_attempt_with_identities(
 
     let actor_results: Vec<(NodeId, ActorResult)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(t);
-        for &my_id in signer_set {
-            let local_ident = privs.remove(&my_id).unwrap();
-            let my_rep = replicas[&my_id].clone();
-            let my_nonce = nonce_shares[&my_id].clone();
-            let pubs_map = pubs.clone();
+        for (mut sm, my_inbox_rx) in parties {
+            let my_id = sm.local_id();
             let peer_txs = inbox_txs.clone();
-            let my_inbox_rx = inbox_rxs.remove(&my_id).unwrap();
             let is_silent = faults.silent_nodes.contains(&my_id);
-            let fault_cfg = SansIoOnlineFaultConfig {
-                poison_slot0_delta: faults.share_poisoning_nodes.contains(&my_id).then_some(4096),
-                corrupt_mac_tag: faults.corrupt_mac_tag_nodes.contains(&my_id),
-                equivocate_to_highest_peer: faults.equivocating_nodes.contains(&my_id),
-                force_accept_bit_override: None,
-                corrupt_gate_output: faults.corrupt_gate_output_nodes.contains(&my_id),
-            };
-            let tx_transcript = transcript.clone();
-            let tx_bundle = pub_bundle.clone();
-            let tx_signers = signer_set.to_vec();
-            let tx_msg = msg.to_vec();
-            let tx_ctx = ctx.to_vec();
 
             handles.push(scope.spawn(move || -> Result<(NodeId, ActorResult), String> {
                 let _hw = rta_ct::hw::HardwareCtGuard::enter();
@@ -303,22 +317,6 @@ pub fn run_aead_online_sign_attempt_with_identities(
                         e
                     };
 
-                    let mut sm = OnlineSignStateMachine::with_faults_and_wal(
-                        chain_id,
-                        exec_epoch,
-                        attempt_no,
-                        tx_transcript,
-                        my_rep,
-                        tx_bundle,
-                        my_nonce,
-                        tx_signers,
-                        local_ident,
-                        pubs_map,
-                        tx_msg,
-                        tx_ctx,
-                        fault_cfg,
-                        BTreeSet::new(),
-                    )?;
                     let mut flushed_rejected_count = 0usize;
 
                     let mut dispatch_effects =

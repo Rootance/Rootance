@@ -8,9 +8,9 @@ use crate::field_ext::{
     Fq6, FsChallengeStream, TKD_NUM_CHALLENGES,
 };
 use crate::mldsa_air::{
-    prove_mldsa_linear_relation_v3_johnson, prove_mldsa_linear_relation_with_id_johnson,
-    verify_mldsa_linear_relation_v3_johnson, verify_mldsa_linear_relation_with_id_johnson,
-    MlDsaBlockWitness, MlDsaPublicStatement,
+    prove_mldsa_linear_relation_v3_johnson, prove_mldsa_linear_relation_v3_with_config,
+    prove_mldsa_linear_relation_with_id_johnson, verify_mldsa_linear_relation_v3_johnson,
+    verify_mldsa_linear_relation_with_id_johnson, MlDsaBlockWitness, MlDsaPublicStatement,
 };
 use crate::poseidon::{
     bytes_to_digest, compute_poseidon_commitment, compute_statement_digest,
@@ -19,7 +19,8 @@ use crate::poseidon::{
     ShareProfile, StatementBlockMeta, MLDSA_COEFFS, MLDSA_NUM_POLYS, Q_MLDSA, Q_TKD,
 };
 use crate::stark_config::{
-    ZkStarkProofV3, AIR_ID_RESHARE_ACC, AIR_ID_RESHARE_DEAL, AIR_ID_SIGN_DISPUTE,
+    os_seeded_std_rng, prover_stark_config_with_rng, ZkStarkProofV3, AIR_ID_RESHARE_ACC,
+    AIR_ID_RESHARE_DEAL, AIR_ID_SIGN_DISPUTE,
 };
 use crate::tkd_air::{
     prove_tkd_linear_relation_with_id_johnson, qc_triple_to_limbs,
@@ -852,6 +853,15 @@ pub fn prove_zk_sign_dispute_v4(
     stmt: &ZkSignDisputeStatementV4<'_>,
     witness: &ZkSignDisputeWitnessV4<'_>,
 ) -> Result<Vec<u8>, String> {
+    prove_zk_sign_dispute_v4_with_rng(stmt, witness, &mut os_seeded_std_rng())
+}
+
+/// Uses the participant's private CSPRNG for fresh, independent hiding randomness in both proofs.
+pub fn prove_zk_sign_dispute_v4_with_rng(
+    stmt: &ZkSignDisputeStatementV4<'_>,
+    witness: &ZkSignDisputeWitnessV4<'_>,
+    rng: &mut impl rand::CryptoRng,
+) -> Result<Vec<u8>, String> {
     if witness.share_coeffs.len() != MLDSA_COEFFS
         || witness.nonce_coeffs.len() != MLDSA_COEFFS
         || witness.v_coeffs.len() != MLDSA_COEFFS
@@ -911,8 +921,12 @@ pub fn prove_zk_sign_dispute_v4(
         },
     ];
     quot_coeffs.zeroize();
-    let relation_proof =
-        prove_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &rel_blocks, &rel_stmt)?;
+    let relation_proof = prove_mldsa_linear_relation_v3_with_config(
+        prover_stark_config_with_rng(rng),
+        AIR_ID_SIGN_DISPUTE,
+        &rel_blocks,
+        &rel_stmt,
+    )?;
 
     let eval_blocks = vec![
         MlDsaBlockWitness {
@@ -926,8 +940,12 @@ pub fn prove_zk_sign_dispute_v4(
             salt: *witness.blind_salt,
         },
     ];
-    let eval_proof =
-        prove_mldsa_linear_relation_v3_johnson(AIR_ID_SIGN_DISPUTE, &eval_blocks, &eval_stmt)?;
+    let eval_proof = prove_mldsa_linear_relation_v3_with_config(
+        prover_stark_config_with_rng(rng),
+        AIR_ID_SIGN_DISPUTE,
+        &eval_blocks,
+        &eval_stmt,
+    )?;
 
     let env = ZkSignDisputeProofV4 {
         quot_commitment: ByteArray::new(quot_commitment),
