@@ -15,7 +15,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 .map(|&id| (id, make_tagged_vec(my_bytes)))
                 .collect();
             let phase = self.next_phase();
-            let in_map = self.exchange_fn.exchange_round(phase, out).await?;
+            let in_map = self.exchange_round_async(phase, out).await?;
             let mut ordered = Vec::with_capacity(self.roster.len());
             for &id in self.roster.iter() {
                 let b = in_map.get(&id).ok_or("MISSING_PEER_BROADCAST")?;
@@ -36,7 +36,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 .map(|&id| (id, chunk.to_vec()))
                 .collect();
             let phase = self.next_phase();
-            let in_map = self.exchange_fn.exchange_round(phase, out).await?;
+            let in_map = self.exchange_round_async(phase, out).await?;
             for (idx, &id) in self.roster.iter().enumerate() {
                 let b = in_map.get(&id).ok_or("MISSING_PEER_BROADCAST")?;
                 if b.len() != chunk.len() {
@@ -73,7 +73,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 })
                 .collect();
             let phase = self.next_phase();
-            let in_map = self.exchange_fn.exchange_round(phase, out).await?;
+            let in_map = self.exchange_round_async(phase, out).await?;
             let mut core_rows = Vec::with_capacity(self.m_core);
             for (p_idx, &id) in self.roster.iter().enumerate() {
                 let b = in_map.get(&id).ok_or("MISSING_CORE_BROADCAST")?;
@@ -108,7 +108,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 })
                 .collect();
             let phase = self.next_phase();
-            let in_map = self.exchange_fn.exchange_round(phase, out).await?;
+            let in_map = self.exchange_round_async(phase, out).await?;
             for (p_idx, &id) in self.roster.iter().enumerate() {
                 let b = in_map.get(&id).ok_or("MISSING_CORE_BROADCAST")?;
                 let expected = if p_idx < self.m_core { clen } else { 0 };

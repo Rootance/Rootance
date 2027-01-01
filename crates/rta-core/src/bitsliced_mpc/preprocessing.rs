@@ -6,7 +6,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
     pub(super) async fn init_committed_dn07_gf128_prss_seeds_async(&mut self) -> Result<(), String> {
         let outbound = self.prepare_committed_dn07_gf128_prss_outbound();
         let phase = self.next_phase();
-        let inbound = self.exchange_fn.exchange_round(phase, outbound).await?;
+        let inbound = self.exchange_round_async(phase, outbound).await?;
         self.finalize_committed_dn07_gf128_prss_inbound(&inbound)
     }
 
@@ -218,7 +218,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
         let mut piggyback_in = if !fuse_single_rtt {
             if let Some(pb_out) = piggyback_out.take() {
                 let phase_pb = self.next_phase();
-                Some(self.exchange_fn.exchange_round(phase_pb, pb_out).await?)
+                Some(self.exchange_round_async(phase_pb, pb_out).await?)
             } else {
                 None
             }
@@ -369,7 +369,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 out_seeds.insert(tid, combined);
             }
             let phase_s = self.next_phase();
-            let raw_in = self.exchange_fn.exchange_round(phase_s, out_seeds).await?;
+            let raw_in = self.exchange_round_async(phase_s, out_seeds).await?;
             let mut pb_map = BTreeMap::new();
             let mut seed_map = BTreeMap::new();
             for (&pid, full) in &raw_in {
@@ -399,7 +399,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
         }
 
         let phase_s = self.next_phase();
-        let in_seeds = self.exchange_fn.exchange_round(phase_s, out_seeds).await?;
+        let in_seeds = self.exchange_round_async(phase_s, out_seeds).await?;
         self.finish_refill_dn07_gf16_pool_async(
             deal_chunk,
             produced,
@@ -511,7 +511,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                     }
                 }
                 let phase_e = self.next_phase();
-                let in_eval = self.exchange_fn.exchange_round(phase_e, out_eval).await?;
+                let in_eval = self.exchange_round_async(phase_e, out_eval).await?;
 
                 if is_core {
                     for d in 0..m_core {

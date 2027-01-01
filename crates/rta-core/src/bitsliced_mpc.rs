@@ -683,6 +683,11 @@ pub trait BitslicedMpcExchange {
         phase: u8,
         outbound: BTreeMap<NodeId, Vec<u8>>,
     ) -> impl core::future::Future<Output = Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>>;
+
+    /// Refreshes the engine's private RNG after a round completes so step-driven transports
+    /// propagate inbound per-step entropy into subsequent MPC randomness draws.
+    #[inline]
+    fn refresh_rng(&mut self, _rng: &mut ChaCha20Rng) {}
 }
 
 impl<F> BitslicedMpcExchange for F
@@ -879,7 +884,9 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
         phase: u8,
         outbound: BTreeMap<NodeId, Vec<u8>>,
     ) -> Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String> {
-        self.exchange_fn.exchange_round(phase, outbound).await
+        let inbound = self.exchange_fn.exchange_round(phase, outbound).await?;
+        self.exchange_fn.refresh_rng(&mut self.rng);
+        Ok(inbound)
     }
 
     pub async fn bootstrap_async_with_rng(

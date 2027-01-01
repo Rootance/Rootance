@@ -86,7 +86,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
             out_d1.insert(tid, buf);
         }
         let phase_d1 = self.next_phase();
-        let in_d1 = self.exchange_fn.exchange_round(phase_d1, out_d1).await?;
+        let in_d1 = self.exchange_round_async(phase_d1, out_d1).await?;
 
         let mut peer_v_coms: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
         let mut peer_b_coms: BTreeMap<NodeId, [u8; 32]> = BTreeMap::new();
@@ -370,7 +370,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
             .map(|&id| (id, my_pkt_cbor.clone()))
             .collect();
         let phase_p = self.next_phase();
-        let in_pkts = self.exchange_fn.exchange_round(phase_p, out_pkts).await?;
+        let in_pkts = self.exchange_round_async(phase_p, out_pkts).await?;
         let mut all_pkts = BTreeMap::new();
         for (&pid, raw) in &in_pkts {
             if let Ok(decoded) = cbor2::from_slice::<WireReplicaSlotDisputePacket>(raw) {

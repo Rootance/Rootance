@@ -357,6 +357,157 @@ fn online_sign_rejects_incomplete_inputs_before_starting_the_handshake() {
 }
 
 #[test]
+fn offline_and_online_bitsliced_mpc_use_entropy_supplied_after_the_handshake() {
+    let mut rng = ChaCha20Rng::seed_from_u64(0x454E_5452);
+    let dkg = run_profile_p2_dkg("mpc-entropy", 2, 3, 4, &mut rng).unwrap();
+    let roster = vec![1u32, 2, 3, 4];
+    let offline_pubs: BTreeMap<_, _> = roster
+        .iter()
+        .map(|&pid| {
+            let p = MpcPeerPrivateIdentity::from_seeds(
+                pid,
+                &[0x30 + pid as u8; 32],
+                &[0x40 + pid as u8; 64],
+            );
+            (pid, p.public_identity())
+        })
+        .collect();
+
+    let run_two_waves = |mut parties: BTreeMap<NodeId, Box<dyn SansIoParty>>,
+                         post_hs_entropy: u8|
+     -> Vec<u8> {
+        let mut wave = Vec::new();
+        for (&id, party) in parties.iter_mut() {
+            let eff = party.step(StepInput::start([2; 32])).unwrap();
+            let acts = if let Some(b) = eff.pre_send_wal_barrier().cloned() {
+                party.notify_wal_persisted(&b);
+                eff.release_after_wal_fsync(WalFsyncReceipt::attest_durable(&b))
+                    .unwrap()
+            } else {
+                eff.release_immediate().unwrap()
+            };
+            wave.push((id, acts));
+        }
+        for entropy in [3u8, post_hs_entropy] {
+            let mut next = Vec::new();
+            for (from, actions) in wave {
+                for action in actions {
+                    let ProtocolAction::SendDirect { to, payload, .. } = action else {
+                        continue;
+                    };
+                    let party = parties.get_mut(&to).unwrap();
+                    let eff = party
+                        .step(StepInput::inbound(from, &payload, Some([entropy; 32])))
+                        .unwrap();
+                    let acts = if let Some(b) = eff.pre_send_wal_barrier().cloned() {
+                        party.notify_wal_persisted(&b);
+                        eff.release_after_wal_fsync(WalFsyncReceipt::attest_durable(&b))
+                            .unwrap()
+                    } else {
+                        eff.release_immediate().unwrap()
+                    };
+                    if !acts.is_empty() {
+                        next.push((to, acts));
+                    }
+                }
+            }
+            wave = next;
+        }
+        for (from, actions) in wave {
+            if from == 1 {
+                for action in actions {
+                    if let ProtocolAction::SendDirect { to: 2, payload, .. } = action {
+                        return payload;
+                    }
+                }
+            }
+        }
+        panic!("missing round-2 frame from party 1 to party 2");
+    };
+
+    let offline_round2 = |post_hs_entropy: u8| -> Vec<u8> {
+        let parties: BTreeMap<NodeId, Box<dyn SansIoParty>> = roster
+            .iter()
+            .map(|&id| {
+                let ident = MpcPeerPrivateIdentity::from_seeds(
+                    id,
+                    &[0x30 + id as u8; 32],
+                    &[0x40 + id as u8; 64],
+                );
+                let sm = OfflinePresigStateMachine::new(
+                    "mpc-entropy",
+                    1,
+                    1,
+                    1,
+                    dkg.transcript.clone(),
+                    roster.clone(),
+                    ident,
+                    offline_pubs.clone(),
+                )
+                .unwrap();
+                (id, Box::new(sm) as Box<dyn SansIoParty>)
+            })
+            .collect();
+        run_two_waves(parties, post_hs_entropy)
+    };
+    let off_a = offline_round2(5);
+    assert_eq!(off_a, offline_round2(5));
+    assert_ne!(off_a, offline_round2(6));
+
+    let bundle = ProfileP2NoncePreprocessor::new(2)
+        .generate_bundle_with_commitments(
+            1,
+            &dkg.transcript,
+            1,
+            NonceSamplingMode::UniformFipsBaseline,
+            &mut rng,
+        )
+        .unwrap();
+    let signers = vec![1u32, 2, 3];
+    let online_keys: BTreeMap<_, _> = signers
+        .iter()
+        .map(|&id| {
+            (
+                id,
+                std::sync::Arc::new(MpcPeerPrivateIdentity::generate_random(id, &mut rng)),
+            )
+        })
+        .collect();
+    let online_pubs: BTreeMap<_, _> = online_keys
+        .iter()
+        .map(|(&id, k)| (id, k.public_identity()))
+        .collect();
+
+    let online_round2 = |post_hs_entropy: u8| -> Vec<u8> {
+        let parties: BTreeMap<NodeId, Box<dyn SansIoParty>> = signers
+            .iter()
+            .map(|&id| {
+                let sm = OnlineSignStateMachine::new(
+                    "mpc-entropy",
+                    1,
+                    0,
+                    dkg.transcript.clone(),
+                    dkg.replicas[&id].clone(),
+                    bundle.public_bundle.clone(),
+                    bundle.replica_shares[&id].clone(),
+                    signers.clone(),
+                    std::sync::Arc::clone(&online_keys[&id]),
+                    online_pubs.clone(),
+                    b"entropy-check".to_vec(),
+                    b"".to_vec(),
+                )
+                .unwrap();
+                (id, Box::new(sm) as Box<dyn SansIoParty>)
+            })
+            .collect();
+        run_two_waves(parties, post_hs_entropy)
+    };
+    let on_a = online_round2(5);
+    assert_eq!(on_a, online_round2(5));
+    assert_ne!(on_a, online_round2(6));
+}
+
+#[test]
 fn aead_9_node_offline_presig_and_online_sign_fault_isolation_gates() {
     let mut rng = ChaCha20Rng::seed_from_u64(0x9013_AEAD);
     let dkg = run_profile_p2_dkg("v3-aead-9of13", 2, 9, 13, &mut rng).unwrap();

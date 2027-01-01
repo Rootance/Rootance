@@ -268,7 +268,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
             .collect();
         my_pkt_a.zeroize();
         let phase_a = self.next_phase();
-        let in_a = self.exchange_fn.exchange_round(phase_a, out_a).await?;
+        let in_a = self.exchange_round_async(phase_a, out_a).await?;
 
         let mut commits = Vec::with_capacity(self.roster.len());
         let mut opened_m = vec![0u128; n_coeffs];
@@ -317,7 +317,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
             .collect();
         my_pkt_b.zeroize();
         let phase_b = self.next_phase();
-        let in_b = self.exchange_fn.exchange_round(phase_b, out_b).await?;
+        let in_b = self.exchange_round_async(phase_b, out_b).await?;
 
         let mut parsed_checks = vec![vec![0u128; check_count]; self.m_core];
         let mut joint = Sha3_256::new();

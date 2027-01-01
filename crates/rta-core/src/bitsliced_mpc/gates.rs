@@ -121,7 +121,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 my_m2f_planes.zeroize();
 
                 let phase1 = self.next_phase();
-                let in_r1 = self.exchange_fn.exchange_round(phase1, out_r1).await?;
+                let in_r1 = self.exchange_round_async(phase1, out_r1).await?;
 
                 if attach_extra {
                     extra_rows.reserve(self.roster.len());
@@ -212,7 +212,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 my_king_bytes.zeroize();
 
                 let phase2 = self.next_phase();
-                let in_r2 = self.exchange_fn.exchange_round(phase2, out_r2).await?;
+                let in_r2 = self.exchange_round_async(phase2, out_r2).await?;
 
                 if is_core {
                     let mut rel_w = 0usize;
@@ -269,7 +269,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 my_m2f_bytes.zeroize();
 
                 let phase = self.next_phase();
-                let in_round = self.exchange_fn.exchange_round(phase, out_round).await?;
+                let in_round = self.exchange_round_async(phase, out_round).await?;
 
                 if attach_extra {
                     extra_rows.reserve(self.roster.len());
@@ -465,7 +465,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
         if bit_len == 0 || num_planes == 0 {
             let pb_in = if let Some(pb_out) = piggyback_out.take() {
                 let ph = self.next_phase();
-                Some(self.exchange_fn.exchange_round(ph, pb_out).await?)
+                Some(self.exchange_round_async(ph, pb_out).await?)
             } else {
                 None
             };
@@ -597,7 +597,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
         let mut piggyback_in = if !fuse_single_rtt {
             if let Some(pb_out) = piggyback_out.take() {
                 let phase_pb = self.next_phase();
-                Some(self.exchange_fn.exchange_round(phase_pb, pb_out).await?)
+                Some(self.exchange_round_async(phase_pb, pb_out).await?)
             } else {
                 None
             }
@@ -616,7 +616,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 out_seeds.insert(tid, combined);
             }
             let phase_s = self.next_phase();
-            let raw_in = self.exchange_fn.exchange_round(phase_s, out_seeds).await?;
+            let raw_in = self.exchange_round_async(phase_s, out_seeds).await?;
             let mut pb_map = BTreeMap::new();
             let mut seed_map = BTreeMap::new();
             for (&pid, full) in &raw_in {
@@ -634,7 +634,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
             seed_map
         } else {
             let phase_s = self.next_phase();
-            self.exchange_fn.exchange_round(phase_s, out_seeds).await?
+            self.exchange_round_async(phase_s, out_seeds).await?
         };
 
         let mut dealer_flat_shares: Vec<Vec<[u128; SHAMIR_SUBFIELD_PLANES]>> =
@@ -689,7 +689,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                     }
                 }
                 let phase_e = self.next_phase();
-                let in_eval = self.exchange_fn.exchange_round(phase_e, out_eval).await?;
+                let in_eval = self.exchange_round_async(phase_e, out_eval).await?;
 
                 if is_core {
                     for d in 0..k {
@@ -811,7 +811,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                     }
                 }
                 let phase = self.next_phase();
-                let in_fq = self.exchange_fn.exchange_round(phase, out_fq).await?;
+                let in_fq = self.exchange_round_async(phase, out_fq).await?;
                 for d in 0..self.num_dealers {
                     let pkt = &in_fq[&self.roster[d]];
                     if pkt.len() != 3 * clen {
@@ -866,7 +866,7 @@ impl<'a, FExchange: BitslicedMpcExchange> MaliciousBitslicedMpcEngine<'a, FExcha
                 }
             }
             let phase = self.next_phase();
-            let in_mz = self.exchange_fn.exchange_round(phase, out_mz).await?;
+            let in_mz = self.exchange_round_async(phase, out_mz).await?;
             for d in 0..self.num_dealers {
                 let pkt = &in_mz[&self.roster[d]];
                 if pkt.len() != 3 * clen {

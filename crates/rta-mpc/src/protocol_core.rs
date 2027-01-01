@@ -676,6 +676,10 @@ impl BitslicedMpcExchange for SansIoRoundHandle {
     ) -> impl Future<Output = Result<BTreeMap<NodeId, Zeroizing<Vec<u8>>>, String>> {
         self.exchange_custom_round(self.default_domain, phase, None, outbound)
     }
+
+    fn refresh_rng(&mut self, rng: &mut ChaCha20Rng) {
+        *rng = self.fork_rng();
+    }
 }
 
 struct ActiveAeadRoundCollector {
@@ -1664,6 +1668,73 @@ fn scan_broadcast_equivocation(
     None
 }
 
+fn scan_dispute_history_round(
+    peers: &[NodeId],
+    recv: &BTreeMap<NodeId, Zeroizing<Vec<u8>>>,
+    roster_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+) -> Option<ThresholdDisputeEvidence> {
+    let mut all_frames = Vec::new();
+    for &id in peers {
+        // Ignore any peer's malformed or oversized history so the culprit cannot prevent
+        // equivocation detection across honest peers' recorded frames.
+        let Some(raw) = recv.get(&id) else {
+            continue;
+        };
+        let Ok(peer_hist) = cbor2::from_slice::<Vec<SignedDisputeBroadcastFrame>>(raw) else {
+            continue;
+        };
+        if check_dispute_history_len(id, &peer_hist, peers.len()).is_err() {
+            continue;
+        }
+        all_frames.extend(peer_hist);
+    }
+    scan_broadcast_equivocation(&all_frames, roster_pks)
+}
+
+enum PermitRoundOutcome {
+    Permits(Vec<EchoPermitVote>),
+    Equivocation(ThresholdDisputeEvidence),
+}
+
+fn decode_permit_round_and_scan_equivocation(
+    signer_set: &[NodeId],
+    permit_in: &BTreeMap<NodeId, Zeroizing<Vec<u8>>>,
+    roster_pks: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+) -> Result<PermitRoundOutcome, String> {
+    let t = signer_set.len();
+    let mut ordered_permits = Vec::with_capacity(t);
+    let mut all_signed_frames = Vec::new();
+    let mut first_malformed_err: Option<String> = None;
+    for &id in signer_set {
+        let Some(raw) = permit_in.get(&id) else {
+            first_malformed_err.get_or_insert_with(|| format!("MISSING_ONLINE_PERMIT:{id}"));
+            continue;
+        };
+        let decoded = match cbor2::from_slice::<OnlinePermitAndHistoryPayload>(raw) {
+            Ok(d) => d,
+            Err(e) => {
+                first_malformed_err.get_or_insert_with(|| format!("BAD_ONLINE_PERMIT_CBOR:{e}"));
+                continue;
+            }
+        };
+        if let Err(e) = check_dispute_history_len(id, &decoded.signed_history, t) {
+            first_malformed_err.get_or_insert(e);
+            continue;
+        }
+        all_signed_frames.extend(decoded.signed_history);
+        if let Some(p) = decoded.permit {
+            ordered_permits.push(p);
+        }
+    }
+    if let Some(ev) = scan_broadcast_equivocation(&all_signed_frames, roster_pks) {
+        return Ok(PermitRoundOutcome::Equivocation(ev));
+    }
+    if let Some(err) = first_malformed_err {
+        return Err(err);
+    }
+    Ok(PermitRoundOutcome::Permits(ordered_permits))
+}
+
 #[derive(Default)]
 struct OnlineTelemetryShared {
     wire_signed_history: Vec<SignedDisputeBroadcastFrame>,
@@ -2054,16 +2125,8 @@ async fn run_online_sign_coroutine(
             let recv = h
                 .exchange_custom_round(DOMAIN_ONLINE_PERMIT_DISPUTE, 2, None, fanout)
                 .await?;
-            let mut all_frames = Vec::new();
-            for &id in &peers {
-                let peer_hist: Vec<SignedDisputeBroadcastFrame> =
-                    cbor2::from_slice(&recv[&id]).map_err(|e| format!("BAD_DISPUTE_HIST:{e}"))?;
-                check_dispute_history_len(id, &peer_hist, peers.len())?;
-                all_frames.extend(peer_hist);
-            }
-            Ok::<Option<ThresholdDisputeEvidence>, String>(scan_broadcast_equivocation(
-                &all_frames,
-                &pks,
+            Ok::<Option<ThresholdDisputeEvidence>, String>(scan_dispute_history_round(
+                &peers, &recv, &pks,
             ))
         };
 
@@ -2211,7 +2274,7 @@ async fn run_online_sign_coroutine(
             }
         }
 
-        let bcast_in = engine.exchange_fn.exchange_round(0x03, bcast_out).await?;
+        let bcast_in = engine.exchange_round_async(0x03, bcast_out).await?;
         let mut round_payloads: BTreeMap<NodeId, Vec<u8>> = BTreeMap::new();
         round_payloads.insert(my_id, blind_payload);
         for &peer in &signer_set {
@@ -2598,29 +2661,26 @@ async fn run_online_sign_coroutine(
             .exchange_custom_round(DOMAIN_ONLINE_PERMIT_DISPUTE, 1, None, permit_fanout)
             .await?;
 
-        let mut ordered_permits = Vec::with_capacity(t);
-        let mut all_signed_frames = Vec::new();
-        for &id in &signer_set {
-            let decoded: OnlinePermitAndHistoryPayload = cbor2::from_slice(&permit_in[&id])
-                .map_err(|e| format!("BAD_ONLINE_PERMIT_CBOR:{e}"))?;
-            check_dispute_history_len(id, &decoded.signed_history, t)?;
-            all_signed_frames.extend(decoded.signed_history);
-            if let Some(p) = decoded.permit {
-                ordered_permits.push(p);
-            }
-        }
-        if let Some(ev) = scan_broadcast_equivocation(&all_signed_frames, &roster_pks) {
-            drop(win_single);
-            return Ok((
-                None,
-                vec![
-                    ProtocolAction::EmitDisputeEvidence(ev.clone()),
-                    ProtocolAction::Completed(ProtocolOutput::OnlineSign(
-                        SignAttemptOutcome::Dispute(ev),
-                    )),
-                ],
-            ));
-        }
+        let ordered_permits =
+            match decode_permit_round_and_scan_equivocation(&signer_set, &permit_in, &roster_pks) {
+                Ok(PermitRoundOutcome::Equivocation(ev)) => {
+                    drop(win_single);
+                    return Ok((
+                        None,
+                        vec![
+                            ProtocolAction::EmitDisputeEvidence(ev.clone()),
+                            ProtocolAction::Completed(ProtocolOutput::OnlineSign(
+                                SignAttemptOutcome::Dispute(ev),
+                            )),
+                        ],
+                    ));
+                }
+                Ok(PermitRoundOutcome::Permits(permits)) => permits,
+                Err(err) => {
+                    drop(win_single);
+                    return Err(err);
+                }
+            };
 
         if rules.has(RuleId::EchoBindsKeySlotAndCtx) {
             if ordered_permits.len() != t {
@@ -4777,4 +4837,252 @@ pub fn unpack_sig_z(sig: &[u8; SIG_BYTES]) -> [Poly; L] {
         }
     }
     z
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_or_oversized_culprit_history_cannot_suppress_equivocation_detection() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0xE017_0001);
+        let signers = vec![1u32, 2, 3];
+        let ids: BTreeMap<_, _> = signers
+            .iter()
+            .map(|&id| (id, MpcPeerPrivateIdentity::generate_random(id, &mut rng)))
+            .collect();
+        let pks: BTreeMap<_, _> = ids.iter().map(|(&id, k)| (id, k.auth_pk)).collect();
+        let session = [0x42u8; 32];
+
+        // Culprit (node 1) signed two conflicting broadcast frames for the same round:
+        let frame_a = SignedDisputeBroadcastFrame::sign_seeded(
+            session,
+            7,
+            b"payload-for-peer-2",
+            &ids[&1],
+            &[1u8; 32],
+        )
+        .unwrap();
+        let frame_b = SignedDisputeBroadcastFrame::sign_seeded(
+            session,
+            7,
+            b"payload-for-peer-3",
+            &ids[&1],
+            &[2u8; 32],
+        )
+        .unwrap();
+
+        // 1. Post-abort dispute history scan: culprit sends malformed CBOR or oversized history.
+        for bad_culprit_raw in [
+            vec![0xFFu8; 4],
+            cbor2::to_canonical_vec(&vec![frame_a.clone(); 2 * signers.len() + 1]).unwrap(),
+        ] {
+            let mut recv = BTreeMap::new();
+            recv.insert(1, Zeroizing::new(bad_culprit_raw));
+            recv.insert(
+                2,
+                Zeroizing::new(cbor2::to_canonical_vec(&vec![frame_a.clone()]).unwrap()),
+            );
+            recv.insert(
+                3,
+                Zeroizing::new(cbor2::to_canonical_vec(&vec![frame_b.clone()]).unwrap()),
+            );
+            let ev = scan_dispute_history_round(&signers, &recv, &pks)
+                .expect("honest peers' histories must still expose equivocation");
+            assert_eq!(ev.culprit_node_id(), 1);
+            assert!(matches!(ev, ThresholdDisputeEvidence::Equivocation { .. }));
+        }
+
+        // 2. Round-7 permit/history scan: culprit sends invalid CBOR or oversized history, yet
+        //    equivocation across honest peers still takes precedence; without equivocation,
+        //    oversized history still returns an error.
+        for bad_culprit_raw in [
+            vec![0xFFu8; 4],
+            cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                permit: None,
+                signed_history: vec![frame_a.clone(); 2 * signers.len() + 1],
+            })
+            .unwrap(),
+        ] {
+            let mut permit_in = BTreeMap::new();
+            permit_in.insert(1, Zeroizing::new(bad_culprit_raw));
+            permit_in.insert(
+                2,
+                Zeroizing::new(
+                    cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                        permit: None,
+                        signed_history: vec![frame_a.clone()],
+                    })
+                    .unwrap(),
+                ),
+            );
+            permit_in.insert(
+                3,
+                Zeroizing::new(
+                    cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                        permit: None,
+                        signed_history: vec![frame_b.clone()],
+                    })
+                    .unwrap(),
+                ),
+            );
+            let res = decode_permit_round_and_scan_equivocation(&signers, &permit_in, &pks)
+                .expect("equivocation must win over culprit's malformed permit payload");
+            match res {
+                PermitRoundOutcome::Equivocation(ev) => assert_eq!(ev.culprit_node_id(), 1),
+                PermitRoundOutcome::Permits(_) => panic!("expected Equivocation"),
+            }
+        }
+
+        let mut no_equiv_oversized = BTreeMap::new();
+        no_equiv_oversized.insert(
+            1,
+            Zeroizing::new(
+                cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                    permit: None,
+                    signed_history: vec![frame_a.clone(); 2 * signers.len() + 1],
+                })
+                .unwrap(),
+            ),
+        );
+        for id in [2u32, 3] {
+            no_equiv_oversized.insert(
+                id,
+                Zeroizing::new(
+                    cbor2::to_canonical_vec(&OnlinePermitAndHistoryPayload {
+                        permit: None,
+                        signed_history: vec![frame_a.clone()],
+                    })
+                    .unwrap(),
+                ),
+            );
+        }
+        assert_eq!(
+            decode_permit_round_and_scan_equivocation(&signers, &no_equiv_oversized, &pks)
+                .err()
+                .as_deref(),
+            Some("OVERSIZED_DISPUTE_HISTORY:1")
+        );
+    }
+
+    #[test]
+    fn online_sign_state_machine_detects_equivocation_even_when_culprit_floods_dispute_history() {
+        use rta_core::stash::NonceSamplingMode;
+        use rta_testkit::{run_profile_p2_dkg, ProfileP2NoncePreprocessor};
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0xE017_0002);
+        let dkg = run_profile_p2_dkg("eq-flood", 2, 3, 4, &mut rng).unwrap();
+        let bundle = ProfileP2NoncePreprocessor::new(2)
+            .generate_bundle_with_commitments(
+                1,
+                &dkg.transcript,
+                1,
+                NonceSamplingMode::UniformFipsBaseline,
+                &mut rng,
+            )
+            .unwrap();
+        let signers = vec![1u32, 2, 3];
+        let keys: BTreeMap<_, _> = signers
+            .iter()
+            .map(|&id| (id, Arc::new(MpcPeerPrivateIdentity::generate_random(id, &mut rng))))
+            .collect();
+        let pubs: BTreeMap<_, _> = keys
+            .iter()
+            .map(|(&id, k)| (id, k.public_identity()))
+            .collect();
+
+        let mut parties = BTreeMap::new();
+        let mut wave = Vec::new();
+        for &id in &signers {
+            let fault = SansIoOnlineFaultConfig {
+                equivocate_to_highest_peer: id == 1,
+                ..Default::default()
+            };
+            let mut sm = OnlineSignStateMachine::with_faults_and_wal(
+                "eq-flood",
+                1,
+                0,
+                dkg.transcript.clone(),
+                dkg.replicas[&id].clone(),
+                bundle.public_bundle.clone(),
+                bundle.replica_shares[&id].clone(),
+                signers.clone(),
+                Arc::clone(&keys[&id]),
+                pubs.clone(),
+                b"equivocation-flood-test".to_vec(),
+                b"".to_vec(),
+                fault,
+                BTreeSet::new(),
+            )
+            .unwrap();
+            let eff = sm.step(StepInput::start([0x11; 32])).unwrap();
+            let barrier = eff.pre_send_wal_barrier().cloned().unwrap();
+            sm.notify_wal_persisted(&barrier);
+            let acts = eff
+                .release_after_wal_fsync(WalFsyncReceipt::attest_durable(&barrier))
+                .unwrap();
+            wave.push((id, acts));
+            parties.insert(id, sm);
+        }
+
+        let mut step_ctr = 1u8;
+        let mut flooded_culprit = false;
+        let mut outcomes = BTreeMap::new();
+        while !wave.is_empty() {
+            let mut next = Vec::new();
+            for (from, actions) in wave {
+                for action in actions {
+                    match action {
+                        ProtocolAction::SendDirect { to, payload, .. } => {
+                            let sm = parties.get_mut(&to).unwrap();
+                            let eff = sm
+                                .step(StepInput::inbound(from, &payload, Some([step_ctr; 32])))
+                                .unwrap();
+                            let acts = if let Some(b) = eff.pre_send_wal_barrier().cloned() {
+                                sm.notify_wal_persisted(&b);
+                                eff.release_after_wal_fsync(WalFsyncReceipt::attest_durable(&b))
+                                    .unwrap()
+                            } else {
+                                eff.release_immediate().unwrap()
+                            };
+                            if !acts.is_empty() {
+                                next.push((to, acts));
+                            }
+                        }
+                        ProtocolAction::Completed(ProtocolOutput::OnlineSign(out)) => {
+                            outcomes.insert(from, out);
+                        }
+                        ProtocolAction::PersistWalBarrier(_)
+                        | ProtocolAction::EmitDisputeEvidence(_)
+                        | ProtocolAction::BroadcastSigned { .. }
+                        | ProtocolAction::Completed(_) => {}
+                    }
+                }
+            }
+            // Once node 1 has recorded its broadcast frames, flood its local history beyond `2 * t`
+            // so its post-abort dispute history frame exceeds `check_dispute_history_len`.
+            if !flooded_culprit {
+                let mut telem = parties[&1].telemetry.lock().unwrap();
+                if let Some(sample) = telem.wire_signed_history.first().cloned() {
+                    while telem.wire_signed_history.len() <= 2 * signers.len() {
+                        telem.wire_signed_history.push(sample.clone());
+                    }
+                    flooded_culprit = true;
+                }
+            }
+            step_ctr = step_ctr.wrapping_add(1);
+            wave = next;
+        }
+
+        assert!(flooded_culprit);
+        for &honest in &[2u32, 3] {
+            match outcomes.get(&honest) {
+                Some(SignAttemptOutcome::Dispute(ThresholdDisputeEvidence::Equivocation {
+                    culprit,
+                    ..
+                })) => assert_eq!(*culprit, 1),
+                other => panic!("honest peer {honest} expected Equivocation(1), got {other:?}"),
+            }
+        }
+    }
 }
